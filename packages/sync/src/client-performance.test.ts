@@ -56,6 +56,25 @@ test("entity subscriptions run once per relevant batch; global signals reach all
   expect(calls).toEqual({ a: 3, b: 3, c: 2, global: 3 });
 });
 
+test("subscribeGlobal only fires on global notify/clearAll and skips per-entity writes", () => {
+  const store = new LocalStore();
+  let globalCalls = 0;
+  const stop = store.subscribeGlobal(() => globalCalls++);
+  store.optimisticInsertWithId("A", "1", { title: "a" });
+  store.optimisticUpdate("A", "1", { title: "b" });
+  store.applyInMemory([change("A", "2"), change("B", "1")]);
+  store.notify("A");
+  expect(globalCalls).toBe(0);
+  store.notify();
+  expect(globalCalls).toBe(1);
+  store.clearAll();
+  expect(globalCalls).toBe(2);
+  stop();
+  store.notify();
+  store.clearAll();
+  expect(globalCalls).toBe(2);
+});
+
 test("every row mutation invalidates the entity version", async () => {
   const store = new LocalStore();
   const mutate = (fn: () => void) => {

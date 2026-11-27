@@ -63,12 +63,40 @@ export interface UseQueryOneReturn<T> {
 // stable reference.
 const EMPTY_SNAPSHOT: readonly unknown[] = [];
 
-// Server snapshot for the settled signal. On the server there is no engine to
-// have settled, and rendering "not settled" is what makes SSR emit the skeleton
+// Server snapshot for the combined lifecycle bitmask (bit 0 = settled, bit 1 =
+// synced). On the server there is no engine to have settled or synced, and
+// rendering 0 ("not settled, not synced") is what makes SSR emit the skeleton
 // the client then replaces — matching what a cold client sees, so hydration
-// doesn't swap the tree. Hoisted for the same reason as EMPTY_SNAPSHOT: a
-// stable identity, though a bare boolean would compare fine.
-const FALSE_SNAPSHOT = (): boolean => false;
+// doesn't swap the tree.
+const ZERO_SNAPSHOT = (): number => 0;
+
+function sameRowRefs<T>(prev: readonly T[], next: readonly T[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+function useSyncLifecycle(sync: SyncEngine): { settled: boolean; synced: boolean } {
+  const subscribeLifecycle = useMemo(
+    () => (onChange: () => void) => sync.store.subscribeGlobal(onChange),
+    [sync],
+  );
+  const getLifecycleSnapshot = useCallback(
+    () => (sync.isInitialSyncSettled() ? 1 : 0) | (sync.isSynced() ? 2 : 0),
+    [sync],
+  );
+  const lifecycle = useSyncExternalStore(
+    subscribeLifecycle,
+    getLifecycleSnapshot,
+    ZERO_SNAPSHOT,
+  );
+  return {
+    settled: (lifecycle & 1) !== 0,
+    synced: (lifecycle & 2) !== 0,
+  };
+}
 
 // useQuery — high-level hook returning {data, loading, error}
 // ---------------------------------------------------------------------------
@@ -140,17 +168,18 @@ export function useQuery<T = Row>(
   // while the underlying data is unchanged.
   const snapshotCache = useRef<{
     rows: T[];
-    sig: string;
+    initialized: boolean;
     sync?: SyncEngine;
     entity?: string;
     version?: number;
     optionsKey?: string;
-  }>({ rows: [], sig: "__init__" });
+  }>({ rows: [], initialized: false });
 
   const getSnapshot = useCallback((): T[] => {
     const version = sync.store.version(entity);
     const cached = snapshotCache.current;
     if (
+      cached.initialized &&
       cacheableOptions && cached.sync === sync && cached.entity === entity &&
       cached.version === version && cached.optionsKey === optionsKey
     ) {
@@ -158,10 +187,15 @@ export function useQuery<T = Row>(
     }
     const rows = canStopAtLimit(options) ? sync.store.rows(entity) : sync.store.list(entity);
     const filtered = applyClientFilter(rows, options);
-    const sig = optionsKey + ":" + JSON.stringify(filtered);
+    const nextRows =
+      cached.initialized &&
+      cached.optionsKey === optionsKey &&
+      sameRowRefs(cached.rows, filtered as T[])
+        ? cached.rows
+        : (filtered as T[]);
     snapshotCache.current = {
-      rows: sig === cached.sig ? cached.rows : filtered as T[],
-      sig,
+      rows: nextRows,
+      initialized: true,
       sync,
       entity,
       version: cacheableOptions ? version : undefined,
@@ -174,9 +208,10 @@ export function useQuery<T = Row>(
 
   const data = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
-  // The settled signal gets its OWN subscription, with a boolean snapshot.
+  // The settled and synced signals share ONE global lifecycle subscription with
+  // a primitive bitmask snapshot.
   //
-  // It used to be a `useRef` flipped inside getSnapshot above, which never
+  // `settled` used to be a `useRef` flipped inside getSnapshot above, which never
   // reached the render for an entity with no rows. useSyncExternalStore
   // re-renders only when getSnapshot returns a value that isn't Object.is-equal
   // to the last one — and the row snapshot for an empty entity is the same
@@ -187,13 +222,10 @@ export function useQuery<T = Row>(
   // a fresh entity, an org whose rows all soft-deleted — sat on its skeleton
   // and never reached its empty state.
   //
-  // Booleans compare by value, so this snapshot genuinely changes when the
-  // engine settles and React re-renders.
-  const settled = useSyncExternalStore(
-    subscribe,
-    useCallback(() => sync.isInitialSyncSettled(), [sync]),
-    FALSE_SNAPSHOT,
-  );
+  // Numbers compare by value, so this snapshot genuinely changes when the
+  // engine settles or syncs and React re-renders, while subscribing via
+  // `subscribeGlobal` avoids waking lifecycle listeners on per-entity writes.
+  const { settled, synced } = useSyncLifecycle(sync);
 
   // Derived, not latched. Loading means "we don't know yet": no server-confirmed
   // view AND nothing local to show. Gating on the settled signal rather than
@@ -204,12 +236,6 @@ export function useQuery<T = Row>(
   // resets the engine's signal and correctly returns callers to a skeleton
   // instead of flashing "nothing here" over data that is on its way back.
   const loading = refetching || (!settled && data.length === 0);
-
-  const synced = useSyncExternalStore(
-    subscribe,
-    useCallback(() => sync.isSynced(), [sync]),
-    FALSE_SNAPSHOT,
-  );
 
   // Register interest so the reconcile safety net sweeps this entity
   // even when the local replica has zero rows for it. Without this, a
@@ -273,27 +299,28 @@ export function useQueryOne<T = Row>(
 
   const snapshotCache = useRef<{
     row: T | null;
-    sig: string;
+    initialized: boolean;
     sync?: SyncEngine;
     entity?: string;
     id?: string;
     version?: number;
-  }>({ row: null, sig: "__init__" });
+  }>({ row: null, initialized: false });
 
   const getSnapshot = useCallback((): T | null => {
     const version = sync.store.rowVersion(entity, id);
     const cached = snapshotCache.current;
     if (
+      cached.initialized &&
       cached.sync === sync && cached.entity === entity &&
       cached.id === id && cached.version === version
     ) {
       return cached.row;
     }
-    const row = sync.store.get(entity, id) as Row | null;
-    const sig = JSON.stringify(row);
+    const nextRow = (sync.store.get(entity, id) as T | null) ?? null;
+    const row = cached.initialized && Object.is(cached.row, nextRow) ? cached.row : nextRow;
     snapshotCache.current = {
-      row: sig === cached.sig ? cached.row : (row as T) ?? null,
-      sig,
+      row,
+      initialized: true,
       sync,
       entity,
       id,
@@ -306,22 +333,12 @@ export function useQueryOne<T = Row>(
 
   const data = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
-  const settled = useSyncExternalStore(
-    subscribe,
-    useCallback(() => sync.isInitialSyncSettled(), [sync]),
-    FALSE_SNAPSHOT,
-  );
+  const { settled, synced } = useSyncLifecycle(sync);
 
   // Loading until the row arrives OR the pull confirms it isn't there. Keeping
   // a cold load in the loading state is what stops a row that DOES exist
   // server-side from flashing "not found" while it is still in flight.
   const loading = refetching || (!settled && data === null);
-
-  const synced = useSyncExternalStore(
-    subscribe,
-    useCallback(() => sync.isSynced(), [sync]),
-    FALSE_SNAPSHOT,
-  );
 
   // Register interest so reconcile sweeps this entity even with zero
   // local rows. See SyncEngine.observeEntity.

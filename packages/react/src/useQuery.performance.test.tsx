@@ -274,3 +274,144 @@ test("equal JSON filter operands keep their distinct reference semantics", () =>
   view.rerender(<RefProbe where={{ value: secondArray }} />);
   expect(screen.getByTestId("references").textContent).toBe("d");
 });
+
+test("useQuery_returns_stable_reference_on_unrelated_row_mutation_without_stringify", () => {
+  const engine = new SyncEngine({ baseUrl: "http://test.invalid", multiTab: false, persist: false });
+  engine.store.optimisticInsertWithId("Todo", "1", { title: "keep", done: false });
+  engine.store.optimisticInsertWithId("Todo", "2", { title: "other", done: true });
+
+  const subscribeSpy = spyOn(engine.store, "subscribe");
+  const subscribeGlobalSpy = spyOn(engine.store, "subscribeGlobal");
+  const seenRefs: Array<ReadonlyArray<{ id: string; title?: string; done?: boolean }>> = [];
+  let renders = 0;
+
+  function FilteredProbe() {
+    renders++;
+    const { data } = useQuery<{ id: string; title?: string; done?: boolean }>(engine, "Todo", {
+      where: { done: false },
+    });
+    seenRefs.push(data);
+    return <div data-testid="count">{data.length}</div>;
+  }
+
+  render(<FilteredProbe />);
+  expect(seenRefs).toHaveLength(1);
+  expect(seenRefs[0]).toHaveLength(1);
+  expect(subscribeSpy).toHaveBeenCalledTimes(1);
+  expect(subscribeGlobalSpy).toHaveBeenCalledTimes(1);
+  const initialRef = seenRefs[0];
+  const initialRenders = renders;
+
+  const stringifySpy = spyOn(JSON, "stringify");
+  try {
+    // Mutate a non-matching row in the same entity: triggers getSnapshot, which must
+    // preserve the exact array reference via O(K) ref equality without JSON.stringify.
+    act(() => engine.store.optimisticUpdate("Todo", "2", { title: "still-done", done: true }));
+    expect(renders).toBe(initialRenders);
+    expect(seenRefs[seenRefs.length - 1]).toBe(initialRef);
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Mutate an unrelated entity as well.
+    act(() => engine.store.optimisticInsertWithId("Other", "1", { title: "x" }));
+    expect(renders).toBe(initialRenders);
+    expect(seenRefs[seenRefs.length - 1]).toBe(initialRef);
+    expect(stringifySpy).not.toHaveBeenCalled();
+  } finally {
+    stringifySpy.mockRestore();
+    subscribeSpy.mockRestore();
+    subscribeGlobalSpy.mockRestore();
+  }
+});
+
+test("useQuery_updates_when_matching_row_changes_and_when_sync_settles", () => {
+  const engine = new SyncEngine({ baseUrl: "http://test.invalid", multiTab: false, persist: false });
+  const internals = engine as unknown as {
+    markInitialSyncSettled(): void;
+    markSynced(): void;
+  };
+  let latest: ReturnType<typeof useQuery<{ id: string; title?: string; done?: boolean }>> | null = null;
+
+  function ProbeEmpty() {
+    latest = useQuery<{ id: string; title?: string; done?: boolean }>(engine, "Todo", {
+      where: { done: false },
+    });
+    return (
+      <div data-testid="state">
+        {`${latest.loading}:${latest.synced}:${latest.data.map((r) => `${r.id}:${r.title}`).join(",")}`}
+      </div>
+    );
+  }
+
+  render(<ProbeEmpty />);
+  expect(screen.getByTestId("state").textContent).toBe("true:false:");
+  const emptyRef = latest!.data;
+
+  // Settling on an empty table must flip loading true -> false via the lifecycle subscription.
+  act(() => internals.markInitialSyncSettled());
+  expect(screen.getByTestId("state").textContent).toBe("false:false:");
+  expect(latest!.data).toBe(emptyRef);
+
+  // Marking synced flips synced false -> true via the same combined lifecycle subscription.
+  act(() => internals.markSynced());
+  expect(screen.getByTestId("state").textContent).toBe("false:true:");
+
+  // Matching insert and update must produce fresh data arrays with updated content.
+  act(() => engine.store.optimisticInsertWithId("Todo", "1", { title: "v1", done: false }));
+  expect(screen.getByTestId("state").textContent).toBe("false:true:1:v1");
+  const afterInsertRef = latest!.data;
+  expect(afterInsertRef).not.toBe(emptyRef);
+
+  act(() => engine.store.optimisticUpdate("Todo", "1", { title: "v2" }));
+  expect(screen.getByTestId("state").textContent).toBe("false:true:1:v2");
+  expect(latest!.data).not.toBe(afterInsertRef);
+});
+
+test("useQueryOne_tracks_single_row_without_stringify", () => {
+  const engine = new SyncEngine({ baseUrl: "http://test.invalid", multiTab: false, persist: false });
+  engine.store.optimisticInsertWithId("Todo", "1", { title: "first" });
+  engine.store.optimisticInsertWithId("Todo", "2", { title: "second" });
+
+  const subscribeSpy = spyOn(engine.store, "subscribe");
+  const subscribeGlobalSpy = spyOn(engine.store, "subscribeGlobal");
+  let latestData: { id: string; title?: string } | null = null;
+  let renders = 0;
+
+  function OneProbe() {
+    renders++;
+    const { data } = useQueryOne<{ id: string; title?: string }>(engine, "Todo", "1");
+    latestData = data;
+    return <div data-testid="one-title">{data?.title ?? "missing"}</div>;
+  }
+
+  render(<OneProbe />);
+  expect(screen.getByTestId("one-title").textContent).toBe("first");
+  expect(subscribeSpy).toHaveBeenCalledTimes(1);
+  expect(subscribeGlobalSpy).toHaveBeenCalledTimes(1);
+  const initialRowRef = latestData;
+  const initialRenders = renders;
+
+  const stringifySpy = spyOn(JSON, "stringify");
+  try {
+    // Unrelated row mutation in the same entity keeps exact row ref and skips stringify.
+    act(() => engine.store.optimisticUpdate("Todo", "2", { title: "second-updated" }));
+    expect(renders).toBe(initialRenders);
+    expect(latestData).toBe(initialRowRef);
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Target row update produces a new row reference without JSON.stringify.
+    act(() => engine.store.optimisticUpdate("Todo", "1", { title: "first-updated" }));
+    expect(screen.getByTestId("one-title").textContent).toBe("first-updated");
+    expect(latestData).not.toBe(initialRowRef);
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Target row deletion transitions to null without JSON.stringify.
+    act(() => engine.store.optimisticDelete("Todo", "1"));
+    expect(screen.getByTestId("one-title").textContent).toBe("missing");
+    expect(latestData).toBeNull();
+    expect(stringifySpy).not.toHaveBeenCalled();
+  } finally {
+    stringifySpy.mockRestore();
+    subscribeSpy.mockRestore();
+    subscribeGlobalSpy.mockRestore();
+  }
+});
