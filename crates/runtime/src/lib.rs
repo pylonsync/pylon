@@ -117,7 +117,6 @@ mod lifecycle_scenario;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Refuse a CRDT insert whose id is already taken, BEFORE the LoroDoc is
@@ -905,7 +904,7 @@ pub(crate) fn tune_runtime_connection(
 /// A guard that dereferences to a `Connection`, abstracting over whether
 /// it came from the read pool or fell back to the write connection.
 enum ReadConnGuard<'a> {
-    Pooled(std::sync::MutexGuard<'a, Connection>),
+    Pooled(pylon_storage::pool::PooledConnection<'a, Connection>),
     Write(std::sync::MutexGuard<'a, Connection>),
 }
 
@@ -1001,10 +1000,8 @@ struct SqliteBackend {
     /// Write connection — single mutex, serializes writes.
     write_conn: Mutex<Connection>,
     /// Read connections — pool of connections for concurrent reads.
-    /// Empty for in-memory databases where extra connections are not possible.
-    read_pool: Vec<Mutex<Connection>>,
-    /// Counter for round-robin read pool selection.
-    read_counter: AtomicUsize,
+    /// `None` for in-memory databases where extra connections are not possible.
+    read_pool: Option<pylon_storage::pool::ConnectionPool<Connection>>,
     /// Per-row LoroDoc cache + sidecar persistence. Used for entities with
     /// `crdt: true` (the default). Reads still hit SQLite directly via the
     /// read pool — the LoroDoc just produces the projected JSON that gets
@@ -2330,7 +2327,7 @@ impl Runtime {
         let db_path = conn.path().filter(|p| !p.is_empty()).map(|p| p.to_string());
 
         let read_pool = if let Some(ref path) = db_path {
-            let mut pool = Vec::with_capacity(READ_POOL_SIZE);
+            let pool = pylon_storage::pool::ConnectionPool::new(READ_POOL_SIZE);
             for _ in 0..READ_POOL_SIZE {
                 let read_conn = Connection::open_with_flags(
                     path,
@@ -2350,12 +2347,12 @@ impl Runtime {
                     code: "PRAGMA_INIT_FAILED".into(),
                     message: format!("pragma init on read pool connection: {e}"),
                 })?;
-                pool.push(Mutex::new(read_conn));
+                pool.add(read_conn);
             }
-            pool
+            Some(pool)
         } else {
             // In-memory DB — no separate read connections possible.
-            Vec::new()
+            None
         };
 
         // Sidecar table for CRDT snapshots — created always so toggling
@@ -2384,7 +2381,6 @@ impl Runtime {
             backend: RuntimeBackend::Sqlite(SqliteBackend {
                 write_conn: Mutex::new(conn),
                 read_pool,
-                read_counter: AtomicUsize::new(0),
                 crdt: crate::loro_store::LoroStore::new(),
             }),
             manifest: Arc::new(manifest),
@@ -3551,7 +3547,7 @@ impl Runtime {
     /// own connection internally).
     pub fn read_pool_size(&self) -> usize {
         match &self.backend {
-            RuntimeBackend::Sqlite(sb) => sb.read_pool.len(),
+            RuntimeBackend::Sqlite(sb) => sb.read_pool.as_ref().map_or(0, |p| p.max_size()),
             RuntimeBackend::Postgres(_) => 0,
         }
     }
@@ -5845,17 +5841,18 @@ impl Runtime {
         })
     }
 
-    /// Acquire a read connection. Uses the read pool if available (file-backed
-    /// databases), otherwise falls back to the write connection (in-memory).
-    /// Connections are selected round-robin to spread load evenly. SQLite-only.
+    /// Acquire a read connection. Checks out any idle connection from the read
+    /// pool if available (file-backed databases), otherwise falls back to the
+    /// write connection (in-memory). SQLite-only.
     fn lock_read_conn(&self) -> Result<ReadConnGuard<'_>, RuntimeError> {
         let sb = self.sqlite_backend()?;
-        if !sb.read_pool.is_empty() {
-            let idx = sb.read_counter.fetch_add(1, Ordering::Relaxed) % sb.read_pool.len();
-            let guard = sb.read_pool[idx].lock().map_err(|e| RuntimeError {
-                code: "LOCK_FAILED".into(),
-                message: format!("Failed to acquire read connection: {e}"),
-            })?;
+        if let Some(pool) = &sb.read_pool {
+            let guard = pool
+                .get(std::time::Duration::from_secs(30))
+                .map_err(|e| RuntimeError {
+                    code: "LOCK_FAILED".into(),
+                    message: format!("Failed to acquire read connection: {e}"),
+                })?;
             Ok(ReadConnGuard::Pooled(guard))
         } else {
             // Fall back to write connection for in-memory DBs.
@@ -10492,10 +10489,38 @@ mod tests {
             "limit": 1,
             "include": {"children": {}}
         }});
-        let counter = &rt.sqlite_backend().unwrap().read_counter;
-        let before = counter.load(Ordering::Relaxed);
+        thread_local! {
+            static READ_STMTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let set_pool_trace = |enable: bool| {
+            let pool = rt.sqlite_backend().unwrap().read_pool.as_ref().unwrap();
+            let mut conns: Vec<_> = (0..pool.max_size())
+                .map(|_| pool.get(std::time::Duration::from_secs(5)).unwrap())
+                .collect();
+            for conn in &mut conns {
+                if enable {
+                    conn.trace_v2(
+                        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                        Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                            if matches!(event, rusqlite::trace::TraceEvent::Stmt(_, _)) {
+                                READ_STMTS.with(|n| n.set(n.get() + 1));
+                            }
+                        }),
+                    )
+                    .unwrap();
+                } else {
+                    conn.trace_v2(
+                        rusqlite::trace::TraceEventCodes::empty(),
+                        None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+                    )
+                    .unwrap();
+                }
+            }
+        };
+        set_pool_trace(true);
+        READ_STMTS.with(|n| n.set(0));
         let graph = rt.query_graph(&query).unwrap();
-        assert_eq!(counter.load(Ordering::Relaxed) - before, 2);
+        assert_eq!(READ_STMTS.with(|n| n.get()), 2);
         assert_eq!(graph["User"].as_array().unwrap().len(), 1);
         assert_eq!(graph["User"][0]["displayName"], "B");
         assert_eq!(graph["User"][0]["children"].as_array().unwrap().len(), 1);
@@ -10503,9 +10528,10 @@ mod tests {
 
         let mut zero = query.clone();
         zero["User"]["limit"] = json!(0);
-        let before = counter.load(Ordering::Relaxed);
+        READ_STMTS.with(|n| n.set(0));
         assert_eq!(rt.query_graph(&zero).unwrap(), json!({"User": []}));
-        assert_eq!(counter.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(READ_STMTS.with(|n| n.get()), 1);
+        set_pool_trace(false);
 
         // A larger outer limit cannot relax the inner limit.
         let mut nested = query.clone();
@@ -10600,6 +10626,52 @@ mod tests {
 
         // Clean up.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_read_pool_skips_busy_connection_for_idle_readers() {
+        use std::sync::{mpsc, Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test_idle_checkout.db");
+        let rt = Arc::new(Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap());
+        assert_eq!(rt.read_pool_size(), READ_POOL_SIZE);
+
+        let id = rt
+            .insert(
+                "User",
+                &serde_json::json!({"email": "idle@test.com", "displayName": "Idle"}),
+            )
+            .unwrap();
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let rt_holder = Arc::clone(&rt);
+        let holder = std::thread::spawn(move || {
+            let _held = rt_holder.lock_read_conn().unwrap();
+            acquired_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder thread should acquire a read connection");
+
+        // Run 20 sequential reads while 1 of the 4 read connections stays pinned.
+        // Round-robin (% 4) would have collided with the held slot and stalled.
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            let row = rt.get_by_id("User", &id).unwrap().unwrap();
+            assert_eq!(row["email"], "idle@test.com");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "reads stalled while idle pool connections were available: {:?}",
+            started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        holder.join().expect("holder thread panicked");
     }
 
     // ---- accept_tcp (#345: macOS dual-stack accept panic) -----------------
