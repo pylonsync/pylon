@@ -63,10 +63,12 @@ const CHANNEL_BOUND: usize = 16_384;
 /// (mutations) for too long. 256 keeps each batch sub-millisecond.
 const BATCH_LIMIT: usize = 256;
 
-/// How long the worker sleeps between drain attempts when the
-/// channel is idle. Short enough that latency is bounded; long
-/// enough that a dormant chat-app doesn't busy-loop a thread.
-const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Brief pre-commit coalesce window for trickling writes. When the
+/// worker wakes on a single event and the channel is immediately empty
+/// (with no `Flush` barrier pending), it waits up to this duration for
+/// additional events to share a single DB transaction. Full batches
+/// (`BATCH_LIMIT`) and `Flush` barriers skip this window entirely.
+const COALESCE_WINDOW: Duration = Duration::from_millis(2);
 
 /// Default retention for the persisted change log. Bounds disk
 /// growth — the log is append-only and grows linearly with
@@ -307,7 +309,8 @@ fn worker(
             WorkerMsg::Event(e) => batch.push(e),
             WorkerMsg::Flush(ack) => acks.push(ack),
         }
-        while batch.len() < BATCH_LIMIT {
+        let mut disconnected = false;
+        while acks.is_empty() && batch.len() < BATCH_LIMIT {
             match rx.try_recv() {
                 Ok(WorkerMsg::Event(e)) => batch.push(e),
                 Ok(WorkerMsg::Flush(ack)) => {
@@ -317,7 +320,36 @@ fn worker(
                     acks.push(ack);
                     break;
                 }
-                Err(_) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        // Brief pre-commit coalesce window for trickling writes: if we
+        // have a partial batch and no flush barrier yet, wait up to
+        // `COALESCE_WINDOW` for more events (or a flush barrier) to
+        // arrive so closely spaced mutations share one DB transaction.
+        // Full bursts (`batch.len() == BATCH_LIMIT`) and flush barriers
+        // (`!acks.is_empty()`) skip this completely.
+        if !disconnected && acks.is_empty() && batch.len() < BATCH_LIMIT {
+            let deadline = Instant::now() + COALESCE_WINDOW;
+            while batch.len() < BATCH_LIMIT {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(WorkerMsg::Event(e)) => batch.push(e),
+                    Ok(WorkerMsg::Flush(ack)) => {
+                        acks.push(ack);
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         if !batch.is_empty() {
@@ -374,8 +406,6 @@ fn worker(
                 }
             }
         }
-
-        thread::sleep(IDLE_POLL);
     }
 }
 
@@ -479,5 +509,68 @@ mod tests {
         }
         assert!(p.flush(Duration::from_secs(5)));
         assert_eq!(persisted.load(Ordering::SeqCst), 20);
+    }
+
+    /// Enqueuing a multi-batch burst and flushing must drain continuously
+    /// without a per-batch sleep. Previously 10 batches took >= 500ms.
+    #[test]
+    fn burst_flush_completes_without_per_batch_sleep() {
+        let persisted = Arc::new(AtomicU64::new(0));
+        let backend = Arc::new(CountingBackend {
+            persisted: Arc::clone(&persisted),
+            delay: Duration::ZERO,
+        });
+        let p = ChangeLogPersister::spawn(backend);
+
+        let total = (BATCH_LIMIT * 10) as u64;
+        let start = Instant::now();
+        for seq in 1..=total {
+            p.enqueue(ev(seq));
+        }
+        assert!(
+            p.flush(Duration::from_secs(5)),
+            "burst flush should complete"
+        );
+        let elapsed = start.elapsed();
+
+        let metrics = p.metrics();
+        assert_eq!(persisted.load(Ordering::SeqCst), total);
+        assert_eq!(metrics.events_persisted, total);
+        assert_eq!(metrics.events_dropped, 0);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected burst of {total} events to flush in < 250ms, took {elapsed:?}"
+        );
+    }
+
+    /// Repeated single-event + flush cycles must break out of coalescing
+    /// immediately and never incur a post-commit sleep.
+    #[test]
+    fn flush_barrier_does_not_wait_for_coalesce_or_sleep() {
+        let persisted = Arc::new(AtomicU64::new(0));
+        let backend = Arc::new(CountingBackend {
+            persisted: Arc::clone(&persisted),
+            delay: Duration::ZERO,
+        });
+        let p = ChangeLogPersister::spawn(backend);
+
+        let start = Instant::now();
+        for seq in 1..=5 {
+            p.enqueue(ev(seq));
+            assert!(
+                p.flush(Duration::from_secs(5)),
+                "flush {seq} should complete"
+            );
+        }
+        let elapsed = start.elapsed();
+
+        let metrics = p.metrics();
+        assert_eq!(persisted.load(Ordering::SeqCst), 5);
+        assert_eq!(metrics.events_persisted, 5);
+        assert_eq!(metrics.events_dropped, 0);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "expected 5 sequential flush barriers to complete in < 100ms, took {elapsed:?}"
+        );
     }
 }
