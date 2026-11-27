@@ -116,13 +116,7 @@ impl PageBudget {
 
     /// Count one event's approximate wire size.
     fn add(&mut self, ev: &ChangeEvent) {
-        let data = ev
-            .data
-            .as_ref()
-            .and_then(|d| serde_json::to_vec(d).ok())
-            .map_or(0, |v| v.len());
-        // seq, kind, timestamp and the JSON punctuation.
-        self.used += data + ev.entity.len() + ev.row_id.len() + ev.timestamp.len() + 64;
+        self.used += pylon_sync::event_bytes(ev);
     }
 
     fn full(&self, rows: usize) -> bool {
@@ -779,28 +773,43 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         let payload = payload.to_string();
         url_encode(&payload)
     });
-    let mut resp = serde_json::json!({
-        "changes": changes,
-        "cursor": { "last_seq": cursor_seq },
-        "has_more": has_more,
-        "snapshot_after": next_after_str,
+    let resp = SnapshotPullResponse {
+        changes: &changes,
+        cursor: SyncCursor {
+            last_seq: cursor_seq,
+        },
+        has_more,
+        snapshot_after: next_after_str,
         // Every page of a snapshot says so: a catching-up client can be
         // answered with one (see `handle_delta_pull`) and must know.
-        "snapshot": true,
-    });
-    if !has_more {
+        snapshot: true,
         // The entities this snapshot holds the complete visible set of. A
         // client that kept rows from before deletes the ones not sent (the
         // snapshot has no tombstones).
-        let entities: Vec<&str> = manifest
-            .entities
-            .iter()
-            .filter(|e| crate::is_replicated_entity(manifest, &e.name))
-            .map(|e| e.name.as_str())
-            .collect();
-        resp["snapshot_entities"] = serde_json::json!(entities);
-    }
-    (200, resp.to_string())
+        snapshot_entities: (!has_more).then(|| {
+            manifest
+                .entities
+                .iter()
+                .filter(|e| crate::is_replicated_entity(manifest, &e.name))
+                .map(|e| e.name.as_str())
+                .collect()
+        }),
+    };
+    (
+        200,
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+    )
+}
+
+#[derive(serde::Serialize)]
+struct SnapshotPullResponse<'a> {
+    changes: &'a [ChangeEvent],
+    cursor: SyncCursor,
+    has_more: bool,
+    snapshot_after: Option<String>,
+    snapshot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_entities: Option<Vec<&'a str>>,
 }
 
 /// Whether the client handles a snapshot in answer to a delta pull
@@ -1534,5 +1543,61 @@ mod page_tests {
             rows += 1;
         }
         assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn snapshot_pull_response_wire_shape_matches_contract() {
+        let changes = vec![event(serde_json::json!({ "id": "p1", "title": "Oak" }))];
+
+        let mid_page = SnapshotPullResponse {
+            changes: &changes,
+            cursor: SyncCursor { last_seq: 0 },
+            has_more: true,
+            snapshot_after: Some("next-token".into()),
+            snapshot: true,
+            snapshot_entities: None,
+        };
+        let mid_val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&mid_page).unwrap()).unwrap();
+        let mid_obj = mid_val.as_object().unwrap();
+        assert!(!mid_obj.contains_key("snapshot_entities"));
+        assert_eq!(mid_obj.get("has_more"), Some(&serde_json::json!(true)));
+        assert_eq!(mid_obj.get("snapshot"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            mid_obj.get("cursor"),
+            Some(&serde_json::json!({ "last_seq": 0 }))
+        );
+        assert_eq!(
+            mid_obj.get("snapshot_after"),
+            Some(&serde_json::json!("next-token"))
+        );
+        assert_eq!(mid_obj["changes"].as_array().unwrap().len(), 1);
+
+        let final_page = SnapshotPullResponse {
+            changes: &changes,
+            cursor: SyncCursor { last_seq: 42 },
+            has_more: false,
+            snapshot_after: None,
+            snapshot: true,
+            snapshot_entities: Some(vec!["Property", "Unit"]),
+        };
+        let final_val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&final_page).unwrap()).unwrap();
+        let final_obj = final_val.as_object().unwrap();
+        assert_eq!(
+            final_obj.get("snapshot_entities"),
+            Some(&serde_json::json!(["Property", "Unit"]))
+        );
+        assert_eq!(final_obj.get("has_more"), Some(&serde_json::json!(false)));
+        assert_eq!(final_obj.get("snapshot"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            final_obj.get("cursor"),
+            Some(&serde_json::json!({ "last_seq": 42 }))
+        );
+        assert_eq!(
+            final_obj.get("snapshot_after"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(final_obj["changes"].as_array().unwrap().len(), 1);
     }
 }
