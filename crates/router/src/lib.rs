@@ -7143,6 +7143,173 @@ mod auth_gate_tests {
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 4);
     }
 
+    #[test]
+    fn post_query_entity_memoizes_exists_across_rows() {
+        use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, ManifestPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TenRowStore {
+            manifest: AppManifest,
+        }
+        impl pylon_http::DataStore for TenRowStore {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(
+                &self,
+                _e: &str,
+                _d: &serde_json::Value,
+            ) -> Result<String, pylon_http::DataError> {
+                Ok("id".into())
+            }
+            fn get_by_id(
+                &self,
+                _e: &str,
+                _i: &str,
+            ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+                Ok(None)
+            }
+            fn list(&self, _e: &str) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+                Ok(Vec::new())
+            }
+            fn list_after(
+                &self,
+                _e: &str,
+                _a: Option<&str>,
+                _l: usize,
+            ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+                Ok(Vec::new())
+            }
+            fn update(
+                &self,
+                _e: &str,
+                _i: &str,
+                _d: &serde_json::Value,
+            ) -> Result<bool, pylon_http::DataError> {
+                Ok(true)
+            }
+            fn delete(&self, _e: &str, _i: &str) -> Result<bool, pylon_http::DataError> {
+                Ok(true)
+            }
+            fn lookup(
+                &self,
+                _e: &str,
+                _f: &str,
+                _v: &str,
+            ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+                Ok(None)
+            }
+            fn link(
+                &self,
+                _e: &str,
+                _i: &str,
+                _r: &str,
+                _t: &str,
+            ) -> Result<bool, pylon_http::DataError> {
+                Ok(true)
+            }
+            fn unlink(&self, _e: &str, _i: &str, _r: &str) -> Result<bool, pylon_http::DataError> {
+                Ok(true)
+            }
+            fn query_filtered(
+                &self,
+                _e: &str,
+                _f: &serde_json::Value,
+            ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+                Ok((0..10)
+                    .map(|i| serde_json::json!({"id": format!("d{i}"), "orgId": "org-1"}))
+                    .collect())
+            }
+            fn query_graph(
+                &self,
+                _q: &serde_json::Value,
+            ) -> Result<serde_json::Value, pylon_http::DataError> {
+                Ok(serde_json::json!({}))
+            }
+            fn transact(
+                &self,
+                _o: &[serde_json::Value],
+            ) -> Result<(bool, Vec<serde_json::Value>), pylon_http::DataError> {
+                Ok((true, Vec::new()))
+            }
+        }
+
+        struct CountingResolver {
+            calls: AtomicUsize,
+        }
+        impl pylon_policy::PolicyDataResolver for CountingResolver {
+            fn entity_exists(
+                &self,
+                entity: &str,
+                conditions: &[(Vec<String>, serde_json::Value)],
+            ) -> bool {
+                assert_eq!(entity, "OrgMember");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                conditions
+                    .iter()
+                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
+                    && conditions
+                        .iter()
+                        .any(|(path, value)| path == &["userId"] && value == "u-1")
+            }
+        }
+
+        let manifest = AppManifest {
+            entities: vec![ManifestEntity {
+                name: "Doc".into(),
+                fields: vec![ManifestField {
+                    name: "orgId".into(),
+                    field_type: "string".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "org_member_read".into(),
+                entity: Some("Doc".into()),
+                allow: "false".into(),
+                allow_read: Some(
+                    "exists(OrgMember where orgId == data.orgId and userId == auth.userId)".into(),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = TenRowStore {
+            manifest: manifest.clone(),
+        };
+        let policy_engine = PolicyEngine::from_manifest(&manifest);
+        let resolver = std::sync::Arc::new(CountingResolver {
+            calls: AtomicUsize::new(0),
+        });
+        policy_engine.set_resolver(resolver.clone());
+
+        let user = AuthContext::user("u-1".into()).with_tenant("org-1".into());
+        with_ctx(false, &user, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy_engine,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let (status, body, _ct) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/query/Doc",
+                r#"{"orgId":"org-1"}"#,
+                None,
+            );
+            assert_eq!(status, 200, "body: {body}");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows.len(), 10);
+            assert_eq!(
+                resolver.calls.load(Ordering::SeqCst),
+                1,
+                "identical exists(...) check across 10 rows in POST /api/query/:entity should resolve once"
+            );
+        });
+    }
+
     // #354: an ADMIN with an active tenant must be SCOPED to that tenant on the
     // list route — same as the /cursor + /query paths. handle_list's row_visible
     // used `is_admin || check_entity_read(...)`, which short-circuited on
