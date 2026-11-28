@@ -328,31 +328,24 @@ impl Runtime {
                         let result = match op {
                             Op::Insert { entity, data } => {
                                 let ent = manifest.entities.iter().find(|e| e.name == *entity);
-                                if let Some(e) = ent {
-                                    crate::validate_field_lengths(e, data)
-                                        .and_then(|()| crate::validate_vector_fields(e, data))
-                                        .map_err(|e| DataError {
-                                            code: e.code,
-                                            message: e.message,
-                                        })?;
-                                }
+                                let prepared = self
+                                    .prepare_write_payload(entity, data, false)
+                                    .map_err(into_data_error)?;
                                 // json fields: serialized for the SQL row, parsed
                                 // for the CRDT patch — same split as Runtime::insert.
                                 let ser = ent.and_then(|e| {
-                                    crate::serialize_json_fields_for_storage(e, data)
+                                    crate::serialize_json_fields_for_storage(e, &prepared)
                                 });
-                                let sql_data: &serde_json::Value = ser.as_ref().unwrap_or(data);
+                                let sql_data: &serde_json::Value =
+                                    ser.as_ref().unwrap_or(&prepared);
                                 let id = if ent.map(|e| e.crdt).unwrap_or(false) {
-                                    let crdt_fields =
-                                        self.crdt_fields_for(ent.unwrap()).map_err(|e| {
-                                            DataError {
-                                                code: e.code,
-                                                message: e.message,
-                                            }
-                                        })?;
-                                    let id = crate::generate_id();
+                                    let crdt_fields = self
+                                        .crdt_fields_for(ent.unwrap())
+                                        .map_err(into_data_error)?;
+                                    let id = crate::resolve_or_generate_id(&prepared)
+                                        .map_err(into_data_error)?;
                                     pg.crdt
-                                        .apply_patch(tx, entity, &id, &crdt_fields, data)
+                                        .apply_patch(tx, entity, &id, crdt_fields, &prepared)
                                         .map_err(|e| DataError {
                                             code: "CRDT_APPLY_FAILED".into(),
                                             message: format!("crdt write {entity}/{id}: {e}"),
@@ -374,33 +367,25 @@ impl Runtime {
                             }
                             Op::Update { entity, id, data } => {
                                 let ent = manifest.entities.iter().find(|e| e.name == *entity);
-                                if let Some(e) = ent {
-                                    crate::validate_field_lengths(e, data)
-                                        .and_then(|()| crate::validate_vector_fields(e, data))
-                                        .map_err(|e| DataError {
-                                            code: e.code,
-                                            message: e.message,
-                                        })?;
-                                }
+                                let prepared = self
+                                    .prepare_write_payload(entity, data, false)
+                                    .map_err(into_data_error)?;
                                 let ser = ent.and_then(|e| {
-                                    crate::serialize_json_fields_for_storage(e, data)
+                                    crate::serialize_json_fields_for_storage(e, &prepared)
                                 });
-                                let sql_data: &serde_json::Value = ser.as_ref().unwrap_or(data);
+                                let sql_data: &serde_json::Value =
+                                    ser.as_ref().unwrap_or(&prepared);
                                 let updated = if ent.map(|e| e.crdt).unwrap_or(false) {
-                                    let crdt_fields =
-                                        self.crdt_fields_for(ent.unwrap()).map_err(|e| {
-                                            DataError {
-                                                code: e.code,
-                                                message: e.message,
-                                            }
-                                        })?;
+                                    let crdt_fields = self
+                                        .crdt_fields_for(ent.unwrap())
+                                        .map_err(into_data_error)?;
                                     let projected = crate::pg_crdt_patch(
                                         &pg.crdt,
                                         tx,
                                         ent.unwrap(),
-                                        &crdt_fields,
+                                        crdt_fields,
                                         id,
-                                        data,
+                                        &prepared,
                                     )
                                     .map_err(|e| DataError {
                                         code: "CRDT_APPLY_FAILED".into(),
@@ -410,8 +395,8 @@ impl Runtime {
                                     if let (true, Some(corrections)) = (
                                         updated,
                                         crate::crdt_container_corrections(
-                                            &crdt_fields,
-                                            data,
+                                            crdt_fields,
+                                            &prepared,
                                             &projected,
                                         ),
                                     ) {
@@ -4581,27 +4566,42 @@ impl<'a> PgBufferedTxStore<'a> {
         }
     }
 
-    /// `data` with its `encrypted()` fields sealed. For an insert, an id
-    /// is assigned first so the ciphertext is bound to the row.
-    fn encrypt_for_write<'d>(
+    /// Run the runtime's canonical write preprocessing (`maxLength`,
+    /// UTC RFC 3339 datetime canonicalization, AEAD field encryption,
+    /// and vector validation) for this transaction store.
+    ///
+    /// For inserts on entities with `encrypted()` fields, resolves or
+    /// generates the row `id` first so `encrypt_row_fields` binds AAD to
+    /// the same row id that `inner` persists.
+    fn prepare_for_write<'d>(
         &self,
         entity: &str,
         data: &'d serde_json::Value,
         assign_id: bool,
     ) -> Result<std::borrow::Cow<'d, serde_json::Value>, DataError> {
-        if !self.runtime.has_encrypted_fields(entity) {
-            return Ok(std::borrow::Cow::Borrowed(data));
-        }
-        let mut owned = data.clone();
-        if assign_id {
+        if assign_id && self.runtime.has_encrypted_fields(entity) {
+            if let Some(ent) = self
+                .runtime
+                .manifest
+                .entities
+                .iter()
+                .find(|e| e.name == entity)
+            {
+                crate::validate_field_lengths(ent, data).map_err(runtime_err_to_data)?;
+            }
+            let mut owned = data.clone();
             let id = crate::resolve_or_generate_id(&owned).map_err(runtime_err_to_data)?;
             if let Some(obj) = owned.as_object_mut() {
                 obj.insert("id".into(), serde_json::Value::String(id));
             }
+            return self
+                .runtime
+                .prepare_write_payload(entity, &owned, false)
+                .map(|c| std::borrow::Cow::Owned(c.into_owned()))
+                .map_err(runtime_err_to_data);
         }
         self.runtime
-            .maybe_encrypt_row(entity, &owned)
-            .map(std::borrow::Cow::Owned)
+            .prepare_write_payload(entity, data, false)
             .map_err(runtime_err_to_data)
     }
 
@@ -4704,31 +4704,6 @@ impl<'a> PgBufferedTxStore<'a> {
     fn normalize(&self, entity: &str, row: &mut serde_json::Value) {
         self.runtime.normalize_row_on_read(entity, row);
     }
-
-    /// The write checks the runtime's own insert/update run, for this
-    /// store's writes that go straight to the Postgres transaction:
-    /// `maxLength` on the plaintext (this runs before encryption), and
-    /// the typed dims/finiteness check for vector fields — the BYTEA
-    /// bind arm downstream can't know the declared dims, so a
-    /// wrong-length embedding would land silently and never match a
-    /// search.
-    fn validate_write(&self, entity: &str, data: &serde_json::Value) -> Result<(), DataError> {
-        if let Some(ent) = self
-            .inner
-            .manifest()
-            .entities
-            .iter()
-            .find(|e| e.name == entity)
-        {
-            crate::validate_field_lengths(ent, data)
-                .and_then(|()| crate::validate_vector_fields(ent, data))
-                .map_err(|e| DataError {
-                    code: e.code,
-                    message: e.message,
-                })?;
-        }
-        Ok(())
-    }
 }
 
 /// Normalize every row in a graph query result (`{ Entity: [rows] }`).
@@ -4779,8 +4754,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
-        self.validate_write(entity, data)?;
-        let data = self.encrypt_for_write(entity, data, true)?;
+        let data = self.prepare_for_write(entity, data, true)?;
         let (id, row) = self.inner.insert_returning(entity, &data)?;
         self.record_inserted(entity, &id, row);
         Ok(id)
@@ -4793,8 +4767,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     ) -> Result<Vec<String>, DataError> {
         let mut prepared = Vec::with_capacity(rows.len());
         for row in rows {
-            self.validate_write(entity, row)?;
-            prepared.push(self.encrypt_for_write(entity, row, true)?.into_owned());
+            prepared.push(self.prepare_for_write(entity, row, true)?.into_owned());
         }
         let inserted = self.inner.insert_many_returning(entity, &prepared)?;
         Ok(inserted
@@ -4836,8 +4809,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
-        self.validate_write(entity, data)?;
-        let data = self.encrypt_for_write(entity, data, false)?;
+        let data = self.prepare_for_write(entity, data, false)?;
         let written = self.inner.update_returning(entity, id, &data)?;
         Ok(self.record_updated(entity, id, written))
     }
@@ -4849,11 +4821,10 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     ) -> Result<Vec<bool>, DataError> {
         let mut prepared = Vec::with_capacity(rows.len());
         for row in rows {
-            self.validate_write(entity, &row.data)?;
             prepared.push(pylon_http::RowUpdate {
                 id: row.id.clone(),
                 data: self
-                    .encrypt_for_write(entity, &row.data, false)?
+                    .prepare_for_write(entity, &row.data, false)?
                     .into_owned(),
             });
         }
@@ -11238,5 +11209,250 @@ mod mutation_read_boundary_tests {
             raw.starts_with("enc:v2:"),
             "plaintext reached Postgres: {raw}"
         );
+    }
+
+    #[test]
+    fn pg_buffered_tx_store_preprocesses_all_write_paths() {
+        struct CapturingStore {
+            manifest: AppManifest,
+            inserts: std::sync::Mutex<Vec<serde_json::Value>>,
+            updates: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        }
+        impl DataStore for CapturingStore {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(&self, _entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| "a".repeat(40));
+                self.inserts.lock().unwrap().push(data.clone());
+                Ok(id)
+            }
+            fn insert_returning(
+                &self,
+                entity: &str,
+                data: &serde_json::Value,
+            ) -> Result<(String, Option<serde_json::Value>), DataError> {
+                let id = self.insert(entity, data)?;
+                let mut row = data.clone();
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("id".into(), serde_json::Value::String(id.clone()));
+                }
+                Ok((id, Some(row)))
+            }
+            fn insert_many_returning(
+                &self,
+                entity: &str,
+                rows: &[serde_json::Value],
+            ) -> Result<Vec<(String, Option<serde_json::Value>)>, DataError> {
+                rows.iter()
+                    .map(|row| self.insert_returning(entity, row))
+                    .collect()
+            }
+            fn get_by_id(
+                &self,
+                _entity: &str,
+                _id: &str,
+            ) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn list(&self, _entity: &str) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(vec![])
+            }
+            fn list_after(
+                &self,
+                _entity: &str,
+                _after: Option<&str>,
+                _limit: usize,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(vec![])
+            }
+            fn update(
+                &self,
+                _entity: &str,
+                id: &str,
+                data: &serde_json::Value,
+            ) -> Result<bool, DataError> {
+                self.updates
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), data.clone()));
+                Ok(true)
+            }
+            fn update_returning(
+                &self,
+                entity: &str,
+                id: &str,
+                data: &serde_json::Value,
+            ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+                self.update(entity, id, data)?;
+                Ok(Some(pylon_http::UpdatedRow {
+                    before: None,
+                    after: Some(data.clone()),
+                }))
+            }
+            fn update_many_returning(
+                &self,
+                entity: &str,
+                rows: &[pylon_http::RowUpdate],
+            ) -> Result<Vec<Option<pylon_http::UpdatedRow>>, DataError> {
+                rows.iter()
+                    .map(|row| self.update_returning(entity, &row.id, &row.data))
+                    .collect()
+            }
+            fn delete(&self, _entity: &str, _id: &str) -> Result<bool, DataError> {
+                Ok(true)
+            }
+            fn lookup(
+                &self,
+                _entity: &str,
+                _field: &str,
+                _value: &str,
+            ) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn link(
+                &self,
+                _entity: &str,
+                _id: &str,
+                _relation: &str,
+                _target_id: &str,
+            ) -> Result<bool, DataError> {
+                Ok(true)
+            }
+            fn unlink(&self, _entity: &str, _id: &str, _relation: &str) -> Result<bool, DataError> {
+                Ok(true)
+            }
+            fn query_filtered(
+                &self,
+                _entity: &str,
+                _filter: &serde_json::Value,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(vec![])
+            }
+            fn query_graph(
+                &self,
+                _spec: &serde_json::Value,
+            ) -> Result<serde_json::Value, DataError> {
+                Ok(serde_json::json!({}))
+            }
+            fn transact(
+                &self,
+                _ops: &[serde_json::Value],
+            ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+                Ok((true, vec![]))
+            }
+        }
+
+        let mut m = manifest();
+        m.entities[0].fields.push(ManifestField {
+            name: "createdAt".into(),
+            field_type: "datetime".into(),
+            optional: true,
+            unique: false,
+            crdt: None,
+            server_only: false,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+        });
+        m.entities[0].fields[3].max_length = Some(12); // ssn max_length=12
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("PYLON_ENCRYPTION_KEY", KEY);
+        let rt = Runtime::in_memory(m.clone()).unwrap();
+        std::env::remove_var("PYLON_ENCRYPTION_KEY");
+
+        let capturing = CapturingStore {
+            manifest: m,
+            inserts: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+        };
+        let buffered = PgBufferedTxStore::new(&capturing, &rt);
+
+        // Over-length plaintext rejected before inner store is touched.
+        let err = buffered
+            .insert(
+                "Rep",
+                &serde_json::json!({
+                    "orgId": "o1",
+                    "ssn": "1234567890123",
+                    "createdAt": "2026-04-29T16:28:34+02:00",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "FIELD_TOO_LONG");
+        assert!(capturing.inserts.lock().unwrap().is_empty());
+
+        // insert: assigns id, canonicalizes datetime, encrypts ssn.
+        let id = buffered
+            .insert(
+                "Rep",
+                &serde_json::json!({
+                    "orgId": "o1",
+                    "ssn": "123-45-6789",
+                    "createdAt": "2026-04-29T16:28:34+02:00",
+                }),
+            )
+            .unwrap();
+        assert_eq!(id.len(), 40);
+
+        // insert_many: canonicalizes datetime and encrypts ssn.
+        let ids = buffered
+            .insert_many(
+                "Rep",
+                &[serde_json::json!({
+                    "orgId": "o2",
+                    "ssn": "000-11-2222",
+                    "createdAt": "2026-05-01T00:30:00+02:00",
+                })],
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+
+        let inserts = capturing.inserts.lock().unwrap().clone();
+        assert_eq!(inserts.len(), 2);
+        assert_eq!(inserts[0]["id"], id);
+        assert_eq!(inserts[0]["createdAt"], "2026-04-29T14:28:34.000Z");
+        assert!(inserts[0]["ssn"].as_str().unwrap().starts_with("enc:v2:"));
+        assert_eq!(inserts[1]["createdAt"], "2026-04-30T22:30:00.000Z");
+        assert!(inserts[1]["ssn"].as_str().unwrap().starts_with("enc:v2:"));
+
+        // update + update_many: canonicalize datetimes and encrypt ssn.
+        buffered
+            .update(
+                "Rep",
+                &id,
+                &serde_json::json!({
+                    "ssn": "987-65-4321",
+                    "createdAt": "2026-04-29T09:28:34-05:00",
+                }),
+            )
+            .unwrap();
+        buffered
+            .update_many(
+                "Rep",
+                &[pylon_http::RowUpdate {
+                    id: ids[0].clone(),
+                    data: serde_json::json!({
+                        "ssn": "555-66-7777",
+                        "createdAt": "2026-05-01T09:00:00+09:00",
+                    }),
+                }],
+            )
+            .unwrap();
+
+        let updates = capturing.updates.lock().unwrap().clone();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].1["createdAt"], "2026-04-29T14:28:34.000Z");
+        assert!(updates[0].1["ssn"].as_str().unwrap().starts_with("enc:v2:"));
+        assert_eq!(updates[1].1["createdAt"], "2026-05-01T00:00:00.000Z");
+        assert!(updates[1].1["ssn"].as_str().unwrap().starts_with("enc:v2:"));
     }
 }
