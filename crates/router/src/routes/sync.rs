@@ -1252,30 +1252,31 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             }));
             continue;
         }
-        // SECURITY: readonly fields — including the owner stamped by
-        // `field.owner()` and identity columns like orgId/tenantId/createdBy —
-        // are immutable from the client. The PATCH entity route enforces this
-        // via `reject_readonly_payload`; the sync-push surface is the path the
-        // SDK actually steers local-first apps to, so it must enforce it too.
-        // Without this gate a crafted Update could reassign ownership or flip a
-        // tenant scope (IDOR). Server code (function handlers) writes readonly
-        // fields through the mutation runtime, not this client route, so it is
-        // unaffected. Admins bypass inside `reject_readonly_payload`. Done
-        // BEFORE the op-id claim so a rejected op leaves no in-flight claim.
-        if matches!(change.kind, ChangeKind::Update) {
+        // SECURITY: reject privileged auth-owned `User` columns on both Insert
+        // and Update (unless unscoped admin), and `.readonly()` fields on
+        // Update — matching the REST entity routes. Server code (function
+        // handlers) writes through the mutation runtime, not this client
+        // route, so it is unaffected. Done BEFORE the op-id claim so a
+        // rejected op leaves no in-flight claim.
+        if matches!(change.kind, ChangeKind::Insert | ChangeKind::Update) {
             if let Some(data) = change.data.as_ref() {
-                if let Err((code, message)) =
-                    crate::reject_readonly_payload(manifest, &change.entity, data, ctx.auth_ctx)
-                {
+                if let Err((code, message)) = crate::reject_client_forbidden_fields(
+                    manifest,
+                    &change.entity,
+                    data,
+                    ctx.auth_ctx,
+                    matches!(change.kind, ChangeKind::Update),
+                ) {
+                    let kind_label = change_kind_label(&change.kind);
                     errors.push(format!(
-                        "update {}/{}: {message}",
+                        "{kind_label} {}/{}: {message}",
                         change.entity, change.row_id
                     ));
                     op_results.push(serde_json::json!({
                         "op_id": change.op_id,
                         "entity": change.entity,
                         "row_id": change.row_id,
-                        "kind": change_kind_label(&change.kind),
+                        "kind": kind_label,
                         "status": "error",
                         "error": { "code": code, "message": message },
                     }));

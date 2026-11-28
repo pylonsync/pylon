@@ -254,15 +254,19 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
                 .map(|f| serde_json::json!({ f: serde_json::Value::Null })),
             _ => None,
         };
-        // Link/Unlink write one FK column. A readonly FK column (an owner
-        // or tenant id) is as immutable here as it is on PATCH and push.
+        // Link/Unlink write one FK column. Enforce the same privileged-User
+        // and readonly field guards here as on PATCH and sync push.
         if matches!(op, MutationOp::Link { .. } | MutationOp::Unlink { .. }) {
             if let Some(patch) = update_patch.as_ref() {
-                if let Err((code, message)) =
-                    crate::reject_readonly_payload(ctx.store.manifest(), &entity, patch, ctx.auth)
-                {
+                if let Err((code, message)) = crate::reject_client_forbidden_fields(
+                    ctx.store.manifest(),
+                    &entity,
+                    patch,
+                    ctx.auth,
+                    true,
+                ) {
                     return Err(MutationError::Hook {
-                        status: 400,
+                        status: if code == "READONLY_FIELD" { 400 } else { 403 },
                         code: code.to_string(),
                         message,
                     });

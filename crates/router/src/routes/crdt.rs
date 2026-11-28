@@ -249,7 +249,7 @@ pub fn apply_crdt_update(
                 tracing::warn!("[policy] crdt push {entity}/{row_id} denied: {}", e.message);
             }
             let status = match e.code.as_str() {
-                "POLICY_DENIED" => 403,
+                "POLICY_DENIED" | "FORBIDDEN_FIELD" => 403,
                 "READONLY_FIELD" | "FIELD_TOO_LONG" => 400,
                 "ENTITY_NOT_FOUND" => 404,
                 "NOT_SUPPORTED" => 400,
@@ -326,7 +326,7 @@ pub fn apply_crdt_update(
 /// Authorize a CRDT merge against its projected columns before the store
 /// commits it. The row after the merge is the stored row with the
 /// projected columns written over it.
-fn authorize_crdt_merge(
+pub(crate) fn authorize_crdt_merge(
     deps: &CrdtApplyDeps,
     auth: &pylon_auth::AuthContext,
     entity: &str,
@@ -351,7 +351,7 @@ fn authorize_crdt_merge(
         .unwrap_or_default();
     let patch = serde_json::Value::Object(changed);
     if let Err((code, message)) =
-        crate::reject_readonly_payload(deps.store.manifest(), entity, &patch, auth)
+        crate::reject_client_forbidden_fields(deps.store.manifest(), entity, &patch, auth, true)
     {
         return Err(pylon_http::DataError {
             code: code.into(),

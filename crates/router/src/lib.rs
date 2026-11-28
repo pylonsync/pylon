@@ -3229,6 +3229,83 @@ pub fn reject_readonly_payload(
     Ok(())
 }
 
+/// Whether `field_name` on the auth `User` entity is auth-managed or
+/// otherwise privileged and must never be written by non-unscoped-admin
+/// client requests.
+///
+/// Keep in sync with `lift_admin` (`crates/runtime/src/server.rs`) and
+/// `public_user_field`.
+fn is_privileged_user_field(
+    manifest: &pylon_kernel::AppManifest,
+    entity_def: Option<&pylon_kernel::ManifestEntity>,
+    field_name: &str,
+) -> bool {
+    matches!(
+        field_name,
+        "passwordHash"
+            | "password_hash"
+            | "emailVerified"
+            | "email_verified"
+            | "totpSecret"
+            | "totp_secret"
+            | "totpVerified"
+            | "totp_verified"
+            | "totpBackupCodes"
+            | "totp_backup_codes"
+    ) || manifest
+        .auth
+        .user
+        .admin_field
+        .as_deref()
+        .is_some_and(|af| !af.is_empty() && af == field_name)
+        || manifest.auth.user.hide.iter().any(|h| h == field_name)
+        || field_name.starts_with('_')
+        || entity_def.is_some_and(|def| {
+            def.fields
+                .iter()
+                .any(|f| f.name == field_name && f.server_only)
+        })
+}
+
+/// Reject client-supplied write payloads touching forbidden fields on HTTP,
+/// sync, link/unlink, or CRDT write surfaces.
+///
+/// 1. On the auth `User` entity (`manifest.auth.user.entity`), rejects any
+///    privileged / auth-managed column on **both** inserts and updates unless
+///    the caller is an unscoped global admin (`auth.is_unscoped_admin()`).
+///    Checked before `readonly` so privileged `User` columns always return
+///    `FORBIDDEN_FIELD` (403) and cannot be bypassed by tenant-scoped admins.
+/// 2. On updates (`is_update == true`), rejects any `.readonly()` field via
+///    [`reject_readonly_payload`] (`READONLY_FIELD`, 400).
+pub fn reject_client_forbidden_fields(
+    manifest: &pylon_kernel::AppManifest,
+    entity: &str,
+    payload: &serde_json::Value,
+    auth: &pylon_auth::AuthContext,
+    is_update: bool,
+) -> Result<(), (&'static str, String)> {
+    let serde_json::Value::Object(obj) = payload else {
+        return Ok(());
+    };
+    if entity == manifest.auth.user.entity && !auth.is_unscoped_admin() {
+        let entity_def = manifest.entities.iter().find(|e| e.name == entity);
+        for k in obj.keys() {
+            if is_privileged_user_field(manifest, entity_def, k) {
+                return Err((
+                    "FORBIDDEN_FIELD",
+                    format!(
+                        "Field \"{k}\" on \"{entity}\" is auth-managed — clients cannot set it via HTTP/sync routes."
+                    ),
+                ));
+            }
+        }
+    }
+    if is_update {
+        reject_readonly_payload(manifest, entity, payload, auth)?;
+    }
+    Ok(())
+}
+
 /// Whether a declared field can appear in a public entity response.
 pub fn is_public_field(manifest: &pylon_kernel::AppManifest, entity: &str, field: &str) -> bool {
     let Some(definition) = manifest
@@ -9374,5 +9451,747 @@ mod openapi_gate_tests {
         }
         std::env::remove_var("PYLON_OPENAPI_PUBLIC");
         assert!(!openapi_is_public(), "unset must not enable it");
+    }
+}
+
+#[cfg(test)]
+mod privileged_user_write_tests {
+    use super::*;
+    use crate::auth_gate_tests::with_ctx;
+    use pylon_auth::AuthContext;
+    use pylon_kernel::{
+        AppManifest, ManifestEntity, ManifestField, ManifestPolicy, ManifestRelation,
+        MANIFEST_VERSION,
+    };
+    use pylon_policy::PolicyEngine;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct MemRowStore {
+        manifest: AppManifest,
+        rows: Mutex<HashMap<(String, String), serde_json::Value>>,
+        crdt_error: Option<(&'static str, &'static str)>,
+    }
+
+    impl MemRowStore {
+        fn new(manifest: AppManifest) -> Self {
+            Self {
+                manifest,
+                rows: Mutex::new(HashMap::new()),
+                crdt_error: None,
+            }
+        }
+
+        fn with_crdt_error(mut self, code: &'static str, msg: &'static str) -> Self {
+            self.crdt_error = Some((code, msg));
+            self
+        }
+
+        fn seed(&self, entity: &str, id: &str, row: serde_json::Value) {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((entity.to_string(), id.to_string()), row);
+        }
+    }
+
+    impl pylon_http::DataStore for MemRowStore {
+        fn manifest(&self) -> &AppManifest {
+            &self.manifest
+        }
+
+        fn insert(
+            &self,
+            entity: &str,
+            data: &serde_json::Value,
+        ) -> Result<String, pylon_http::DataError> {
+            let id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("generated_id")
+                .to_string();
+            let mut row = data.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("id".into(), serde_json::json!(id));
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((entity.to_string(), id.clone()), row);
+            Ok(id)
+        }
+
+        fn get_by_id(
+            &self,
+            entity: &str,
+            id: &str,
+        ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&(entity.to_string(), id.to_string()))
+                .cloned())
+        }
+
+        fn list(&self, entity: &str) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((e, _), _)| e == entity)
+                .map(|(_, v)| v.clone())
+                .collect())
+        }
+
+        fn list_after(
+            &self,
+            entity: &str,
+            _after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+            Ok(self.list(entity)?.into_iter().take(limit).collect())
+        }
+
+        fn update(
+            &self,
+            entity: &str,
+            id: &str,
+            data: &serde_json::Value,
+        ) -> Result<bool, pylon_http::DataError> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(existing) = rows.get_mut(&(entity.to_string(), id.to_string())) else {
+                return Ok(false);
+            };
+            if let (Some(dst), Some(src)) = (existing.as_object_mut(), data.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(true)
+        }
+
+        fn delete(&self, entity: &str, id: &str) -> Result<bool, pylon_http::DataError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .remove(&(entity.to_string(), id.to_string()))
+                .is_some())
+        }
+
+        fn lookup(
+            &self,
+            entity: &str,
+            field: &str,
+            value: &str,
+        ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|((e, _), row)| {
+                    e == entity && row.get(field).and_then(|v| v.as_str()) == Some(value)
+                })
+                .map(|(_, v)| v.clone()))
+        }
+
+        fn link(
+            &self,
+            _entity: &str,
+            _id: &str,
+            _relation: &str,
+            _target_id: &str,
+        ) -> Result<bool, pylon_http::DataError> {
+            Ok(true)
+        }
+
+        fn unlink(
+            &self,
+            _entity: &str,
+            _id: &str,
+            _relation: &str,
+        ) -> Result<bool, pylon_http::DataError> {
+            Ok(true)
+        }
+
+        fn query_filtered(
+            &self,
+            entity: &str,
+            _filter: &serde_json::Value,
+        ) -> Result<Vec<serde_json::Value>, pylon_http::DataError> {
+            self.list(entity)
+        }
+
+        fn query_graph(
+            &self,
+            _query: &serde_json::Value,
+        ) -> Result<serde_json::Value, pylon_http::DataError> {
+            Ok(serde_json::json!({}))
+        }
+
+        fn transact(
+            &self,
+            _ops: &[serde_json::Value],
+        ) -> Result<(bool, Vec<serde_json::Value>), pylon_http::DataError> {
+            Ok((true, Vec::new()))
+        }
+
+        fn crdt_apply_update(
+            &self,
+            _entity: &str,
+            _id: &str,
+            _update: &[u8],
+            _authorize: &dyn Fn(&serde_json::Value) -> Result<(), pylon_http::DataError>,
+        ) -> Result<Vec<u8>, pylon_http::DataError> {
+            if let Some((code, msg)) = self.crdt_error {
+                return Err(pylon_http::DataError {
+                    code: code.to_string(),
+                    message: msg.to_string(),
+                });
+            }
+            Ok(vec![1, 2, 3])
+        }
+    }
+
+    fn field(name: &str, field_type: &str) -> ManifestField {
+        ManifestField {
+            name: name.into(),
+            field_type: field_type.into(),
+            optional: true,
+            ..Default::default()
+        }
+    }
+
+    fn user_and_note_manifest() -> AppManifest {
+        let mut manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "privileged-user-tests".into(),
+            version: "0.1.0".into(),
+            entities: vec![
+                ManifestEntity {
+                    name: "User".into(),
+                    fields: vec![
+                        field("name", "string"),
+                        field("isAdmin", "bool"),
+                        ManifestField {
+                            server_only: true,
+                            ..field("passwordHash", "string")
+                        },
+                        field("emailVerified", "bool"),
+                        field("totpSecret", "string"),
+                        field("totpVerified", "bool"),
+                        field("totpBackupCodes", "string"),
+                        field("internalRole", "string"),
+                        ManifestField {
+                            server_only: true,
+                            ..field("billingTier", "string")
+                        },
+                        ManifestField {
+                            server_only: true,
+                            ..field("billingOrgId", "id(Org)")
+                        },
+                    ],
+                    relations: vec![ManifestRelation {
+                        name: "billingOrg".into(),
+                        target: "Org".into(),
+                        field: "billingOrgId".into(),
+                        many: false,
+                    }],
+                    sync: true,
+                    crdt: true,
+                    ..Default::default()
+                },
+                ManifestEntity {
+                    name: "Note".into(),
+                    fields: vec![
+                        field("name", "string"),
+                        ManifestField {
+                            readonly: true,
+                            ..field("orgId", "id(Org)")
+                        },
+                        ManifestField {
+                            encrypted: true,
+                            server_only: true,
+                            readonly: true,
+                            ..field("secret", "string")
+                        },
+                    ],
+                    relations: vec![ManifestRelation {
+                        name: "org".into(),
+                        target: "Org".into(),
+                        field: "orgId".into(),
+                        many: false,
+                    }],
+                    sync: true,
+                    crdt: true,
+                    ..Default::default()
+                },
+                ManifestEntity {
+                    name: "Org".into(),
+                    fields: vec![field("name", "string")],
+                    sync: true,
+                    crdt: true,
+                    ..Default::default()
+                },
+            ],
+            policies: vec![
+                ManifestPolicy {
+                    name: "user_policy".into(),
+                    entity: Some("User".into()),
+                    allow_read: Some("true".into()),
+                    allow_insert: Some("true".into()),
+                    allow_update: Some("auth.userId == data.id".into()),
+                    ..Default::default()
+                },
+                ManifestPolicy {
+                    name: "note_policy".into(),
+                    entity: Some("Note".into()),
+                    allow: "true".into(),
+                    ..Default::default()
+                },
+                ManifestPolicy {
+                    name: "org_policy".into(),
+                    entity: Some("Org".into()),
+                    allow: "true".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        manifest.auth.user.admin_field = Some("isAdmin".into());
+        manifest.auth.user.hide = vec!["internalRole".into()];
+        manifest
+    }
+
+    #[test]
+    fn non_admin_user_writes_reject_admin_field_and_auth_columns_on_post_and_patch() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        store.seed(
+            "User",
+            "user_1",
+            serde_json::json!({"id": "user_1", "name": "Old"}),
+        );
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("user_1".into());
+
+        let forbidden_cases = [
+            ("isAdmin", serde_json::json!(true)),
+            ("emailVerified", serde_json::json!(true)),
+            ("email_verified", serde_json::json!(true)),
+            ("passwordHash", serde_json::json!("$argon2$forged")),
+            ("password_hash", serde_json::json!("$argon2$forged")),
+            ("totpSecret", serde_json::json!("JBSWY3DPEHPK3PXP")),
+            ("totp_secret", serde_json::json!("JBSWY3DPEHPK3PXP")),
+            ("totpVerified", serde_json::json!(true)),
+            ("totp_verified", serde_json::json!(true)),
+            ("totpBackupCodes", serde_json::json!("[\"0000\"]")),
+            ("totp_backup_codes", serde_json::json!("[\"0000\"]")),
+            ("internalRole", serde_json::json!("superadmin")),
+            ("_internal", serde_json::json!("x")),
+            ("billingTier", serde_json::json!("enterprise")),
+        ];
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            for (key, value) in &forbidden_cases {
+                let mut payload = serde_json::Map::new();
+                payload.insert((*key).to_string(), value.clone());
+                let body = serde_json::Value::Object(payload).to_string();
+
+                // POST /api/entities/User
+                let (status, resp, _) =
+                    route(&ctx, HttpMethod::Post, "/api/entities/User", &body, None);
+                assert_eq!(status, 403, "POST User with {key}: {resp}");
+                let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD", "POST {key}");
+
+                // PATCH /api/entities/User/user_1
+                let (status, resp, _) = route(
+                    &ctx,
+                    HttpMethod::Patch,
+                    "/api/entities/User/user_1",
+                    &body,
+                    None,
+                );
+                assert_eq!(status, 403, "PATCH User with {key}: {resp}");
+                let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD", "PATCH {key}");
+
+                // POST /api/sync/push (insert and update)
+                let push_body = serde_json::json!({
+                    "changes": [
+                        {
+                            "entity": "User",
+                            "row_id": "new_user",
+                            "kind": "insert",
+                            "data": { (*key): value }
+                        },
+                        {
+                            "entity": "User",
+                            "row_id": "user_1",
+                            "kind": "update",
+                            "data": { (*key): value }
+                        }
+                    ]
+                })
+                .to_string();
+                let (status, resp, _) =
+                    route(&ctx, HttpMethod::Post, "/api/sync/push", &push_body, None);
+                assert_eq!(status, 200, "sync push {key}: {resp}");
+                let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                let results = parsed["results"].as_array().expect("results");
+                assert_eq!(results.len(), 2);
+                for r in results {
+                    assert_eq!(r["status"], "error", "sync push {key}: {r}");
+                    assert_eq!(
+                        r["error"]["code"], "FORBIDDEN_FIELD",
+                        "sync push {key}: {r}"
+                    );
+                }
+            }
+
+            // Benign field `{ "name": "Alice" }` is allowed on POST, PATCH, and sync push.
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/entities/User",
+                r#"{"name":"Alice"}"#,
+                None,
+            );
+            assert_eq!(status, 201, "POST User benign: {resp}");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Patch,
+                "/api/entities/User/user_1",
+                r#"{"name":"Alice"}"#,
+                None,
+            );
+            assert_eq!(status, 200, "PATCH User benign: {resp}");
+
+            let push_body = serde_json::json!({
+                "changes": [
+                    {
+                        "entity": "User",
+                        "row_id": "user_2",
+                        "kind": "insert",
+                        "data": { "name": "Alice" }
+                    },
+                    {
+                        "entity": "User",
+                        "row_id": "user_1",
+                        "kind": "update",
+                        "data": { "name": "Alice" }
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &push_body, None);
+            assert_eq!(status, 200, "sync push benign: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let results = parsed["results"].as_array().expect("results");
+            assert_eq!(results[0]["status"], "applied", "{resp}");
+            assert_eq!(results[1]["status"], "applied", "{resp}");
+        });
+    }
+
+    #[test]
+    fn tenant_scoped_admin_cannot_write_privileged_user_fields() {
+        let manifest = user_and_note_manifest();
+        let mut tenant_admin = AuthContext::admin();
+        tenant_admin.tenant_id = Some("org-1".into());
+        assert!(!tenant_admin.is_unscoped_admin());
+
+        for is_update in [false, true] {
+            for payload in [
+                serde_json::json!({"isAdmin": true}),
+                serde_json::json!({"emailVerified": true}),
+            ] {
+                let err = reject_client_forbidden_fields(
+                    &manifest,
+                    "User",
+                    &payload,
+                    &tenant_admin,
+                    is_update,
+                )
+                .expect_err("tenant-scoped admin must be blocked");
+                assert_eq!(err.0, "FORBIDDEN_FIELD");
+            }
+        }
+
+        // Also verify through HTTP PATCH route.
+        let store = MemRowStore::new(manifest.clone());
+        store.seed(
+            "User",
+            "user_1",
+            serde_json::json!({"id": "user_1", "name": "Old"}),
+        );
+        let policy = PolicyEngine::from_manifest(&manifest);
+        with_ctx(false, &tenant_admin, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Patch,
+                "/api/entities/User/user_1",
+                r#"{"isAdmin":true}"#,
+                None,
+            );
+            assert_eq!(status, 403, "{resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD");
+        });
+    }
+
+    #[test]
+    fn unscoped_admin_can_write_privileged_user_fields() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        store.seed(
+            "User",
+            "user_1",
+            serde_json::json!({"id": "user_1", "name": "Old"}),
+        );
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let admin = AuthContext::admin();
+        assert!(admin.is_unscoped_admin());
+
+        with_ctx(false, &admin, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Patch,
+                "/api/entities/User/user_1",
+                r#"{"isAdmin":true}"#,
+                None,
+            );
+            assert_eq!(status, 200, "unscoped admin PATCH User: {resp}");
+        });
+    }
+
+    #[test]
+    fn non_user_encrypted_and_server_only_insert_remains_allowed_while_readonly_update_stays_400() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("user_1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/entities/Note",
+                r#"{"id":"note_1","name":"n","secret":"s3cret"}"#,
+                None,
+            );
+            assert_eq!(status, 201, "POST Note with encrypted/serverOnly: {resp}");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Patch,
+                "/api/entities/Note/note_1",
+                r#"{"secret":"tampered"}"#,
+                None,
+            );
+            assert_eq!(status, 400, "PATCH Note readonly secret: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], "READONLY_FIELD");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Patch,
+                "/api/entities/Note/note_1",
+                r#"{"name":"renamed"}"#,
+                None,
+            );
+            assert_eq!(status, 200, "PATCH Note writable field: {resp}");
+        });
+    }
+
+    #[test]
+    fn crdt_and_link_reject_privileged_user_fields() {
+        let mut manifest = user_and_note_manifest();
+        // Even if a privileged User field is ALSO marked readonly, FORBIDDEN_FIELD (403)
+        // must take precedence over READONLY_FIELD (400).
+        manifest.entities[0].fields.push(ManifestField {
+            readonly: true,
+            server_only: true,
+            ..field("lockedSecret", "string")
+        });
+
+        let auth = AuthContext::authenticated("user_1".into());
+        let err = reject_client_forbidden_fields(
+            &manifest,
+            "User",
+            &serde_json::json!({"lockedSecret": "x"}),
+            &auth,
+            true,
+        )
+        .expect_err("privileged readonly User field must reject");
+        assert_eq!(err.0, "FORBIDDEN_FIELD");
+
+        // Link & Unlink via mutate.rs: privileged User FK -> 403 FORBIDDEN_FIELD;
+        // readonly non-User FK -> 400 READONLY_FIELD.
+        let store = MemRowStore::new(manifest.clone());
+        store.seed(
+            "User",
+            "user_1",
+            serde_json::json!({"id": "user_1", "name": "Alice"}),
+        );
+        store.seed(
+            "Note",
+            "note_1",
+            serde_json::json!({"id": "note_1", "orgId": "org_1"}),
+        );
+        store.seed(
+            "Org",
+            "org_1",
+            serde_json::json!({"id": "org_1", "name": "Acme"}),
+        );
+        let policy = PolicyEngine::from_manifest(&manifest);
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/link",
+                r#"{"entity":"User","id":"user_1","relation":"billingOrg","target_id":"org_1"}"#,
+                None,
+            );
+            assert_eq!(status, 403, "link privileged User FK: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/unlink",
+                r#"{"entity":"User","id":"user_1","relation":"billingOrg"}"#,
+                None,
+            );
+            assert_eq!(status, 403, "unlink privileged User FK: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], "FORBIDDEN_FIELD");
+
+            let (status, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/link",
+                r#"{"entity":"Note","id":"note_1","relation":"org","target_id":"org_1"}"#,
+                None,
+            );
+            assert_eq!(status, 400, "link readonly Note FK: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["error"]["code"], "READONLY_FIELD");
+
+            // CRDT merge authorization directly checks reject_client_forbidden_fields.
+            let deps = routes::crdt::CrdtApplyDeps {
+                store: &store,
+                policy_engine: &policy,
+                change_log: ctx.change_log,
+                notifier: ctx.notifier,
+                plugin_hooks: ctx.plugin_hooks,
+            };
+            let existing = serde_json::json!({"id": "user_1", "name": "Alice", "isAdmin": false});
+            let projected = serde_json::json!({"id": "user_1", "name": "Alice", "isAdmin": true});
+            let crdt_err = routes::crdt::authorize_crdt_merge(
+                &deps,
+                &auth,
+                "User",
+                Some(&existing),
+                &projected,
+            )
+            .expect_err("CRDT merge writing User.isAdmin must fail");
+            assert_eq!(crdt_err.code, "FORBIDDEN_FIELD");
+
+            // Verify crdt.rs status code mapping maps FORBIDDEN_FIELD -> 403
+            // and READONLY_FIELD -> 400.
+            let forbidden_store = MemRowStore::new(manifest.clone())
+                .with_crdt_error("FORBIDDEN_FIELD", "auth-managed");
+            forbidden_store.seed(
+                "Org",
+                "org_1",
+                serde_json::json!({"id": "org_1", "name": "Acme"}),
+            );
+            let forbidden_deps = routes::crdt::CrdtApplyDeps {
+                store: &forbidden_store,
+                policy_engine: &policy,
+                change_log: ctx.change_log,
+                notifier: ctx.notifier,
+                plugin_hooks: ctx.plugin_hooks,
+            };
+            let apply_err = routes::crdt::apply_crdt_update(
+                &forbidden_deps,
+                &auth,
+                "Org",
+                "org_1",
+                &[0u8],
+                true,
+            )
+            .expect_err("FORBIDDEN_FIELD must propagate");
+            assert_eq!(apply_err.status, 403);
+            assert_eq!(apply_err.code, "FORBIDDEN_FIELD");
+
+            let readonly_store =
+                MemRowStore::new(manifest.clone()).with_crdt_error("READONLY_FIELD", "readonly");
+            readonly_store.seed(
+                "Org",
+                "org_1",
+                serde_json::json!({"id": "org_1", "name": "Acme"}),
+            );
+            let readonly_deps = routes::crdt::CrdtApplyDeps {
+                store: &readonly_store,
+                policy_engine: &policy,
+                change_log: ctx.change_log,
+                notifier: ctx.notifier,
+                plugin_hooks: ctx.plugin_hooks,
+            };
+            let apply_err = routes::crdt::apply_crdt_update(
+                &readonly_deps,
+                &auth,
+                "Org",
+                "org_1",
+                &[0u8],
+                true,
+            )
+            .expect_err("READONLY_FIELD must propagate");
+            assert_eq!(apply_err.status, 400);
+            assert_eq!(apply_err.code, "READONLY_FIELD");
+        });
     }
 }
