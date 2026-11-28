@@ -10,7 +10,7 @@
 use crate::mutate::{apply_mutation, MutationCtx, MutationOp};
 use crate::{
     handle_delete, handle_get, handle_insert, handle_list, handle_update, json_error,
-    json_error_safe, json_error_with_hint, require_admin, RouterContext,
+    json_error_safe, json_error_with_hint, RouterContext,
 };
 use pylon_http::HttpMethod;
 
@@ -393,9 +393,9 @@ pub(crate) fn handle(
         }
     }
 
-    // POST /api/batch (admin-only; bypasses per-op entity policies)
+    // POST /api/batch (global admin-only; bypasses per-op entity policies)
     if url == "/api/batch" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = crate::require_global_admin(ctx) {
             return Some(err);
         }
         let batch: serde_json::Value = match serde_json::from_str(body) {

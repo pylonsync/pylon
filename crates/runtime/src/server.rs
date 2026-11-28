@@ -1589,6 +1589,46 @@ fn stored_content_type(storage: &dyn pylon_storage::files::FileStorage, id: &str
     "application/octet-stream".to_string()
 }
 
+/// Global-admin gate for cross-tenant operator routes in `server.rs`
+/// (`POST /api/admin/retention/run`, `GET /api/admin/audit`). Requires
+/// `is_unscoped_admin()` so a tenant-scoped admin cannot sweep or inspect
+/// across other tenants.
+fn require_unscoped_admin(auth_ctx: &pylon_auth::AuthContext) -> Option<(u16, String)> {
+    if auth_ctx.is_unscoped_admin() {
+        None
+    } else {
+        Some((
+            403u16,
+            json_error("FORBIDDEN", "this endpoint requires admin auth"),
+        ))
+    }
+}
+
+/// Ownership / scope gate for `GET /api/fn-streams/:id`.
+///
+/// Only an unscoped admin (`is_unscoped_admin()`) bypasses stream ownership
+/// and tenant matching; a tenant-scoped admin is held to the same owner +
+/// tenant checks as any other caller.
+fn fn_stream_read_authorized(
+    auth_ctx: &pylon_auth::AuthContext,
+    meta: &crate::stream_hub::StreamMeta,
+) -> bool {
+    if auth_ctx.is_unscoped_admin() {
+        return true;
+    }
+    if let Some(owner) = &meta.user_id {
+        if auth_ctx.user_id.as_deref() != Some(owner.as_str()) {
+            return false;
+        }
+    }
+    if let Some(tenant) = &meta.tenant_id {
+        if auth_ctx.tenant_id.as_deref() != Some(tenant.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Authorization decision for `GET /api/files/<id>` on an ownership-tracking
 /// backend. FAIL CLOSED: serve only when the asset has a recorded owner that
 /// matches the caller's user + active tenant. A missing owner (`Ok(None)` — written-but-unconfirmed,
@@ -1971,6 +2011,90 @@ mod file_auth_tests {
         // Explicit opt-in (PYLON_SESSION_IN_MEMORY=1) → allowed even in prod.
         assert!(ephemeral_sessions_boot_check(true, false).is_ok());
         assert!(ephemeral_sessions_boot_check(true, true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod global_admin_gate_tests {
+    use super::*;
+    use crate::stream_hub::{StreamMeta, StreamStatus};
+    use pylon_auth::AuthContext;
+
+    #[test]
+    fn retention_and_audit_gates_reject_tenant_scoped_admin() {
+        let scoped_admin = AuthContext {
+            is_admin: true,
+            tenant_id: Some("org-a".into()),
+            ..AuthContext::authenticated("u-org-admin".into())
+        };
+        let (status, body) = require_unscoped_admin(&scoped_admin)
+            .expect("tenant-scoped admin must be denied on retention/audit routes");
+        assert_eq!(status, 403);
+        assert!(body.contains("FORBIDDEN"), "{body}");
+
+        let member = AuthContext::authenticated("u-member".into());
+        assert_eq!(require_unscoped_admin(&member).map(|(s, _)| s), Some(403));
+
+        let anon = AuthContext::anonymous();
+        assert_eq!(require_unscoped_admin(&anon).map(|(s, _)| s), Some(403));
+
+        let global_admin = AuthContext::admin();
+        assert!(require_unscoped_admin(&global_admin).is_none());
+    }
+
+    #[test]
+    fn fn_stream_resume_denies_tenant_scoped_admin_across_tenants_or_users() {
+        let scoped_admin = AuthContext {
+            is_admin: true,
+            tenant_id: Some("org-a".into()),
+            ..AuthContext::authenticated("u-org-admin".into())
+        };
+        let global_admin = AuthContext::admin();
+
+        let other_tenant_stream = StreamMeta {
+            fn_name: "generate".into(),
+            user_id: Some("u-victim".into()),
+            tenant_id: Some("org-b".into()),
+            status: StreamStatus::Live,
+        };
+        assert!(!fn_stream_read_authorized(
+            &scoped_admin,
+            &other_tenant_stream
+        ));
+        assert!(fn_stream_read_authorized(
+            &global_admin,
+            &other_tenant_stream
+        ));
+
+        let same_user_other_tenant = StreamMeta {
+            fn_name: "generate".into(),
+            user_id: Some("u-org-admin".into()),
+            tenant_id: Some("org-b".into()),
+            status: StreamStatus::Live,
+        };
+        assert!(!fn_stream_read_authorized(
+            &scoped_admin,
+            &same_user_other_tenant
+        ));
+
+        let same_tenant_other_user = StreamMeta {
+            fn_name: "generate".into(),
+            user_id: Some("u-victim".into()),
+            tenant_id: Some("org-a".into()),
+            status: StreamStatus::Live,
+        };
+        assert!(!fn_stream_read_authorized(
+            &scoped_admin,
+            &same_tenant_other_user
+        ));
+
+        let own_stream = StreamMeta {
+            fn_name: "generate".into(),
+            user_id: Some("u-org-admin".into()),
+            tenant_id: Some("org-a".into()),
+            status: StreamStatus::Live,
+        };
+        assert!(fn_stream_read_authorized(&scoped_admin, &own_stream));
     }
 }
 
@@ -6705,10 +6829,10 @@ fn start_server(
             return;
         }
 
-        // Run a retention sweep now. Admin only.
+        // Run a retention sweep now. Global admin only.
         if url == "/api/admin/retention/run" {
-            let (status, body) = if !auth_ctx.is_admin {
-                (403u16, json_error("FORBIDDEN", "this endpoint requires admin auth"))
+            let (status, body) = if let Some(err) = require_unscoped_admin(&auth_ctx) {
+                err
             } else if method != Method::Post {
                 (405, json_error("METHOD_NOT_ALLOWED", "POST only"))
             } else if let Some(ret) = &retention {
@@ -6742,11 +6866,11 @@ fn start_server(
             return;
         }
 
-        // Audit log for operators, across tenants. Admin only.
+        // Audit log for operators, across tenants. Global admin only.
         //   GET /api/admin/audit?tenant=&entity=&id=&actor=&action=&before=&limit=
         if url == "/api/admin/audit" || url.starts_with("/api/admin/audit?") {
-            let (status, body) = if !auth_ctx.is_admin {
-                (403u16, json_error("FORBIDDEN", "this endpoint requires admin auth"))
+            let (status, body) = if let Some(err) = require_unscoped_admin(&auth_ctx) {
+                err
             } else if method != Method::Get {
                 (405, json_error("METHOD_NOT_ALLOWED", "GET only"))
             } else {
@@ -8296,25 +8420,15 @@ fn start_server(
             };
 
             // Ownership: a stream started by a signed-in user is
-            // readable only by that user (admin bypasses, as with every
-            // framework gate). Tenant-scoped streams require the same
+            // readable only by that user (unscoped admin bypasses, as with
+            // every framework gate). Tenant-scoped streams require the same
             // active tenant. Anonymous-caller streams (public fns) are
             // guarded by the unguessable 160-bit id alone. Denials are
             // 404, not 403 — a 403 confirms the id exists.
             let meta = stream_hub.meta(&entry);
-            if !auth_ctx.is_admin {
-                if let Some(owner) = &meta.user_id {
-                    if auth_ctx.user_id.as_deref() != Some(owner.as_str()) {
-                        respond_json(request, 404, not_found);
-                        return;
-                    }
-                }
-                if let Some(tenant) = &meta.tenant_id {
-                    if auth_ctx.tenant_id.as_deref() != Some(tenant.as_str()) {
-                        respond_json(request, 404, not_found);
-                        return;
-                    }
-                }
+            if !fn_stream_read_authorized(&auth_ctx, &meta) {
+                respond_json(request, 404, not_found);
+                return;
             }
 
             // Cursor: Last-Event-ID (what EventSource sends on its own

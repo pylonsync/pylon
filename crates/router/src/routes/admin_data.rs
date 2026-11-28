@@ -3,16 +3,10 @@
 //! escape hatches for migrations, backups, fixups. Do NOT proxy
 //! user-supplied data through these.
 
-use crate::{chrono_now_iso, json_error, json_error_safe, parse_json, RouterContext};
+use crate::{
+    chrono_now_iso, json_error, json_error_safe, parse_json, require_global_admin, RouterContext,
+};
 use pylon_http::HttpMethod;
-
-fn require_global_admin(ctx: &RouterContext) -> Option<(u16, String)> {
-    if ctx.auth_ctx.is_admin && ctx.auth_ctx.tenant_id().is_none() {
-        None
-    } else {
-        Some((403, json_error("FORBIDDEN", "Global admin access required")))
-    }
-}
 
 pub(crate) fn handle(
     ctx: &RouterContext,

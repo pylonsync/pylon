@@ -2,10 +2,7 @@
 //! aggregate, graph query. All non-admin paths apply read-policy
 //! gates (entity-level + per-row).
 
-use crate::{
-    broadcast_change_with_crdt, json_error, json_error_safe, parse_json, require_admin,
-    RouterContext,
-};
+use crate::{broadcast_change_with_crdt, json_error, json_error_safe, parse_json, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::{ChangeKind, ChangeRecord};
 
@@ -16,9 +13,9 @@ pub(crate) fn handle(
     body: &str,
     _auth_token: Option<&str>,
 ) -> Option<(u16, String)> {
-    // POST /api/transact (admin-only; intentionally bypasses entity policies)
+    // POST /api/transact (global admin-only; intentionally bypasses entity policies)
     if url == "/api/transact" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = crate::require_global_admin(ctx) {
             return Some(err);
         }
         let ops: Vec<serde_json::Value> = match serde_json::from_str(body) {
