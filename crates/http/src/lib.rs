@@ -326,6 +326,18 @@ pub trait DataStore: Send + Sync {
         self.query_filtered(entity, filter).map(|rows| rows.len())
     }
 
+    /// Return whether at least one row matches `filter`, without decoding or
+    /// decrypting row columns.
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        let mut limited = filter.clone();
+        if let Some(obj) = limited.as_object_mut() {
+            obj.entry("$limit".to_string())
+                .or_insert_with(|| serde_json::json!(1));
+        }
+        self.query_filtered(entity, &limited)
+            .map(|rows| !rows.is_empty())
+    }
+
     fn query_filtered(
         &self,
         entity: &str,

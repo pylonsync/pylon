@@ -1843,6 +1843,30 @@ pub mod live {
             Ok(row.get::<_, i64>(0) as usize)
         }
 
+        pub fn exists_matching(
+            &mut self,
+            entity: &str,
+            filter: &serde_json::Value,
+            valid_columns: &[String],
+        ) -> Result<bool, StorageError> {
+            let mut limited = match filter.as_object() {
+                Some(obj) => obj.clone(),
+                None => serde_json::Map::new(),
+            };
+            limited
+                .entry("$limit".to_string())
+                .or_insert_with(|| serde_json::json!(1));
+            let limited = serde_json::Value::Object(limited);
+            let (sql, params) = Self::build_query_filtered_sql(entity, &limited, valid_columns)?;
+            let exists_sql = rewrite_select_star_to_one(&sql);
+            let pg_params = as_pg_params(&params);
+            let row = self
+                .client
+                .query_one(&format!("SELECT EXISTS({exists_sql})"), &pg_params)
+                .map_err(pg_err)?;
+            Ok(row.get::<_, bool>(0))
+        }
+
         /// Build the `SELECT ... FROM entity ...` SQL + bound params for
         /// a `query_filtered` request. Pure: takes a manifest's column
         /// list, returns text. Both the live adapter and the in-tx
@@ -2607,6 +2631,16 @@ pub mod live {
         StorageError {
             code: "PG_QUERY_FAILED".into(),
             message: format!("Postgres query failed: {detail}"),
+        }
+    }
+
+    /// Rewrite the leading `SELECT * FROM ` projection produced by
+    /// `build_query_filtered_sql` into `SELECT 1 FROM ` so an `EXISTS(...)`
+    /// probe avoids reading row columns and can use covering index-only scans.
+    pub(crate) fn rewrite_select_star_to_one(sql: &str) -> String {
+        match sql.strip_prefix("SELECT * FROM ") {
+            Some(rest) => format!("SELECT 1 FROM {rest}"),
+            None => sql.to_string(),
         }
     }
 }
@@ -3495,5 +3529,28 @@ mod tests {
         let err = build_update_sql("User", "id1", &data).unwrap_err();
         assert_eq!(err.code, "PG_INVALID_DATA");
         assert!(err.message.contains("at least one field"));
+    }
+
+    #[cfg(feature = "postgres-live")]
+    #[test]
+    fn rewrite_select_star_to_one_rewrites_build_query_filtered_sql() {
+        let cols = vec!["orgId".to_string(), "userId".to_string()];
+        let filter = serde_json::json!({
+            "orgId": "org_1",
+            "userId": "usr_1",
+            "$limit": 1,
+        });
+        let (sql, params) =
+            live::LivePostgresAdapter::build_query_filtered_sql("OrgMember", &filter, &cols)
+                .unwrap();
+        assert!(sql.starts_with("SELECT * FROM \"OrgMember\""));
+        let rewritten = live::rewrite_select_star_to_one(&sql);
+        assert!(
+            rewritten.starts_with("SELECT 1 FROM \"OrgMember\""),
+            "unexpected rewritten SQL: {rewritten}"
+        );
+        assert!(!rewritten.contains("SELECT *"));
+        assert!(rewritten.contains("LIMIT 1"));
+        assert_eq!(params.len(), 2);
     }
 }
