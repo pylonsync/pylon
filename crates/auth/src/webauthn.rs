@@ -103,17 +103,27 @@ pub trait PasskeyBackend: Send + Sync {
     fn get(&self, id: &str) -> Option<Passkey>;
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey>;
     fn delete(&self, id: &str) -> bool;
+    fn delete_for_user(&self, user_id: &str) -> usize;
     fn update_counter(&self, id: &str, sign_count: u32, last_used: u64);
+    fn put_challenge(&self, challenge: &PasskeyChallenge);
+    fn take_challenge(
+        &self,
+        challenge: &str,
+        kind: ChallengeKind,
+        now_unix_secs: u64,
+    ) -> Option<PasskeyChallenge>;
 }
 
 pub struct InMemoryPasskeyBackend {
     keys: Mutex<HashMap<String, Passkey>>,
+    challenges: Mutex<HashMap<String, PasskeyChallenge>>,
 }
 
 impl Default for InMemoryPasskeyBackend {
     fn default() -> Self {
         Self {
             keys: Mutex::new(HashMap::new()),
+            challenges: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -137,46 +147,20 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
     fn delete(&self, id: &str) -> bool {
         self.keys.lock().unwrap().remove(id).is_some()
     }
+    fn delete_for_user(&self, user_id: &str) -> usize {
+        let mut keys = self.keys.lock().unwrap();
+        let before = keys.len();
+        keys.retain(|_, k| k.user_id != user_id);
+        before - keys.len()
+    }
     fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
         if let Some(k) = self.keys.lock().unwrap().get_mut(id) {
             k.sign_count = sign_count;
             k.last_used_at = Some(last_used);
         }
     }
-}
-
-pub struct PasskeyStore {
-    backend: Box<dyn PasskeyBackend>,
-    challenges: Mutex<HashMap<String, PasskeyChallenge>>,
-}
-
-impl Default for PasskeyStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PasskeyStore {
-    pub fn new() -> Self {
-        Self::with_backend(Box::new(InMemoryPasskeyBackend::default()))
-    }
-    pub fn with_backend(backend: Box<dyn PasskeyBackend>) -> Self {
-        Self {
-            backend,
-            challenges: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Mint a fresh challenge — called by `/api/auth/passkey/register/begin`
-    /// and `/api/auth/passkey/login/begin`. Returns the base64url
-    /// challenge bytes for the frontend to pass to the authenticator.
-    pub fn mint_challenge(&self, user_id: String, kind: ChallengeKind) -> String {
-        use rand::RngCore;
-        let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        let challenge = base64_url(bytes);
+    fn put_challenge(&self, challenge: &PasskeyChallenge) {
         let now = now_secs();
-        let expires_at = now + 5 * 60;
         let mut map = self.challenges.lock().unwrap();
         // Login begin is public, and an unused challenge used to stay until
         // the process restarted. Keep the map bounded: drop expired entries
@@ -194,15 +178,56 @@ impl PasskeyStore {
                 map.remove(&oldest);
             }
         }
-        map.insert(
-            challenge.clone(),
-            PasskeyChallenge {
-                challenge: challenge.clone(),
-                user_id,
-                kind,
-                expires_at,
-            },
-        );
+        map.insert(challenge.challenge.clone(), challenge.clone());
+    }
+    fn take_challenge(
+        &self,
+        challenge: &str,
+        kind: ChallengeKind,
+        now_unix_secs: u64,
+    ) -> Option<PasskeyChallenge> {
+        let mut map = self.challenges.lock().unwrap();
+        let entry = map.remove(challenge)?;
+        if entry.expires_at <= now_unix_secs || entry.kind != kind {
+            return None;
+        }
+        Some(entry)
+    }
+}
+
+pub struct PasskeyStore {
+    backend: Box<dyn PasskeyBackend>,
+}
+
+impl Default for PasskeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PasskeyStore {
+    pub fn new() -> Self {
+        Self::with_backend(Box::new(InMemoryPasskeyBackend::default()))
+    }
+    pub fn with_backend(backend: Box<dyn PasskeyBackend>) -> Self {
+        Self { backend }
+    }
+
+    /// Mint a fresh challenge — called by `/api/auth/passkey/register/begin`
+    /// and `/api/auth/passkey/login/begin`. Returns the base64url
+    /// challenge bytes for the frontend to pass to the authenticator.
+    pub fn mint_challenge(&self, user_id: String, kind: ChallengeKind) -> String {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let challenge = base64_url(bytes);
+        let expires_at = now_secs() + 5 * 60;
+        self.backend.put_challenge(&PasskeyChallenge {
+            challenge: challenge.clone(),
+            user_id,
+            kind,
+            expires_at,
+        });
         challenge
     }
 
@@ -210,12 +235,7 @@ impl PasskeyStore {
     /// iff the challenge exists, hasn't expired, and matches the
     /// expected `kind`.
     pub fn take_challenge(&self, challenge: &str, kind: ChallengeKind) -> Option<PasskeyChallenge> {
-        let mut map = self.challenges.lock().unwrap();
-        let entry = map.remove(challenge)?;
-        if entry.expires_at <= now_secs() || entry.kind != kind {
-            return None;
-        }
-        Some(entry)
+        self.backend.take_challenge(challenge, kind, now_secs())
     }
 
     pub fn store_passkey(&self, passkey: Passkey) {
@@ -232,6 +252,10 @@ impl PasskeyStore {
 
     pub fn delete(&self, id: &str) -> bool {
         self.backend.delete(id)
+    }
+
+    pub fn delete_for_user(&self, user_id: &str) -> usize {
+        self.backend.delete_for_user(user_id)
     }
 
     pub fn record_use(&self, id: &str, new_count: u32) {
@@ -1151,12 +1175,66 @@ mod tests {
     }
 
     #[test]
-    fn pending_challenges_stay_bounded() {
+    fn delete_for_user_removes_only_that_users_keys() {
         let store = PasskeyStore::new();
+        for (id, user_id) in [("c1", "u-1"), ("c2", "u-1"), ("c3", "u-2")] {
+            store.store_passkey(Passkey {
+                id: id.into(),
+                user_id: user_id.into(),
+                public_key: vec![1, 2, 3],
+                sign_count: 0,
+                name: id.into(),
+                created_at: 100,
+                last_used_at: None,
+            });
+        }
+        assert_eq!(store.delete_for_user("u-1"), 2);
+        assert!(store.list_for_user("u-1").is_empty());
+        assert_eq!(store.list_for_user("u-2").len(), 1);
+        assert_eq!(store.delete_for_user("u-1"), 0);
+    }
+
+    #[test]
+    fn pending_challenges_stay_bounded() {
+        use std::sync::Arc;
+        struct SharedBackend(Arc<InMemoryPasskeyBackend>);
+        impl PasskeyBackend for SharedBackend {
+            fn put(&self, p: &Passkey) {
+                self.0.put(p);
+            }
+            fn get(&self, id: &str) -> Option<Passkey> {
+                self.0.get(id)
+            }
+            fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
+                self.0.list_for_user(user_id)
+            }
+            fn delete(&self, id: &str) -> bool {
+                self.0.delete(id)
+            }
+            fn delete_for_user(&self, user_id: &str) -> usize {
+                self.0.delete_for_user(user_id)
+            }
+            fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
+                self.0.update_counter(id, sign_count, last_used);
+            }
+            fn put_challenge(&self, challenge: &PasskeyChallenge) {
+                self.0.put_challenge(challenge);
+            }
+            fn take_challenge(
+                &self,
+                challenge: &str,
+                kind: ChallengeKind,
+                now_unix_secs: u64,
+            ) -> Option<PasskeyChallenge> {
+                self.0.take_challenge(challenge, kind, now_unix_secs)
+            }
+        }
+        let backend = Arc::new(InMemoryPasskeyBackend::default());
+        let store = PasskeyStore::with_backend(Box::new(SharedBackend(backend.clone())));
         for _ in 0..MAX_PENDING_CHALLENGES + 500 {
             store.mint_challenge(String::new(), ChallengeKind::Assertion);
         }
-        assert!(store.challenges.lock().unwrap().len() <= MAX_PENDING_CHALLENGES);
+        assert!(backend.challenges.lock().unwrap().len() <= MAX_PENDING_CHALLENGES);
         // The newest still works.
         let last = store.mint_challenge("u".into(), ChallengeKind::Assertion);
         assert!(store

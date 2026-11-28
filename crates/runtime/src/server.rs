@@ -12448,6 +12448,19 @@ fn build_sqlite_auth_stores(path: &str, session_lifetime: u64) -> Result<AuthSto
         crate::api_key_backend::SqliteApiKeyBackend::open(path)
             .map_err(|e| map_err("api-key", e))?,
     ));
+    let siwe = pylon_auth::siwe::NonceStore::with_backend(Box::new(
+        crate::siwe_backend::SqliteSiweNonceBackend::open(path)
+            .map_err(|e| map_err("SIWE nonce", e))?,
+    ));
+    let phone_codes = pylon_auth::phone::PhoneCodeStore::with_backend(Box::new(
+        crate::phone_code_backend::SqlitePhoneCodeBackend::open(path)
+            .map_err(|e| map_err("phone-code", e))?,
+    ))
+    .with_guard(guard);
+    let passkeys = pylon_auth::webauthn::PasskeyStore::with_backend(Box::new(
+        crate::passkey_backend::SqlitePasskeyBackend::open(path)
+            .map_err(|e| map_err("passkey", e))?,
+    ));
     let verification = pylon_auth::verification::VerificationStore::with_backend(Box::new(
         crate::verification_backend::SqliteVerificationBackend::open(path)
             .map_err(|e| map_err("verification", e))?,
@@ -12477,9 +12490,9 @@ fn build_sqlite_auth_stores(path: &str, session_lifetime: u64) -> Result<AuthSto
         session_handoff: Arc::new(session_handoff),
         account_store: Arc::new(account_store),
         api_keys: Arc::new(api_keys),
-        siwe: pylon_auth::siwe::NonceStore::new(),
-        phone_codes: Arc::new(pylon_auth::phone::PhoneCodeStore::new().with_guard(guard)),
-        passkeys: Arc::new(pylon_auth::webauthn::PasskeyStore::new()),
+        siwe,
+        phone_codes: Arc::new(phone_codes),
+        passkeys: Arc::new(passkeys),
         verification: Arc::new(verification),
         audit: Arc::new(audit),
         trusted_devices,
@@ -12558,6 +12571,19 @@ fn build_pg_auth_stores(
         crate::api_key_backend::PostgresApiKeyBackend::with_pool(pool.clone())
             .map_err(|e| map_err("api-key", e))?,
     ));
+    let siwe = pylon_auth::siwe::NonceStore::with_backend(Box::new(
+        crate::siwe_backend::PostgresSiweNonceBackend::with_pool(pool.clone())
+            .map_err(|e| map_err("SIWE nonce", e))?,
+    ));
+    let phone_codes = pylon_auth::phone::PhoneCodeStore::with_backend(Box::new(
+        crate::phone_code_backend::PostgresPhoneCodeBackend::with_pool(pool.clone())
+            .map_err(|e| map_err("phone-code", e))?,
+    ))
+    .with_guard(guard);
+    let passkeys = pylon_auth::webauthn::PasskeyStore::with_backend(Box::new(
+        crate::passkey_backend::PostgresPasskeyBackend::with_pool(pool.clone())
+            .map_err(|e| map_err("passkey", e))?,
+    ));
     let verification = pylon_auth::verification::VerificationStore::with_backend(Box::new(
         crate::verification_backend::PostgresVerificationBackend::with_pool(pool.clone())
             .map_err(|e| map_err("verification", e))?,
@@ -12589,9 +12615,9 @@ fn build_pg_auth_stores(
         session_handoff: Arc::new(session_handoff),
         account_store: Arc::new(account_store),
         api_keys: Arc::new(api_keys),
-        siwe: pylon_auth::siwe::NonceStore::new(),
-        phone_codes: Arc::new(pylon_auth::phone::PhoneCodeStore::new().with_guard(guard)),
-        passkeys: Arc::new(pylon_auth::webauthn::PasskeyStore::new()),
+        siwe,
+        phone_codes: Arc::new(phone_codes),
+        passkeys: Arc::new(passkeys),
         verification: Arc::new(verification),
         audit: Arc::new(audit),
         trusted_devices,
@@ -12796,5 +12822,83 @@ mod http_listener_rebuild_tests {
             "server did not serve after the abort burst (accept thread died?); got: {response}"
         );
         worker.join().expect("worker thread joins");
+    }
+}
+
+#[cfg(test)]
+mod auth_store_persistence_tests {
+    use super::build_sqlite_auth_stores;
+    use pylon_auth::webauthn::{ChallengeKind, Passkey};
+
+    #[test]
+    fn sqlite_auth_stores_persist_passkeys_phone_codes_and_siwe_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let path_str = path.to_str().unwrap();
+
+        let (challenge, phone_code, siwe_nonce) = {
+            let stores = build_sqlite_auth_stores(path_str, 3600).expect("open sqlite auth stores");
+            stores.passkeys.store_passkey(Passkey {
+                id: "cred-restart".into(),
+                user_id: "user-1".into(),
+                public_key: vec![0xa5, 0x01, 0x02, 0x03, 0x26],
+                sign_count: 1,
+                name: "Key".into(),
+                created_at: 1_700_000_000,
+                last_used_at: None,
+            });
+            stores.passkeys.record_use("cred-restart", 4);
+            let challenge = stores
+                .passkeys
+                .mint_challenge("user-1".into(), ChallengeKind::Assertion);
+            let phone_code = stores.phone_codes.try_create("+15551234567").unwrap();
+            let siwe_nonce = stores
+                .siwe
+                .issue("0x1111222233334444555566667777888899990000");
+            (challenge, phone_code, siwe_nonce)
+        };
+
+        let reopened = build_sqlite_auth_stores(path_str, 3600).expect("reopen sqlite auth stores");
+        let pk = reopened
+            .passkeys
+            .get_passkey("cred-restart")
+            .expect("passkey survived restart");
+        assert_eq!(pk.sign_count, 4);
+        assert_eq!(pk.public_key, vec![0xa5, 0x01, 0x02, 0x03, 0x26]);
+        assert!(pk.last_used_at.is_some());
+        assert!(reopened
+            .passkeys
+            .take_challenge(&challenge, ChallengeKind::Assertion)
+            .is_some());
+        assert!(reopened
+            .phone_codes
+            .try_verify("+15551234567", &phone_code)
+            .is_ok());
+        assert_eq!(
+            reopened
+                .siwe
+                .take("0x1111222233334444555566667777888899990000")
+                .as_deref(),
+            Some(siwe_nonce.as_str())
+        );
+
+        // Every table created in the auth SQLite DB must be listed in db_copy::AUTH_TABLES.
+        let conn = rusqlite::Connection::open(path_str).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for table in &tables {
+            assert!(
+                crate::db_copy::AUTH_TABLES.contains(&table.as_str()),
+                "auth SQLite table {table} missing from db_copy::AUTH_TABLES"
+            );
+        }
     }
 }
