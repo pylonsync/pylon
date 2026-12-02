@@ -12,6 +12,9 @@
 // Env contract (all signed urls minted by the control plane; the builder holds
 // no standing credentials):
 //   PYLON_BUILD_SOURCE_URL          signed GET → source.tar.gz
+//   PYLON_BUILD_SOURCE_STRIP        leading directories to drop from the
+//                                    archive (1 for a GitHub archive; unset
+//                                    for an upload)
 //   PYLON_ARTIFACT_PUT_URL          signed PUT ← bundle.tar.gz  (ct: application/gzip)
 //   PYLON_ARTIFACT_COMPLETE_PUT_URL signed PUT ← .complete JSON {sha256,size}
 //   PYLON_ARTIFACT_LOG_PUT_URL      signed PUT ← build.log (optional; the
@@ -23,6 +26,7 @@
 import { existsSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { declaredServices, MAX_SERVICES_ARCHIVE_BYTES, packServices, type PackedService } from "./pylon-build-services";
+import { downloadSource, extractCommand, stripComponents } from "./pylon-build-source";
 
 const SRC = "/build/src";
 const SOURCE_TAR = "/build/source.tar.gz";
@@ -169,12 +173,15 @@ async function main() {
 	const buildId = process.env.PYLON_BUILD_ID ?? "unknown";
 	console.log(`[builder] build ${buildId} starting`);
 
-	// 1. Fetch + extract source.
+	// 1. Fetch + extract source. The URL leaves the environment before any of
+	//    the app's own scripts run: a GitHub archive URL carries a token.
+	const strip = stripComponents(process.env.PYLON_BUILD_SOURCE_STRIP);
+	delete process.env.PYLON_BUILD_SOURCE_URL;
 	await sh(["mkdir", "-p", SRC]);
-	const srcResp = await fetch(sourceUrl);
-	if (!srcResp.ok) throw new Error(`fetch source: HTTP ${srcResp.status}`);
-	await Bun.write(SOURCE_TAR, srcResp);
-	await sh(["tar", "xzf", SOURCE_TAR, "-C", SRC]);
+	const sourceBytes = await downloadSource(sourceUrl, SOURCE_TAR);
+	console.log(`[builder] source archive: ${(sourceBytes / 1_048_576).toFixed(1)} MB`);
+	await sh(extractCommand(SOURCE_TAR, SRC, strip));
+	await rm(SOURCE_TAR, { force: true });
 
 	// 2. Install deps.
 	//
