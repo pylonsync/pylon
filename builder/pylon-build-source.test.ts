@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { downloadSource, extractCommand, stripComponents } from "./pylon-build-source";
+import { downloadSource, extractCommand, packCommand, stripComponents, uploadSource } from "./pylon-build-source";
 
 const root = mkdtempSync(join(tmpdir(), "pylon-builder-source-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -84,3 +84,47 @@ test("a refused download names the status and not the URL", async () => {
 		server.stop(true);
 	}
 });
+
+test("the unpacked source is packed with its files at the top level and uploaded", async () => {
+	const src = join(root, "packed-src");
+	mkdirSync(join(src, "functions"), { recursive: true });
+	writeFileSync(join(src, "app.ts"), "export default {}\n");
+	writeFileSync(join(src, ".env.example"), "A=1\n");
+	writeFileSync(join(src, "functions/hello.ts"), "export default 1\n");
+	const archive = join(root, "packed.tar.gz");
+	await run(packCommand(archive, src, readdirSync(src)));
+
+	const list = Bun.spawn(["tar", "tzf", archive], { stdout: "pipe" });
+	const names = (await new Response(list.stdout).text()).trim().split("\n").sort();
+	expect(names).toContain("app.ts");
+	expect(names).toContain(".env.example");
+	expect(names).toContain("functions/hello.ts");
+	expect(names.some((name) => name.startsWith("./"))).toBe(false);
+
+	let got: { method: string; type: string | null; size: number } | null = null;
+	const server = Bun.serve({
+		port: 0,
+		async fetch(req) {
+			got = { method: req.method, type: req.headers.get("content-type"), size: (await req.arrayBuffer()).byteLength };
+			return new Response("");
+		},
+	});
+	try {
+		await uploadSource(`http://localhost:${server.port}/source`, archive);
+		expect(got).toEqual({ method: "PUT", type: "application/gzip", size: readFileSync(archive).byteLength });
+	} finally {
+		server.stop(true);
+	}
+});
+
+test("a refused source upload stops the build", async () => {
+	const server = serve("", 403);
+	try {
+		const file = join(root, "tiny.tar.gz");
+		writeFileSync(file, "x");
+		await expect(uploadSource(`http://localhost:${server.port}/source`, file)).rejects.toThrow("upload source: HTTP 403");
+	} finally {
+		server.stop(true);
+	}
+});
+

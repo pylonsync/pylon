@@ -7,6 +7,10 @@
 //
 // The archive goes from the network to the disk in chunks, so its size is
 // bounded by the disk and MAX_SOURCE_ARCHIVE_BYTES, not by memory.
+//
+// The control plane keeps the source of every deploy, with the files at the
+// top level. It holds an upload already; for a GitHub archive the builder
+// packs what it unpacked and puts it at PYLON_BUILD_SOURCE_PUT_URL.
 
 import { open } from "node:fs/promises";
 
@@ -60,4 +64,23 @@ export function extractCommand(archive: string, dest: string, strip: number): st
 	const cmd = ["tar", "xzf", archive, "-C", dest];
 	if (strip > 0) cmd.push(`--strip-components=${strip}`);
 	return cmd;
+}
+
+/**
+ * The `tar` command that packs the unpacked source for the control plane.
+ * `names` are the entries of `dir`: naming each one keeps a leading `./` out
+ * of the paths in the archive.
+ */
+export function packCommand(archive: string, dir: string, names: string[]): string[] {
+	return ["tar", "czf", archive, "-C", dir, "--", ...names];
+}
+
+/** Put the packed source at the control plane's signed URL. */
+export async function uploadSource(url: string, archive: string): Promise<void> {
+	const resp = await fetch(url, {
+		method: "PUT",
+		headers: { "content-type": "application/gzip" },
+		body: Bun.file(archive),
+	});
+	if (!resp.ok) throw new Error(`upload source: HTTP ${resp.status}`);
 }

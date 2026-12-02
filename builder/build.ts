@@ -15,6 +15,9 @@
 //   PYLON_BUILD_SOURCE_STRIP        leading directories to drop from the
 //                                    archive (1 for a GitHub archive; unset
 //                                    for an upload)
+//   PYLON_BUILD_SOURCE_PUT_URL      signed PUT ← the unpacked source as a
+//                                    .tar.gz (set for a GitHub archive: the
+//                                    control plane keeps each deploy's source)
 //   PYLON_ARTIFACT_PUT_URL          signed PUT ← bundle.tar.gz  (ct: application/gzip)
 //   PYLON_ARTIFACT_COMPLETE_PUT_URL signed PUT ← .complete JSON {sha256,size}
 //   PYLON_ARTIFACT_LOG_PUT_URL      signed PUT ← build.log (optional; the
@@ -26,7 +29,7 @@
 import { existsSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { declaredServices, MAX_SERVICES_ARCHIVE_BYTES, packServices, type PackedService } from "./pylon-build-services";
-import { downloadSource, extractCommand, stripComponents } from "./pylon-build-source";
+import { downloadSource, extractCommand, packCommand, stripComponents, uploadSource } from "./pylon-build-source";
 
 const SRC = "/build/src";
 const SOURCE_TAR = "/build/source.tar.gz";
@@ -173,14 +176,21 @@ async function main() {
 	const buildId = process.env.PYLON_BUILD_ID ?? "unknown";
 	console.log(`[builder] build ${buildId} starting`);
 
-	// 1. Fetch + extract source. The URL leaves the environment before any of
-	//    the app's own scripts run: a GitHub archive URL carries a token.
+	// 1. Fetch + extract source. The source URLs leave the environment before
+	//    any of the app's own scripts run: a GitHub archive URL carries a token.
 	const strip = stripComponents(process.env.PYLON_BUILD_SOURCE_STRIP);
+	const sourcePutUrl = process.env.PYLON_BUILD_SOURCE_PUT_URL;
 	delete process.env.PYLON_BUILD_SOURCE_URL;
+	delete process.env.PYLON_BUILD_SOURCE_PUT_URL;
 	await sh(["mkdir", "-p", SRC]);
 	const sourceBytes = await downloadSource(sourceUrl, SOURCE_TAR);
 	console.log(`[builder] source archive: ${(sourceBytes / 1_048_576).toFixed(1)} MB`);
 	await sh(extractCommand(SOURCE_TAR, SRC, strip));
+	if (sourcePutUrl) {
+		// Before the install, so the copy holds the repository's files only.
+		await sh(packCommand(SOURCE_TAR, SRC, await readdir(SRC)));
+		await uploadSource(sourcePutUrl, SOURCE_TAR);
+	}
 	await rm(SOURCE_TAR, { force: true });
 
 	// 2. Install deps.
