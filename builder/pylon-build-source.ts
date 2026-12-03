@@ -12,6 +12,7 @@
 // top level. It holds an upload already; for a GitHub archive the builder
 // packs what it unpacked and puts it at PYLON_BUILD_SOURCE_PUT_URL.
 
+import { existsSync } from "node:fs";
 import { open } from "node:fs/promises";
 
 /** The largest source archive a build accepts, compressed. */
@@ -73,6 +74,32 @@ export function extractCommand(archive: string, dest: string, strip: number): st
  */
 export function packCommand(archive: string, dir: string, names: string[]): string[] {
 	return ["tar", "czf", archive, "-C", dir, "--", ...names];
+}
+
+/**
+ * Where the builder installs dependencies.
+ *
+ * `appDir` is where the app's own build runs. `installDir` is where
+ * `bun install` runs. `workspace` is true when the install is one install at
+ * the root of a JavaScript workspace, so `workspace:*` dependencies resolve
+ * against the packages beside the app.
+ *
+ * With no app subdirectory, the source root is the app. With a subdirectory
+ * and a package.json at the source root, the root is a workspace. With a
+ * subdirectory and no package.json at the root, the repository is not a
+ * JavaScript workspace (for example a Rust crate with a website folder), so
+ * the app installs on its own in its subdirectory.
+ */
+export function installPlan(
+	src: string,
+	appSubdir: string,
+	exists: (path: string) => boolean = existsSync,
+): { appDir: string; installDir: string; workspace: boolean } {
+	const subdir = appSubdir.replace(/^\/+|\/+$/g, "");
+	if (subdir === "") return { appDir: src, installDir: src, workspace: false };
+	const appDir = `${src}/${subdir}`;
+	if (exists(`${src}/package.json`)) return { appDir, installDir: src, workspace: true };
+	return { appDir, installDir: appDir, workspace: false };
 }
 
 /** Put the packed source at the control plane's signed URL. */

@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { downloadSource, extractCommand, packCommand, stripComponents, uploadSource } from "./pylon-build-source";
+import { downloadSource, extractCommand, installPlan, packCommand, stripComponents, uploadSource } from "./pylon-build-source";
 
 const root = mkdtempSync(join(tmpdir(), "pylon-builder-source-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -128,3 +128,25 @@ test("a refused source upload stops the build", async () => {
 	}
 });
 
+
+test("an app at the source root installs at the root", () => {
+	const src = mkdtempSync(join(root, "plan-root-"));
+	writeFileSync(join(src, "package.json"), "{}");
+	expect(installPlan(src, "")).toEqual({ appDir: src, installDir: src, workspace: false });
+});
+
+test("an app in a subdirectory of a JavaScript workspace installs once at the workspace root", () => {
+	const src = mkdtempSync(join(root, "plan-workspace-"));
+	writeFileSync(join(src, "package.json"), JSON.stringify({ workspaces: ["apps/*"] }));
+	mkdirSync(join(src, "apps", "web"), { recursive: true });
+	expect(installPlan(src, "/apps/web/")).toEqual({ appDir: `${src}/apps/web`, installDir: src, workspace: true });
+});
+
+test("an app in a subdirectory of a repository with no root package.json installs in its subdirectory", () => {
+	// A Rust crate with a website folder: the root has Cargo.toml, not package.json.
+	const src = mkdtempSync(join(root, "plan-crate-"));
+	writeFileSync(join(src, "Cargo.toml"), "[package]\nname = \"crate\"\n");
+	mkdirSync(join(src, "site"));
+	writeFileSync(join(src, "site", "package.json"), "{}");
+	expect(installPlan(src, "site")).toEqual({ appDir: `${src}/site`, installDir: `${src}/site`, workspace: false });
+});

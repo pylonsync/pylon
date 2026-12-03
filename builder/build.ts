@@ -29,7 +29,14 @@
 import { existsSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { declaredServices, MAX_SERVICES_ARCHIVE_BYTES, packServices, type PackedService } from "./pylon-build-services";
-import { downloadSource, extractCommand, packCommand, stripComponents, uploadSource } from "./pylon-build-source";
+import {
+	downloadSource,
+	extractCommand,
+	installPlan,
+	packCommand,
+	stripComponents,
+	uploadSource,
+} from "./pylon-build-source";
 
 const SRC = "/build/src";
 const SOURCE_TAR = "/build/source.tar.gz";
@@ -195,19 +202,20 @@ async function main() {
 
 	// 2. Install deps.
 	//
-	//    PYLON_APP_SUBDIR (set by the control plane) marks a MONOREPO deploy: the
-	//    source is the whole (pruned) workspace and the app lives in a subdir.
-	//    Two very different install strategies:
-	const appSubdir = (process.env.PYLON_APP_SUBDIR ?? "").replace(
-		/^\/+|\/+$/g,
-		"",
-	);
-	const isWorkspaceDeploy = appSubdir.length > 0;
+	//    PYLON_APP_SUBDIR (set by the control plane) marks a deploy from a
+	//    subdirectory of a repository: the source is the whole repository and
+	//    the app lives in the subdir. When the repository root is a JavaScript
+	//    workspace, install once there; otherwise install the app on its own in
+	//    its subdir (see installPlan).
+	const appSubdir = process.env.PYLON_APP_SUBDIR ?? "";
+	const {
+		appDir,
+		installDir,
+		workspace: isWorkspaceDeploy,
+	} = installPlan(SRC, appSubdir);
 	// Set when we filled in `workspace:*` specs below; the marker uses it to
 	// tell a version the app ASKED for from one we supplied.
 	let workspaceRewritten = false;
-	// Directory the app's own build script (if any) runs in.
-	const appDir = isWorkspaceDeploy ? `${SRC}/${appSubdir}` : SRC;
 
 	if (isWorkspaceDeploy) {
 		// Workspace deploy: install ONCE at the workspace root. bun resolves every
@@ -218,8 +226,13 @@ async function main() {
 		// matches the (rewritten) pruned workspace, but we don't force --frozen:
 		// the pruning may have trimmed members, so let bun re-resolve cleanly.
 		console.log(`[builder] monorepo workspace deploy — app subdir: ${appSubdir}`);
-		await sh(["bun", "install"], SRC);
+		await sh(["bun", "install"], installDir);
 	} else {
+		if (installDir !== SRC) {
+			console.log(
+				`[builder] app subdir ${appSubdir} in a repository with no root package.json — installing the app on its own`,
+			);
+		}
 		// Single-app deploy: the source is one app carved out of a monorepo, so
 		// its package.json can still reference sibling workspace packages —
 		// `"@pylonsync/*": "workspace:*"`. With no workspace root, `bun install`
@@ -229,7 +242,7 @@ async function main() {
 		// VERSION, matching the runtime image; falls back to "latest") so they
 		// resolve from npm. NOTE: this only works for PUBLISHED workspace deps;
 		// an unpublished one (e.g. examples/_shared) needs the monorepo path above.
-		const pkgPath = `${SRC}/package.json`;
+		const pkgPath = `${installDir}/package.json`;
 		try {
 			const pkg = (await Bun.file(pkgPath).json()) as Record<string, unknown>;
 			const sdkVersion = process.env.PYLON_SDK_VERSION || "latest";
@@ -262,16 +275,16 @@ async function main() {
 		// workspace specifiers: the lockfile that rode along is the monorepo's, so
 		// a frozen install against it always fails. Drop it so bun re-resolves.
 		if (workspaceRewritten) {
-			await rm(`${SRC}/bun.lock`, { force: true });
-			await rm(`${SRC}/bun.lockb`, { force: true });
+			await rm(`${installDir}/bun.lock`, { force: true });
+			await rm(`${installDir}/bun.lockb`, { force: true });
 		}
 		const hasLock =
 			!workspaceRewritten &&
-			((await Bun.file(`${SRC}/bun.lock`).exists()) ||
-				(await Bun.file(`${SRC}/bun.lockb`).exists()));
+			((await Bun.file(`${installDir}/bun.lock`).exists()) ||
+				(await Bun.file(`${installDir}/bun.lockb`).exists()));
 		await sh(
 			hasLock ? ["bun", "install", "--frozen-lockfile"] : ["bun", "install"],
-			SRC,
+			installDir,
 		);
 	}
 
