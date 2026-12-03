@@ -77,7 +77,7 @@ let logFlushed = false;
 async function flushLog(): Promise<void> {
 	if (logFlushed) return;
 	logFlushed = true;
-	const url = process.env.PYLON_ARTIFACT_LOG_PUT_URL;
+	const url = logPutUrl;
 	if (!url) return;
 	try {
 		await fetch(url, {
@@ -92,8 +92,17 @@ async function flushLog(): Promise<void> {
 	}
 }
 
-function need(name: string): string {
-	const v = process.env[name];
+// Keep signed URLs in the builder. Child processes inherit process.env.
+function takeUrl(name: string): string | undefined {
+	const value = process.env[name];
+	delete process.env[name];
+	return value;
+}
+
+const logPutUrl = takeUrl("PYLON_ARTIFACT_LOG_PUT_URL");
+
+function requireUrl(name: string): string {
+	const v = takeUrl(name);
 	if (!v) {
 		console.error(`[builder] missing required env ${name}`);
 		process.exit(2);
@@ -177,18 +186,18 @@ async function resolveInstalledSdkVersion(
 }
 
 async function main() {
-	const sourceUrl = need("PYLON_BUILD_SOURCE_URL");
-	const putUrl = need("PYLON_ARTIFACT_PUT_URL");
-	const completeUrl = need("PYLON_ARTIFACT_COMPLETE_PUT_URL");
+	const sourceUrl = requireUrl("PYLON_BUILD_SOURCE_URL");
+	const putUrl = requireUrl("PYLON_ARTIFACT_PUT_URL");
+	const completeUrl = requireUrl("PYLON_ARTIFACT_COMPLETE_PUT_URL");
 	const buildId = process.env.PYLON_BUILD_ID ?? "unknown";
 	console.log(`[builder] build ${buildId} starting`);
 
 	// 1. Fetch + extract source. The source URLs leave the environment before
 	//    any of the app's own scripts run: a GitHub archive URL carries a token.
 	const strip = stripComponents(process.env.PYLON_BUILD_SOURCE_STRIP);
-	const sourcePutUrl = process.env.PYLON_BUILD_SOURCE_PUT_URL;
-	delete process.env.PYLON_BUILD_SOURCE_URL;
-	delete process.env.PYLON_BUILD_SOURCE_PUT_URL;
+	const sourcePutUrl = takeUrl("PYLON_BUILD_SOURCE_PUT_URL");
+	const servicesPutUrl = takeUrl("PYLON_SERVICES_PUT_URL");
+	const assetsPutUrl = takeUrl("PYLON_ASSETS_PUT_URL");
 	await sh(["mkdir", "-p", SRC]);
 	const sourceBytes = await downloadSource(sourceUrl, SOURCE_TAR);
 	console.log(`[builder] source archive: ${(sourceBytes / 1_048_576).toFixed(1)} MB`);
@@ -437,7 +446,6 @@ async function main() {
 		await Bun.file(`${appDir}/pylon.manifest.json`).json(),
 	);
 	if (declared.length > 0) {
-		const servicesPutUrl = process.env.PYLON_SERVICES_PUT_URL;
 		if (!servicesPutUrl) {
 			throw new Error(
 				`the app declares ${declared.length} service(s), and this host does not deploy services`,
@@ -469,7 +477,6 @@ async function main() {
 
 	let clientAssetsPublished = false;
 	const publicPrefix = process.env.PYLON_PUBLIC_PREFIX ?? "";
-	const assetsPutUrl = process.env.PYLON_ASSETS_PUT_URL ?? "";
 	const clientBuildDir = `${appDir}/.pylon/client-build`;
 	if (publicPrefix && assetsPutUrl && existsSync(`${appDir}/app`)) {
 		try {

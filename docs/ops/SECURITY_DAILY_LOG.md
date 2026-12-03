@@ -1,5 +1,7 @@
 # Daily security log
 
+Read later entries in the [daily review directory](security-daily/). Each review has its own file.
+
 ## 2026-10-28
 
 Reviewed commit: `7d30953c12dbcd222b2fcd38b38f54bb8df9850d`.
