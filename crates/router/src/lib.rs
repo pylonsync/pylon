@@ -354,6 +354,12 @@ pub trait JobOps: Send + Sync {
         limit: usize,
     ) -> serde_json::Value;
     fn get_job(&self, id: &str) -> Option<serde_json::Value>;
+    /// Cancel a job that has not started. `Ok(false)` when the id is unknown
+    /// or the job runs or is finished. A queue with no cancel support
+    /// returns an error.
+    fn cancel(&self, _id: &str) -> Result<bool, String> {
+        Err("this job queue cannot cancel a job".into())
+    }
 }
 
 /// Scheduler operations used by the router.
@@ -1256,11 +1262,12 @@ fn complete_login(
         // delete it, and fall through to the email-lookup branch
         // (which will either find a freshly-recreated User by
         // email or create one).
-        let user_exists = matches!(
-            ctx.store.get_by_id(&user_entity_name, &existing.user_id),
-            Ok(Some(_))
-        );
-        if !user_exists {
+        let user_row = ctx
+            .store
+            .get_by_id(&user_entity_name, &existing.user_id)
+            .ok()
+            .flatten();
+        if user_row.is_none() {
             tracing::warn!(
                 "[oauth] dropping stale Account link for provider={provider} account_id={} — User row \"{}\" no longer exists",
                 userinfo.provider_account_id,
@@ -1289,6 +1296,17 @@ fn complete_login(
         } else {
             // User row exists — refresh the token bundle and
             // reuse the linked id.
+            if let Some(row) = &user_row {
+                stamp_email_verified_if_vouched(
+                    ctx,
+                    &user_entity_name,
+                    &existing.user_id,
+                    row,
+                    &canonical_email,
+                    &now,
+                    email_link,
+                );
+            }
             let mut refreshed =
                 pylon_auth::Account::new(existing.user_id.clone(), userinfo, tokens);
             refreshed.created_at = existing.created_at;
@@ -1362,6 +1380,45 @@ fn complete_login(
     Ok((user_id, session))
 }
 
+/// Stamp `emailVerified` on an existing User row when the provider just
+/// vouched for the row's own address and the row has no stamp yet.
+///
+/// Runs on every OAuth sign-in to an existing user, not only the first link.
+/// A row created before the app declared `emailVerified`, or linked before
+/// this ran on re-login, otherwise stayed unverified for good, and
+/// `PYLON_ADMIN_EMAILS` (which only promotes verified addresses) could never
+/// apply to it. Best-effort: a schema without the field drops the update,
+/// and sign-in still succeeds.
+#[cfg(not(target_arch = "wasm32"))]
+fn stamp_email_verified_if_vouched(
+    ctx: &RouterContext,
+    user_entity_name: &str,
+    user_id: &str,
+    row: &serde_json::Value,
+    canonical_email: &str,
+    now: &str,
+    email_link: EmailLink,
+) {
+    if email_link != EmailLink::ByEmail {
+        return;
+    }
+    let row_email = row
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(pylon_auth::normalize_email);
+    if row_email.as_deref() != Some(canonical_email) {
+        return;
+    }
+    if !row.get("emailVerified").map_or(true, |v| v.is_null()) {
+        return;
+    }
+    let _ = ctx.store.update(
+        user_entity_name,
+        user_id,
+        &serde_json::json!({ "emailVerified": now }),
+    );
+}
+
 /// Common path for OAuth callbacks that need to either match an
 /// existing User by email and link the provider, OR create a fresh
 /// User row. Called from two places:
@@ -1403,16 +1460,16 @@ fn handle_oauth_user_lookup_or_create(
                 message: "User row matched by email but had no id field".into(),
             });
         }
-        if row.get("emailVerified").map_or(true, |v| v.is_null()) {
-            // Best-effort — schemas without the field silently
-            // drop the update. We do NOT bail on this error since
-            // the user already existed and OAuth still succeeded.
-            let _ = ctx.store.update(
-                user_entity_name,
-                &id,
-                &serde_json::json!({ "emailVerified": now }),
-            );
-        }
+        // The row was found by this address, so the provider vouched for it.
+        stamp_email_verified_if_vouched(
+            ctx,
+            user_entity_name,
+            &id,
+            &row,
+            canonical_email,
+            now,
+            email_link,
+        );
         ctx.account_store
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
@@ -1836,6 +1893,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
     // Two parameter shapes are accepted:
     //   ?limit=&offset=         legacy
     //   ?page=&per_page=        Studio + Refine convention
+    // Filters: filter[<field>]=<value> (equals) and contains[<field>]=<text>.
     // When `page` is supplied the response is an envelope with
     // `data` + `total` + `page` + `per_page`; otherwise we return the
     // legacy `{data, count, offset, limit}` shape so existing clients
@@ -1872,6 +1930,22 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
             }
             let parsed = parse_query_value(v);
             filter.insert(field.to_string(), parsed);
+        }
+    }
+    // contains[<field>]=<text>: the rows whose field holds the text. It maps
+    // to the storage `$like` operator, which matches a substring on SQLite
+    // and Postgres. On a field that also has `filter[...]`, this one wins.
+    for (k, v) in &qp {
+        if let Some(field) = k
+            .strip_prefix("contains[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            if let Err(error) = require_public_field(store.manifest(), entity, field) {
+                return error;
+            }
+            if !v.is_empty() {
+                filter.insert(field.to_string(), serde_json::json!({ "$like": v }));
+            }
         }
     }
 
@@ -3454,6 +3528,7 @@ mod field_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -3569,6 +3644,7 @@ mod field_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -3615,6 +3691,7 @@ mod field_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -3717,6 +3794,7 @@ mod field_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -3998,6 +4076,9 @@ mod auth_gate_tests {
         fn get_job(&self, _id: &str) -> Option<serde_json::Value> {
             None
         }
+        fn cancel(&self, id: &str) -> Result<bool, String> {
+            Ok(id == "pending-job")
+        }
     }
     impl SchedulerOps for StubScheduler {
         fn list_tasks(&self) -> serde_json::Value {
@@ -4069,6 +4150,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -4767,11 +4849,52 @@ mod auth_gate_tests {
     }
 
     #[test]
+    fn auth_session_names_the_operator_for_an_operator_session_only() {
+        let anon = AuthContext::anonymous();
+        with_ctx(false, &anon, |ctx| {
+            let operator =
+                pylon_auth::operator::create(ctx.account_store, "eric", "a-long-test-password")
+                    .expect("create operator");
+
+            let as_operator = AuthContext::authenticated(operator.user_id.clone());
+            let operator_ctx = RouterContext {
+                auth_ctx: &as_operator,
+                response_headers: Default::default(),
+                ..*ctx
+            };
+            let (status, body, _ct) = route(
+                &operator_ctx,
+                HttpMethod::Get,
+                "/api/auth/session",
+                "",
+                None,
+            );
+            assert_eq!(status, 200);
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["operator"]["username"], "eric");
+
+            // Another caller gets no operator name.
+            let as_user = AuthContext::authenticated("user_1".into());
+            let user_ctx = RouterContext {
+                auth_ctx: &as_user,
+                response_headers: Default::default(),
+                ..*ctx
+            };
+            let (status, body, _ct) =
+                route(&user_ctx, HttpMethod::Get, "/api/auth/session", "", None);
+            assert_eq!(status, 200);
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(v.get("operator").is_none(), "{body}");
+        });
+    }
+
+    #[test]
     fn auth_session_hides_server_only_user_fields() {
         let manifest = AppManifest {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -5499,6 +5622,83 @@ mod auth_gate_tests {
             assert_eq!(entity, "User");
             assert_eq!(id, "u-1");
             assert!(data.get("emailVerified").is_some());
+        });
+    }
+
+    fn linked_identity(email: &str) -> (pylon_auth::UserInfo, pylon_auth::TokenSet) {
+        let info = pylon_auth::UserInfo {
+            provider: "stack0".into(),
+            provider_account_id: "sub-alice".into(),
+            email: email.into(),
+            name: Some("Alice".into()),
+            avatar_url: None,
+            orgs: None,
+        };
+        let tokens = pylon_auth::TokenSet {
+            access_token: "at".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_at: None,
+            scope: None,
+            refresh_token_expires_at: None,
+        };
+        (info, tokens)
+    }
+
+    fn stamped_email_verified(store: &UserStubStore) -> bool {
+        store
+            .last_update
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(entity, id, data)| {
+                entity == "User" && id == "u-1" && data.get("emailVerified").is_some()
+            })
+    }
+
+    // A user linked to the provider before their row was ever stamped (the
+    // app declared emailVerified later) stayed unverified on every later
+    // sign-in, so PYLON_ADMIN_EMAILS could never promote them.
+    #[test]
+    fn returning_oauth_sign_in_stamps_an_unverified_row_for_the_vouched_email() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (info, tokens) = linked_identity("Alice@Example.com");
+            ctx.account_store
+                .upsert(&pylon_auth::Account::new("u-1".into(), &info, &tokens));
+            let (user_id, _) = crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .ok()
+                .expect("sign-in succeeds");
+            assert_eq!(user_id, "u-1");
+            assert!(stamped_email_verified(store));
+        });
+    }
+
+    #[test]
+    fn returning_oauth_sign_in_does_not_stamp_a_different_address() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (info, tokens) = linked_identity("alice@elsewhere.example");
+            ctx.account_store
+                .upsert(&pylon_auth::Account::new("u-1".into(), &info, &tokens));
+            crate::complete_login_from_userinfo(ctx, "stack0", &info, &tokens)
+                .ok()
+                .expect("sign-in succeeds");
+            assert!(!stamped_email_verified(store));
+        });
+    }
+
+    #[test]
+    fn returning_sign_in_without_an_email_does_not_stamp() {
+        let anon = AuthContext::anonymous();
+        with_user_ctx(true, &anon, |ctx, store, _, _| {
+            let (info, tokens) = linked_identity("alice@example.com");
+            ctx.account_store
+                .upsert(&pylon_auth::Account::new("u-1".into(), &info, &tokens));
+            crate::complete_login_without_email(ctx, "stack0", &info, &tokens)
+                .ok()
+                .expect("sign-in succeeds");
+            assert!(!stamped_email_verified(store));
         });
     }
 
@@ -6251,6 +6451,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -6723,6 +6924,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -7008,6 +7210,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -7324,6 +7527,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),
@@ -7517,6 +7721,40 @@ mod auth_gate_tests {
     /// enumeration would be nicer but the route list lives in
     /// `route_inner` as a chain of if-blocks; until that's reified
     /// into data, this table is the gate.
+    #[test]
+    fn job_cancel_is_admin_only_and_reports_the_outcome() {
+        matrix_check(
+            HttpMethod::Post,
+            "/api/jobs/pending-job/cancel",
+            "",
+            Expect::Rejected,
+            Expect::Rejected,
+            Expect::Rejected,
+        );
+        let admin = AuthContext::admin();
+        with_ctx(false, &admin, |ctx| {
+            let (status, body, _) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/jobs/pending-job/cancel",
+                "",
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("\"cancelled\":true"), "{body}");
+
+            let (status, body, _) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/jobs/running-job/cancel",
+                "",
+                None,
+            );
+            assert_eq!(status, 409, "{body}");
+            assert!(body.contains("JOB_NOT_PENDING"), "{body}");
+        });
+    }
+
     #[test]
     fn matrix_admin_get_routes_audit() {
         let admin_get_routes: &[(&str, &str)] = &[
@@ -7759,6 +7997,7 @@ mod auth_gate_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "t".into(),
@@ -8401,6 +8640,7 @@ mod user_projection_tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: MANIFEST_VERSION,
             name: "test".into(),

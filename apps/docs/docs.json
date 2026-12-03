@@ -49,6 +49,7 @@
               "concepts/streaming",
               "concepts/realtime",
               "concepts/shards",
+              "concepts/services",
               "concepts/live-queries",
               "concepts/reactive-queries",
               "concepts/optimistic-updates",
@@ -63,6 +64,7 @@
               "ssr/link",
               "ssr/image",
               "ssr/styling",
+              "ssr/components",
               "ssr/agents",
               "ssr/customer-domains",
               "ssr/offline"
@@ -132,6 +134,7 @@
               "operations/build",
               "operations/vercel",
               "operations/cli",
+              "operations/studio",
               "operations/agent-handoff",
               "operations/sst",
               "operations/sizing",

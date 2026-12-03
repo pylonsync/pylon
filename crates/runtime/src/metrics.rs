@@ -5,7 +5,8 @@ use std::time::Instant;
 use crate::log_ring::{log_ring, RingEntry};
 use crate::tinybird_logger::{iso_now_ms, TinybirdLogger};
 
-/// Rolling per-minute buckets for the request count + error count.
+/// Rolling per-minute buckets for the request, server error and client
+/// error counts.
 /// Sized for the Studio Overview's "last 60 minutes" sparkline. Cheap
 /// to update (one mutex lock + two array bumps per request) and tiny
 /// (~960 bytes). The Mutex-guarded path runs once per request,
@@ -13,21 +14,69 @@ use crate::tinybird_logger::{iso_now_ms, TinybirdLogger};
 /// concern.
 const ROLLUP_MINUTES: usize = 60;
 
-/// A response counts as an error when its status is 4xx or 5xx. A
-/// `101 Switching Protocols` (every WebSocket upgrade, including `/shard`)
-/// is a success. A status below 100 is not valid HTTP, so it counts as an error.
-fn is_error_status(status: u16) -> bool {
-    !(100..400).contains(&status)
+/// How a response status is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusClass {
+    /// 1xx, 2xx and 3xx. A `101 Switching Protocols` (every WebSocket
+    /// upgrade, including `/shard`) is a success.
+    Ok,
+    /// 4xx: the server refused the request (not found, unauthorized, rate
+    /// limited). Scanners and bad clients make these, so they are not errors.
+    ClientError,
+    /// 5xx, and a status below 100, which is not valid HTTP.
+    ServerError,
+}
+
+fn status_class(status: u16) -> StatusClass {
+    match status {
+        100..=399 => StatusClass::Ok,
+        400..=499 => StatusClass::ClientError,
+        _ => StatusClass::ServerError,
+    }
 }
 
 struct RequestBuckets {
     /// Wall-clock minute (epoch seconds / 60) the head bucket
     /// represents. We rotate when the current minute moves past this.
     head_minute: u64,
-    /// Total + errors per minute, ring-buffered. `requests[0]` is the
-    /// most recent minute, `requests[ROLLUP_MINUTES-1]` is 59 minutes ago.
+    /// Counts per minute, ring-buffered. `requests[0]` is the most recent
+    /// minute, `requests[ROLLUP_MINUTES-1]` is 59 minutes ago. `errors`
+    /// counts server errors and `client_errors` counts 4xx responses.
     requests: [u64; ROLLUP_MINUTES],
     errors: [u64; ROLLUP_MINUTES],
+    client_errors: [u64; ROLLUP_MINUTES],
+    /// Request durations per minute, as counts per [`LATENCY_BOUNDS_MS`]
+    /// bucket. The last slot counts durations above the largest bound.
+    latency: [[u32; LATENCY_BUCKETS]; ROLLUP_MINUTES],
+}
+
+/// Upper bounds of the latency histogram buckets, in milliseconds.
+const LATENCY_BOUNDS_MS: [u32; 12] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+const LATENCY_BUCKETS: usize = LATENCY_BOUNDS_MS.len() + 1;
+/// What a percentile reports when it falls in the bucket above the largest bound.
+const LATENCY_OVERFLOW_MS: u32 = 10_000;
+
+/// The percentile `p` (0.0 to 1.0) of a latency histogram: the upper bound of
+/// the bucket that holds it. `None` when the histogram has no samples.
+fn latency_percentile(counts: &[u32; LATENCY_BUCKETS], p: f64) -> Option<u32> {
+    let total: u64 = counts.iter().map(|c| u64::from(*c)).sum();
+    if total == 0 {
+        return None;
+    }
+    let rank = ((total as f64) * p).ceil().max(1.0) as u64;
+    let mut seen = 0u64;
+    for (i, count) in counts.iter().enumerate() {
+        seen += u64::from(*count);
+        if seen >= rank {
+            return Some(
+                LATENCY_BOUNDS_MS
+                    .get(i)
+                    .copied()
+                    .unwrap_or(LATENCY_OVERFLOW_MS),
+            );
+        }
+    }
+    Some(LATENCY_OVERFLOW_MS)
 }
 
 impl RequestBuckets {
@@ -36,6 +85,8 @@ impl RequestBuckets {
             head_minute: 0,
             requests: [0; ROLLUP_MINUTES],
             errors: [0; ROLLUP_MINUTES],
+            client_errors: [0; ROLLUP_MINUTES],
+            latency: [[0; LATENCY_BUCKETS]; ROLLUP_MINUTES],
         }
     }
 
@@ -43,7 +94,10 @@ impl RequestBuckets {
     /// clock crosses a minute boundary. Drops samples if we go more
     /// than ROLLUP_MINUTES minutes idle (sparkline shows zeros for
     /// missing slots — accurate).
-    fn record(&mut self, status: u16) {
+    ///
+    /// `duration_ms` is the wall time of the request. `None` for a request
+    /// the server does not time (`/health`, `/metrics`).
+    fn record(&mut self, status: u16, duration_ms: Option<u32>) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() / 60)
@@ -57,20 +111,65 @@ impl RequestBuckets {
             // Shift ring right by `shift` slots, zeroing the freed head.
             self.requests.rotate_right(shift);
             self.errors.rotate_right(shift);
+            self.client_errors.rotate_right(shift);
+            self.latency.rotate_right(shift);
             for i in 0..shift {
                 self.requests[i] = 0;
                 self.errors[i] = 0;
+                self.client_errors[i] = 0;
+                self.latency[i] = [0; LATENCY_BUCKETS];
             }
             self.head_minute = now;
         }
         self.requests[0] = self.requests[0].saturating_add(1);
-        if is_error_status(status) {
-            self.errors[0] = self.errors[0].saturating_add(1);
+        match status_class(status) {
+            StatusClass::Ok => {}
+            StatusClass::ClientError => {
+                self.client_errors[0] = self.client_errors[0].saturating_add(1);
+            }
+            StatusClass::ServerError => self.errors[0] = self.errors[0].saturating_add(1),
+        }
+        if let Some(ms) = duration_ms {
+            let bucket = LATENCY_BOUNDS_MS
+                .iter()
+                .position(|bound| ms <= *bound)
+                .unwrap_or(LATENCY_BUCKETS - 1);
+            self.latency[0][bucket] = self.latency[0][bucket].saturating_add(1);
         }
     }
 
-    fn snapshot(&self) -> (Vec<u64>, Vec<u64>) {
-        (self.requests.to_vec(), self.errors.to_vec())
+    fn snapshot(&self) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+        (
+            self.requests.to_vec(),
+            self.errors.to_vec(),
+            self.client_errors.to_vec(),
+        )
+    }
+
+    /// Latency percentiles for the whole window and for each minute.
+    /// A minute with no timed request reports `null`.
+    fn latency_snapshot(&self) -> serde_json::Value {
+        let mut window = [0u32; LATENCY_BUCKETS];
+        for minute in &self.latency {
+            for (total, count) in window.iter_mut().zip(minute) {
+                *total = total.saturating_add(*count);
+            }
+        }
+        let per_minute = |p: f64| -> Vec<Option<u32>> {
+            self.latency
+                .iter()
+                .map(|minute| latency_percentile(minute, p))
+                .collect()
+        };
+        serde_json::json!({
+            "p50": latency_percentile(&window, 0.50),
+            "p95": latency_percentile(&window, 0.95),
+            "p99": latency_percentile(&window, 0.99),
+            "p50_per_minute": per_minute(0.50),
+            "p95_per_minute": per_minute(0.95),
+            "p99_per_minute": per_minute(0.99),
+            "bucket_bounds_ms": LATENCY_BOUNDS_MS,
+        })
     }
 }
 
@@ -113,7 +212,10 @@ impl MethodCounters {
 pub struct Metrics {
     pub requests_total: AtomicU64,
     pub requests_ok: AtomicU64,
+    /// Responses with a 5xx status.
     pub requests_err: AtomicU64,
+    /// Responses with a 4xx status.
+    pub requests_client_err: AtomicU64,
     pub requests_by_method: MethodCounters,
     /// Rolling 60-minute window for the Studio Overview sparkline.
     /// Mutex-guarded because we rotate the ring on minute boundaries.
@@ -128,6 +230,12 @@ pub struct Metrics {
 struct CurrentRequest {
     path: String,
     started: std::time::Instant,
+    /// The signed-in caller, stamped by `set_current_request_user` once the
+    /// server resolves the session.
+    user: Option<String>,
+    /// The request is one of Studio's own: a Studio page, the admin API, or
+    /// an API call that Studio made.
+    studio: bool,
     /// Request body size in bytes — stamped by `set_current_request_bytes`
     /// after the body read in the central dispatch loop. Pre-fix the
     /// shipper hardcoded `bytes_in=0` for every event.
@@ -143,6 +251,23 @@ thread_local! {
     static CURRENT_REQUEST: std::cell::Cell<Option<CurrentRequest>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static RESPONSE_STATUS: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Store the status of the response this thread sent. The frontend module
+/// sends many kinds of response (pages, files, redirects, not-found pages,
+/// render errors), and the server reads the status back with
+/// [`take_response_status`] to count and log the request.
+pub(crate) fn note_response_status(status: u16) {
+    RESPONSE_STATUS.with(|cell| cell.set(Some(status)));
+}
+
+/// Return the status that [`note_response_status`] stored, and clear it.
+pub(crate) fn take_response_status() -> Option<u16> {
+    RESPONSE_STATUS.with(|cell| cell.take())
+}
+
 /// Remove query strings and fragments, which can contain credentials.
 pub(crate) fn request_log_path(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
@@ -155,9 +280,35 @@ pub fn set_current_request(url: &str, started: std::time::Instant) {
         cell.set(Some(CurrentRequest {
             path: request_log_path(url).to_string(),
             started,
+            user: None,
+            studio: false,
             request_bytes: 0,
             response_bytes: 0,
         }))
+    });
+}
+
+/// Mark the in-flight request as one of Studio's own, before the caller is
+/// known. No-op when no request context exists.
+pub fn set_current_request_studio(studio: bool) {
+    CURRENT_REQUEST.with(|cell| {
+        if let Some(mut ctx) = cell.take() {
+            ctx.studio = studio;
+            cell.set(Some(ctx));
+        }
+    });
+}
+
+/// Record who makes the in-flight request, for the request log: the id of the
+/// signed-in caller, and whether the request is one of Studio's own. No-op
+/// when no request context exists.
+pub fn set_current_request_caller(user_id: Option<&str>, studio: bool) {
+    CURRENT_REQUEST.with(|cell| {
+        if let Some(mut ctx) = cell.take() {
+            ctx.user = user_id.map(str::to_string);
+            ctx.studio = studio;
+            cell.set(Some(ctx));
+        }
     });
 }
 
@@ -210,14 +361,15 @@ impl Metrics {
             requests_total: AtomicU64::new(0),
             requests_ok: AtomicU64::new(0),
             requests_err: AtomicU64::new(0),
+            requests_client_err: AtomicU64::new(0),
             requests_by_method: MethodCounters::new(),
             request_buckets: Mutex::new(RequestBuckets::new()),
             start_time: Instant::now(),
         }
     }
 
-    /// Record a completed request. A status code in the 200-399 range is
-    /// counted as successful; everything else counts as an error.
+    /// Record a completed request. A 1xx-3xx status is a success, a 4xx
+    /// status is a client error, and anything else is a server error.
     ///
     /// Also emits an access log line via tracing if a thread-local
     /// request context was set (see [`set_current_request`]). The
@@ -228,18 +380,13 @@ impl Metrics {
     /// in-flight request without cross-talk.
     pub fn record_request(&self, method: &str, status: u16) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
-        if is_error_status(status) {
-            self.requests_err.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.requests_ok.fetch_add(1, Ordering::Relaxed);
-        }
+        let counter = match status_class(status) {
+            StatusClass::Ok => &self.requests_ok,
+            StatusClass::ClientError => &self.requests_client_err,
+            StatusClass::ServerError => &self.requests_err,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
         self.requests_by_method.increment(method);
-        // Rolling sparkline buckets. Lock for the rotation + bump;
-        // contention is fine — `record_request` already serializes
-        // through one tracing::info! per call.
-        if let Ok(mut buckets) = self.request_buckets.lock() {
-            buckets.record(status);
-        }
 
         // Pull the per-request context if set. We log even without it
         // (just method + status) so callers that haven't been wired
@@ -248,12 +395,20 @@ impl Metrics {
         // `set_current_request` — they don't set the thread-local, so
         // the URL ends up "?".
         let ctx = CURRENT_REQUEST.take();
+        let duration_ms = ctx
+            .as_ref()
+            .map(|c| u32::try_from(c.started.elapsed().as_millis()).unwrap_or(u32::MAX));
+        // Rolling 60-minute buckets. Lock for the rotation + bump;
+        // contention is fine — `record_request` already serializes
+        // through one tracing::info! per call.
+        if let Ok(mut buckets) = self.request_buckets.lock() {
+            buckets.record(status, duration_ms);
+        }
         match ctx {
             Some(c) => {
-                let dur_ms = c.started.elapsed().as_millis();
-                tracing::info!("← {} {} {} in {}ms", method, c.path, status, dur_ms);
-                let cpu_ms = u32::try_from(dur_ms).unwrap_or(u32::MAX);
-                record_log_row(
+                let cpu_ms = duration_ms.unwrap_or(0);
+                tracing::info!("← {} {} {} in {}ms", method, c.path, status, cpu_ms);
+                log_row(
                     method,
                     &c.path,
                     status,
@@ -261,6 +416,8 @@ impl Metrics {
                     c.request_bytes,
                     c.response_bytes,
                     None,
+                    c.user.as_deref(),
+                    c.studio,
                 );
             }
             None => {
@@ -279,20 +436,31 @@ impl Metrics {
     /// Overview sparkline. Index 0 is the current minute (partial),
     /// index 59 is 59 minutes ago.
     pub fn snapshot(&self) -> serde_json::Value {
-        let (requests_per_min, errors_per_min) = self
+        let ((requests_per_min, errors_per_min, client_errors_per_min), latency) = self
             .request_buckets
             .lock()
-            .map(|b| b.snapshot())
-            .unwrap_or((vec![0; ROLLUP_MINUTES], vec![0; ROLLUP_MINUTES]));
+            .map(|b| (b.snapshot(), b.latency_snapshot()))
+            .unwrap_or((
+                (
+                    vec![0; ROLLUP_MINUTES],
+                    vec![0; ROLLUP_MINUTES],
+                    vec![0; ROLLUP_MINUTES],
+                ),
+                serde_json::Value::Null,
+            ));
         serde_json::json!({
             "uptime_secs": self.uptime_secs(),
             "requests": {
                 "total": self.requests_total.load(Ordering::Relaxed),
                 "ok": self.requests_ok.load(Ordering::Relaxed),
                 "error": self.requests_err.load(Ordering::Relaxed),
+                "client_error": self.requests_client_err.load(Ordering::Relaxed),
                 "per_minute": requests_per_min,
                 "errors_per_minute": errors_per_min,
+                "client_errors_per_minute": client_errors_per_min,
             },
+            "latency_ms": latency,
+            "ssr_cache": crate::ssr_cache::stats::json(),
             "methods": {
                 "GET": self.requests_by_method.get.load(Ordering::Relaxed),
                 "POST": self.requests_by_method.post.load(Ordering::Relaxed),
@@ -309,6 +477,7 @@ impl Metrics {
         let total = self.requests_total.load(Ordering::Relaxed);
         let ok = self.requests_ok.load(Ordering::Relaxed);
         let err = self.requests_err.load(Ordering::Relaxed);
+        let client_err = self.requests_client_err.load(Ordering::Relaxed);
         let uptime = self.uptime_secs();
         let get = self.requests_by_method.get.load(Ordering::Relaxed);
         let post = self.requests_by_method.post.load(Ordering::Relaxed);
@@ -326,9 +495,12 @@ impl Metrics {
              # HELP pylon_http_requests_ok_total HTTP requests with 1xx/2xx/3xx status.\n\
              # TYPE pylon_http_requests_ok_total counter\n\
              pylon_http_requests_ok_total {ok}\n\
-             # HELP pylon_http_requests_errors_total HTTP requests with 4xx/5xx status.\n\
+             # HELP pylon_http_requests_errors_total HTTP requests with 5xx status.\n\
              # TYPE pylon_http_requests_errors_total counter\n\
              pylon_http_requests_errors_total {err}\n\
+             # HELP pylon_http_requests_client_errors_total HTTP requests with 4xx status.\n\
+             # TYPE pylon_http_requests_client_errors_total counter\n\
+             pylon_http_requests_client_errors_total {client_err}\n\
              # HELP pylon_http_requests_by_method HTTP requests by method.\n\
              # TYPE pylon_http_requests_by_method counter\n\
              pylon_http_requests_by_method{{method=\"GET\"}} {get}\n\
@@ -362,6 +534,25 @@ pub fn record_log_row(
     bytes_out: u32,
     error: Option<&str>,
 ) {
+    log_row(
+        method, path, status, cpu_ms, bytes_in, bytes_out, error, None, false,
+    );
+}
+
+/// [`record_log_row`] with the id of the caller, which only the request path
+/// knows.
+#[allow(clippy::too_many_arguments)]
+fn log_row(
+    method: &str,
+    path: &str,
+    status: u16,
+    cpu_ms: u32,
+    bytes_in: u32,
+    bytes_out: u32,
+    error: Option<&str>,
+    user: Option<&str>,
+    studio: bool,
+) {
     let path = request_log_path(path);
     // Fire-and-forget into the shipper's background channel. `record()`
     // returns at once even on backpressure (it drops the event), so the cost
@@ -386,6 +577,10 @@ pub fn record_log_row(
             path: path.to_string(),
             status,
             cpu_ms,
+            bytes_in,
+            bytes_out,
+            user: user.map(str::to_string),
+            studio,
             error: error.map(str::to_string),
         });
     }
@@ -394,6 +589,69 @@ pub fn record_log_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_percentile_is_none_with_no_samples() {
+        assert_eq!(latency_percentile(&[0; LATENCY_BUCKETS], 0.5), None);
+    }
+
+    #[test]
+    fn latency_percentiles_report_the_bucket_bound() {
+        let mut b = RequestBuckets::new();
+        for _ in 0..90 {
+            b.record(200, Some(3)); // bucket <= 5 ms
+        }
+        for _ in 0..9 {
+            b.record(200, Some(80)); // bucket <= 100 ms
+        }
+        b.record(500, Some(60_000)); // above the largest bound
+        b.record(200, None); // not timed: counted as a request only
+        let snap = b.latency_snapshot();
+        assert_eq!(snap["p50"], 5);
+        assert_eq!(snap["p95"], 100);
+        assert_eq!(snap["p99"], 100);
+        assert_eq!(snap["p50_per_minute"][0], 5);
+        assert!(snap["p50_per_minute"][1].is_null());
+        assert_eq!(b.requests[0], 101);
+        assert_eq!(
+            latency_percentile(&b.latency[0], 1.0),
+            Some(LATENCY_OVERFLOW_MS)
+        );
+    }
+
+    #[test]
+    fn a_studio_request_is_marked_before_the_caller_is_known() {
+        crate::log_ring::init_log_ring();
+        set_current_request("/admin/fn/traces?limit=50", std::time::Instant::now());
+        // The traces endpoint answers before the server resolves the caller.
+        set_current_request_studio(true);
+        Metrics::new().record_request("GET", 299);
+        let rows = log_ring().unwrap().tail_since(None);
+        let row = rows
+            .iter()
+            .rev()
+            .find(|r| r.path == "/admin/fn/traces" && r.status == 299)
+            .expect("the row is in the ring");
+        assert!(row.studio);
+    }
+
+    #[test]
+    fn the_request_log_row_carries_the_caller_and_sizes() {
+        crate::log_ring::init_log_ring();
+        set_current_request("/api/entities/Deal?token=secret", std::time::Instant::now());
+        set_current_request_caller(Some("user_42"), true);
+        set_current_request_bytes(12);
+        set_current_response_bytes(345);
+        Metrics::new().record_request("POST", 201);
+        let rows = log_ring().unwrap().tail_since(None);
+        let row = rows
+            .iter()
+            .find(|r| r.user.as_deref() == Some("user_42"))
+            .expect("the row is in the ring");
+        assert_eq!(row.path, "/api/entities/Deal");
+        assert_eq!((row.bytes_in, row.bytes_out, row.status), (12, 345, 201));
+        assert!(row.studio);
+    }
 
     #[test]
     fn request_context_discards_query_credentials() {
@@ -475,11 +733,16 @@ mod tests {
         m.record_request("GET", 200);
         m.record_request("POST", 400);
 
+        m.record_request("GET", 503);
+
         let snap = m.snapshot();
-        assert_eq!(snap["requests"]["total"], 2);
+        assert_eq!(snap["requests"]["total"], 3);
         assert_eq!(snap["requests"]["ok"], 1);
         assert_eq!(snap["requests"]["error"], 1);
-        assert_eq!(snap["methods"]["GET"], 1);
+        assert_eq!(snap["requests"]["client_error"], 1);
+        assert_eq!(snap["requests"]["errors_per_minute"][0], 1);
+        assert_eq!(snap["requests"]["client_errors_per_minute"][0], 1);
+        assert_eq!(snap["methods"]["GET"], 2);
         assert_eq!(snap["methods"]["POST"], 1);
         assert_eq!(snap["methods"]["PATCH"], 0);
         assert_eq!(snap["methods"]["DELETE"], 0);
@@ -502,13 +765,21 @@ mod tests {
         // 3xx = ok (redirects)
         m.record_request("GET", 301);
         m.record_request("GET", 399);
-        // 4xx = error
+        // 4xx = client error, not an error
         m.record_request("GET", 400);
         m.record_request("GET", 404);
-        // 5xx = error
+        m.record_request("GET", 429);
+        m.record_request("GET", 499);
+        // 5xx and invalid statuses = error
         m.record_request("GET", 500);
+        m.record_request("GET", 599);
+        m.record_request("GET", 0);
 
         assert_eq!(m.requests_ok.load(Ordering::Relaxed), 5);
+        assert_eq!(m.requests_client_err.load(Ordering::Relaxed), 4);
         assert_eq!(m.requests_err.load(Ordering::Relaxed), 3);
+        assert!(m
+            .prometheus()
+            .contains("pylon_http_requests_client_errors_total 4\n"));
     }
 }

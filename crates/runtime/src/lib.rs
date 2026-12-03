@@ -95,6 +95,9 @@ mod sqlite_row_filter;
 pub mod sse;
 pub mod ssr_cache;
 pub mod stream_hub;
+mod studio_changes;
+mod studio_health;
+mod studio_stats;
 pub mod sync_relay;
 pub mod tenant_hosts;
 pub mod tinybird_logger;
@@ -6976,6 +6979,7 @@ mod tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: 1,
             name: "Test".into(),
@@ -10125,6 +10129,7 @@ mod tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: 1,
             name: "Test".into(),
@@ -10253,6 +10258,7 @@ mod tests {
             required_env: Vec::new(),
             build: Default::default(),
             shards: Vec::new(),
+            services: Vec::new(),
             offline: None,
             manifest_version: 1,
             name: "G".into(),
