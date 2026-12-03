@@ -2558,6 +2558,16 @@ fn run_authenticated_session(
                     guard.clone()
                 };
                 match kind {
+                    "ping" => {
+                        // Reply directly through this client's outbound queue
+                        // (zero shard-lock contention) so browser clients can
+                        // enforce a pong-timeout watchdog and tear down
+                        // half-open mobile/proxy sockets promptly. Matches the
+                        // Cloudflare DO relay (`crates/workers/src/sync_do.rs`).
+                        let _ = socket_handle
+                            .outbound_tx
+                            .try_send(OutboundMessage::Text(Arc::from(r#"{"type":"pong"}"#)));
+                    }
                     "presence" | "topic" => {
                         // Stamp the authenticated sender server-side,
                         // overriding any client-provided `from`. Without
@@ -4798,5 +4808,71 @@ mod tests {
         for (i, count) in counts.iter().enumerate() {
             assert_eq!(*count, 100, "Shard {i} got {count} clients, expected 100");
         }
+    }
+
+    #[test]
+    fn json_ping_replies_with_json_pong() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let client_tcp = TcpStream::connect(addr).expect("connect client");
+        client_tcp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (server_tcp, _) = listener.accept().expect("accept server");
+        let server_write = server_tcp.try_clone().expect("clone server write half");
+
+        let hub = make_test_hub();
+        let auth = Arc::new(AuthResolver {
+            sessions: Arc::new(SessionStore::new()),
+            api_keys: Arc::new(pylon_auth::api_key::ApiKeyStore::new()),
+            admin_token: None,
+            jwt_secret: None,
+            jwt_issuer: None,
+            accounts: None,
+            enrich: None,
+        });
+        let identity = Ok(Identity {
+            ctx: AuthContext::user("ping-tester".into()),
+            token: None,
+            cookie_auth: false,
+            explicit_rejected: false,
+            cookie_refused: false,
+        });
+
+        let server_ws = WebSocket::from_raw_socket(
+            Box::new(server_tcp) as Box<dyn WsStream>,
+            Role::Server,
+            None,
+        );
+        let handle = std::thread::spawn(move || {
+            run_authenticated_session(
+                server_ws,
+                hub,
+                auth,
+                identity,
+                None,
+                None,
+                None,
+                None,
+                Some(Box::new(server_write) as Box<dyn WsStream>),
+            );
+        });
+
+        let mut client_ws = WebSocket::from_raw_socket(client_tcp, Role::Client, None);
+        client_ws
+            .send(Message::Text(r#"{"type":"ping"}"#.into()))
+            .expect("send ping");
+        let reply = client_ws.read().expect("read pong");
+        match reply {
+            Message::Text(text) => assert_eq!(text, r#"{"type":"pong"}"#),
+            other => panic!("expected text pong frame, got {other:?}"),
+        }
+
+        let _ = client_ws.send(Message::Close(None));
+        handle.join().expect("server thread exited cleanly");
     }
 }

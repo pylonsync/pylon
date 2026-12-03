@@ -1,11 +1,20 @@
-// WebSocket transport. Owns the active socket, the keepalive ping
-// timer, the stable-connection timer (5s window before backoff resets),
-// and reconnect scheduling.
+// WebSocket transport. Owns the active socket, the keepalive ping/pong
+// watchdog, the connect-handshake watchdog, the stable-connection timer
+// (5s window before backoff resets), and reconnect scheduling.
 //
 // Frame routing: this transport only does the bare minimum — recognize
 // binary vs JSON and call back into the host (engine) for actual
 // dispatch. The host has the typed envelope table (change events,
-// reactive results, row revocations, session-changed, pong, presence).
+// reactive results, row revocations, session-changed, presence).
+//
+// Liveness: mobile browsers and silent proxies regularly leave TCP
+// connections half-open without a Close frame (`ws.readyState` stays
+// OPEN and `onclose` never fires). Every keepalive `{"type":"ping"}`
+// arms a `pongTimeoutMs` watchdog; ANY inbound frame (pong, change
+// event, binary frame, etc.) clears it. If the deadline expires, we
+// detach handlers, close the zombie socket, and immediately run the
+// disconnect/reconnect path (`performReconnectPull()` + fresh socket)
+// rather than waiting minutes for the OS TCP close handshake.
 //
 // Token handling: browser WebSocket has no header API, so we pass the
 // bearer token as a `bearer.<percent-encoded>` subprotocol per
@@ -17,6 +26,8 @@ import type { Transport, TransportHost } from "./types";
 
 const STABLE_CONNECTION_MS = 5_000;
 const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_PONG_TIMEOUT_MS = 10_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
 export class WebSocketTransport implements Transport {
   private readonly host: TransportHost;
@@ -24,6 +35,8 @@ export class WebSocketTransport implements Transport {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stableTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private resolvingRelay = false;
   private readonly backoff: ReconnectBackoff;
 
@@ -71,21 +84,40 @@ export class WebSocketTransport implements Transport {
   }
 
   private connectTo(wsUrl: string, token: string | undefined): void {
+    let ws: WebSocket;
     try {
       if (token) {
         const proto = `bearer.${encodeURIComponent(token)}`;
-        this.ws = new WebSocket(wsUrl, proto);
+        ws = new WebSocket(wsUrl, proto);
       } else {
-        this.ws = new WebSocket(wsUrl);
+        ws = new WebSocket(wsUrl);
       }
     } catch {
       this.scheduleReconnect();
       return;
     }
 
-    this.ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    ws.binaryType = "arraybuffer";
 
-    this.ws.onopen = () => {
+    // Handshake watchdog: a cellular/Wi-Fi handoff can leave a socket
+    // stuck in CONNECTING indefinitely without ever firing onopen or
+    // onclose. Tear it down and reconnect after connectTimeoutMs.
+    this.clearConnectTimer();
+    const connectTimeoutMs =
+      this.host.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (this.ws === ws && ws.readyState !== WebSocket.OPEN) {
+        this.handleDrop(ws);
+      }
+    }, connectTimeoutMs);
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.clearConnectTimer();
+      this.clearPongTimer();
+
       // Flip to "connected" immediately so UI consumers can clear the
       // "reconnecting" indicator the moment data starts flowing again.
       // The stable-window timer below decides when to RESET the
@@ -99,28 +131,25 @@ export class WebSocketTransport implements Transport {
         this.stableTimer = null;
       }, STABLE_CONNECTION_MS);
 
-      // Client-side keepalive ping. Default 25s — pure liveness, since
-      // the dedicated :port+1 server uses a dual-thread design that
-      // wakes the writer instantly on every broadcast. The HTTP-
-      // multiplexed `/api/sync/ws` fallback path IS bounded by this
-      // interval, so apps that can't route to the :port+1 listener
-      // can pass `init({ pingIntervalMs: 200 })` to trade traffic for
-      // latency.
+      // Client-side keepalive ping + pong watchdog. Default 25s — pure
+      // liveness, since the dedicated :port+1 server and upgraded
+      // /api/sync/ws both use dual-thread delivery that wakes the
+      // writer instantly on every broadcast.
       const pingIntervalMs = this.host.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
-        if (this.ws?.readyState !== WebSocket.OPEN) return;
-        try {
-          this.ws.send('{"type":"ping"}');
-        } catch {
-          // ignore — onclose will trigger reconnect
-        }
+        this.sendPing(ws);
       }, pingIntervalMs);
 
       this.host.onConnected();
     };
 
-    this.ws.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return;
+      // Any inbound frame proves the connection is alive and clears an
+      // outstanding pong watchdog deadline.
+      this.clearPongTimer();
+
       // Binary frame: hand off to the host. Pylon ships every CRDT-mode
       // write as a binary [type|entity|row_id|payload] frame; @pylonsync/
       // loro is the intended decoder. The transport stays binary-agnostic
@@ -132,6 +161,10 @@ export class WebSocketTransport implements Transport {
       }
       try {
         const msg = JSON.parse(event.data as string) as Record<string, unknown>;
+        // Keepalive ack: already cleared pongTimer above.
+        if (msg.type === "pong") {
+          return;
+        }
         // Change event sniff: `seq + entity + kind` is the canonical
         // wire shape. Route through onChangeEvent so the host applies
         // through its shared apply queue (preserves seq order with
@@ -151,42 +184,30 @@ export class WebSocketTransport implements Transport {
       }
     };
 
-    this.ws.onclose = () => {
-      this.ws = null;
-      // Socket closed before the stable-window timer fired — treat
-      // this as an unstable connection and DON'T reset the backoff.
-      // The growing delay protects the server from a tight loop.
-      if (this.stableTimer) {
-        clearTimeout(this.stableTimer);
-        this.stableTimer = null;
-      }
-      if (this.pingTimer) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      if (this.host.isRunning()) {
-        this.host.setStatus("reconnecting");
-      }
-      this.host.onDisconnected();
-      this.scheduleReconnect();
+    ws.onclose = () => {
+      this.handleDrop(ws);
     };
 
-    this.ws.onerror = () => {
-      // onclose will fire after this — no work to do here.
+    ws.onerror = () => {
+      // onclose (or the connect/pong watchdog) handles teardown.
     };
   }
 
   stop(): void {
     if (this.ws) {
-      // Null-out onclose so the close we're triggering doesn't kick
-      // off another reconnect cycle.
-      this.ws.onclose = null;
+      const ws = this.ws;
+      this.ws = null;
+      // Detach handlers so the close we're triggering doesn't kick off
+      // another reconnect cycle or deliver late frames.
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
       try {
-        this.ws.close();
+        ws.close();
       } catch {
         /* socket may already be torn down */
       }
-      this.ws = null;
     }
     // A relay-target resolution in flight must not re-open after stop.
     this.resolvingRelay = false;
@@ -194,14 +215,7 @@ export class WebSocketTransport implements Transport {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.stableTimer) {
-      clearTimeout(this.stableTimer);
-      this.stableTimer = null;
-    }
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
+    this.clearConnectionTimers();
   }
 
   send(msg: unknown): void {
@@ -222,7 +236,102 @@ export class WebSocketTransport implements Transport {
     this.backoff.bump(by);
   }
 
+  /** Actively verify liveness (called on tab foreground / browser
+   *  `online`). On an open socket, sends a ping immediately so a
+   *  half-open socket is detected within `pongTimeoutMs` instead of
+   *  waiting up to `pingIntervalMs`. If currently sleeping in a
+   *  reconnect backoff, wakes immediately to pull + reconnect. */
+  probe(): void {
+    if (!this.host.isRunning() || !this.host.isLeader()) return;
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN) {
+        this.sendPing(this.ws);
+      }
+      return;
+    }
+    if (!this.resolvingRelay && this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.backoff.reset();
+      void this.host.performReconnectPull().then(() => this.start());
+    }
+  }
+
   // ---- internals --------------------------------------------------------
+
+  private sendPing(ws: WebSocket): void {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send('{"type":"ping"}');
+    } catch {
+      this.handleDrop(ws);
+      return;
+    }
+    // Never push out an already-armed pong deadline — if pingIntervalMs
+    // is shorter than pongTimeoutMs (or probe() fires while a ping is
+    // already awaiting pong), the original deadline must still fire.
+    if (this.pongTimer === null) {
+      const pongTimeoutMs = this.host.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.ws === ws) {
+          this.handleDrop(ws);
+        }
+      }, pongTimeoutMs);
+    }
+  }
+
+  private handleDrop(ws: WebSocket): void {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    // Detach handlers before calling close() so a half-open socket
+    // whose TCP close completes later cannot fire a second drop.
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try {
+      ws.close();
+    } catch {
+      /* socket may already be torn down */
+    }
+    // Socket closed before the stable-window timer fired — treat
+    // this as an unstable connection and DON'T reset the backoff.
+    // The growing delay protects the server from a tight loop.
+    this.clearConnectionTimers();
+    if (this.host.isRunning()) {
+      this.host.setStatus("reconnecting");
+    }
+    this.host.onDisconnected();
+    this.scheduleReconnect();
+  }
+
+  private clearConnectionTimers(): void {
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer);
+      this.stableTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.clearPongTimer();
+    this.clearConnectTimer();
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
 
   private scheduleReconnect(): void {
     if (!this.host.isRunning()) return;

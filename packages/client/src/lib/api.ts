@@ -53,24 +53,43 @@ async function throwApiError(res: Response): Promise<never> {
 	throw new ApiError(code, message, res.status);
 }
 
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+const GUEST_SESSION_TIMEOUT_MS = 15_000;
+
+async function fetchJsonWithTimeout<T>(
+	url: string,
+	init: RequestInit,
+	timeoutMs = DEFAULT_API_TIMEOUT_MS,
+): Promise<T> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		const err = new Error(`Request timed out after ${timeoutMs}ms`);
+		err.name = "TimeoutError";
+		controller.abort(err);
+	}, timeoutMs);
+	try {
+		const res = await fetch(url, { ...init, signal: controller.signal });
+		if (!res.ok) await throwApiError(res);
+		return (await res.json()) as T;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function post<T>(path: string, body: unknown): Promise<T> {
-	const res = await fetch(`${getBaseUrl()}${path}`, {
+	return fetchJsonWithTimeout<T>(`${getBaseUrl()}${path}`, {
 		method: "POST",
 		credentials: "include",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify(body),
 	});
-	if (!res.ok) await throwApiError(res);
-	return res.json() as Promise<T>;
 }
 
 async function get<T>(path: string): Promise<T> {
-	const res = await fetch(`${getBaseUrl()}${path}`, {
+	return fetchJsonWithTimeout<T>(`${getBaseUrl()}${path}`, {
 		method: "GET",
 		credentials: "include",
 	});
-	if (!res.ok) await throwApiError(res);
-	return res.json() as Promise<T>;
 }
 
 /**
@@ -101,10 +120,17 @@ export function ensureGuestSession(): Promise<SessionResponse | null> {
 let guestInFlight: Promise<SessionResponse | null> | null = null;
 
 async function mintGuestSession(): Promise<SessionResponse | null> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		const err = new Error(`Request timed out after ${GUEST_SESSION_TIMEOUT_MS}ms`);
+		err.name = "TimeoutError";
+		controller.abort(err);
+	}, GUEST_SESSION_TIMEOUT_MS);
 	try {
 		const res = await fetch(`${getBaseUrl()}/api/auth/guest`, {
 			method: "POST",
 			credentials: "include",
+			signal: controller.signal,
 		});
 		if (!res.ok) return null;
 		const body = (await res.json()) as SessionResponse;
@@ -112,6 +138,8 @@ async function mintGuestSession(): Promise<SessionResponse | null> {
 		return body;
 	} catch {
 		return null;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -432,14 +460,12 @@ async function req<T>(
 	path: string,
 	body?: unknown,
 ): Promise<T> {
-	const res = await fetch(`${getBaseUrl()}${path}`, {
+	return fetchJsonWithTimeout<T>(`${getBaseUrl()}${path}`, {
 		method,
 		credentials: "include",
 		headers: body ? { "content-type": "application/json" } : undefined,
 		body: body ? JSON.stringify(body) : undefined,
 	});
-	if (!res.ok) await throwApiError(res);
-	return res.json() as Promise<T>;
 }
 
 export { ApiError };

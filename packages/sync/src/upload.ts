@@ -3,7 +3,16 @@
 // `@pylonsync/react`'s `uploadFile` and the sync engine's offline upload
 // queue both call `uploadBytes`, so the two never send a file differently.
 
-import { pylonFetch, pylonFetchRaw, PylonHttpError, type TransportConfig } from "./transport";
+import {
+  pylonFetch,
+  pylonFetchRaw,
+  PylonHttpError,
+  withTimeoutSignal,
+  type TransportConfig,
+} from "./transport";
+
+/** Default timeout for the raw byte PUT during file uploads (ms). */
+const DEFAULT_UPLOAD_PUT_TIMEOUT_MS = 120_000;
 
 export interface UploadedFile {
   id: string;
@@ -27,6 +36,9 @@ export interface UploadBytesOptions {
   filename?: string;
   contentType?: string;
   visibility?: FileVisibility;
+  /** Timeout (ms) for the byte PUT request. Defaults to 120_000ms so a
+   *  stalled mobile upload cannot wedge UploadQueue indefinitely. */
+  timeoutMs?: number;
 }
 
 /**
@@ -93,23 +105,33 @@ export async function uploadBytes(
 
   const base = new URL(transport.baseUrl || "http://localhost");
   const target = new URL(slot.uploadUrl, base);
-  const put =
-    target.origin === base.origin
-      ? await pylonFetchRaw(transport, `${target.pathname}${target.search}`, {
-          method: "PUT",
-          body,
-          headers: { "Content-Type": contentType },
-        })
-      : await fetch(target.toString(), {
-          method: "PUT",
-          body,
-          headers: { "Content-Type": contentType },
-        });
-  // Read the response body to the end, even an empty 204. Chrome cancels a
-  // fetch whose body is never read once the Response is dropped, and
-  // DevTools then lists the upload as failed (net::ERR_ABORTED) although
-  // the server stored the bytes.
-  const putBody = await put.text().catch(() => "");
+  const putTimeoutMs = options.timeoutMs ?? DEFAULT_UPLOAD_PUT_TIMEOUT_MS;
+  const { put, putBody } = await withTimeoutSignal(
+    putTimeoutMs,
+    undefined,
+    async (signal) => {
+      const response =
+        target.origin === base.origin
+          ? await pylonFetchRaw(transport, `${target.pathname}${target.search}`, {
+              method: "PUT",
+              body,
+              headers: { "Content-Type": contentType },
+              signal,
+            })
+          : await fetch(target.toString(), {
+              method: "PUT",
+              body,
+              headers: { "Content-Type": contentType },
+              signal,
+            });
+      // Read the response body to the end, even an empty 204. Chrome cancels a
+      // fetch whose body is never read once the Response is dropped, and
+      // DevTools then lists the upload as failed (net::ERR_ABORTED) although
+      // the server stored the bytes.
+      const bodyText = await response.text().catch(() => "");
+      return { put: response, putBody: bodyText };
+    },
+  );
   if (!put.ok) {
     let message = `Upload of ${filename} failed: ${put.status}`;
     let code: string | undefined;

@@ -132,6 +132,18 @@ export function installTransport(server: TestServer): TransportHandle {
       try {
         const parsed = JSON.parse(data);
         server.recordClientWsMessage(this.boundToken, parsed);
+        // Mirror the real server's keepalive reply so tests that run
+        // with a short pingIntervalMs / pongTimeoutMs stay healthy.
+        if (parsed && typeof parsed === "object" && parsed.type === "ping") {
+          queueMicrotask(() => {
+            if (this.readyState !== 1) return;
+            const event = new MessageEvent("message", {
+              data: '{"type":"pong"}',
+            });
+            this.dispatchEvent(event);
+            this.onmessage?.(event);
+          });
+        }
       } catch {
         server.recordClientWsMessage(this.boundToken, data);
       }

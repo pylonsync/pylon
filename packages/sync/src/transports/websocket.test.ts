@@ -347,5 +347,160 @@ describe("WebSocketTransport", () => {
     fakeSockets[0].simulateClose();
     expect(t.isOpen()).toBe(false); // CLOSED
   });
+
+  test("half-open socket with missed pong is torn down and triggers performReconnectPull", async () => {
+    const { host, state } = makeHost({
+      pingIntervalMs: 15,
+      pongTimeoutMs: 25,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+
+    // Never reply to pings and never fire onclose (half-open mobile/proxy socket).
+    await new Promise((r) => setTimeout(r, 110));
+
+    expect(fakeSockets[0].sent).toContain('{"type":"ping"}');
+    expect(fakeSockets[0].readyState).toBe(3);
+    expect(state.statuses).toContain("reconnecting");
+    expect(state.reconnectPulls).toBeGreaterThanOrEqual(1);
+    expect(fakeSockets.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("pong reply clears watchdog and is not forwarded to onJsonMessage", async () => {
+    const { host, state } = makeHost({
+      pingIntervalMs: 15,
+      pongTimeoutMs: 25,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    const ws = fakeSockets[0];
+    const origSend = ws.send.bind(ws);
+    ws.send = (data: string) => {
+      origSend(data);
+      if (data === '{"type":"ping"}') {
+        queueMicrotask(() => ws.simulateMessage('{"type":"pong"}'));
+      }
+    };
+    ws.simulateOpen();
+
+    await new Promise((r) => setTimeout(r, 95));
+
+    expect(ws.sent.filter((m) => m === '{"type":"ping"}').length).toBeGreaterThanOrEqual(2);
+    expect(fakeSockets.length).toBe(1);
+    expect(ws.readyState).toBe(1);
+    expect(state.reconnectPulls).toBe(0);
+    expect(state.jsonMessages.length).toBe(0);
+  });
+
+  test("any inbound frame clears an in-flight pong watchdog", async () => {
+    const { host, state } = makeHost({
+      pingIntervalMs: 25,
+      pongTimeoutMs: 35,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    const ws = fakeSockets[0];
+    const origSend = ws.send.bind(ws);
+    ws.send = (data: string) => {
+      origSend(data);
+      if (data === '{"type":"ping"}') {
+        // Reply with a regular change event instead of a pong frame.
+        setTimeout(() => {
+          ws.simulateMessage(
+            JSON.stringify({
+              seq: 1,
+              entity: "Todo",
+              row_id: "r1",
+              kind: "insert",
+              data: { id: "r1" },
+              timestamp: "",
+            }),
+          );
+        }, 5);
+      }
+    };
+    ws.simulateOpen();
+
+    await new Promise((r) => setTimeout(r, 95));
+
+    expect(fakeSockets.length).toBe(1);
+    expect(state.reconnectPulls).toBe(0);
+    expect(state.changes.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("fast pingIntervalMs shorter than pongTimeoutMs still times out a dead socket", async () => {
+    const { host, state } = makeHost({
+      pingIntervalMs: 10,
+      pongTimeoutMs: 35,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+
+    await new Promise((r) => setTimeout(r, 110));
+
+    expect(fakeSockets[0].readyState).toBe(3);
+    expect(state.reconnectPulls).toBeGreaterThanOrEqual(1);
+    expect(fakeSockets.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("stalled CONNECTING handshake times out and triggers performReconnectPull", async () => {
+    const { host, state } = makeHost({
+      connectTimeoutMs: 20,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    // Never call simulateOpen() or simulateClose().
+    await new Promise((r) => setTimeout(r, 90));
+
+    expect(fakeSockets[0].readyState).toBe(3);
+    expect(state.statuses).toContain("reconnecting");
+    expect(state.reconnectPulls).toBeGreaterThanOrEqual(1);
+    expect(fakeSockets.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("probe() immediately sends a ping and tears down a half-open socket without waiting for pingIntervalMs", async () => {
+    const { host, state } = makeHost({
+      pingIntervalMs: 60_000,
+      pongTimeoutMs: 20,
+      reconnectDelayMs: 5,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+
+    expect(fakeSockets[0].sent.length).toBe(0);
+    t.probe();
+    expect(fakeSockets[0].sent).toEqual(['{"type":"ping"}']);
+
+    await new Promise((r) => setTimeout(r, 85));
+
+    expect(fakeSockets[0].readyState).toBe(3);
+    expect(state.reconnectPulls).toBeGreaterThanOrEqual(1);
+    expect(fakeSockets.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("probe() wakes a transport sleeping in reconnect backoff", async () => {
+    const { host, state } = makeHost({
+      reconnectDelayMs: 60_000,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+    fakeSockets[0].simulateClose();
+
+    // Backoff timer would sleep ~60s; probe() should wake it immediately.
+    t.probe();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(state.reconnectPulls).toBe(1);
+    expect(fakeSockets.length).toBe(2);
+  });
 });
 

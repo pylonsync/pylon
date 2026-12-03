@@ -274,6 +274,26 @@ export interface SyncEngineConfig {
    */
   pingIntervalMs?: number;
   /**
+   * Liveness watchdog deadline (ms) after sending a keepalive ping.
+   * If no inbound frame (pong or any other server message) arrives
+   * before this expires, the WebSocket is treated as half-open, torn
+   * down immediately, and reconnected via a catch-up pull. Default 10_000.
+   */
+  pongTimeoutMs?: number;
+  /**
+   * Maximum time (ms) a WebSocket may stay in CONNECTING before being
+   * torn down and retried. Default 15_000.
+   */
+  connectTimeoutMs?: number;
+  /**
+   * Per-request timeout (ms) for SyncEngine HTTP calls (`/api/sync/pull`,
+   * `/api/sync/push`, `/api/auth/me`, `/api/sync/relay-token`, reconcile).
+   * Prevents a half-open mobile/proxy socket from wedging `OpQueue` and
+   * freezing live WebSocket updates under `pullHold`. Default 15_000;
+   * pass `0` to disable.
+   */
+  requestTimeoutMs?: number;
+  /**
    * Multi-tab coordination via BroadcastChannel. When multiple tabs of
    * the same origin run the engine, one is elected leader and owns
    * the WebSocket, pull/push/reconcile, and IndexedDB writes;
@@ -1308,6 +1328,7 @@ export class SyncEngine {
     // server truth without waiting for a WS event. Closes the "Stripe
     // webhook on a sibling Fly machine" / "missed WS event" gap.
     this.attachVisibilityListener();
+    this.attachOnlineListener();
 
     this.transport = createTransport(this.transportKind(), this.transportHost());
     this.transport.start();
@@ -1701,12 +1722,16 @@ export class SyncEngine {
 
   private visibilityHandler: (() => void) | null = null;
   private attachVisibilityListener(): void {
-    if (this.config.reconcileOnVisibility === false) return;
     if (typeof document === "undefined") return;
     if (this.visibilityHandler) return;
     this.visibilityHandler = () => {
       if (document.visibilityState !== "visible") return;
       if (!this.running) return;
+      // Actively probe the WebSocket on foreground so a half-open
+      // mobile/proxy socket is torn down within pongTimeoutMs instead
+      // of sitting silent until the next 25s ping tick.
+      this.transport?.probe?.();
+      if (this.config.reconcileOnVisibility === false) return;
       // Reconcile fires only on tab-becomes-visible; the debounce in
       // reconcile() collapses bursts from rapid background/foreground
       // flips. Pull is enqueued FIRST so the opQueue runs it before
@@ -1717,6 +1742,20 @@ export class SyncEngine {
       if (this.autoReconcileDue()) void this.reconcile();
     };
     document.addEventListener("visibilitychange", this.visibilityHandler);
+  }
+
+  private onlineHandler: (() => void) | null = null;
+  private attachOnlineListener(): void {
+    if (typeof window === "undefined") return;
+    if (this.onlineHandler) return;
+    this.onlineHandler = () => {
+      if (!this.running) return;
+      // Network returned (cellular/Wi-Fi handoff or airplane mode off):
+      // probe any open WS immediately (or wake a backoff sleep) and pull.
+      this.transport?.probe?.();
+      void this.pull();
+    };
+    window.addEventListener("online", this.onlineHandler);
   }
 
   /**
@@ -2020,6 +2059,12 @@ export class SyncEngine {
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
     this.pushRetryTimer = null;
+    this.pullRetryTimer = null;
+    this.pullFailureCount = 0;
+    for (const controller of this.activeFetches) {
+      controller.abort();
+    }
+    this.activeFetches.clear();
     if (this.transport) {
       this.transport.stop();
       this.transport = null;
@@ -2027,6 +2072,10 @@ export class SyncEngine {
     if (this.visibilityHandler && typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
+    }
+    if (this.onlineHandler && typeof window !== "undefined") {
+      window.removeEventListener("online", this.onlineHandler);
+      this.onlineHandler = null;
     }
     if (this.orchestrator) {
       this.orchestrator.stop();
@@ -2358,6 +2407,8 @@ export class SyncEngine {
       void this.refreshResolvedSession({ replicaAlreadyReset: true });
     }
 
+    // Cancel any scheduled retry — this pull IS the retry.
+    this.cancelPullRetry();
     // Capture whether this pull started from cursor=0 BEFORE the
     // snapshot loop mutates the cursor. On successful exhaustion the
     // WS onConnected hook reads the flag to skip the redundant
@@ -2514,6 +2565,7 @@ export class SyncEngine {
         this.pullHold = null;
         if (held.length > 0) await this.enqueueApply(held);
       }
+      this.pullFailureCount = 0;
       this.markSynced();
     } catch (err) {
       // Settle any in-flight page apply before acting on the error —
@@ -2578,6 +2630,20 @@ export class SyncEngine {
             void this.pull();
           });
         }
+      } else if (
+        this.running &&
+        (status === undefined || status >= 500 || status === 408 || status === 429)
+      ) {
+        // Transient pull failure (network drop, request timeout, 5xx, 408,
+        // 429): schedule an exponential-backoff retry so a cold load or
+        // catch-up pull doesn't leave `_synced === false` ("Fetching")
+        // forever when the WebSocket happens to stay open.
+        const attempt = this.pullFailureCount;
+        this.pullFailureCount += 1;
+        const baseMs = this.config.reconnectDelay ?? 1_000;
+        let delayMs = Math.min(30_000, baseMs * 2 ** Math.min(attempt, 5));
+        if (status === 429) delayMs = Math.max(delayMs, 4_000);
+        this.schedulePullRetry(delayMs);
       }
     } finally {
       // Pull failed (network error / 410 mid-fetch): DISCARD any still-held
@@ -2642,6 +2708,15 @@ export class SyncEngine {
    *  the retry of a transient-failed push so an offline tab doesn't
    *  hot-loop. Reset to 0 the moment the server returns any response. */
   private pushFailureCount = 0;
+
+  /** Consecutive transient pull failures (network / timeout / 5xx / 429)
+   *  since the last successful pull. Drives exponential backoff for
+   *  `pullRetryTimer`. */
+  private pullFailureCount = 0;
+  private pullRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** In-flight HTTP AbortControllers owned by this engine; aborted on
+   *  `stop()` and on per-request timeout (`requestTimeoutMs`). */
+  private activeFetches = new Set<AbortController>();
 
   /** Set by pullInner whenever the just-completed pull started with
    *  `cursor.last_seq === 0` (cold load OR post-reset). The WS
@@ -3333,26 +3408,28 @@ export class SyncEngine {
     token: string | null,
   ): Promise<{ session: ResolvedSession; token: string | null } | null> {
     try {
-      const res = await this.rawFetch("/api/auth/me");
-      if (!res.ok) return null;
-      const raw = (await res.json()) as {
-        user_id?: string | null;
-        tenant_id?: string | null;
-        is_admin?: boolean;
-        roles?: string[];
-        avatar_url?: string | null;
-      };
-      if ((raw.user_id ?? null) === null) this.warnForeignToken();
-      return {
-        token,
-        session: {
-          userId: raw.user_id ?? null,
-          tenantId: raw.tenant_id ?? null,
-          isAdmin: raw.is_admin ?? false,
-          roles: raw.roles ?? [],
-          avatarUrl: raw.avatar_url ?? null,
-        },
-      };
+      return await this.withSyncTimeout(async (signal) => {
+        const res = await this.rawFetch("/api/auth/me", signal);
+        if (!res.ok) return null;
+        const raw = (await res.json()) as {
+          user_id?: string | null;
+          tenant_id?: string | null;
+          is_admin?: boolean;
+          roles?: string[];
+          avatar_url?: string | null;
+        };
+        if ((raw.user_id ?? null) === null) this.warnForeignToken();
+        return {
+          token,
+          session: {
+            userId: raw.user_id ?? null,
+            tenantId: raw.tenant_id ?? null,
+            isAdmin: raw.is_admin ?? false,
+            roles: raw.roles ?? [],
+            avatarUrl: raw.avatar_url ?? null,
+          },
+        };
+      });
     } catch {
       // Swallow — /api/auth/me errors are transient and the next pull
       // will retry. Don't take down the sync loop for this.
@@ -3639,7 +3716,7 @@ export class SyncEngine {
     }, delay);
   }
 
-  private async rawFetch(path: string): Promise<Response> {
+  private async rawFetch(path: string, signal?: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = {};
     const token = this.currentToken();
     if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -3653,6 +3730,7 @@ export class SyncEngine {
     const res = await fetch(`${this.config.baseUrl}${path}`, {
       headers,
       credentials: "include",
+      signal,
     });
     this.observeBearerVerdict(res, token);
     return res;
@@ -3815,21 +3893,24 @@ export class SyncEngine {
         this.storage.get(this.tokenStorageKey()) ??
         undefined;
       if (token) headers["Authorization"] = `Bearer ${token}`;
-      const res = await fetch(`${this.config.baseUrl}/api/sync/relay-token`, {
-        headers,
-        credentials: "include",
+      return await this.withSyncTimeout(async (signal) => {
+        const res = await fetch(`${this.config.baseUrl}/api/sync/relay-token`, {
+          headers,
+          credentials: "include",
+          signal,
+        });
+        this.observeBearerVerdict(res, token);
+        if (!res.ok) return null;
+        const body = (await res.json()) as { token?: string; url?: string };
+        if (!body.token || !body.url) return null;
+        const sep = body.url.includes("?") ? "&" : "?";
+        // `since` lets the relay replay its ring tail ahead of live
+        // frames; the engine's reconnect pull against the machine is
+        // still the correctness backstop for anything older. The token
+        // stays OUT of the URL — the transport sends it as a subprotocol.
+        const since = this.cursor.last_seq ?? 0;
+        return { url: `${body.url}${sep}since=${since}`, blob: body.token };
       });
-      this.observeBearerVerdict(res, token);
-      if (!res.ok) return null;
-      const body = (await res.json()) as { token?: string; url?: string };
-      if (!body.token || !body.url) return null;
-      const sep = body.url.includes("?") ? "&" : "?";
-      // `since` lets the relay replay its ring tail ahead of live
-      // frames; the engine's reconnect pull against the machine is
-      // still the correctness backstop for anything older. The token
-      // stays OUT of the URL — the transport sends it as a subprotocol.
-      const since = this.cursor.last_seq ?? 0;
-      return { url: `${body.url}${sep}since=${since}`, blob: body.token };
     } catch {
       return null;
     }
@@ -3850,14 +3931,18 @@ export class SyncEngine {
       this.storage.get(this.tokenStorageKey()) ??
       undefined;
     if (token) headers["Authorization"] = `Bearer ${token}`;
-    const res = await fetch(`${this.config.baseUrl}${path}`, {
-      method,
-      headers,
-      credentials: "include",
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+    const { res, text } = await this.withSyncTimeout(async (signal) => {
+      const response = await fetch(`${this.config.baseUrl}${path}`, {
+        method,
+        headers,
+        credentials: "include",
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
+      });
+      this.observeBearerVerdict(response, token);
+      const bodyText = await response.text();
+      return { res: response, text: bodyText };
     });
-    this.observeBearerVerdict(res, token);
-    const text = await res.text();
     let parsed: unknown = null;
     if (text) {
       try {
@@ -4177,6 +4262,47 @@ export class SyncEngine {
         );
         this.schedulePushRetry(delayMs);
       }
+    }
+  }
+
+  private cancelPullRetry(): void {
+    if (this.pullRetryTimer === null) return;
+    clearTimeout(this.pullRetryTimer);
+    this.retryTimers.delete(this.pullRetryTimer);
+    this.pullRetryTimer = null;
+  }
+
+  private schedulePullRetry(ms: number): void {
+    this.cancelPullRetry();
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      this.pullRetryTimer = null;
+      if (this.running) void this.pull();
+    }, ms);
+    this.pullRetryTimer = timer;
+    this.retryTimers.add(timer);
+  }
+
+  private async withSyncTimeout<T>(
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    this.activeFetches.add(controller);
+    const timeoutMs =
+      this.config.requestTimeoutMs ?? DEFAULT_SYNC_REQUEST_TIMEOUT_MS;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            const err = new Error(`Sync request timed out after ${timeoutMs}ms`);
+            err.name = "TimeoutError";
+            controller.abort(err);
+          }, timeoutMs)
+        : null;
+    try {
+      return await fn(controller.signal);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      this.activeFetches.delete(controller);
     }
   }
 
@@ -4738,6 +4864,8 @@ export class SyncEngine {
       wsUrl: this.config.wsUrl,
       ...(this.config.relay ? { getRelayTarget: () => this.fetchRelayTarget() } : {}),
       pingIntervalMs: this.config.pingIntervalMs,
+      pongTimeoutMs: this.config.pongTimeoutMs,
+      connectTimeoutMs: this.config.connectTimeoutMs,
       reconnectDelayMs: this.config.reconnectDelay,
       pollIntervalMs: this.config.pollInterval,
       getToken: () => this.currentToken() ?? undefined,
@@ -5040,42 +5168,48 @@ export class SyncEngine {
     // and the response is `{changes: []}` even when the same browser
     // session can read every row via the entity API. Reported in
     // Repro C against v0.3.131; closed in v0.3.134.
-    const res = await fetch(`${this.config.baseUrl}${path}`, {
-      method,
-      headers,
-      credentials: "include",
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    this.observeBearerVerdict(res, token);
+    return this.withSyncTimeout(async (signal) => {
+      const res = await fetch(`${this.config.baseUrl}${path}`, {
+        method,
+        headers,
+        credentials: "include",
+        body: body ? JSON.stringify(body) : undefined,
+        signal,
+      });
+      this.observeBearerVerdict(res, token);
 
-    if (!res.ok) {
-      // Surface the status so the caller can distinguish transient
-      // (429/503) from permanent (400/404) failures — the reconnect
-      // loop uses this to decide whether to back off.
-      const err = new Error(`Sync request failed: ${res.status}`) as Error & {
-        status?: number;
-        code?: string;
-      };
-      err.status = res.status;
-      // Carry the server's error envelope ({ error: { code, message } })
-      // so a rejected push can tell the caller why.
-      try {
-        const body = (await res.json()) as {
-          error?: { code?: string; message?: string };
+      if (!res.ok) {
+        // Surface the status so the caller can distinguish transient
+        // (429/503) from permanent (400/404) failures — the reconnect
+        // loop uses this to decide whether to back off.
+        const err = new Error(`Sync request failed: ${res.status}`) as Error & {
+          status?: number;
+          code?: string;
         };
-        if (typeof body?.error?.code === "string") err.code = body.error.code;
-        if (typeof body?.error?.message === "string") {
-          err.message = body.error.message;
+        err.status = res.status;
+        // Carry the server's error envelope ({ error: { code, message } })
+        // so a rejected push can tell the caller why.
+        try {
+          const body = (await res.json()) as {
+            error?: { code?: string; message?: string };
+          };
+          if (typeof body?.error?.code === "string") err.code = body.error.code;
+          if (typeof body?.error?.message === "string") {
+            err.message = body.error.message;
+          }
+        } catch {
+          // Not JSON (proxy error page, empty body): keep the status text.
         }
-      } catch {
-        // Not JSON (proxy error page, empty body): keep the status text.
+        throw err;
       }
-      throw err;
-    }
 
-    return res.json() as Promise<T>;
+      return res.json() as Promise<T>;
+    });
   }
 }
+
+/** Default timeout for SyncEngine HTTP requests (ms). */
+const DEFAULT_SYNC_REQUEST_TIMEOUT_MS = 15_000;
 
 // ---------------------------------------------------------------------------
 // SSR / Hydration types
