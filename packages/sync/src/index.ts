@@ -1722,7 +1722,12 @@ export class SyncEngine {
 
   private visibilityHandler: (() => void) | null = null;
   private attachVisibilityListener(): void {
-    if (typeof document === "undefined") return;
+    if (
+      typeof document === "undefined" ||
+      typeof document.addEventListener !== "function"
+    ) {
+      return;
+    }
     if (this.visibilityHandler) return;
     this.visibilityHandler = () => {
       if (document.visibilityState !== "visible") return;
@@ -1746,7 +1751,12 @@ export class SyncEngine {
 
   private onlineHandler: (() => void) | null = null;
   private attachOnlineListener(): void {
-    if (typeof window === "undefined") return;
+    if (
+      typeof window === "undefined" ||
+      typeof window.addEventListener !== "function"
+    ) {
+      return;
+    }
     if (this.onlineHandler) return;
     this.onlineHandler = () => {
       if (!this.running) return;
@@ -2069,11 +2079,19 @@ export class SyncEngine {
       this.transport.stop();
       this.transport = null;
     }
-    if (this.visibilityHandler && typeof document !== "undefined") {
+    if (
+      this.visibilityHandler &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
     }
-    if (this.onlineHandler && typeof window !== "undefined") {
+    if (
+      this.onlineHandler &&
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
       window.removeEventListener("online", this.onlineHandler);
       this.onlineHandler = null;
     }
