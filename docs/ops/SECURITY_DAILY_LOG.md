@@ -1143,51 +1143,72 @@ Earlier copied-handler and deployment follow-up still applies. Main now includes
 
 Next main area: secrets and deployment configuration. Retain atomic backup-code consumption, dependency migration, and the blocked monitoring changes as follow-up work.
 
-## 2026-11-24
+## 2026-11-18
 
-Reviewed main at `0a76b60200be950f20b647e84007b51b97ca58fb`. Remote main matched the November 22 completed review. No commits changed in that interval. The November 23 worktree had one unfinished builder test and no report. This branch uses a copy of that test. The original worktree and the primary checkout's untracked Python cache were preserved. The daily task is active at 09:00 America/Chicago.
+Reviewed main at `e4f35ecd8` (0.22.75). Created `security/daily-review-2026-11-18` in `/Users/ericc59/Dev/pylon-security-20261118`. The primary checkout remains at `ce9189551` with no tracked edits. Preserved its Python caches and all other worktrees. Read SECURITY.md, both October 27 reports, the security workflows, and daily findings through November 17. PR #85 has merged. Compared main with the previous review base, `c53a69bb`, and accounted for the shop fix already reviewed yesterday.
 
-### Files, remote fetches, and path handling
+Confirmed the existing daily task: `41200FED-A9A2-4F88-B1E6-2AB4C1389F25`, every day at 09:00 local time. Its next run is November 19. No duplicate task was created.
 
-- **Service archives.** The builder checked the last directory component before running tar. An app author who controls the manifest and source tree could select a readable directory outside the app through a linked parent. The host must support service uploads. The effect depends on the builder's filesystem permissions and the recipient's access to the archive. The builder now resolves the source, verifies it is a strict descendant of the app root, and gives tar the checked path. Internal directory aliases still work. The test uses a sibling fixture and a command recorder. It detects acceptance before any archive command reads the fixture. This check assumes the source tree stays stable during packaging. Keep unrelated credentials outside the builder's filesystem.
-- **iOS consumer uploads.** The copied media client compared the upload host and port before attaching a session token. It omitted the scheme. Both implicit ports compare equal even if one URL uses HTTPS and the other uses HTTP. Exposure requires a signed-in user, an upload response with such a destination, and a client configuration that permits the insecure connection. A party able to observe that connection could receive the token. The new request builder compares HTTP origins, including the effective port. Tests inspect the request headers with a synthetic token. No upload or token capture was needed.
-- Traced runtime static-file resolution, the dev workspace write gate, signed file expiry, and the image optimizer's host allowlist, redirect limit, guarded DNS resolution, and read limit. Sampled generated iOS upload initialization, PUT, and confirmation. No additional remote access issue was confirmed in those checks. The dev write API grants trusted workspace editing access. This review did not establish confinement against a concurrent local filesystem writer.
+### Secrets and deployment configuration
 
-### Dependency checks on main
+Reviewed runtime production defaults, generated Docker, Compose, Fly, and systemd files, Docker build contexts and copy stages, OIDC key persistence, and builder environment and log handling. Sampled secret-related runtime logging without reading deployed secret values. The builder runs trusted application build code with temporary artifact credentials. This review did not verify the external control plane's credential scope or expiry.
 
-`python3 tools/scan-lockfiles.py` scanned all 12 supported tracked locks and returned 1. `python3 tools/osv-gate.py` returned 0 under the existing severity policy. Counts below are OSV groups per locked package version. A single advisory can occur in more than one group.
+Reviewed the new database count operation, its strict aggregate policy gate and serverData rejection, file range and entity-tag handling, and SSR background revalidation. The new cache code strips cookies and Authorization from background requests. Selected tests cover private-file denial and the new count and cache behavior. No new runtime authorization bypass was confirmed in this scope.
 
-| Scope | OSV result |
+### Confirmed signing-key exposure and fix
+
+The Docker ignore rules excluded databases and environment files but included OIDC private signing keys. `crates/auth/src/oidc_provider.rs::default_key_path` uses `oidc-signing-key.pem`. With OIDC enabled and a data directory inside the build context, a local run can create that file before an image build. The generated app Dockerfile copies the context into the final image. The repository Dockerfile also copies the context into its build stage and copies packages into the final image.
+
+An attacker needs read access to an affected image, layer, or build cache. The key must still be trusted by a relying party for token forgery to affect that party. No application session is needed to extract the key from an accessible artifact. File mode 0600 does not prevent an image recipient from reading layer contents. This is a conditional high-impact credential exposure. No real key, production image, or relying party was accessed.
+
+Added recursive exclusions for `oidc-signing-key.pem` and `*.oidc-key.pem` to the repository and generated rules. The latter covers the name previously described in the OIDC source documentation. Corrected that stale source comment. Added operator guidance to SECURITY.md. Custom key names still require explicit exclusions or storage outside the context. Public CA certificate files remain available to the build.
+
+Extended the real Docker context tests with synthetic signing-key files at the root and in a nested package. Both tests failed before the fix because the keys entered the image. Both pass after the fix. The tests use a scratch image, no network, and no real secrets. This also closes the earlier Docker-daemon validation gap for these context rules. Full runtime image builds were not performed.
+
+### Current advisory scans
+
+OSV scanned all 12 tracked supported lockfiles in the PR worktree. Scan exit: 1 for findings. Severity gate exit: 0. The scan is not clean.
+
+| Scope | Result |
 | --- | --- |
-| Production | Root Cargo had 38 groups. Root Bun had no matches. |
-| Docker and build | Three Docker Bun locks had no matches. Studio's Bun lock had one minimatch group. |
-| Benchmark | Search Cargo had 45 groups, including Wasmtime, heapless, and url. |
-| Vendor only | SAML Cargo had two groups for Chrono and url. |
-| Examples and clients | Two shard locks and two Swift locks had no matches. |
+| Production/root Cargo | 10 existing advisory groups |
+| Root Bun | 2 picomatch groups: 2.3.2 and 4.0.7 |
+| Studio build tools | 4 groups: existing minimatch and picomatch 2.3.2, 4.0.4, 4.0.7 |
+| Docker/build | No reported matches in three locks; manifest consistency passed |
+| Search benchmark | 9 existing advisory groups |
+| Vendor-only SAML | 1 existing Chrono maintenance group |
+| Shard and Swift | No reported matches in four locks |
 
-`cargo audit --json` failed on url 2.5.8. It also reported eight maintenance warnings and 29 unsoundness warnings. RustSec database commit was `1d328b6bb9f2f350bf65c1c81ab68781cb9e018a` on November 24. `cargo deny check` failed advisories and passed bans, licenses, and sources. The repository's image-lock and advisory-ignore checks both passed.
+[GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf) is newly reported by this daily scan. The advisory was updated November 17. It rates repeated-extglob denial of service as high severity and lists no patched release through picomatch 4.0.7. Lockfile tracing found Vite, tinyglobby, Parcel watcher, Jest, and Studio's single-file plugin chains. Inspected installed tinyglobby pattern compilation. No public runtime route that accepts attacker-controlled picomatch patterns was established. Exploitation requires control of a glob pattern passed to an affected caller. Keep build patterns and build configuration trusted. Bound build time and isolate build jobs. Track an upstream fix and test affected callers before upgrading. No safe version-only fix was available. No advisory was suppressed.
 
-PR #94 already updates url to 2.5.9 in all three affected locks. Review that PR and rebuild affected binaries. PRs #87 and #90 contain overlapping dependency changes. Keep those changes in their existing reviews. Older heapless callers, im, sized-chunks, Chrono, the RSA exception, and the Studio minimatch major upgrade still need follow-up. Keep Studio build patterns trusted. No dependency or advisory exception changed in this branch.
+Cargo audit and Cargo deny returned 0 in the PR worktree. RustSec commit: `472a4c9a785030434f15d7da84964d60fbe789ab`, updated November 18. Audit reported zero unsuppressed vulnerabilities, eight maintenance warnings, and two unsoundness warnings. Deny passed advisories, bans, licenses, and sources. Image-lock and advisory-ignore checks passed. Chrono, im, sized-chunks, minimatch, and the RSA exception remain unresolved as recorded previously. No dependency or ignore file changed.
 
-### Local verification
+Initial scans also ran in the stale primary checkout. OSV returned 1; its severity gate returned 0. Cargo audit and deny returned 1. Audit reported the previously fixed quinn-proto and quinn-udp advisories there. Those stale results are not new main findings. They confirm that the primary branch must not be used as a current release source. The isolated main-based worktree includes the prior fixes. It was not necessary to overwrite the primary checkout.
 
-| Command or check | Result |
+### Verification and gaps
+
+Used pinned Bun 1.4.4 through `npm exec --yes --package=bun@1.4.4`. The frozen root install passed. Rust tests used the primary checkout's build cache and a copy of its existing Studio bundle. Studio was not rebuilt. Local evidence uses `/tmp/pylon-security-20261118-*`.
+
+| Command | Result |
 | --- | --- |
-| Bun 1.4.4 builder tests before the change | The new source-directory test failed. Four tests passed. |
-| Swift upload request test with the original header rule | Failed on the HTTP destination. |
-| Frozen Bun install and `bun test builder/pylon-build-services.test.ts packages/sdk/src/service-config.test.ts` | Install passed. Eight tests passed. |
-| Strict TypeScript check of both builder files and `bun build builder/build.ts --target=bun` | Both passed. |
-| `node --test packages/create-pylon/test/scaffold.test.mjs` | 126 passed. This includes compilation and execution of the generated Swift upload helper on macOS. |
-| `cargo test --locked -p pylon-runtime --lib` with filters `resolve_safe`, `file_urls`, and `image_optim` | 2, 4, and 24 passed on the same main commit. |
-| `python3 -m unittest discover -s tools -p 'test_*.py' -v` | Two Docker tests initially failed because the daemon was stopped. Started Docker Desktop locally. All five tests passed on the retry. |
-| Generated iOS Simulator build | Package resolution failed. The public Swift mirror lacks a version in the scaffold's required range of 0.22.80 through versions below 1.0. |
+| Docker context regressions before fix | Both failed on included signing keys |
+| `python3 -m unittest discover -s tools -p 'test_*.py' -v` after fix | 5 passed, including both real Docker context builds |
+| `cargo test --locked -p pylon-cli commands::deploy::tests` | 11 passed |
+| `cargo test --locked -p pylon-runtime --test ssr_stale_while_revalidate --test functions_count --test file_serving` | 10 passed |
+| `cargo test --locked -p pylon-functions --lib count_` | 3 passed |
+| Bun tests: shop checkout, B2B, AI Studio, signed-file examples | 29 passed |
+| `node --test packages/create-pylon/test/scaffold.test.mjs` | 19 passed |
+| `python3 tools/scan-lockfiles.py` and `tools/osv-gate.py` | Scan exit 1; gate exit 0 |
+| Cargo audit and Cargo deny in PR worktree | Exit 0 with existing warnings |
+| Image-lock and advisory-ignore checks | Passed |
+| `cargo fmt --all -- --check` and `git diff --check` | Passed |
 
-The full generated app built for the iOS Simulator with the SDK source from the reviewed commit. This check used a temporary project and local package paths. The Loro 1.19.0 binary matched its package checksum. An earlier partial type check omitted app model types. The complete local build included those types. The public package resolution failure still applies.
+The changed Rust generator compiled through the deployment tests. No TypeScript implementation changed, so package type checks and builds were not repeated. Full workspace tests, PostgreSQL integration, multi-replica concurrency, native clients, release builds, full image builds and vulnerability scans, native C library scans, deployed secrets, cloud permissions, and Nix inputs were not checked. Existing compiler warnings remain. No production service was tested.
 
-No full container image scan, full workspace test run, real storage integration, or deployed app check ran. No secret values were collected. Docker context tests used synthetic files.
+### Deployment steps and remaining work
 
-### Deployment and follow-up
+Existing generated Docker apps must add the key exclusions and rebuild. A CLI upgrade alone does not edit existing Docker files. Keep custom key paths outside the context or exclude them explicitly. If an accessible old image or cache included a trusted key, rotate it, update relying parties, and remove affected artifacts. Removing a key in a later image does not erase older layers.
 
-Rebuild the builder image after review. Inspect earlier service archives only if their source paths might have left the app root. Existing iOS consumer apps must copy the media upload change and its helper, then rebuild. Regenerate the Xcode project or add the helper to the app target. Keep upload endpoints on HTTPS. Revoke sessions known to have crossed an insecure connection. Verify the public Swift SDK release before relying on a fresh scaffold build.
+The backup-code consumption race still needs an atomic storage operation and SQLite/PostgreSQL concurrency tests. Until fixed, require a current authenticator code through an application gate for sensitive operations. The November 12 monitoring fixes remain local on their separate branch because the earlier push credential lacked workflow scope. They were not overwritten or reported as new findings. The release-history and native-library scan gaps remain. Prior copied-handler and runtime deployment steps still apply.
 
-Next area is server functions and generated app templates. Keep the pending dependency and monitoring changes in their existing reviews.
+This run commits the fix, tests, and report and pushes a PR under the user's final instruction. No merge, release, or deployment is performed. Next main area: dependency and build security. Retain the picomatch follow-up, dependency migrations, atomic backup-code consumption, and blocked monitoring changes.
