@@ -16,6 +16,15 @@ The user runs production systems (Pylon Cloud, Stack0). A half-shipped feature t
 
 If a real implementation requires touching the Dockerfile + Cargo.toml + 5 crates + 800 lines of integration: **do all of it**. Don't take the shorter path that produces a non-working result.
 
+## Branch & PR workflow (mandatory)
+
+Every change in this repository must go through a dedicated branch and a GitHub Pull Request against `main`:
+
+- **Never commit or push feature, fix, doc, or chore changes directly to `main`.** Create a descriptive branch (`fix/<slug>`, `feat/<slug>`, `chore/<slug>`), push it, and open a PR with `gh pr create`.
+- **One focused branch + PR per task.** CodeRabbit and GitHub Actions CI review every PR; address CodeRabbit feedback and wait for green CI before merging.
+- **No unrequested git worktrees.** Work on branches directly in the checkout unless the user explicitly asks for a worktree (Rust `target/` per worktree costs ~5–11 GB each).
+- **Releases:** Only release commits/tags (`./release.sh --tag` or `release-please` PRs) cut version bumps on `main` after CI is green.
+
 ## Other rules
 
 See ~/.claude/CLAUDE.md for the global rules (no `rm -rf`, no Co-Authored-By, no fake time estimates, no shortcuts).

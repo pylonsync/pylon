@@ -41,6 +41,12 @@ export interface Transport {
    *  drive a tight 429 / reconnect / 429 loop. Transports without a
    *  backoff (polling) implement this as a no-op. */
   bumpReconnect(by?: number): void;
+  /** Actively check connection liveness (e.g. when a backgrounded tab
+   *  becomes visible or the browser fires `online`). WebSocketTransport
+   *  sends an immediate keepalive ping (arming the pong timeout) or
+   *  short-circuits a pending reconnect backoff; transports without a
+   *  persistent bidirectional socket may omit this. */
+  probe?(): void;
 }
 
 /** Engine-side surface the transport calls into. Transport is the
@@ -60,6 +66,15 @@ export interface TransportHost {
    *  engine accepts `pingIntervalMs` from config to tune broadcast
    *  latency on single-threaded server fallbacks. */
   readonly pingIntervalMs?: number;
+  /** WS liveness watchdog deadline (ms) after sending a ping. If no
+   *  inbound frame (pong or any other server message) arrives before
+   *  this deadline, the socket is treated as half-open, torn down,
+   *  and reconnected via `performReconnectPull()`. */
+  readonly pongTimeoutMs?: number;
+  /** Maximum time (ms) a WebSocket may remain in CONNECTING before
+   *  being torn down and retried. Guards against stalled handshakes
+   *  across cellular/Wi-Fi transitions. */
+  readonly connectTimeoutMs?: number;
   /** Base delay for reconnect backoff (full-jitter). */
   readonly reconnectDelayMs?: number;
   /** Polling cadence (polling transport only). */

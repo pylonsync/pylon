@@ -108,9 +108,54 @@ export interface PylonRequestInit {
   accept?: string;
   /** AbortController signal for cancellation. */
   signal?: AbortSignal;
+  /** Per-request timeout in ms. `pylonFetch` defaults to 30_000ms so a
+   *  half-open mobile/proxy socket cannot hang forever; pass `0` to
+   *  disable. `pylonFetchRaw` only applies a timeout when explicitly
+   *  set (streaming SSE callers remain unbounded by default). */
+  timeoutMs?: number;
   /** Let the request outlive the page (fetch `keepalive`). The body must
    *  stay under the browser's 64 KB keepalive limit. */
   keepalive?: boolean;
+}
+
+/** Default timeout for non-streaming `pylonFetch` requests (ms). */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+/** Run `fn` with an AbortSignal that aborts after `timeoutMs` (when > 0)
+ *  and forwards any caller-supplied `outerSignal`. Always clears the
+ *  timer in `finally` so no dangling timers remain. */
+export async function withTimeoutSignal<T>(
+  timeoutMs: number | undefined,
+  outerSignal: AbortSignal | undefined,
+  fn: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  const effectiveTimeout =
+    typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 0;
+  if (!effectiveTimeout) {
+    return fn(outerSignal);
+  }
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort(outerSignal?.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    const err = new Error(`Request timed out after ${effectiveTimeout}ms`);
+    err.name = "TimeoutError";
+    controller.abort(err);
+  }, effectiveTimeout);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    if (outerSignal) {
+      outerSignal.removeEventListener("abort", onOuterAbort);
+    }
+  }
 }
 
 /**
@@ -204,9 +249,17 @@ export async function pylonFetch<T = unknown>(
   init: PylonRequestInit = {},
 ): Promise<T> {
   const { url, init: req, token } = buildRequest(config, path, init);
-  const res = await fetch(url, req);
-  reportBearerVerdict(config, res, token);
-  const text = await res.text();
+  const timeoutMs = init.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const { res, text } = await withTimeoutSignal(
+    timeoutMs,
+    init.signal,
+    async (signal) => {
+      const response = await fetch(url, { ...req, signal });
+      reportBearerVerdict(config, response, token);
+      const bodyText = await response.text();
+      return { res: response, text: bodyText };
+    },
+  );
   let parsed: unknown = null;
   if (text) {
     try {
@@ -252,7 +305,11 @@ export async function pylonFetchRaw(
   init: PylonRequestInit = {},
 ): Promise<Response> {
   const { url, init: req, token } = buildRequest(config, path, init);
-  const res = await fetch(url, req);
+  const res = await withTimeoutSignal(
+    init.timeoutMs,
+    init.signal,
+    (signal) => fetch(url, { ...req, signal }),
+  );
   reportBearerVerdict(config, res, token);
   return res;
 }
