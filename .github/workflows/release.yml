@@ -84,16 +84,19 @@ jobs:
 
   # ---------------------------------------------------------------
   # Sanity check: every published artifact must agree on the version.
-  # Runs before anything mutates a registry.
+  # Runs before anything mutates a registry. It reads files and publishes
+  # nothing, so it does not wait for ci-gate: the builds that follow it
+  # (`prebuild`, `docker-warm`) run while CI is still testing. Every job that
+  # writes to a registry, a release or a mirror names ci-gate in its own
+  # `needs`.
   # ---------------------------------------------------------------
   verify:
     name: Verify versions match tag
-    needs: ci-gate
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - id: v
         shell: bash
         run: |
@@ -127,7 +130,7 @@ jobs:
   # ---------------------------------------------------------------
   publish-npm:
     name: Publish npm packages
-    needs: verify
+    needs: [verify, ci-gate]
     runs-on: ubuntu-24.04
     # NPM_TOKEN lives under the `Production` environment (not as a
     # repository secret). Declaring the environment here is what grants
@@ -137,7 +140,7 @@ jobs:
       contents: read
       id-token: write        # required for npm provenance
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           # Pin to the same version the repo declares in package.json's
@@ -146,7 +149,7 @@ jobs:
           # failing with "missing authentication" even though
           # NODE_AUTH_TOKEN was set. Pin tracks `packageManager`.
           bun-version: "1.4.4"
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           package-manager-cache: false
           node-version: 22
@@ -344,8 +347,13 @@ jobs:
           # the loop then cannot go green no matter how long it runs. v0.9.1
           # failed all 20 attempts over 5 minutes while @pylonsync/loro had
           # been on the registry the whole time, which also skipped the
-          # notify-cloud job downstream. Step 1 already proved the versions
-          # are live, so a failure here is a real dependency-graph problem.
+          # notify-cloud job downstream.
+          #
+          # Twenty attempts, 15 seconds apart. Step 1 proves the versions are
+          # listed, and a listed version's tarball can still answer 404 for
+          # a while: v0.22.78 failed all of five attempts (75 seconds) on
+          # sdk-0.22.78.tgz, which was downloadable minutes later, and the
+          # failure skipped notify-cloud.
           POSTFLIGHT_DIR="$(mktemp -d)"
           (
             cd "$POSTFLIGHT_DIR"
@@ -361,8 +369,8 @@ jobs:
               attempt=$((attempt + 1))
               BUN_INSTALL_CACHE_DIR="$POSTFLIGHT_DIR/cache-$attempt" \
                 bun install --no-save 2>&1 | tee install.log && break
-              if [[ "$attempt" -ge 5 ]]; then
-                echo "::error::Postflight: bun install of the published @pylonsync graph FAILED 5 times with a fresh cache each time, after the registry confirmed every version. This is a real unsatisfiable dependency graph." >&2
+              if [[ "$attempt" -ge 20 ]]; then
+                echo "::error::Postflight: bun install of the published @pylonsync graph FAILED 20 times over 5 minutes with a fresh cache each time, after the registry confirmed every version. Either a tarball is still not downloadable or the dependency graph cannot be satisfied; install.log below says which." >&2
                 cat install.log >&2
                 exit 5
               fi
@@ -388,7 +396,7 @@ jobs:
   # RELEASES_REPO_TOKEN works if it covers them.
   publish-mirrors:
     name: Mirror ${{ matrix.folder }}
-    needs: verify
+    needs: [verify, ci-gate]
     runs-on: ubuntu-24.04
     environment: Production
     strategy:
@@ -406,7 +414,7 @@ jobs:
           - folder: packages/create-pylon/templates
             repo: pylonsync/pylon-templates
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Copy ${{ matrix.folder }} to ${{ matrix.repo }}
         env:
           TOKEN: ${{ secrets.MIRROR_REPOS_TOKEN || secrets.RELEASES_REPO_TOKEN }}
@@ -436,11 +444,11 @@ jobs:
   # pylon-replication first: the guest crate depends on it.
   publish-shard-guest:
     name: Publish pylon-replication + pylon-shard-guest
-    needs: verify
+    needs: [verify, ci-gate]
     runs-on: ubuntu-24.04
     environment: Production
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
         with:
           targets: wasm32-unknown-unknown
@@ -468,20 +476,28 @@ jobs:
             done
           done
 
-  binaries:
-    name: binary (${{ matrix.target }})
-    needs: [verify, ci-gate]
+  # ---------------------------------------------------------------
+  # macOS and Windows binaries, built while CI is still testing.
+  #
+  # These builds take 14 and 19 minutes. They used to start only after
+  # ci-gate, so a release was the CI run (36 minutes) plus the Windows build,
+  # one after the other. This job needs only `verify`, publishes nothing, and
+  # leaves each packaged binary as a workflow artifact. `binaries` uploads it
+  # to the release after ci-gate passes; if CI fails, nothing left this
+  # workflow.
+  #
+  # The Linux binary is not built here: `binaries` takes it from the CI run.
+  # ---------------------------------------------------------------
+  prebuild:
+    name: build (${{ matrix.target }})
+    needs: verify
     permissions:
-      actions: read
-      contents: write
+      contents: read
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
@@ -514,13 +530,16 @@ jobs:
           # the target ABI is msvc. A SAML-disabled Windows variant was
           # never on the table.
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
+      # Restore only. A cache saved on a tag ref can be read by that tag
+      # alone, so saving one here costs time and space in the repository's
+      # 10 GB cache and no later release can use it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
-        if: runner.os != 'Linux'
+        with:
+          save-if: false
       - if: runner.os == 'macOS'
         timeout-minutes: 15
         run: |
@@ -533,35 +552,13 @@ jobs:
       # `pylon-studio-api`'s build.rs requires `web/dist/index.html` to
       # exist. Build the Studio UI bundle before cargo runs.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
-        if: runner.os != 'Linux'
         with:
           bun-version: "1.4.4"
       - name: Build Studio UI bundle
-        if: runner.os != 'Linux'
         working-directory: crates/studio_api/web
         shell: bash
         run: bun install --frozen-lockfile && bun run build
-      - name: Restore Linux binary from successful CI
-        if: runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_RUN_ID: ${{ needs.ci-gate.outputs.run-id }}
-          TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The gate selects a successful main-branch run for this exact commit.
-          gh run download "$CI_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "ci-release-$TARGET" --dir "target/$TARGET/release"
-          chmod +x "target/$TARGET/release/pylon"
-          test "$(target/$TARGET/release/pylon --version)" = "pylon $VERSION"
-          # The shared library list, the glibc floor, and a start on the
-          # distros people install on.
-          scripts/verify-linux-binary.sh "target/$TARGET/release/pylon"
-          scripts/smoke-linux-binary.sh "target/$TARGET/release/pylon"
       - name: Build
-        if: runner.os != 'Linux'
         run: cargo build --release --locked --bin pylon --target ${{ matrix.target }}
       # The SAML verifier links libxmlsec1, which on macOS comes from Homebrew,
       # so a fresh build carries absolute /opt/homebrew paths and dyld aborts on
@@ -583,27 +580,28 @@ jobs:
 
       # Artifact names must match what install.sh and Formula/pylon.rb
       # expect: pylon-${TAG}-${TARGET}.{tar.gz,zip}
-      - name: Package (unix)
+      #
+      # macOS carries its vendored dylibs in lib/ (see the bundle step above)
+      # and the binary resolves them via @loader_path, so the archive has to
+      # keep the two side by side.
+      - name: Package (macOS)
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
-          OS_NAME: ${{ runner.os }}
         run: |
           set -euo pipefail
           cd "target/$TARGET/release"
-          # macOS carries its vendored dylibs in lib/ (see the bundle step above)
-          # and the binary resolves them via @loader_path, so the archive has to
-          # keep the two side by side. The Linux build links its C dependencies
-          # statically (docker/linux-release) and ships the binary alone.
-          if [ "$OS_NAME" = "macOS" ]; then
-            tar czf "../../../pylon-$TAG-$TARGET.tar.gz" pylon lib
-          else
-            tar czf "../../../pylon-$TAG-$TARGET.tar.gz" pylon
-          fi
+          tar czf "../../../pylon-$TAG-$TARGET.tar.gz" pylon lib
+          cd ../../..
+          shasum -a 256 "pylon-$TAG-$TARGET.tar.gz" > "pylon-$TAG-$TARGET.tar.gz.sha256"
       # The Windows build links its C dependencies statically (see the vcpkg
       # setup above), so the archive is the single .exe.
+      #
+      # install.ps1 and install.sh both read the hash as the first
+      # whitespace-separated field, so match `sha256sum`'s "<hash>  <name>"
+      # shape rather than Get-FileHash's default object rendering.
       - name: Package (windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -612,35 +610,115 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          Compress-Archive -Path "target/$env:TARGET/release/pylon.exe" `
-            -DestinationPath "pylon-$env:TAG-$env:TARGET.zip"
-      - name: Compute SHA256 (unix)
-        if: matrix.archive == 'tar.gz' && runner.os == 'Linux'
+          $asset = "pylon-$env:TAG-$env:TARGET.zip"
+          Compress-Archive -Path "target/$env:TARGET/release/pylon.exe" -DestinationPath $asset
+          $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLower()
+          "$hash  $asset" | Out-File -FilePath "$asset.sha256" -Encoding ascii -NoNewline
+      # The archive and its hash for the release, and the raw binary (with
+      # lib/ on macOS) for the npm platform package. The paths share the
+      # repository root as their common parent, so `binaries` downloads them
+      # back to the same places.
+      - name: Upload the packaged binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pylon-prebuilt-${{ matrix.target }}
+          path: |
+            pylon-${{ github.ref_name }}-${{ matrix.target }}.*
+            target/${{ matrix.target }}/release/pylon
+            target/${{ matrix.target }}/release/pylon.exe
+            target/${{ matrix.target }}/release/lib
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # Publish the binaries: after ci-gate, and only then.
+  #
+  # Linux comes from the CI run the gate selected. macOS and Windows come
+  # from `prebuild`. Nothing is compiled here.
+  # ---------------------------------------------------------------
+  binaries:
+    name: binary (${{ matrix.target }})
+    needs: [verify, ci-gate, prebuild]
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Not built: x86_64-unknown-linux-musl and aarch64-unknown-linux-gnu.
+          # The Linux binary comes from ci.yml's build job, which builds for
+          # the runner's architecture in the docker/linux-release image.
+          # aarch64 needs an arm64 runner in that job's matrix plus a
+          # cli-linux-arm64 npm package; musl needs a musl build image.
+          - target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Restore Linux binary from successful CI
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ needs.ci-gate.outputs.run-id }}
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        shell: bash
         run: |
-          sha256sum pylon-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            > pylon-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-      - name: Compute SHA256 (macOS)
-        if: matrix.archive == 'tar.gz' && runner.os == 'macOS'
-        run: |
-          shasum -a 256 pylon-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            > pylon-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-      # install.ps1 and install.sh both read the hash as the first
-      # whitespace-separated field, so match `sha256sum`'s "<hash>  <name>"
-      # shape rather than Get-FileHash's default object rendering.
-      - name: Compute SHA256 (windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
+          set -euo pipefail
+          # The gate selects a successful main-branch run for this exact commit.
+          gh run download "$CI_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "ci-release-$TARGET" --dir "target/$TARGET/release"
+          chmod +x "target/$TARGET/release/pylon"
+          test "$(target/$TARGET/release/pylon --version)" = "pylon $VERSION"
+          # The shared library list, the glibc floor, and a start on the
+          # distros people install on.
+          scripts/verify-linux-binary.sh "target/$TARGET/release/pylon"
+          scripts/smoke-linux-binary.sh "target/$TARGET/release/pylon"
+      # The Linux build links its C dependencies statically
+      # (docker/linux-release) and ships the binary alone.
+      - name: Package (Linux)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $asset = "pylon-$env:TAG-$env:TARGET.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLower()
-          "$hash  $asset" | Out-File -FilePath "$asset.sha256" -Encoding ascii -NoNewline
+          set -euo pipefail
+          cd "target/$TARGET/release"
+          tar czf "../../../pylon-$TAG-$TARGET.tar.gz" pylon
+          cd ../../..
+          sha256sum "pylon-$TAG-$TARGET.tar.gz" > "pylon-$TAG-$TARGET.tar.gz.sha256"
+      - name: Download the binary `prebuild` packaged
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pylon-prebuilt-${{ matrix.target }}
+          path: .
+      - name: Check the archive against its hash
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          asset="pylon-$TAG-$TARGET.$ARCHIVE"
+          test -s "$asset"
+          want="$(cut -d' ' -f1 "$asset.sha256")"
+          got="$(sha256sum "$asset" | cut -d' ' -f1)"
+          if [[ "$want" != "$got" ]]; then
+            echo "::error::$asset does not match the hash prebuild recorded ($got != $want)"
+            exit 1
+          fi
       # Publish to the private source repo (so internal tooling, the
       # release-please flow, and crates/npm jobs all observe the same tag).
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
         with:
           files: |
             pylon-${{ github.ref_name }}-${{ matrix.target }}.*
@@ -649,7 +727,7 @@ jobs:
       # binaries reachable while the source repo is still private. Append-only
       # against an existing release tag (idempotent across matrix jobs).
       - name: Publish to public release repo
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
         with:
           repository: pylonsync/pylon-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
@@ -663,7 +741,7 @@ jobs:
       # @pylonsync/cli-* package directly.
       - name: Upload raw binary artifact
         if: matrix.archive == 'tar.gz'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: pylon-bin-${{ matrix.target }}
           # lib/ only exists for macOS (the vendored libxmlsec1 closure) and
@@ -680,7 +758,7 @@ jobs:
       # `publish-cli-npm` maps over.
       - name: Upload raw binary artifact (windows)
         if: matrix.archive == 'zip'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: pylon-bin-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/pylon.exe
@@ -699,18 +777,18 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version: "1.4.4"
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           package-manager-cache: false
           node-version: 22
           registry-url: https://registry.npmjs.org
       # Pull every binary artifact uploaded by the binaries matrix.
       # Each lands at artifacts/<artifact-name>/pylon.
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           path: artifacts
           pattern: pylon-bin-*
@@ -849,13 +927,88 @@ jobs:
           set -euo pipefail
           node scripts/npm-postflight.mjs packages/cli-darwin-arm64/package.json packages/cli-linux-x64/package.json packages/cli-win32-x64/package.json packages/cli/package.json
 
-  docker:
+  # The runtime and builder images, built while CI is still testing and
+  # handed to `docker` as files. Nothing is pushed here. `docker` loads the
+  # two files after ci-gate and pushes them, so its time is the push.
+  #
+  # The images travel as workflow artifacts, not through the build cache. The
+  # first version of this job (0.22.80) built into the GitHub Actions cache
+  # and `docker` built again from it: every step missed, and the runtime
+  # image compiled a second time for 13 minutes. That cache shares the
+  # repository's 10 GB limit with the Rust caches and is evicted without
+  # notice; an artifact is not.
+  #
+  # The images carry their final names and labels, so `docker` only pushes.
+  # The dev image is not built here: it is built on the runtime image of this
+  # version, which exists only after `docker` pushes it.
+  docker-prebuild:
+    name: docker build (no push)
     needs: verify
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/pylon
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      # `outputs: type=docker` writes an image archive `docker load` reads.
+      # That exporter cannot carry a provenance attestation, so it is off;
+      # the images are public and built from this tagged commit.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64
+          provenance: false
+          outputs: type=docker,dest=${{ runner.temp }}/pylon-runtime.tar
+          cache-from: type=gha,scope=pylon-runtime
+          cache-to: type=gha,mode=max,scope=pylon-runtime
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        id: meta-builder
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/pylon-builder
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: builder/Dockerfile
+          tags: ${{ steps.meta-builder.outputs.tags }}
+          labels: ${{ steps.meta-builder.outputs.labels }}
+          platforms: linux/amd64
+          provenance: false
+          outputs: type=docker,dest=${{ runner.temp }}/pylon-builder.tar
+          cache-from: type=gha,scope=pylon-builder
+          cache-to: type=gha,mode=max,scope=pylon-builder
+      - name: Upload the images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pylon-images
+          path: |
+            ${{ runner.temp }}/pylon-runtime.tar
+            ${{ runner.temp }}/pylon-builder.tar
+          retention-days: 1
+          if-no-files-found: error
+          # The archives are already compressed layer by layer.
+          compression-level: 0
+
+  docker:
+    needs: [verify, ci-gate, docker-prebuild]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -912,7 +1065,7 @@ jobs:
           check pylon-builder builder
           check pylon-dev     dev
 
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/pylon
@@ -920,34 +1073,39 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
-        if: steps.immutable.outputs.pylon != 'true'
+      # The runtime and builder images come from `docker-prebuild`, already
+      # named and labelled. Load them and push each tag.
+      - name: Download the images `docker-prebuild` built
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Single-platform for now. linux/arm64 via QEMU emulation
-          # quadruples the build time (45+ min cold, painful even
-          # warm) and we have no native arm64 runners. Add it back
-          # once we either: (a) introduce a separate arm64 build job
-          # on a GitHub-hosted ARM runner, or (b) accept the wait
-          # and queue parallel jobs by platform via matrix.
-          platforms: linux/amd64
-          # GHA cache backend persists buildx layers across runs so
-          # the cargo dep tree (~80% of build time) doesn't recompile
-          # unless Cargo.lock actually changed. mode=max preserves
-          # intermediate layers, not just the final image — saves
-          # the rust-builder stage's deps cache too.
-          # Each image needs its own scope to preserve all three caches.
-          cache-from: type=gha,scope=pylon-runtime
-          cache-to: type=gha,mode=max,scope=pylon-runtime
+          name: pylon-images
+          path: ${{ runner.temp }}/images
+      - name: Load the images
+        shell: bash
+        env:
+          DIR: ${{ runner.temp }}/images
+        run: |
+          set -euo pipefail
+          docker load --input "$DIR/pylon-runtime.tar"
+          docker load --input "$DIR/pylon-builder.tar"
+      - name: Push the runtime image
+        if: steps.immutable.outputs.pylon != 'true'
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker image inspect "$tag" >/dev/null
+            docker push "$tag"
+          done <<<"$TAGS"
 
       # pylon-dev: the cloud dev-workspace image, the runtime image just
       # pushed plus the coding agent's browser and web search
       # (docker/dev.Dockerfile). Customer apps never boot it, so Chromium
       # stays out of the runtime image.
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         id: meta-dev
         with:
           images: ghcr.io/${{ github.repository_owner }}/pylon-dev
@@ -955,7 +1113,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         if: steps.immutable.outputs.dev != 'true'
         with:
           context: .
@@ -972,7 +1130,7 @@ jobs:
       # pylon-builder: the ephemeral image the Cloud build-artifact pipeline
       # runs on a throwaway Fly machine (builder/Dockerfile). Tiny + fast to
       # build (Bun base + one script), so it rides the same release.
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         id: meta-builder
         with:
           images: ghcr.io/${{ github.repository_owner }}/pylon-builder
@@ -980,17 +1138,18 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+      - name: Push the builder image
         if: steps.immutable.outputs.builder != 'true'
-        with:
-          context: .
-          file: builder/Dockerfile
-          push: true
-          tags: ${{ steps.meta-builder.outputs.tags }}
-          labels: ${{ steps.meta-builder.outputs.labels }}
-          platforms: linux/amd64
-          cache-from: type=gha,scope=pylon-builder
-          cache-to: type=gha,mode=max,scope=pylon-builder
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta-builder.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker image inspect "$tag" >/dev/null
+            docker push "$tag"
+          done <<<"$TAGS"
 
   # ---------------------------------------------------------------
   # Tell Pylon Cloud the release exists so its PYLON_RELEASE pin moves.

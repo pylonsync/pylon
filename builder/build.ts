@@ -12,18 +12,37 @@
 // Env contract (all signed urls minted by the control plane; the builder holds
 // no standing credentials):
 //   PYLON_BUILD_SOURCE_URL          signed GET → source.tar.gz
+//   PYLON_BUILD_SOURCE_STRIP        leading directories to drop from the
+//                                    archive (1 for a GitHub archive; unset
+//                                    for an upload)
+//   PYLON_BUILD_SOURCE_PUT_URL      signed PUT ← the unpacked source as a
+//                                    .tar.gz (set for a GitHub archive: the
+//                                    control plane keeps each deploy's source)
 //   PYLON_ARTIFACT_PUT_URL          signed PUT ← bundle.tar.gz  (ct: application/gzip)
 //   PYLON_ARTIFACT_COMPLETE_PUT_URL signed PUT ← .complete JSON {sha256,size}
 //   PYLON_ARTIFACT_LOG_PUT_URL      signed PUT ← build.log (optional; the
 //                                    control plane surfaces it in the dashboard)
+//   PYLON_SERVICES_PUT_URL          signed PUT ← services.tar.gz (set by a
+//                                    control plane that deploys services)
 //   PYLON_BUILD_ID                  for logs
 
 import { existsSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
+import { declaredServices, MAX_SERVICES_ARCHIVE_BYTES, packServices, type PackedService } from "./pylon-build-services";
+import {
+	downloadSource,
+	extractCommand,
+	installPlan,
+	packCommand,
+	stripComponents,
+	uploadSource,
+} from "./pylon-build-source";
 
 const SRC = "/build/src";
 const SOURCE_TAR = "/build/source.tar.gz";
 const BUNDLE = "/build/bundle.tar.gz";
+const SERVICES_STAGE = "/build/services";
+const SERVICES_TAR = "/build/services.tar.gz";
 
 // --- Build-log capture ---------------------------------------------------
 // The machine self-destructs, so its stdout (Fly logs) is gone by the time
@@ -164,28 +183,39 @@ async function main() {
 	const buildId = process.env.PYLON_BUILD_ID ?? "unknown";
 	console.log(`[builder] build ${buildId} starting`);
 
-	// 1. Fetch + extract source.
+	// 1. Fetch + extract source. The source URLs leave the environment before
+	//    any of the app's own scripts run: a GitHub archive URL carries a token.
+	const strip = stripComponents(process.env.PYLON_BUILD_SOURCE_STRIP);
+	const sourcePutUrl = process.env.PYLON_BUILD_SOURCE_PUT_URL;
+	delete process.env.PYLON_BUILD_SOURCE_URL;
+	delete process.env.PYLON_BUILD_SOURCE_PUT_URL;
 	await sh(["mkdir", "-p", SRC]);
-	const srcResp = await fetch(sourceUrl);
-	if (!srcResp.ok) throw new Error(`fetch source: HTTP ${srcResp.status}`);
-	await Bun.write(SOURCE_TAR, srcResp);
-	await sh(["tar", "xzf", SOURCE_TAR, "-C", SRC]);
+	const sourceBytes = await downloadSource(sourceUrl, SOURCE_TAR);
+	console.log(`[builder] source archive: ${(sourceBytes / 1_048_576).toFixed(1)} MB`);
+	await sh(extractCommand(SOURCE_TAR, SRC, strip));
+	if (sourcePutUrl) {
+		// Before the install, so the copy holds the repository's files only.
+		await sh(packCommand(SOURCE_TAR, SRC, await readdir(SRC)));
+		await uploadSource(sourcePutUrl, SOURCE_TAR);
+	}
+	await rm(SOURCE_TAR, { force: true });
 
 	// 2. Install deps.
 	//
-	//    PYLON_APP_SUBDIR (set by the control plane) marks a MONOREPO deploy: the
-	//    source is the whole (pruned) workspace and the app lives in a subdir.
-	//    Two very different install strategies:
-	const appSubdir = (process.env.PYLON_APP_SUBDIR ?? "").replace(
-		/^\/+|\/+$/g,
-		"",
-	);
-	const isWorkspaceDeploy = appSubdir.length > 0;
+	//    PYLON_APP_SUBDIR (set by the control plane) marks a deploy from a
+	//    subdirectory of a repository: the source is the whole repository and
+	//    the app lives in the subdir. When the repository root is a JavaScript
+	//    workspace, install once there; otherwise install the app on its own in
+	//    its subdir (see installPlan).
+	const appSubdir = process.env.PYLON_APP_SUBDIR ?? "";
+	const {
+		appDir,
+		installDir,
+		workspace: isWorkspaceDeploy,
+	} = installPlan(SRC, appSubdir);
 	// Set when we filled in `workspace:*` specs below; the marker uses it to
 	// tell a version the app ASKED for from one we supplied.
 	let workspaceRewritten = false;
-	// Directory the app's own build script (if any) runs in.
-	const appDir = isWorkspaceDeploy ? `${SRC}/${appSubdir}` : SRC;
 
 	if (isWorkspaceDeploy) {
 		// Workspace deploy: install ONCE at the workspace root. bun resolves every
@@ -196,8 +226,13 @@ async function main() {
 		// matches the (rewritten) pruned workspace, but we don't force --frozen:
 		// the pruning may have trimmed members, so let bun re-resolve cleanly.
 		console.log(`[builder] monorepo workspace deploy — app subdir: ${appSubdir}`);
-		await sh(["bun", "install"], SRC);
+		await sh(["bun", "install"], installDir);
 	} else {
+		if (installDir !== SRC) {
+			console.log(
+				`[builder] app subdir ${appSubdir} in a repository with no root package.json — installing the app on its own`,
+			);
+		}
 		// Single-app deploy: the source is one app carved out of a monorepo, so
 		// its package.json can still reference sibling workspace packages —
 		// `"@pylonsync/*": "workspace:*"`. With no workspace root, `bun install`
@@ -207,7 +242,7 @@ async function main() {
 		// VERSION, matching the runtime image; falls back to "latest") so they
 		// resolve from npm. NOTE: this only works for PUBLISHED workspace deps;
 		// an unpublished one (e.g. examples/_shared) needs the monorepo path above.
-		const pkgPath = `${SRC}/package.json`;
+		const pkgPath = `${installDir}/package.json`;
 		try {
 			const pkg = (await Bun.file(pkgPath).json()) as Record<string, unknown>;
 			const sdkVersion = process.env.PYLON_SDK_VERSION || "latest";
@@ -240,16 +275,16 @@ async function main() {
 		// workspace specifiers: the lockfile that rode along is the monorepo's, so
 		// a frozen install against it always fails. Drop it so bun re-resolves.
 		if (workspaceRewritten) {
-			await rm(`${SRC}/bun.lock`, { force: true });
-			await rm(`${SRC}/bun.lockb`, { force: true });
+			await rm(`${installDir}/bun.lock`, { force: true });
+			await rm(`${installDir}/bun.lockb`, { force: true });
 		}
 		const hasLock =
 			!workspaceRewritten &&
-			((await Bun.file(`${SRC}/bun.lock`).exists()) ||
-				(await Bun.file(`${SRC}/bun.lockb`).exists()));
+			((await Bun.file(`${installDir}/bun.lock`).exists()) ||
+				(await Bun.file(`${installDir}/bun.lockb`).exists()));
 		await sh(
 			hasLock ? ["bun", "install", "--frozen-lockfile"] : ["bun", "install"],
-			SRC,
+			installDir,
 		);
 	}
 
@@ -393,6 +428,45 @@ async function main() {
 		await Bun.write(`${appDir}/pylon.manifest.json`, manifestText);
 	}
 
+	// 3b-ter. Pack the services the app declares. They leave in their own
+	// archive: the control plane deploys each one on its own machine, and the
+	// app goes live only after they answer.
+	let services: PackedService[] = [];
+	let servicesArchive: { hex: string; size: number } | null = null;
+	const declared = declaredServices(
+		await Bun.file(`${appDir}/pylon.manifest.json`).json(),
+	);
+	if (declared.length > 0) {
+		const servicesPutUrl = process.env.PYLON_SERVICES_PUT_URL;
+		if (!servicesPutUrl) {
+			throw new Error(
+				`the app declares ${declared.length} service(s), and this host does not deploy services`,
+			);
+		}
+		services = await packServices({
+			appDir,
+			services: declared,
+			stageDir: SERVICES_STAGE,
+			archivePath: SERVICES_TAR,
+			run: sh,
+		});
+		servicesArchive = await sha256(SERVICES_TAR);
+		if (servicesArchive.size > MAX_SERVICES_ARCHIVE_BYTES) {
+			throw new Error(
+				`services archive is ${(servicesArchive.size / 1048576).toFixed(1)} MB, over the ${MAX_SERVICES_ARCHIVE_BYTES / 1048576} MB limit`,
+			);
+		}
+		const resp = await fetch(servicesPutUrl, {
+			method: "PUT",
+			headers: { "content-type": "application/gzip" },
+			body: Bun.file(SERVICES_TAR),
+		});
+		if (!resp.ok) throw new Error(`upload services: HTTP ${resp.status}`);
+		console.log(
+			`[builder] packed ${services.length} service(s): ${services.map((s) => s.declaration.name).join(", ")}`,
+		);
+	}
+
 	let clientAssetsPublished = false;
 	const publicPrefix = process.env.PYLON_PUBLIC_PREFIX ?? "";
 	const assetsPutUrl = process.env.PYLON_ASSETS_PUT_URL ?? "";
@@ -516,6 +590,11 @@ async function main() {
 		// the runtime rather than a request; the control plane must not treat
 		// it as an instruction to change anything.
 		sdkVersionSource: installed.source,
+		// The declared services with a hash of each one's files, and the
+		// archive they are in. Absent when the app declares none.
+		...(servicesArchive
+			? { services, servicesSha256: servicesArchive.hex, servicesSize: servicesArchive.size }
+			: {}),
 	});
 	console.log(`[builder] build ${buildId} done`);
 	// Flush the build log to Tigris BEFORE the COMPLETE marker so it's already

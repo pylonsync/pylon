@@ -1652,9 +1652,13 @@ export interface DomainContact {
   fax?: string;
 }
 
-/** Options for {@link Domains.register}. `purchasePrice` is a price ceiling —
- *  registration is refused if the real price is higher, so a premium name can't
- *  surprise-charge. Contacts default to the platform account's when omitted. */
+/** Options for {@link Domains.register}. `purchasePrice` is the most you will
+ *  pay, in dollars: the registration is refused when the price is higher.
+ *  With no `contacts.registrant`, the platform's contact is the registrant;
+ *  the other contacts are not used. One year is bought (`years` must be 1 or
+ *  unset) and the domain renews each year unless `autorenewEnabled` is false.
+ *  The platform holds the domain's DNS, so `nameservers` is refused.
+ *  `privacyEnabled` and `promoCode` are accepted and not used. */
 export interface RegisterDomainOptions {
   years?: number;
   autorenewEnabled?: boolean;
@@ -1698,14 +1702,15 @@ export interface Domains {
   list(): Promise<{ hosts: string[] }>;
   /** Search domain availability + pricing to buy. A `query` with a dot is an
    *  exact check ("acme.com"); a bare keyword ("acme") returns suggestions.
-   *  Requires the registrar (name.com) to be configured on the control plane. */
+   *  Prices are what your workspace is billed, in dollars. */
   search(
     query: string,
     opts?: { suggest?: boolean; tldFilter?: string[] },
   ): Promise<{ results: DomainAvailability[] }>;
-  /** REGISTER (buy) a domain for your end-customer. Spends money on the
-   *  platform's registrar account; requires a paid plan. Buying does not by
-   *  itself serve the app — attach a host with `add()` afterward. */
+  /** REGISTER (buy) a domain for your end-customer. Your workspace is billed
+   *  the price `search` gave, and the purchase cannot be refunded; requires a
+   *  paid plan. Buying does not by itself serve the app: attach a host with
+   *  `add()` afterward. The platform writes that host's DNS records. */
   register(
     domainName: string,
     opts?: RegisterDomainOptions,
