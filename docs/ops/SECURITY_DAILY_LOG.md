@@ -1143,80 +1143,72 @@ Earlier copied-handler and deployment follow-up still applies. Main now includes
 
 Next main area: secrets and deployment configuration. Retain atomic backup-code consumption, dependency migration, and the blocked monitoring changes as follow-up work.
 
+## 2026-11-18
 
-## 2026-11-22
+Reviewed main at `e4f35ecd8` (0.22.75). Created `security/daily-review-2026-11-18` in `/Users/ericc59/Dev/pylon-security-20261118`. The primary checkout remains at `ce9189551` with no tracked edits. Preserved its Python caches and all other worktrees. Read SECURITY.md, both October 27 reports, the security workflows, and daily findings through November 17. PR #85 has merged. Compared main with the previous review base, `c53a69bb`, and accounted for the shop fix already reviewed yesterday.
 
-Reviewed main at `0a76b60200be950f20b647e84007b51b97ca58fb` (0.22.80). Created `security/daily-review-2026-11-22` in `/Users/ericc59/Dev/pylon-security-20261122`. SSH fetch failed because its key was unavailable. Authenticated HTTPS fetch succeeded and confirmed the same main commit. The primary checkout had no tracked edits. Its Python caches and all other worktrees were preserved.
+Confirmed the existing daily task: `41200FED-A9A2-4F88-B1E6-2AB4C1389F25`, every day at 09:00 local time. Its next run is November 19. No duplicate task was created.
 
-Read SECURITY.md, both October 27 reports, security workflows, and prior daily reports. Read the November 18–21 entries from their separate worktrees. PR #86 contains signing-key exclusions. PR #87 contains dependency updates. PR #90 contains atomic backup-code consumption, Studio stream revocation, and overlapping dependency updates. PR #93 contains yesterday's review. These PRs remain open. The November 12 monitoring fixes remain local. Existing fixes were not reported as new findings. The daily task already runs at 09:00 local time. No duplicate task was created.
+### Secrets and deployment configuration
 
-Compared main with the last reviewed main commit, `6974745a8`. Reviewed the platform-admin organization-role change, service declarations and packaging, deploy environment checks, and release artifact handoff. The role change retains API-key exclusion and requires an existing organization membership. Service commands run as app build code. Public service endpoints require the service's own token check. The documented health endpoint must return no private data. Publishing jobs still depend on the CI gate. Native release artifacts and the external service control plane were not inspected.
+Reviewed runtime production defaults, generated Docker, Compose, Fly, and systemd files, Docker build contexts and copy stages, OIDC key persistence, and builder environment and log handling. Sampled secret-related runtime logging without reading deployed secret values. The builder runs trusted application build code with temporary artifact credentials. This review did not verify the external control plane's credential scope or expiry.
 
-### HTTP, CSRF, CORS, and WebSocket boundaries
+Reviewed the new database count operation, its strict aggregate policy gate and serverData rejection, file range and entity-tag handling, and SSR background revalidation. The new cache code strips cookies and Authorization from background requests. Selected tests cover private-file denial and the new count and cache behavior. No new runtime authorization bypass was confirmed in this scope.
 
-No new application boundary bypass was confirmed. Traced production CORS configuration, credentialed origin reflection, form-route CSRF checks, stale-bearer cookie fallback, and operator mutation authorization. Traced the main-port WebSocket cookie-origin check and its explicit-token path. Dedicated sync and shard handshakes read explicit tokens without session cookies. Reviewed frame limits and session sign-out behavior. Checked the dynamic trusted-host path and its exact-host trust model. This review does not establish that every browser or deployment configuration is safe.
+### Confirmed signing-key exposure and fix
 
-Sampled SaaS, consumer, AI Chat, and shop auth declarations. They use the shared auth defaults. Reviewed the copied root instructions and the new service token example. Existing generated apps still need explicit production origins and the prior copied-handler fixes. The local HTTP regressions cover form dispatch, invalid bearer fallback, admin body limits, room messages, private-field fanout, and socket closure on sign-out. No live production system was tested.
+The Docker ignore rules excluded databases and environment files but included OIDC private signing keys. `crates/auth/src/oidc_provider.rs::default_key_path` uses `oidc-signing-key.pem`. With OIDC enabled and a data directory inside the build context, a local run can create that file before an image build. The generated app Dockerfile copies the context into the final image. The repository Dockerfile also copies the context into its build stage and copies packages into the final image.
 
-### New dependency advisory and fix
+An attacker needs read access to an affected image, layer, or build cache. The key must still be trusted by a relying party for token forgery to affect that party. No application session is needed to extract the key from an accessible artifact. File mode 0600 does not prevent an image recipient from reading layer contents. This is a conditional high-impact credential exposure. No real key, production image, or relying party was accessed.
 
-Current RustSec data added `RUSTSEC-2026-0592` (`GHSA-hrj5-67jp-wqp9`). It affects `url` through 2.5.8. An attacker must supply a nested `blob:` URL to a caller of `Url::origin()` or `url::quirks::origin()`. Recursive origin calculation can exhaust the stack and abort the process. No authenticated access is required by the library operation itself. Application access requirements depend on the caller.
+Added recursive exclusions for `oidc-signing-key.pem` and `*.oidc-key.pem` to the repository and generated rules. The latter covers the name previously described in the OIDC source documentation. Corrected that stale source comment. Added operator guidance to SECURITY.md. Custom key names still require explicit exclusions or storage outside the context. Public CA certificate files remain available to the build.
 
-Source tracing found two direct origin calls. `crates/auth/src/lib.rs` rejects non-HTTP(S) schemes before the call. The CLI audit target parser also requires HTTP(S). No remote Pylon path to the vulnerable operation was established. This is a confirmed affected dependency, not a confirmed unauthenticated Pylon crash. The [upstream fix](https://github.com/servo/rust-url/pull/1186) changes nested and unsupported blob origins to opaque origins. HTTP(S) origin behavior remains available.
-
-Updated `url` to 2.5.9 in the root, search benchmark, and standalone SAML lockfiles. Cargo also updated required URL dependencies. The vendor update ran in a temporary copy because the vendor manifest cannot run as a standalone workspace inside the root checkout. No vendor manifest changed. Cargo/rustc 1.98.1 generated the locks. The repository uses stable Rust in CI and has no exact Rust toolchain pin.
-
-Regenerating the benchmark lock also selected main's required Wasmtime 49.0.7 and its coupled Cranelift packages. It refreshed local package versions to 0.22.80. This overlaps the pending benchmark fixes in PR #87 and PR #90. It is not a new Wasmtime finding. Heapless updates remain in those PRs. No advisory ignore, scan threshold, or authorization control changed.
-
-Added `crates/auth/tests/url_origin.rs`. The regression fails with 2.5.8 at two blob prefixes. It passes with 2.5.9 at both two and 10,000 prefixes. The shallow check prevents an old dependency from aborting the test process. The test also checks the runtime helper's scheme rejection and normal HTTPS origin behavior. The local run did not attempt a process-crashing HTTP exploit. An initial test compile used an unavailable Origin method; that test error was corrected before the before/after runs.
+Extended the real Docker context tests with synthetic signing-key files at the root and in a nested package. Both tests failed before the fix because the keys entered the image. Both pass after the fix. The tests use a scratch image, no network, and no real secrets. This also closes the earlier Docker-daemon validation gap for these context rules. Full runtime image builds were not performed.
 
 ### Current advisory scans
 
-OSV scanned all 12 tracked supported lockfiles before and after the update. Both scans returned 1 for findings. `tools/osv-gate.py` returned 0 both times under the existing severity policy. The new URL advisory had no CVSS score in this input, so the OSV gate did not block it. Cargo audit and Cargo deny did block it before the update. The scans are not clean.
+OSV scanned all 12 tracked supported lockfiles in the PR worktree. Scan exit: 1 for findings. Severity gate exit: 0. The scan is not clean.
 
-| Scope | Final result |
+| Scope | Result |
 | --- | --- |
-| Production/root Cargo | 37 advisory groups, down from 38 |
-| Root Bun | No reported matches |
-| Studio build tools | One existing minimatch group |
+| Production/root Cargo | 10 existing advisory groups |
+| Root Bun | 2 picomatch groups: 2.3.2 and 4.0.7 |
+| Studio build tools | 4 groups: existing minimatch and picomatch 2.3.2, 4.0.4, 4.0.7 |
 | Docker/build | No reported matches in three locks; manifest consistency passed |
-| Search benchmark | 36 advisory groups, down from 45 |
-| Vendor-only SAML | One Chrono maintenance group, down from two |
+| Search benchmark | 9 existing advisory groups |
+| Vendor-only SAML | 1 existing Chrono maintenance group |
 | Shard and Swift | No reported matches in four locks |
 
-Final Cargo audit and Cargo deny returned 0 under the existing policy. RustSec commit: `d1fe6ac3eba823a3515e849045f36dc34543885d`, updated November 22. Audit reported zero unsuppressed vulnerabilities, eight maintenance warnings, and 29 unsoundness warnings. Image-lock consistency and advisory-ignore date checks passed.
+[GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf) is newly reported by this daily scan. The advisory was updated November 17. It rates repeated-extglob denial of service as high severity and lists no patched release through picomatch 4.0.7. Lockfile tracing found Vite, tinyglobby, Parcel watcher, Jest, and Studio's single-file plugin chains. Inspected installed tinyglobby pattern compilation. No public runtime route that accepts attacker-controlled picomatch patterns was established. Exploitation requires control of a glob pattern passed to an affected caller. Keep build patterns and build configuration trusted. Bound build time and isolate build jobs. Track an upstream fix and test affected callers before upgrading. No safe version-only fix was available. No advisory was suppressed.
 
-Heapless 0.9.2 remains on main with an update pending in PR #87 and PR #90. Its older 0.7 and 0.8 caller chains need a tested migration. Studio minimatch still needs a tested migration from 10.2.5 to fixed 11.0.1; keep build patterns trusted. Chrono maintenance, im and sized-chunks memory safety, and the RSA exception remain unresolved. Passing gates do not resolve these risks.
+Cargo audit and Cargo deny returned 0 in the PR worktree. RustSec commit: `472a4c9a785030434f15d7da84964d60fbe789ab`, updated November 18. Audit reported zero unsuppressed vulnerabilities, eight maintenance warnings, and two unsoundness warnings. Deny passed advisories, bans, licenses, and sources. Image-lock and advisory-ignore checks passed. Chrono, im, sized-chunks, minimatch, and the RSA exception remain unresolved as recorded previously. No dependency or ignore file changed.
+
+Initial scans also ran in the stale primary checkout. OSV returned 1; its severity gate returned 0. Cargo audit and deny returned 1. Audit reported the previously fixed quinn-proto and quinn-udp advisories there. Those stale results are not new main findings. They confirm that the primary branch must not be used as a current release source. The isolated main-based worktree includes the prior fixes. It was not necessary to overwrite the primary checkout.
 
 ### Verification and gaps
 
-Used pinned Bun 1.4.4 through `npm exec --yes --package=bun@1.4.4`. Root and Studio frozen installs passed. Built the current Studio source, including its TypeScript check. Rust checks used the primary checkout's build cache. Local evidence uses `/tmp/pylon-security-20261122-*`.
+Used pinned Bun 1.4.4 through `npm exec --yes --package=bun@1.4.4`. The frozen root install passed. Rust tests used the primary checkout's build cache and a copy of its existing Studio bundle. Studio was not rebuilt. Local evidence uses `/tmp/pylon-security-20261118-*`.
 
 | Command | Result |
 | --- | --- |
-| `cargo test --locked -p pylon-auth --test url_origin`, with original lock | One expected assertion failure; one passed |
-| `cargo test --locked -p pylon-auth --test url_origin --lib`, patched | 502 passed |
-| `cargo test --locked -p pylon-runtime --test csrf_form_route --test bearer_cookie_fallback --test admin_mutation_security --test rooms_ws_push --test ws_live_fanout` | 21 passed |
-| `cargo test --locked -p pylon-runtime --lib origin` | 8 passed |
-| `cargo test --locked -p pylon-plugin --lib csrf` | 14 passed |
-| `cargo test --locked -p pylon-runtime --lib request_auth` | 7 passed |
-| `cargo check --locked --manifest-path benchmarks/search/Cargo.toml` | Passed |
-| `cargo check --locked` in the temporary standalone SAML copy | Passed |
-| `bun test builder/pylon-build-services.test.ts packages/sdk/src/service-config.test.ts` | 7 passed |
-| `node --test packages/create-pylon/test/scaffold.test.mjs` | 125 passed |
-| `python3 -m unittest discover -s tools -p 'test_*.py' -v` | 3 scanner tests passed; 2 Docker context tests failed because Docker was unavailable |
-| Root and Studio frozen installs; Studio `bun run build` | Passed |
-| Final OSV scan and severity gate | Scan exit 1; gate exit 0 |
-| Final `cargo audit --json` and `cargo deny check` | Exit 0 with warnings above |
+| Docker context regressions before fix | Both failed on included signing keys |
+| `python3 -m unittest discover -s tools -p 'test_*.py' -v` after fix | 5 passed, including both real Docker context builds |
+| `cargo test --locked -p pylon-cli commands::deploy::tests` | 11 passed |
+| `cargo test --locked -p pylon-runtime --test ssr_stale_while_revalidate --test functions_count --test file_serving` | 10 passed |
+| `cargo test --locked -p pylon-functions --lib count_` | 3 passed |
+| Bun tests: shop checkout, B2B, AI Studio, signed-file examples | 29 passed |
+| `node --test packages/create-pylon/test/scaffold.test.mjs` | 19 passed |
+| `python3 tools/scan-lockfiles.py` and `tools/osv-gate.py` | Scan exit 1; gate exit 0 |
+| Cargo audit and Cargo deny in PR worktree | Exit 0 with existing warnings |
 | Image-lock and advisory-ignore checks | Passed |
-| `cargo fmt --all -- --check` | Passed after formatting the new test |
+| `cargo fmt --all -- --check` and `git diff --check` | Passed |
 
-Start the local Docker daemon and repeat the context tests. No full image build or image vulnerability scan ran. Full workspace tests, PostgreSQL integration, browser exploitation, all template handlers, native clients, release builds, native C library scans, deployed secrets, cloud permissions, and Nix inputs were not checked. Existing compiler and Vite warnings remain. Template tests do not exercise complete generated apps over HTTP.
+The changed Rust generator compiled through the deployment tests. No TypeScript implementation changed, so package type checks and builds were not repeated. Full workspace tests, PostgreSQL integration, multi-replica concurrency, native clients, release builds, full image builds and vulnerability scans, native C library scans, deployed secrets, cloud permissions, and Nix inputs were not checked. Existing compiler warnings remain. No production service was tested.
 
-### Deployment steps and next review
+### Deployment steps and remaining work
 
-Rebuild and release the runtime, CLI, and Docker images with the updated locks. Existing generated apps need the patched runtime. Apps with independent Rust locks must update and scan their own URL dependency. Today's change requires no copied TypeScript handler edit. Prior B2B, AI Studio, shop, signed-file, and signing-key exclusion steps still apply.
+Existing generated Docker apps must add the key exclusions and rebuild. A CLI upgrade alone does not edit existing Docker files. Keep custom key paths outside the context or exclude them explicitly. If an accessible old image or cache included a trusted key, rotate it, update relying parties, and remove affected artifacts. Removing a key in a later image does not erase older layers.
 
-Review the pending fixes through the normal PR process. Account for benchmark lock overlap with PR #87 and PR #90. Until PR #90 is deployed, require a current authenticator code for sensitive operations and close existing Studio streams when revoking access. Keep custom signing-key paths outside Docker contexts until PR #86 is applied. The local monitoring fixes still need a workflow-authorized push.
+The backup-code consumption race still needs an atomic storage operation and SQLite/PostgreSQL concurrency tests. Until fixed, require a current authenticator code through an application gate for sensitive operations. The November 12 monitoring fixes remain local on their separate branch because the earlier push credential lacked workflow scope. They were not overwritten or reported as new findings. The release-history and native-library scan gaps remain. Prior copied-handler and runtime deployment steps still apply.
 
-Reviewed the final test, lockfile, and report diff. `git diff --check` passed. This run prepares a commit and PR under the user's final instruction. No merge, release, or deployment is performed. Next main area: files, SSRF, and path traversal. Include the new service archive paths and retain the pending dependency migrations and monitoring fixes.
+This run commits the fix, tests, and report and pushes a PR under the user's final instruction. No merge, release, or deployment is performed. Next main area: dependency and build security. Retain the picomatch follow-up, dependency migrations, atomic backup-code consumption, and blocked monitoring changes.
