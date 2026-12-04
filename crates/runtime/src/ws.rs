@@ -628,23 +628,48 @@ impl Shard {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            // An admin with NO active tenant bypasses read-policy checks; an
-            // admin WITH an active tenant is scoped like a member (matches the
-            // policy engine + the entity-list/sync read paths — see
-            // AuthContext::is_unscoped_admin). Replication `syncScope` applies
-            // on top for every subscriber, matching `/api/sync/pull` delta sync.
-            let row_visible = |row: Option<&serde_json::Value>| -> bool {
-                (auth.is_unscoped_admin()
+            let read_allowed = |row: Option<&serde_json::Value>| -> bool {
+                auth.is_unscoped_admin()
                     || matches!(
                         policy.check_entity_read(&event.entity, &auth, row),
                         PolicyResult::Allowed
-                    ))
+                    )
+            };
+            let row_visible = |row: Option<&serde_json::Value>| -> bool {
+                read_allowed(row)
                     && matches!(
                         policy.check_sync_scope(&event.entity, &auth, row),
                         PolicyResult::Allowed
                     )
             };
-            let payload: &Arc<str> = if row_visible(event.data.as_ref()) {
+            let payload: &Arc<str> = if matches!(event.kind, ChangeKind::Delete) {
+                if !read_allowed(event.data.as_ref()) {
+                    denied += 1;
+                    continue;
+                }
+                if matches!(
+                    policy.check_sync_scope(&event.entity, &auth, event.data.as_ref()),
+                    PolicyResult::Allowed
+                ) {
+                    json
+                } else if policy.sync_scope_is_dynamic(&event.entity) {
+                    // DB- or clock-dependent syncScope (e.g. `exists(...)`
+                    // or `ago(...)`) can evaluate false *after* deletion even
+                    // though the row was in-scope while alive. Deliver a safe
+                    // ID-only delete tombstone so the replica drops any cached
+                    // row without leaking row fields.
+                    if let Some(id_only) = synth_delete_json {
+                        tombstoned += 1;
+                        id_only
+                    } else {
+                        denied += 1;
+                        continue;
+                    }
+                } else {
+                    denied += 1;
+                    continue;
+                }
+            } else if row_visible(event.data.as_ref()) {
                 json
             } else if let Some(synth) = synth_delete_json {
                 // Two-stage: check if PRE was visible (both read policy and
@@ -1571,6 +1596,21 @@ impl WsHub {
                     timestamp: event.timestamp.clone(),
                 };
                 serde_json::to_string(&synth)
+                    .ok()
+                    .map(|s| Arc::from(s.into_boxed_str()))
+            } else if matches!(event.kind, ChangeKind::Delete)
+                && self.policy.sync_scope_is_dynamic(&event.entity)
+            {
+                let id_only = ChangeEvent {
+                    seq: event.seq,
+                    entity: event.entity.clone(),
+                    row_id: event.row_id.clone(),
+                    kind: ChangeKind::Delete,
+                    data: None,
+                    prev_data: None,
+                    timestamp: event.timestamp.clone(),
+                };
+                serde_json::to_string(&id_only)
                     .ok()
                     .map(|s| Arc::from(s.into_boxed_str()))
             } else {
@@ -5039,5 +5079,39 @@ mod tests {
         };
         shard.broadcast_change(&stay_out, &payload, Some(&synth_delete), &policy);
         assert!(rx.try_recv().is_err());
+
+        // 4. Delete on an entity with a DB-dependent `exists(...)` syncScope
+        //    is NOT suppressed when post-delete `exists` returns false: the
+        //    subscriber receives the safe ID-only delete tombstone.
+        let dynamic_policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("exists(Task where id == data.id)".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let id_only_delete: Arc<str> = Arc::from(r#"{"kind":"delete","data":null}"#);
+        let delete_ev = ChangeEvent {
+            seq: 4,
+            entity: "Task".into(),
+            row_id: "t-3".into(),
+            kind: ChangeKind::Delete,
+            data: Some(serde_json::json!({"id": "t-3"})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&delete_ev, &payload, Some(&id_only_delete), &dynamic_policy);
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
+            other => panic!("expected ID-only delete tombstone, got {other:?}"),
+        }
     }
 }

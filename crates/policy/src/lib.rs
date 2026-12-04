@@ -421,6 +421,20 @@ impl PolicyEngine {
         self.sync_scopes.contains_key(entity_name)
     }
 
+    /// True when `entity_name` declares a `sync_scope` whose evaluation
+    /// depends on live DB state (`exists(...)`) or wall-clock time (`now` /
+    /// `ago(...)`). Live delete fanout uses this so a delete is not suppressed
+    /// when post-delete DB state or clock drift makes the scope evaluate false.
+    pub fn sync_scope_is_dynamic(&self, entity_name: &str) -> bool {
+        let Some(expr) = self.sync_scopes.get(entity_name) else {
+            return false;
+        };
+        match self.compiled.get(expr.as_str()) {
+            Some(Ok(ast)) => ast.uses_exists_or_clock(),
+            _ => false,
+        }
+    }
+
     /// The caller's read policy for `entity_name` as a store-side
     /// [`pylon_kernel::row_filter::RowFilter`]: it keeps at least every row
     /// [`Self::check_entity_read`] allows, and may keep more, so callers still
@@ -1220,16 +1234,27 @@ impl ScopeFilter<'_> {
             _ => return unknown,
         };
         let value = self.env.value_of(value_ast);
+        // The policy evaluator compares numbers as IEEE-754 `f64`, where
+        // integers >= 2^53 lose exact precision (e.g. 2^53 + 1 rounds to
+        // 2^53). SQLite/Postgres `int` columns store exact 64-bit integers,
+        // so pushing down `|n| >= 2^53` on an `int` column could exclude a
+        // row that `f64` equality allows. Leave those to the per-row check.
+        const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
         if ord == Ordering::Equal {
             // `values_eq`: null equals only null; a string equals the same
             // string; numbers compare by value; a bool equals the same bool.
             let value = match (compare_as, value) {
                 (_, Value::Null) => return RowFilter::IsNull(name.to_string()),
                 (CompareAs::Text, Value::Str(s)) => serde_json::Value::String(s),
-                (CompareAs::Number, Value::Num(n)) => match serde_json::Number::from_f64(n) {
-                    Some(n) => serde_json::Value::Number(n),
-                    None => return unknown,
-                },
+                (CompareAs::Number, Value::Num(n)) => {
+                    if field_type == "int" && n.abs() >= MAX_EXACT_F64_INT {
+                        return unknown;
+                    }
+                    match serde_json::Number::from_f64(n) {
+                        Some(n) => serde_json::Value::Number(n),
+                        None => return unknown,
+                    }
+                }
                 (CompareAs::Bool, Value::Bool(b)) => serde_json::Value::Bool(b),
                 _ => return unknown,
             };
@@ -1242,10 +1267,15 @@ impl ScopeFilter<'_> {
         }
         // `compare_values`: numbers by value, RFC 3339 strings by instant.
         let value = match (compare_as, value) {
-            (CompareAs::Number, Value::Num(n)) => match serde_json::Number::from_f64(n) {
-                Some(n) => serde_json::Value::Number(n),
-                None => return unknown,
-            },
+            (CompareAs::Number, Value::Num(n)) => {
+                if field_type == "int" && n.abs() >= MAX_EXACT_F64_INT {
+                    return unknown;
+                }
+                match serde_json::Number::from_f64(n) {
+                    Some(n) => serde_json::Value::Number(n),
+                    None => return unknown,
+                }
+            }
             (CompareAs::Time, Value::Str(s)) => {
                 let Ok(at) = chrono::DateTime::parse_from_rfc3339(&s) else {
                     return unknown;
@@ -1792,6 +1822,31 @@ impl Ast {
             | Self::Str(_)
             | Self::Num(_)
             | Self::Ago(_)
+            | Self::Null
+            | Self::Bool(_) => false,
+        }
+    }
+
+    fn uses_exists_or_clock(&self) -> bool {
+        match self {
+            Self::Exists { .. } | Self::Ago(_) => true,
+            Self::Path(path) => path.len() == 1 && path[0] == "now",
+            Self::Not(value) => value.uses_exists_or_clock(),
+            Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Eq(a, b)
+            | Self::Neq(a, b)
+            | Self::Lt(a, b)
+            | Self::Lte(a, b)
+            | Self::Gt(a, b)
+            | Self::Gte(a, b) => a.uses_exists_or_clock() || b.uses_exists_or_clock(),
+            Self::True
+            | Self::False
+            | Self::HasRole(_)
+            | Self::HasAnyRole(_)
+            | Self::Len(_)
+            | Self::Str(_)
+            | Self::Num(_)
             | Self::Null
             | Self::Bool(_) => false,
         }
@@ -5255,6 +5310,59 @@ mod sync_dependency_tests {
                     op: CompareOp::Eq,
                     value: json!("org-b"),
                     compare_as: CompareAs::Text,
+                }
+            );
+        }
+
+        #[test]
+        fn large_int_comparisons_skip_pushdown_to_preserve_f64_parity() {
+            use serde_json::json;
+            let manifest = AppManifest {
+                entities: vec![ManifestEntity {
+                    name: "Counter".into(),
+                    fields: vec![field("count", "int")],
+                    ..Default::default()
+                }],
+                policies: vec![ManifestPolicy {
+                    name: "large".into(),
+                    entity: Some("Counter".into()),
+                    // 2^53: 9007199254740993i64 rounds to this in f64, so
+                    // SQL integer comparison would miss that allowed row.
+                    allow_read: Some("data.count == 9007199254740992".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let engine = PolicyEngine::from_manifest(&manifest);
+            let auth = AuthContext::authenticated("u1".into());
+            assert_eq!(engine.read_policy_filter("Counter", &auth), RowFilter::All);
+            assert!(engine
+                .effective_read_filter("Counter", &auth, false)
+                .is_none());
+
+            // Safe integers (< 2^53) still push down.
+            let safe_manifest = AppManifest {
+                entities: vec![ManifestEntity {
+                    name: "Counter".into(),
+                    fields: vec![field("count", "int")],
+                    ..Default::default()
+                }],
+                policies: vec![ManifestPolicy {
+                    name: "safe".into(),
+                    entity: Some("Counter".into()),
+                    allow_read: Some("data.count == 42".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let safe_engine = PolicyEngine::from_manifest(&safe_manifest);
+            assert_eq!(
+                safe_engine.read_policy_filter("Counter", &auth),
+                RowFilter::Compare {
+                    column: "count".into(),
+                    op: CompareOp::Eq,
+                    value: json!(42.0),
+                    compare_as: CompareAs::Number,
                 }
             );
         }

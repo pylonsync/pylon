@@ -274,23 +274,39 @@ impl SseShard {
         };
         let mut deliveries: Vec<(u64, &Arc<str>)> = Vec::with_capacity(candidates.len());
         for (id, auth) in candidates {
-            // Match the WS dual-check: check BOTH read policy (with unscoped
-            // admin bypass) AND replication `syncScope`. If post fails AND a
-            // synth-delete payload is available AND pre was visible, ship the
-            // synthesized Delete instead so the subscriber drops the stale row
-            // from their local replica.
-            let row_visible = |row: Option<&serde_json::Value>| -> bool {
-                (auth.is_unscoped_admin()
+            let read_allowed = |row: Option<&serde_json::Value>| -> bool {
+                auth.is_unscoped_admin()
                     || matches!(
                         policy.check_entity_read(&event.entity, &auth, row),
                         PolicyResult::Allowed
-                    ))
+                    )
+            };
+            let row_visible = |row: Option<&serde_json::Value>| -> bool {
+                read_allowed(row)
                     && matches!(
                         policy.check_sync_scope(&event.entity, &auth, row),
                         PolicyResult::Allowed
                     )
             };
-            let payload: &Arc<str> = if row_visible(event.data.as_ref()) {
+            let payload: &Arc<str> = if matches!(event.kind, ChangeKind::Delete) {
+                if !read_allowed(event.data.as_ref()) {
+                    continue;
+                }
+                if matches!(
+                    policy.check_sync_scope(&event.entity, &auth, event.data.as_ref()),
+                    PolicyResult::Allowed
+                ) {
+                    frame
+                } else if policy.sync_scope_is_dynamic(&event.entity) {
+                    if let Some(id_only) = synth_delete_sse {
+                        id_only
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if row_visible(event.data.as_ref()) {
                 frame
             } else if let Some(synth) = synth_delete_sse {
                 if row_visible(event.prev_data.as_ref()) {
@@ -565,6 +581,21 @@ impl SseHub {
                     timestamp: event.timestamp.clone(),
                 };
                 serde_json::to_string(&synth)
+                    .ok()
+                    .map(|s| Arc::from(format!("data: {s}\n\n").into_boxed_str()))
+            } else if matches!(event.kind, ChangeKind::Delete)
+                && self.policy.sync_scope_is_dynamic(&event.entity)
+            {
+                let id_only = ChangeEvent {
+                    seq: event.seq,
+                    entity: event.entity.clone(),
+                    row_id: event.row_id.clone(),
+                    kind: ChangeKind::Delete,
+                    data: None,
+                    prev_data: None,
+                    timestamp: event.timestamp.clone(),
+                };
+                serde_json::to_string(&id_only)
                     .ok()
                     .map(|s| Arc::from(format!("data: {s}\n\n").into_boxed_str()))
             } else {
@@ -1368,5 +1399,37 @@ mod tests {
             .broadcast_change(&leave_scope, &frame, Some(&synth_delete), &policy)
             .is_empty());
         read_frame(&mut reader, &synth_delete);
+
+        // 3. Delete on a DB-dependent `exists(...)` syncScope delivers the safe
+        //    ID-only delete tombstone rather than suppressing the delete.
+        let dynamic_policy = PolicyEngine::from_manifest(&AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("exists(Task where id == data.id)".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let id_only_delete: Arc<str> = Arc::from("data: {\"kind\":\"delete\",\"data\":null}\n\n");
+        let delete_ev = ChangeEvent {
+            seq: 3,
+            entity: "Task".into(),
+            row_id: "t-3".into(),
+            kind: ChangeKind::Delete,
+            data: Some(serde_json::json!({"id": "t-3"})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        assert!(shard
+            .broadcast_change(&delete_ev, &frame, Some(&id_only_delete), &dynamic_policy)
+            .is_empty());
+        read_frame(&mut reader, &id_only_delete);
     }
 }
