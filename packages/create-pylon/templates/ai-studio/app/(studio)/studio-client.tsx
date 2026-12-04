@@ -40,7 +40,7 @@ function StudioInner() {
     try {
       await callFn("generate", { kind: k, prompt: text });
     } catch (e) {
-      setPrompt(text);
+      setPrompt((current) => current || text);
       const msg = e instanceof Error ? e.message : "Couldn't start the generation.";
       setError(/INVALID_ARGS/.test(msg) ? "Enter a prompt (up to 1000 characters)." : msg);
     } finally {

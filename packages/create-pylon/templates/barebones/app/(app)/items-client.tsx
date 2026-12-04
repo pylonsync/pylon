@@ -37,10 +37,12 @@ function List() {
     try {
       // No userId sent — `field.owner()` stamps it server-side.
       await db.insert("Item", { text: value });
-    } catch {
+    } catch (err) {
       // The server refused the write and rolled the row back. Put the text
-      // back so it is not lost.
-      setText(value);
+      // back unless the user has typed something new. The dev HUD also lists
+      // the refused request.
+      setText((current) => current || value);
+      console.error(err);
     }
   }
 

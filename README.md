@@ -41,7 +41,7 @@ gotchas. Add it to your agent with one command:
 npx skills add pylonsync/pylon-skills
 ```
 
-`npm create @pylonsync/pylon@latest` also offers to install it during scaffold.
+`npm create @pylonsync/pylon@latest my-app -- --skill` also installs it into a new app.
 
 ## What you get
 

@@ -42,10 +42,12 @@ function TodoList() {
       // server-side and rejects any forged value, so this optimistic insert is
       // safe.
       await db.insert("Todo", { title: text, done: false });
-    } catch {
+    } catch (err) {
       // The server refused the write and rolled the row back. Put the text
-      // back so it is not lost.
-      setTitle(text);
+      // back unless the user has typed something new. The dev HUD also lists
+      // the refused request.
+      setTitle((current) => current || text);
+      console.error(err);
     }
   }
 

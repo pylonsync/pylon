@@ -70,10 +70,11 @@ export function ProjectView({
               status: "todo",
               position: tasks.filter((t) => t.status === "todo").length,
             });
-          } catch {
+          } catch (err) {
             // The server refused the write and rolled the row back. Put the
-            // title back so it is not lost.
-            setNewTask(title);
+            // title back unless the user has typed something new.
+            setNewTask((current) => current || title);
+            console.error(err);
           }
         }
 

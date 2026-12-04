@@ -274,7 +274,7 @@ Policies are boolean string expressions. They guard direct `/api/entities/*` acc
 
 **Bindings available in expressions:**
 - `auth.userId` — `string | null`
-- `auth.isAdmin` — `boolean` (true for the admin token and the Studio cookie; an org role named `admin` sets `auth.hasRole('admin')`, not this)
+- `auth.isAdmin` — `boolean` (true for the admin token, the Studio cookie, users whose `auth.user.adminField` is set or whose email is in `PYLON_ADMIN_EMAILS`, and `ctx.auth.elevate({ admin: true })`; an org role named `admin` sets `auth.hasRole('admin')`, not this)
 - `auth.tenantId` — `string | null` (the selected org, for multi-tenant apps)
 - `data.*` — the row: incoming payload on insert; the **stored row** on read/delete; on update, see below
 - `existing.*` — synonym for `data.*`; use whichever reads clearer
@@ -1201,7 +1201,7 @@ This skill focused on the React/TS happy path. Pylon has more — fetch the docs
 - **OAuth** — Google + GitHub built in (`/api/auth/login/:provider` + `/callback/:provider`). CSRF-protected via state tokens.
 - **Sessions** — opaque 256-bit tokens, 30-day default. `/api/auth/refresh`, `/sessions` GET/DELETE for management.
 - **Trusted server-side mint** — `POST /api/auth/sessions/trusted-mint`. HMAC-signed (`X-Pylon-Trusted-Signature: hex(HMAC_SHA256(PYLON_TRUSTED_SECRET, ts + "." + body))`), ±5min freshness window. Reach for this when another trusted system (Stripe Checkout, custom IdP) has verified the email and you want to skip the magic-link roundtrip. Opt-in: 404 unless `PYLON_TRUSTED_SECRET` is set.
-- **RBAC** — roles on the session; `auth.hasRole('x')` in policies. An admin session (admin token or Studio) bypasses policies except reads while a tenant is selected. An org role named `admin` is a role, not `auth.isAdmin`.
+- **RBAC** — roles on the session; `auth.hasRole('x')` in policies. An admin session (`auth.isAdmin`, see Policies) bypasses policies except reads while a tenant is selected. An org role named `admin` is a role, not `auth.isAdmin`.
 - **Multi-tenant** — `auth.tenantId` from `/api/auth/select-org`; row-scoped policies via `data.orgId == auth.tenantId`.
 - **API keys** — built in (`ctx.apiKeys` and `/api/auth/api-keys`), scoped, rotatable, Argon2-hashed.
 

@@ -306,8 +306,9 @@ jobs:
           # version range to be queryable. (Bun rewrites to the local
           # workspace version regardless, but ordering by topology
           # keeps the registry consistent for anyone watching.)
-          # create-pylon carries the agent skill and writes it into each new
-          # project. The canonical file is skills/pylon/SKILL.md.
+          # create-pylon carries the agent skill and writes it into a new
+          # project when run with --skill. The canonical file is
+          # skills/pylon/SKILL.md.
           mkdir -p packages/create-pylon/skill
           cp skills/pylon/SKILL.md packages/create-pylon/skill/SKILL.md
 

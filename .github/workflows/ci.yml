@@ -401,7 +401,7 @@ jobs:
           node-version: 22
       - run: bash tools/smoke-create-pylon.sh
       # Template conventions: ui-sdk only, /internal pages, gallery and token
-      # coverage, AGENTS.md sections.
+      # coverage, the generated AGENTS.md and CLAUDE.md.
       - name: Template convention tests
         run: node --test test/scaffold.test.mjs
         working-directory: packages/create-pylon
