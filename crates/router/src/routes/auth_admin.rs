@@ -15,7 +15,7 @@
 //! need the raw value can use `pylon admin sessions inspect <token>`
 //! (which doesn't exist yet — file when the need arises).
 
-use crate::{json_error, require_admin, RouterContext};
+use crate::{json_error, require_global_admin, RouterContext};
 use pylon_http::HttpMethod;
 
 pub(crate) fn handle(
@@ -32,7 +32,7 @@ pub(crate) fn handle(
             json_error("METHOD_NOT_ALLOWED", "Only GET is supported here"),
         ));
     }
-    if let Some(err) = require_admin(ctx) {
+    if let Some(err) = require_global_admin(ctx) {
         return Some(err);
     }
 
@@ -60,15 +60,16 @@ pub(crate) fn handle(
     ))
 }
 
-/// Sessions — redact the token down to a short prefix so a Studio
-/// screen-share doesn't accidentally leak a live login token.
+/// Sessions — redact the token down to a short prefix and derive an
+/// irreversible row id so a Studio screen-share or log capture never leaks
+/// a live login token.
 fn sessions_view(ctx: &RouterContext) -> Vec<serde_json::Value> {
     ctx.session_store
         .list_all_unfiltered()
         .into_iter()
         .map(|s| {
             serde_json::json!({
-                "id": s.token, // stable row id for client-side keys
+                "id": session_row_id(&s.token), // stable, irreversible row id for client-side keys
                 "token_preview": redact_token(&s.token),
                 "user_id": s.user_id,
                 "expires_at": s.expires_at,
@@ -136,6 +137,18 @@ fn magic_codes_view(ctx: &RouterContext) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+fn session_row_id(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(5 + 32);
+    out.push_str("sess_");
+    for b in &digest[..16] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn redact_token(t: &str) -> String {

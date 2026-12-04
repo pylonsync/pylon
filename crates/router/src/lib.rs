@@ -3332,6 +3332,17 @@ pub(crate) fn require_admin(ctx: &RouterContext) -> Option<(u16, String)> {
     }
 }
 
+/// Gate a cross-tenant route behind global (unscoped) admin auth. Returns
+/// `Some(403)` unless `ctx.auth_ctx.is_unscoped_admin()` is true
+/// (`is_admin && tenant_id.is_none()`).
+pub(crate) fn require_global_admin(ctx: &RouterContext) -> Option<(u16, String)> {
+    if ctx.auth_ctx.is_unscoped_admin() {
+        None
+    } else {
+        Some((403, json_error("FORBIDDEN", "Global admin access required")))
+    }
+}
+
 /// Confine a GDPR action to the caller's tenant. A GLOBAL operator admin
 /// (`PYLON_ADMIN_TOKEN` → `tenant_id == None`) stays unscoped by design. But a
 /// TENANT-SCOPED admin (an `adminField`/`PYLON_ADMIN_EMAILS` admin who has
@@ -5108,6 +5119,121 @@ mod auth_gate_tests {
             );
             assert_eq!(status, 403);
         });
+    }
+
+    #[test]
+    fn auth_admin_sessions_never_exposes_raw_token() {
+        struct PreloadedSessionBackend(pylon_auth::Session);
+        impl pylon_auth::SessionBackend for PreloadedSessionBackend {
+            fn load_all(&self) -> Vec<pylon_auth::Session> {
+                vec![self.0.clone()]
+            }
+            fn save(&self, _session: &pylon_auth::Session) {}
+            fn remove(&self, _token: &str) {}
+        }
+
+        let token = "tok_secret_1234567890abcdef1234567890abc";
+        assert_eq!(token.len(), 40);
+        let mut session = pylon_auth::Session::new("u-1".into());
+        session.token = token.to_string();
+        let custom_sessions =
+            SessionStore::with_backend(Box::new(PreloadedSessionBackend(session)));
+
+        let admin = AuthContext::admin();
+        with_ctx(false, &admin, |base| {
+            let ctx = RouterContext {
+                session_store: &custom_sessions,
+                response_headers: RefCell::new(Vec::new()),
+                store: base.store,
+                magic_codes: base.magic_codes,
+                oauth_state: base.oauth_state,
+                session_handoff: base.session_handoff,
+                tenant_origin: base.tenant_origin,
+                account_store: base.account_store,
+                api_keys: base.api_keys,
+                orgs: base.orgs,
+                org_resync: base.org_resync,
+                siwe: base.siwe,
+                phone_codes: base.phone_codes,
+                passkeys: base.passkeys,
+                verification: base.verification,
+                audit: base.audit,
+                trusted_devices: base.trusted_devices,
+                org_sso: base.org_sso,
+                saml: base.saml,
+                trusted_origins: base.trusted_origins,
+                policy_engine: base.policy_engine,
+                change_log: base.change_log,
+                notifier: base.notifier,
+                rooms: base.rooms,
+                cache: base.cache,
+                pubsub: base.pubsub,
+                jobs: base.jobs,
+                scheduler: base.scheduler,
+                workflows: base.workflows,
+                files: base.files,
+                openapi: base.openapi,
+                functions: base.functions,
+                email: base.email,
+                shards: base.shards,
+                plugin_hooks: base.plugin_hooks,
+                auth_ctx: base.auth_ctx,
+                is_dev: base.is_dev,
+                request_headers: base.request_headers,
+                peer_ip: base.peer_ip,
+                cookie_config: base.cookie_config,
+            };
+            let (status, body, _ct) =
+                route(&ctx, HttpMethod::Get, "/api/admin/auth/sessions", "", None);
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                !body.contains(token),
+                "raw session token must never appear in response body: {body}"
+            );
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows.len(), 1, "{body}");
+            let id = rows[0]["id"].as_str().expect("id string");
+            assert!(id.starts_with("sess_"), "id must start with sess_: {id}");
+            assert_ne!(id, token);
+            assert_eq!(
+                rows[0]["token_preview"].as_str(),
+                Some(format!("{}…", &token[..12]).as_str())
+            );
+        });
+    }
+
+    #[test]
+    fn tenant_scoped_admin_rejected_on_global_admin_routes() {
+        let scoped_admin = AuthContext {
+            is_admin: true,
+            tenant_id: Some("org-a".into()),
+            ..AuthContext::authenticated("u-org-admin".into())
+        };
+        let global_admin = AuthContext::admin();
+
+        let cases = [
+            (HttpMethod::Get, "/api/admin/auth/sessions", ""),
+            (HttpMethod::Post, "/api/batch", r#"{"operations":[]}"#),
+            (HttpMethod::Post, "/api/transact", "[]"),
+        ];
+
+        for (method, path, payload) in cases {
+            with_ctx(false, &scoped_admin, |ctx| {
+                let (status, body, _ct) = route(ctx, method, path, payload, None);
+                assert_eq!(
+                    status, 403,
+                    "tenant-scoped admin must be rejected on {path}: {body}"
+                );
+                assert!(
+                    body.contains("FORBIDDEN"),
+                    "expected FORBIDDEN error code on {path}: {body}"
+                );
+            });
+            with_ctx(false, &global_admin, |ctx| {
+                let (status, body, _ct) = route(ctx, method, path, payload, None);
+                assert_eq!(status, 200, "unscoped admin must succeed on {path}: {body}");
+            });
+        }
     }
 
     /// Prior vuln: /api/workflows/start had no auth check.
