@@ -3185,6 +3185,41 @@ impl Runtime {
         Ok(out)
     }
 
+    /// Canonical write-preprocessing pipeline shared across every runtime
+    /// write entry point (SQLite direct/tx, Postgres direct/transact/tx):
+    ///
+    /// 1. Look up entity metadata (`ENTITY_NOT_FOUND` if `require_entity`
+    ///    and unknown; otherwise pass `data` through untouched).
+    /// 2. Validate `maxLength` against plaintext values before encryption.
+    /// 3. Canonicalize `datetime` fields to UTC RFC 3339.
+    /// 4. Encrypt `encrypted: true` fields via AEAD.
+    /// 5. Validate `vector(dims)` field shapes and finiteness.
+    pub(crate) fn prepare_write_payload<'a>(
+        &self,
+        entity: &str,
+        data: &'a serde_json::Value,
+        require_entity: bool,
+    ) -> Result<std::borrow::Cow<'a, serde_json::Value>, RuntimeError> {
+        let ent = if require_entity {
+            self.require_entity(entity)?
+        } else {
+            match self.entities.get(entity) {
+                Some(e) => e,
+                None => return Ok(std::borrow::Cow::Borrowed(data)),
+            }
+        };
+        validate_field_lengths(ent, data)?;
+        let mut current = match canonicalize_datetime_fields(ent, data) {
+            Some(v) => std::borrow::Cow::Owned(v),
+            None => std::borrow::Cow::Borrowed(data),
+        };
+        if self.encrypted_fields.contains_key(entity) {
+            current = std::borrow::Cow::Owned(self.maybe_encrypt_row(entity, &current)?);
+        }
+        validate_vector_fields(ent, &current)?;
+        Ok(current)
+    }
+
     /// Read-boundary row normalization, called on every read path
     /// (get_by_id, list, list_after, lookup, query_filtered, transact
     /// pre-snapshots) for BOTH storage engines:
@@ -3618,7 +3653,7 @@ impl Runtime {
     /// (legacy LWW path). Both produce the same on-disk row shape, so
     /// reads, indexes, FTS, and policies don't change between modes.
     pub fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, RuntimeError> {
-        validate_field_lengths(self.require_entity(entity)?, data)?;
+        let ent = self.require_entity(entity)?;
         // Apply manifest-declared field defaults BEFORE any storage
         // backend sees the row. `field.X().defaultNow()` and
         // `.default(value)` both flow through here — without this
@@ -3632,28 +3667,9 @@ impl Runtime {
         } else {
             data
         };
-        let canonical_owned;
-        let data = match canonicalize_datetime_fields(self.require_entity(entity)?, data) {
-            Some(v) => {
-                canonical_owned = v;
-                &canonical_owned
-            }
-            None => data,
-        };
-        // Encrypt encrypted-field values before the storage backend
-        // sees the row. The `enc:v2:<key-id>:<nonce>:<ct>` strings persist
-        // through CRDT projection, FTS indexing, JSON change events —
-        // the wire never sees plaintext for these fields again.
-        let encrypted_owned;
-        let data = if self.encrypted_fields.contains_key(entity) {
-            encrypted_owned = self.maybe_encrypt_row(entity, data)?;
-            &encrypted_owned
-        } else {
-            data
-        };
-        validate_vector_fields(self.require_entity(entity)?, data)?;
+        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let data: &serde_json::Value = &prepared;
         if let Some(pg) = self.pg_backend() {
-            let ent = self.require_entity(entity)?;
             // `json` fields: pre-serialize to TEXT for the PG SQL
             // builders (pylon_storage never sees the manifest). The
             // CRDT patch below keeps the PARSED `data` — only the
@@ -4137,27 +4153,8 @@ impl Runtime {
                 })
             })
         };
-        validate_field_lengths(self.require_entity(entity)?, data)?;
-        let canonical_owned;
-        let data = match canonicalize_datetime_fields(self.require_entity(entity)?, data) {
-            Some(v) => {
-                canonical_owned = v;
-                &canonical_owned
-            }
-            None => data,
-        };
-        // Encrypt any encrypted-field patches before the backend
-        // sees them. Partial updates (PATCH-style) only touch fields
-        // the caller included — fields the caller omits stay as the
-        // ciphertext that was already on disk.
-        let encrypted_owned;
-        let data = if self.encrypted_fields.contains_key(entity) {
-            encrypted_owned = self.maybe_encrypt_row(entity, data)?;
-            &encrypted_owned
-        } else {
-            data
-        };
-        validate_vector_fields(self.require_entity(entity)?, data)?;
+        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let data: &serde_json::Value = &prepared;
         if let Some(pg) = self.pg_backend() {
             let ent = self.require_entity(entity)?;
             // `json` fields: serialized for the PG row write, parsed
@@ -4937,29 +4934,9 @@ impl Runtime {
         data: &serde_json::Value,
     ) -> Result<String, RuntimeError> {
         let ent = self.require_entity(entity)?;
-        validate_field_lengths(ent, data)?;
+        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let data: &serde_json::Value = &prepared;
         let id = resolve_or_generate_id(data)?;
-        let canonical_owned;
-        let data = match canonicalize_datetime_fields(ent, data) {
-            Some(v) => {
-                canonical_owned = v;
-                &canonical_owned
-            }
-            None => data,
-        };
-        // Encrypt encrypted-field values before this connection sees
-        // the row. Codex P1: the *_with_conn family is the per-
-        // transaction store path used by ALL action handlers (TxStore,
-        // PgBufferedTxStore). Without this, plaintext lands in the DB
-        // for every action-handler write.
-        let encrypted_owned;
-        let data = if self.encrypted_fields.contains_key(entity) {
-            encrypted_owned = self.maybe_encrypt_row(entity, data)?;
-            &encrypted_owned
-        } else {
-            data
-        };
-        validate_vector_fields(ent, data)?;
 
         // Seed the per-row LoroDoc for CRDT entities, in the SAME transaction
         // as the SQL insert, so the CRDT sidecar and the materialized columns
@@ -5055,25 +5032,8 @@ impl Runtime {
         data: &serde_json::Value,
     ) -> Result<bool, RuntimeError> {
         let ent = self.require_entity(entity)?;
-        validate_field_lengths(ent, data)?;
-        let canonical_owned;
-        let data = match canonicalize_datetime_fields(ent, data) {
-            Some(v) => {
-                canonical_owned = v;
-                &canonical_owned
-            }
-            None => data,
-        };
-        // Encrypt before this connection sees the patch — same
-        // rationale as insert_with_conn.
-        let encrypted_owned;
-        let data = if self.encrypted_fields.contains_key(entity) {
-            encrypted_owned = self.maybe_encrypt_row(entity, data)?;
-            &encrypted_owned
-        } else {
-            data
-        };
-        validate_vector_fields(ent, data)?;
+        let prepared = self.prepare_write_payload(entity, data, true)?;
+        let data: &serde_json::Value = &prepared;
         // The doc from the row as it is now, before the UPDATE changes it.
         let crdt_fields = if ent.crdt {
             let fields = self.crdt_fields_for(ent)?;
@@ -5957,6 +5917,27 @@ impl Runtime {
         pg_backend.store.with_transaction_crdt(crdt_hook, body)
     }
 
+    /// Test-only: run a closure inside a PG mutation tx wrapped with
+    /// `PgBufferedTxStore` (and the CRDT hook) — mirrors the exact
+    /// write-preprocessing & read-normalization boundary TS mutations use.
+    #[doc(hidden)]
+    pub fn run_in_pg_buffered_tx_for_tests<F, T, E>(&self, body: F) -> Result<T, E>
+    where
+        F: FnOnce(&dyn pylon_http::DataStore) -> Result<T, E>,
+        E: From<pylon_http::DataError>,
+    {
+        let pg_backend = self.pg_backend().expect("pg backend");
+        let crdt_hook: std::sync::Arc<dyn pylon_storage::pg_tx_store::PgCrdtHook> =
+            std::sync::Arc::new(crate::pg_loro_store::PgCrdtHookImpl {
+                crdt: std::sync::Arc::clone(&pg_backend.crdt),
+                manifest: Arc::clone(&self.manifest),
+            });
+        pg_backend.store.with_transaction_crdt(crdt_hook, |inner| {
+            let buffered = crate::datastore::PgBufferedTxStore::new(inner, self);
+            body(&buffered)
+        })
+    }
+
     pub(crate) fn pg_data_store(&self) -> Option<&pylon_storage::pg_datastore::PostgresDataStore> {
         self.pg_backend().map(|pg| &pg.store)
     }
@@ -6175,7 +6156,7 @@ fn is_valid_pylon_id(s: &str) -> bool {
 /// changes. Applied at every runtime write entry, so the SQL column, the
 /// CRDT doc, and the change event all carry the same string on SQLite and
 /// Postgres. Values that are not RFC 3339 timestamps pass through.
-fn canonicalize_datetime_fields(
+pub(crate) fn canonicalize_datetime_fields(
     ent: &pylon_kernel::ManifestEntity,
     data: &serde_json::Value,
 ) -> Option<serde_json::Value> {
@@ -11152,5 +11133,117 @@ mod search_secret_field_tests {
         });
         let err = Runtime::in_memory(m).err().expect("boot must fail");
         assert_eq!(err.code, "SEARCH_MANIFEST_INVALID");
+    }
+}
+
+#[cfg(test)]
+mod write_preprocessing_tests {
+    use super::*;
+    use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
+
+    fn field(name: &str, ty: &str, encrypted: bool, max_length: Option<u32>) -> ManifestField {
+        ManifestField {
+            name: name.into(),
+            field_type: ty.into(),
+            optional: true,
+            unique: false,
+            crdt: None,
+            server_only: encrypted,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted,
+            sync_omit: false,
+            max_length,
+        }
+    }
+
+    #[test]
+    fn prepare_write_payload_validates_canonicalizes_and_encrypts_in_order() {
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "write-preprocess".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Record".into(),
+                fields: vec![
+                    field("label", "string", false, Some(20)),
+                    field("secret", "string", true, Some(10)),
+                    field("occurredAt", "datetime", false, None),
+                    field("embedding", "vector(2)", false, None),
+                ],
+                indexes: vec![],
+                relations: vec![],
+                crdt: false,
+                sync: true,
+                search: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rt = Runtime::in_memory(manifest).unwrap();
+        rt.encryption_key = Some(
+            encryption::EncryptionKey::from_raw(
+                "6666666666666666666666666666666666666666666666666666666666666666",
+            )
+            .unwrap(),
+        );
+
+        // 1. Unknown entity: rejected when require_entity=true, passed through when false.
+        let payload = serde_json::json!({ "label": "ok" });
+        let err = rt
+            .prepare_write_payload("Missing", &payload, true)
+            .unwrap_err();
+        assert_eq!(err.code, "ENTITY_NOT_FOUND");
+        let passthrough = rt
+            .prepare_write_payload("Missing", &payload, false)
+            .unwrap();
+        assert_eq!(passthrough.as_ref(), &payload);
+
+        // 2. Over-length plaintext rejected BEFORE encryption (max_length=10).
+        let over_length = serde_json::json!({
+            "label": "normal",
+            "secret": "12345678901",
+            "occurredAt": "2026-04-29T16:28:34+02:00",
+        });
+        let err = rt
+            .prepare_write_payload("Record", &over_length, true)
+            .unwrap_err();
+        assert_eq!(err.code, "FIELD_TOO_LONG");
+
+        // 3. Valid plaintext passes max_length (even though ciphertext is much
+        //    longer than 10 chars), +02:00 datetime canonicalizes to UTC Z,
+        //    encrypted field is sealed with enc:v2:, normal field untouched.
+        let valid = serde_json::json!({
+            "label": "keep-me",
+            "secret": "top-secret",
+            "occurredAt": "2026-04-29T16:28:34+02:00",
+            "embedding": [0.25, 0.75],
+        });
+        let prepared = rt.prepare_write_payload("Record", &valid, true).unwrap();
+        assert_eq!(prepared["label"], "keep-me");
+        assert_eq!(prepared["occurredAt"], "2026-04-29T14:28:34.000Z");
+        let ct = prepared["secret"].as_str().expect("encrypted string");
+        assert!(
+            ct.starts_with("enc:v2:"),
+            "expected enc:v2: prefix, got {ct}"
+        );
+        assert_ne!(ct, "top-secret");
+
+        // Decryption round-trip matches original plaintext.
+        let mut roundtrip = prepared.into_owned();
+        rt.normalize_row_on_read("Record", &mut roundtrip);
+        assert_eq!(roundtrip["secret"], "top-secret");
+
+        // 4. Invalid vector dims rejected after encryption.
+        let bad_vec = serde_json::json!({
+            "label": "ok",
+            "secret": "short",
+            "embedding": [1.0, 2.0, 3.0],
+        });
+        let err = rt
+            .prepare_write_payload("Record", &bad_vec, true)
+            .unwrap_err();
+        assert_eq!(err.code, "VECTOR_INVALID");
     }
 }

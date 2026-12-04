@@ -2382,3 +2382,244 @@ fn many_row_updates_answer_false_for_a_missing_row_on_postgres() {
         .get(0);
     assert_eq!(c, 0, "the batch rolled back");
 }
+
+#[test]
+fn pg_transact_encrypts_fields_canonicalizes_datetimes_and_preserves_crdt_id() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    use pylon_http::DataStore;
+
+    const KEY: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+    let field = |name: &str, ty: &str, encrypted: bool| ManifestField {
+        name: name.into(),
+        field_type: ty.into(),
+        optional: true,
+        unique: false,
+        crdt: None,
+        server_only: encrypted,
+        readonly: false,
+        default: None,
+        enum_values: None,
+        encrypted,
+        sync_omit: false,
+        max_length: None,
+    };
+    let manifest = AppManifest {
+        entities: vec![ManifestEntity {
+            name: "VaultNote".into(),
+            fields: vec![
+                field("title", "string", false),
+                field("secret", "string", true),
+                field("recordedAt", "datetime", false),
+            ],
+            indexes: vec![],
+            relations: vec![],
+            crdt: true,
+            sync: true,
+            search: None,
+            ..Default::default()
+        }],
+        ..empty_manifest()
+    };
+
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    let _ = adapter.exec_raw("DROP TABLE IF EXISTS \"VaultNote\" CASCADE");
+    let _ = adapter.exec_raw("DROP TABLE IF EXISTS _pylon_crdt_snapshots CASCADE");
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+
+    std::env::set_var("PYLON_ENCRYPTION_KEY", KEY);
+    std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
+    let rt = Runtime::open_postgres(&url, manifest).unwrap();
+    std::env::remove_var("PYLON_ENCRYPTION_KEY");
+
+    let client_id = "0123456789abcdef0123456789abcdef01234567";
+    let (committed, results) = DataStore::transact(
+        &rt,
+        &[serde_json::json!({
+            "op": "insert",
+            "entity": "VaultNote",
+            "data": {
+                "id": client_id,
+                "title": "initial",
+                "secret": "alpha-secret",
+                "recordedAt": "2026-04-29T16:28:34+02:00",
+            }
+        })],
+    )
+    .expect("transact insert succeeds");
+    assert!(committed);
+    assert_eq!(
+        results[0]["id"].as_str(),
+        Some(client_id),
+        "CRDT transact insert must preserve client-supplied 40-hex id"
+    );
+
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let row = client
+        .query_one(
+            "SELECT secret, to_char(\"recordedAt\" AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM \"VaultNote\" WHERE id = $1",
+            &[&client_id],
+        )
+        .unwrap();
+    let raw_secret: String = row.get(0);
+    let raw_recorded_at: String = row.get(1);
+    assert!(
+        raw_secret.starts_with("enc:v2:"),
+        "Postgres row must store ciphertext, got {raw_secret}"
+    );
+    assert_ne!(raw_secret, "alpha-secret");
+    assert_eq!(raw_recorded_at, "2026-04-29T14:28:34.000Z");
+
+    // CRDT sidecar snapshot must exist under client_id and must not hold plaintext.
+    let snap: Vec<u8> = client
+        .query_one(
+            "SELECT snapshot FROM _pylon_crdt_snapshots WHERE entity = 'VaultNote' AND row_id = $1",
+            &[&client_id],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        !snap
+            .windows(b"alpha-secret".len())
+            .any(|w| w == b"alpha-secret"),
+        "CRDT sidecar snapshot must not store plaintext secret"
+    );
+
+    // Readback decrypts secret and returns canonicalized UTC datetime.
+    let got = rt.get_by_id("VaultNote", client_id).unwrap().unwrap();
+    assert_eq!(got["secret"], "alpha-secret");
+    assert_eq!(got["recordedAt"], "2026-04-29T14:28:34.000Z");
+
+    // Transact update also encrypts and canonicalizes.
+    DataStore::transact(
+        &rt,
+        &[serde_json::json!({
+            "op": "update",
+            "entity": "VaultNote",
+            "id": client_id,
+            "data": {
+                "secret": "beta-secret",
+                "recordedAt": "2026-04-29T09:28:34-05:00",
+            }
+        })],
+    )
+    .expect("transact update succeeds");
+
+    let row = client
+        .query_one(
+            "SELECT secret, to_char(\"recordedAt\" AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM \"VaultNote\" WHERE id = $1",
+            &[&client_id],
+        )
+        .unwrap();
+    let updated_raw_secret: String = row.get(0);
+    let updated_raw_recorded_at: String = row.get(1);
+    assert!(
+        updated_raw_secret.starts_with("enc:v2:"),
+        "Postgres update must store ciphertext, got {updated_raw_secret}"
+    );
+    assert_ne!(updated_raw_secret, "beta-secret");
+    assert_eq!(updated_raw_recorded_at, "2026-04-29T14:28:34.000Z");
+
+    let got = rt.get_by_id("VaultNote", client_id).unwrap().unwrap();
+    assert_eq!(got["secret"], "beta-secret");
+    assert_eq!(got["recordedAt"], "2026-04-29T14:28:34.000Z");
+}
+
+#[test]
+fn pg_buffered_tx_canonicalizes_datetimes() {
+    let Some(url) = pg_url() else {
+        return;
+    };
+    use pylon_http::RowUpdate;
+
+    let field = |name: &str, ty: &str| ManifestField {
+        name: name.into(),
+        field_type: ty.into(),
+        optional: true,
+        unique: false,
+        crdt: None,
+        server_only: false,
+        readonly: false,
+        default: None,
+        enum_values: None,
+        encrypted: false,
+        sync_omit: false,
+        max_length: None,
+    };
+    let manifest = AppManifest {
+        entities: vec![ManifestEntity {
+            name: "EventLog".into(),
+            fields: vec![field("label", "string"), field("at", "datetime")],
+            indexes: vec![],
+            relations: vec![],
+            crdt: false,
+            sync: true,
+            search: None,
+            ..Default::default()
+        }],
+        ..empty_manifest()
+    };
+
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    let _ = adapter.exec_raw("DROP TABLE IF EXISTS \"EventLog\" CASCADE");
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+
+    let rt = Runtime::open_postgres(&url, manifest).unwrap();
+    let (id1, batch_ids) = rt
+        .run_in_pg_buffered_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
+            let id1 = store.insert(
+                "EventLog",
+                &serde_json::json!({
+                    "label": "one",
+                    "at": "2026-04-29T16:28:34+02:00",
+                }),
+            )?;
+            let batch_ids = store.insert_many(
+                "EventLog",
+                &[serde_json::json!({
+                    "label": "two",
+                    "at": "2026-05-01T00:30:00+02:00",
+                })],
+            )?;
+            Ok((id1, batch_ids))
+        })
+        .expect("buffered tx inserts succeed");
+
+    assert_eq!(
+        rt.get_by_id("EventLog", &id1).unwrap().unwrap()["at"],
+        "2026-04-29T14:28:34.000Z"
+    );
+    assert_eq!(
+        rt.get_by_id("EventLog", &batch_ids[0]).unwrap().unwrap()["at"],
+        "2026-04-30T22:30:00.000Z"
+    );
+
+    rt.run_in_pg_buffered_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
+        store.update(
+            "EventLog",
+            &id1,
+            &serde_json::json!({ "at": "2026-04-29T09:28:34-05:00" }),
+        )?;
+        store.update_many(
+            "EventLog",
+            &[RowUpdate {
+                id: batch_ids[0].clone(),
+                data: serde_json::json!({ "at": "2026-05-01T09:00:00+09:00" }),
+            }],
+        )?;
+        Ok(())
+    })
+    .expect("buffered tx updates succeed");
+
+    assert_eq!(
+        rt.get_by_id("EventLog", &id1).unwrap().unwrap()["at"],
+        "2026-04-29T14:28:34.000Z"
+    );
+    assert_eq!(
+        rt.get_by_id("EventLog", &batch_ids[0]).unwrap().unwrap()["at"],
+        "2026-05-01T00:00:00.000Z"
+    );
+}
