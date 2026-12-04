@@ -9431,11 +9431,20 @@ mod tests {
             pos += 2;
         }
         offline.commit();
+        // Debug builds on loaded CI runners (especially macOS arm64) can take
+        // 4–6s for the linear O(N) pass, while the quadratic regression this
+        // guards against takes >30s. Keep a tight 3s ceiling in release mode
+        // and a flake-free 15s ceiling in debug builds.
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(3)
+        };
         let started = std::time::Instant::now();
         push_since(&rt, &id, &offline, &pushed);
         let took = started.elapsed();
         assert_eq!(body_of(&rt, &id), "rewritten");
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        assert!(took < budget, "{took:?} >= {budget:?}");
         // New characters between the ones whose images are gone: each run
         // of them finds its place without a scan of the whole text.
         let pushed = offline.oplog_vv();
@@ -9453,7 +9462,7 @@ mod tests {
             body_of(&rt, &id).matches('+').count(),
             text_in(&offline, "body").len_unicode() / 2
         );
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        assert!(took < budget, "{took:?} >= {budget:?}");
     }
 
     /// A long text whose every line differs from the holder's still links
