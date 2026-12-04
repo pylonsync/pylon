@@ -24,7 +24,7 @@
 //!    terminal status, printing the build log if it fails. `--no-wait`
 //!    returns at "queued" instead.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
@@ -95,7 +95,13 @@ fn is_build_output(dir: &Path, name: &str) -> bool {
 const MAX_UPLOAD_ATTEMPTS: u32 = 4;
 
 /// Files we never include — credential stores, OS clutter.
-const EXCLUDE_FILES: &[&str] = &[".env", ".env.local", ".DS_Store", "Thumbs.db"];
+fn excluded_file(name: &str) -> bool {
+    matches!(
+        name,
+        ".env" | ".DS_Store" | "Thumbs.db" | "oidc-signing-key.pem"
+    ) || (name.starts_with(".env.") && !name.ends_with(".example"))
+        || name.ends_with(".oidc-key.pem")
+}
 
 pub fn run(args: &[String], json_mode: bool) -> ExitCode {
     // 1. Require credentials.
@@ -633,7 +639,32 @@ fn append_forced<W: Write>(
                 format!("{} is outside {}", path.display(), root.display()),
             )
         })?;
-        tar.append_path_with_name(path, rel)?;
+        if path
+            .file_name()
+            .is_some_and(|name| excluded_file(&name.to_string_lossy()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "excluded file requested as a shard module",
+            ));
+        }
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shard module must be a regular file",
+            ));
+        }
+        let mut file = std::fs::File::open(path)?;
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic)?;
+        if &magic != b"\0asm" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shard module lacks the WebAssembly signature",
+            ));
+        }
+        file.rewind()?;
+        tar.append_file(rel, &mut file)?;
     }
     Ok(())
 }
@@ -915,8 +946,8 @@ fn rewrite_root_workspaces(root: &Path, members: &[PathBuf]) -> io::Result<Vec<u
 /// ignore (full gitignore syntax: nested files, negation, `**`), then, with
 /// no ignore rule able to bring them back, `.git`, `node_modules`, `.pylon`,
 /// build output beside its manifest, `.env` and `.env.*` (except
-/// `*.example`), and OS clutter. Rules above `root` and the global git
-/// excludes do not apply. `pylon.manifest.json` in a walked directory ships
+/// `*.example`), OIDC signing keys, and OS clutter. Rules above `root`
+/// and the global git excludes do not apply. `pylon.manifest.json` in a walked directory ships
 /// even when ignored. `forced` files are appended by `append_forced`.
 fn walk_into_tar<W: Write>(
     tar: &mut tar::Builder<W>,
@@ -973,9 +1004,7 @@ fn walk_into_tar<W: Write>(
             continue;
         }
         let name = entry.file_name().to_string_lossy();
-        if EXCLUDE_FILES.iter().any(|f| *f == name)
-            || (name.starts_with(".env.") && !name.ends_with(".example"))
-        {
+        if excluded_file(&name) {
             continue;
         }
         // Appended by append_forced. Canonicalize only files whose name
@@ -1800,6 +1829,9 @@ mod tests {
         w(".env.production", "SECRET=1");
         w(".env.example", "SECRET=");
         w(".pylon/dev.db", "x");
+        w("oidc-signing-key.pem", "fixture");
+        w("sub/sessions.db.oidc-key.pem", "fixture");
+        w("sub/public-ca.pem", "fixture");
         // A negation cannot bring back a hard exclusion.
         w("sub/.gitignore", "!.env\n");
         w("sub/.env", "SECRET=1");
@@ -1808,6 +1840,7 @@ mod tests {
         for present in [
             "app.ts",
             "functions/lookup.ts",
+            "sub/public-ca.pem",
             ".gitignore",
             ".pylonignore",
             "functions/.gitignore",
@@ -1829,6 +1862,8 @@ mod tests {
             ".env.production",
             ".pylon/dev.db",
             "sub/.env",
+            "oidc-signing-key.pem",
+            "sub/sessions.db.oidc-key.pem",
         ] {
             assert!(
                 !names.iter().any(|n| n == absent),
@@ -1836,6 +1871,22 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn tarball_rejects_a_forced_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            ".env.production",
+            "oidc-signing-key.pem",
+            "sessions.db.oidc-key.pem",
+            "local-private-file",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "fixture").unwrap();
+            let result = build_tarball(dir.path(), &[path.canonicalize().unwrap()]);
+            assert!(result.is_err(), "accepted {name}");
+        }
     }
 
     #[cfg(unix)]

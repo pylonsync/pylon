@@ -4,7 +4,9 @@ node_modules/
 dist/
 out/
 .env
-.env.local
+.env.*
+!.env.example
+!.env.*.example
 *.db
 *.db-journal
 # Local pylon dev state: sqlite db, jobs queue, sessions, uploads dir.
@@ -29,3 +31,7 @@ ios/build/
 android/.gradle/
 android/build/
 android/app/build/
+
+# Local OIDC signing keys
+oidc-signing-key.pem
+*.oidc-key.pem

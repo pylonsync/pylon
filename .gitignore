@@ -107,3 +107,7 @@ dump.rdb
 
 # Copied from skills/pylon/ when @pylonsync/create-pylon is published.
 packages/create-pylon/skill/
+
+# Local OIDC signing keys
+oidc-signing-key.pem
+*.oidc-key.pem

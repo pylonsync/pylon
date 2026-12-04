@@ -7,5 +7,11 @@ dist/
 *.db
 *.db-*
 .env
-.env.local
+.env.*
+!.env.example
+!.env.*.example
 .DS_Store
+
+# Local OIDC signing keys
+oidc-signing-key.pem
+*.oidc-key.pem

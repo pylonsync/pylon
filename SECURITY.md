@@ -124,3 +124,15 @@ Existing Docker apps must update their `.dockerignore` rules and rebuild.
 If an accessible image or build cache contains a key, rotate that key and
 remove the affected artifacts. Update relying parties to trust the new key.
 Removing the key from a later image does not remove it from older layers.
+
+## OIDC signing keys in source deployments
+
+Keep private keys outside the source tree. Mount them at runtime.
+For existing apps, add `oidc-signing-key.pem` and `*.oidc-key.pem` to
+`.gitignore`. Exclude any custom key path too. Ignore local environment
+files such as `.env.production`. Keep only empty examples in Git.
+
+Use the updated CLI for cloud uploads. Git ignore rules only protect
+untracked files. If a previous commit or deployment archive contained a
+private key, rotate it and update relying parties. Revoke other exposed
+credentials and restrict access to affected archives and build artifacts.

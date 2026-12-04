@@ -13,6 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	copyFileSync,
 	lstatSync,
 	mkdtempSync,
 	existsSync,
@@ -65,6 +66,32 @@ test("scaffolds a real unified template into a bootable tree", () => {
 	// Placeholder substitution ran: no raw __APP_NAME__ tokens survive.
 	const pkg = readFileSync(join(root, "package.json"), "utf8");
 	assert.ok(!pkg.includes("__APP_NAME__"), "placeholder left unsubstituted");
+});
+
+test("all template Git rules protect local credentials", () => {
+	const root = mkdtempSync(join(tmpdir(), "cp-key-ignore-"));
+	assert.equal(spawnSync("git", ["init", "-q"], { cwd: root }).status, 0);
+	const templates = resolve(HERE, "../templates");
+	for (const name of readdirSync(templates)) {
+		const rules = join(templates, name, "gitignore");
+		if (!existsSync(rules)) continue;
+		copyFileSync(rules, join(root, ".gitignore"));
+		const paths = [
+			["oidc-signing-key.pem", 0],
+			["keys/sessions.db.oidc-key.pem", 0],
+			["keys/public-ca.pem", 1],
+			["apps/api/.env.production", 0],
+			["apps/api/.env.example", 1],
+			["apps/api/.env.production.example", 1],
+		];
+		for (const [path, status] of paths) {
+			const result = spawnSync(
+				"git", ["check-ignore", "-q", "--", path],
+				{ cwd: root, env: { ...process.env, GIT_CONFIG_GLOBAL: join(root, "empty-config"), GIT_CONFIG_NOSYSTEM: "1" } },
+			);
+			assert.equal(result.status, status, name + "/" + path);
+		}
+	}
 });
 
 test("non-interactive run with NO optional flags completes on defaults (never hangs)", () => {
