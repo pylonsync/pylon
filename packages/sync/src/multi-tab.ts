@@ -145,7 +145,12 @@ export class MultiTabBroker {
     );
     // beforeunload: tell other tabs we're going so they can re-elect
     // immediately instead of waiting for the timeout.
-    if (typeof window !== "undefined") {
+    // React Native defines `window` without event methods; a
+    // BroadcastChannel polyfill still brings the broker up there.
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function"
+    ) {
       window.addEventListener("beforeunload", this.handleBeforeUnload);
     }
   }
@@ -170,7 +175,10 @@ export class MultiTabBroker {
     this.heartbeatTimer = null;
     this.monitorTimer = null;
     this.electionTimer = null;
-    if (typeof window !== "undefined") {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
       window.removeEventListener("beforeunload", this.handleBeforeUnload);
     }
   }
