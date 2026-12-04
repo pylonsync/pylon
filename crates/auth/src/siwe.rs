@@ -87,6 +87,9 @@ pub trait SiweNonceBackend: Send + Sync {
     fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String>;
     fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
     fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
+    /// Atomically consume the unexpired nonce for `address_lower` iff it
+    /// matches `expected_nonce`, leaving any newer replacement nonce intact.
+    fn take_matching(&self, address_lower: &str, expected_nonce: &str, now_unix_secs: u64) -> bool;
     fn prune_expired(&self, cutoff_unix_secs: u64);
 }
 
@@ -128,6 +131,20 @@ impl SiweNonceBackend for InMemorySiweNonceBackend {
         }
         map.remove(address_lower);
         Some(nonce)
+    }
+
+    fn take_matching(&self, address_lower: &str, expected_nonce: &str, now_unix_secs: u64) -> bool {
+        let mut map = self.nonces.lock().unwrap();
+        let matches = map.get(address_lower).is_some_and(|(nonce, exp)| {
+            *exp > now_unix_secs
+                && crate::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes())
+        });
+        if matches {
+            map.remove(address_lower);
+            true
+        } else {
+            false
+        }
     }
 
     fn prune_expired(&self, cutoff_unix_secs: u64) {
@@ -203,6 +220,14 @@ impl NonceStore {
     pub fn take(&self, address: &str) -> Option<String> {
         let key = address.to_ascii_lowercase();
         self.backend.take(&key, now_secs())
+    }
+
+    /// Atomically consume the pending nonce for `address` iff it matches
+    /// `expected_nonce` and has not expired. If a newer nonce was issued in
+    /// the meantime, returns `false` and leaves the replacement intact.
+    pub fn take_matching(&self, address: &str, expected_nonce: &str) -> bool {
+        let key = address.to_ascii_lowercase();
+        self.backend.take_matching(&key, expected_nonce, now_secs())
     }
 
     /// Peek at the pending nonce WITHOUT consuming it. Used by the
@@ -454,10 +479,12 @@ pub fn verify(
     if !recovered.eq_ignore_ascii_case(&message.address) {
         return Err(SiweError::AddressMismatch);
     }
-    // Consume the nonce ONLY now that everything else has passed.
-    // Consuming it up-front would let an attacker DoS a victim's
-    // sign-in by repeatedly submitting bad signatures.
-    let _ = nonces.take(&message.address);
+    // Consume the signed nonce atomically ONLY now that everything else has
+    // passed. Matching on `message.nonce` guarantees a concurrent reissue of
+    // a newer nonce is neither accepted for the old signature nor deleted.
+    if !nonces.take_matching(&message.address, &message.nonce) {
+        return Err(SiweError::NonceMismatch);
+    }
     Ok(recovered)
 }
 
@@ -784,6 +811,15 @@ mod tests {
         fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
             self.0.take(address_lower, now_unix_secs)
         }
+        fn take_matching(
+            &self,
+            address_lower: &str,
+            expected_nonce: &str,
+            now_unix_secs: u64,
+        ) -> bool {
+            self.0
+                .take_matching(address_lower, expected_nonce, now_unix_secs)
+        }
         fn prune_expired(&self, cutoff_unix_secs: u64) {
             self.0.prune_expired(cutoff_unix_secs);
         }
@@ -943,6 +979,9 @@ mod tests {
             fn take(&self, _addr: &str, _now: u64) -> Option<String> {
                 None
             }
+            fn take_matching(&self, _addr: &str, _nonce: &str, _now: u64) -> bool {
+                false
+            }
             fn prune_expired(&self, _cutoff: u64) {}
         }
         let store = NonceStore::with_backend(Box::new(FailingSiweBackend));
@@ -950,5 +989,29 @@ mod tests {
             .issue("0x1111222233334444555566667777888899990000")
             .unwrap_err();
         assert!(err.contains("db down"));
+    }
+
+    #[test]
+    fn take_matching_preserves_newer_replacement_nonce() {
+        let store = NonceStore::new();
+        let first = store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap();
+        let second = store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap();
+        assert_ne!(first, second);
+        // Trying to consume the older nonce fails and leaves `second` intact.
+        assert!(!store.take_matching("0x1111222233334444555566667777888899990000", &first));
+        assert_eq!(
+            store
+                .peek("0x1111222233334444555566667777888899990000")
+                .as_deref(),
+            Some(second.as_str())
+        );
+        assert!(store.take_matching("0x1111222233334444555566667777888899990000", &second));
+        assert!(store
+            .peek("0x1111222233334444555566667777888899990000")
+            .is_none());
     }
 }

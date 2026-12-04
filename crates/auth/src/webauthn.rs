@@ -100,10 +100,10 @@ pub enum ChallengeKind {
 /// pattern as ApiKeyBackend.
 pub trait PasskeyBackend: Send + Sync {
     fn put(&self, passkey: &Passkey) -> Result<(), String>;
-    fn get(&self, id: &str) -> Option<Passkey>;
+    fn get(&self, id: &str) -> Result<Option<Passkey>, String>;
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey>;
     fn delete(&self, id: &str) -> bool;
-    fn delete_for_user(&self, user_id: &str) -> usize;
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String>;
     /// Atomically advance the credential's `sign_count` and `last_used_at`
     /// iff the stored counter is 0 (counterless authenticator) or strictly
     /// less than `sign_count`. Returns `Ok(true)` when updated, `Ok(false)`
@@ -119,7 +119,7 @@ pub trait PasskeyBackend: Send + Sync {
         challenge: &str,
         kind: ChallengeKind,
         now_unix_secs: u64,
-    ) -> Option<PasskeyChallenge>;
+    ) -> Result<Option<PasskeyChallenge>, String>;
 }
 
 pub struct InMemoryPasskeyBackend {
@@ -144,8 +144,12 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
             .insert(p.id.clone(), p.clone());
         Ok(())
     }
-    fn get(&self, id: &str) -> Option<Passkey> {
-        self.keys.lock().unwrap().get(id).cloned()
+    fn get(&self, id: &str) -> Result<Option<Passkey>, String> {
+        let keys = self
+            .keys
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        Ok(keys.get(id).cloned())
     }
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
         self.keys
@@ -159,11 +163,14 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
     fn delete(&self, id: &str) -> bool {
         self.keys.lock().unwrap().remove(id).is_some()
     }
-    fn delete_for_user(&self, user_id: &str) -> usize {
-        let mut keys = self.keys.lock().unwrap();
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let mut keys = self
+            .keys
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
         let before = keys.len();
         keys.retain(|_, k| k.user_id != user_id);
-        before - keys.len()
+        Ok(before - keys.len())
     }
     fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String> {
         let mut keys = self
@@ -213,13 +220,18 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
         challenge: &str,
         kind: ChallengeKind,
         now_unix_secs: u64,
-    ) -> Option<PasskeyChallenge> {
-        let mut map = self.challenges.lock().unwrap();
-        let entry = map.remove(challenge)?;
+    ) -> Result<Option<PasskeyChallenge>, String> {
+        let mut map = self
+            .challenges
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        let Some(entry) = map.remove(challenge) else {
+            return Ok(None);
+        };
         if entry.expires_at <= now_unix_secs || entry.kind != kind {
-            return None;
+            return Ok(None);
         }
-        Some(entry)
+        Ok(Some(entry))
     }
 }
 
@@ -263,10 +275,14 @@ impl PasskeyStore {
         Ok(challenge)
     }
 
-    /// Take + validate a stored challenge. Returns the matching record
-    /// iff the challenge exists, hasn't expired, and matches the
-    /// expected `kind`.
-    pub fn take_challenge(&self, challenge: &str, kind: ChallengeKind) -> Option<PasskeyChallenge> {
+    /// Take + validate a stored challenge. Returns `Ok(Some(record))` iff the
+    /// challenge exists, hasn't expired, and matches `kind`; `Ok(None)` for a
+    /// miss / expiry / kind mismatch; `Err(...)` on storage failure.
+    pub fn take_challenge(
+        &self,
+        challenge: &str,
+        kind: ChallengeKind,
+    ) -> Result<Option<PasskeyChallenge>, String> {
         self.backend.take_challenge(challenge, kind, now_secs())
     }
 
@@ -274,7 +290,7 @@ impl PasskeyStore {
         self.backend.put(&passkey)
     }
 
-    pub fn get_passkey(&self, id: &str) -> Option<Passkey> {
+    pub fn get_passkey(&self, id: &str) -> Result<Option<Passkey>, String> {
         self.backend.get(id)
     }
 
@@ -286,7 +302,7 @@ impl PasskeyStore {
         self.backend.delete(id)
     }
 
-    pub fn delete_for_user(&self, user_id: &str) -> usize {
+    pub fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
         self.backend.delete_for_user(user_id)
     }
 
@@ -384,6 +400,7 @@ pub fn verify_assertion(
 ) -> Result<Passkey, WebauthnError> {
     let stored = store
         .get_passkey(input.credential_id)
+        .map_err(|_| WebauthnError::StorageError)?
         .ok_or(WebauthnError::UnknownCredential)?;
     if let Some(uid) = expected_user_id {
         if stored.user_id != uid {
@@ -407,6 +424,7 @@ pub fn verify_assertion(
         .unwrap_or_default();
     let _ = store
         .take_challenge(challenge_b64, ChallengeKind::Assertion)
+        .map_err(|_| WebauthnError::StorageError)?
         .ok_or(WebauthnError::ChallengeMismatch)?;
     let origin = client_data
         .get("origin")
@@ -570,6 +588,7 @@ pub fn verify_registration(
         .unwrap_or_default();
     let _ = store
         .take_challenge(challenge_b64, ChallengeKind::Registration)
+        .map_err(|_| WebauthnError::StorageError)?
         .ok_or(WebauthnError::ChallengeMismatch)?;
 
     // 2. Parse attestationObject as a CBOR map.
@@ -902,11 +921,13 @@ mod tests {
             .unwrap();
         let taken = store
             .take_challenge(&challenge, ChallengeKind::Registration)
+            .unwrap()
             .unwrap();
         assert_eq!(taken.user_id, "u-1");
         // Single-use.
         assert!(store
             .take_challenge(&challenge, ChallengeKind::Registration)
+            .unwrap()
             .is_none());
     }
 
@@ -920,6 +941,7 @@ mod tests {
         // record would let an attacker substitute one for the other.
         assert!(store
             .take_challenge(&challenge, ChallengeKind::Assertion)
+            .unwrap()
             .is_none());
     }
 
@@ -936,17 +958,17 @@ mod tests {
             last_used_at: None,
         };
         store.store_passkey(p.clone()).unwrap();
-        assert_eq!(store.get_passkey("cred1").unwrap(), p);
+        assert_eq!(store.get_passkey("cred1").unwrap().unwrap(), p);
         assert_eq!(store.list_for_user("u-1").len(), 1);
         assert!(store.record_use("cred1", 5).unwrap());
         // Lower or equal counter is refused once sign_count > 0.
         assert!(!store.record_use("cred1", 5).unwrap());
         assert!(!store.record_use("cred1", 4).unwrap());
-        let after = store.get_passkey("cred1").unwrap();
+        let after = store.get_passkey("cred1").unwrap().unwrap();
         assert_eq!(after.sign_count, 5);
         assert!(after.last_used_at.is_some());
         assert!(store.delete("cred1"));
-        assert!(store.get_passkey("cred1").is_none());
+        assert!(store.get_passkey("cred1").unwrap().is_none());
     }
 
     /// Smoke test the CBOR map parser against a hand-rolled COSE_Key
@@ -1248,10 +1270,10 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(store.delete_for_user("u-1"), 2);
+        assert_eq!(store.delete_for_user("u-1").unwrap(), 2);
         assert!(store.list_for_user("u-1").is_empty());
         assert_eq!(store.list_for_user("u-2").len(), 1);
-        assert_eq!(store.delete_for_user("u-1"), 0);
+        assert_eq!(store.delete_for_user("u-1").unwrap(), 0);
     }
 
     #[test]
@@ -1262,7 +1284,7 @@ mod tests {
             fn put(&self, p: &Passkey) -> Result<(), String> {
                 self.0.put(p)
             }
-            fn get(&self, id: &str) -> Option<Passkey> {
+            fn get(&self, id: &str) -> Result<Option<Passkey>, String> {
                 self.0.get(id)
             }
             fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
@@ -1271,7 +1293,7 @@ mod tests {
             fn delete(&self, id: &str) -> bool {
                 self.0.delete(id)
             }
-            fn delete_for_user(&self, user_id: &str) -> usize {
+            fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
                 self.0.delete_for_user(user_id)
             }
             fn update_counter(
@@ -1294,7 +1316,7 @@ mod tests {
                 challenge: &str,
                 kind: ChallengeKind,
                 now_unix_secs: u64,
-            ) -> Option<PasskeyChallenge> {
+            ) -> Result<Option<PasskeyChallenge>, String> {
                 self.0.take_challenge(challenge, kind, now_unix_secs)
             }
         }
@@ -1312,6 +1334,7 @@ mod tests {
             .unwrap();
         assert!(store
             .take_challenge(&last, ChallengeKind::Assertion)
+            .unwrap()
             .is_some());
     }
 
@@ -1446,8 +1469,8 @@ mod tests {
             fn put(&self, _passkey: &Passkey) -> Result<(), String> {
                 Err("write failed".into())
             }
-            fn get(&self, _id: &str) -> Option<Passkey> {
-                None
+            fn get(&self, _id: &str) -> Result<Option<Passkey>, String> {
+                Err("read failed".into())
             }
             fn list_for_user(&self, _user_id: &str) -> Vec<Passkey> {
                 Vec::new()
@@ -1455,8 +1478,8 @@ mod tests {
             fn delete(&self, _id: &str) -> bool {
                 false
             }
-            fn delete_for_user(&self, _user_id: &str) -> usize {
-                0
+            fn delete_for_user(&self, _user_id: &str) -> Result<usize, String> {
+                Err("bulk delete failed".into())
             }
             fn update_counter(
                 &self,
@@ -1478,8 +1501,8 @@ mod tests {
                 _challenge: &str,
                 _kind: ChallengeKind,
                 _now_unix_secs: u64,
-            ) -> Option<PasskeyChallenge> {
-                None
+            ) -> Result<Option<PasskeyChallenge>, String> {
+                Err("challenge read failed".into())
             }
         }
         let store = PasskeyStore::with_backend(Box::new(FailingPasskeyBackend));
@@ -1498,5 +1521,19 @@ mod tests {
             })
             .is_err());
         assert!(store.record_use("c1", 2).is_err());
+        assert!(store.delete_for_user("u-1").is_err());
+        assert!(store.get_passkey("c1").is_err());
+        assert!(store.take_challenge("c", ChallengeKind::Assertion).is_err());
+        let input = AssertionInput {
+            credential_id: "c1",
+            authenticator_data: &[0u8; 37],
+            client_data_json: b"{}",
+            signature: &[],
+            user_handle: None,
+        };
+        assert_eq!(
+            verify_assertion(&store, &input, "https://app", "app", None).unwrap_err(),
+            WebauthnError::StorageError
+        );
     }
 }

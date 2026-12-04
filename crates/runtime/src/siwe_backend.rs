@@ -95,6 +95,19 @@ impl SiweNonceBackend for SqliteSiweNonceBackend {
             .ok()
     }
 
+    fn take_matching(&self, address_lower: &str, expected_nonce: &str, now_unix_secs: u64) -> bool {
+        let Ok(guard) = self.conn.lock() else {
+            return false;
+        };
+        guard
+            .execute(
+                "DELETE FROM _pylon_siwe_nonces WHERE address = ?1 AND nonce = ?2 AND expires_at > ?3",
+                rusqlite::params![address_lower, expected_nonce, now_unix_secs as i64],
+            )
+            .map(|n| n == 1)
+            .unwrap_or(false)
+    }
+
     fn prune_expired(&self, cutoff_unix_secs: u64) {
         if let Ok(guard) = self.conn.lock() {
             if let Err(e) = guard.execute(
@@ -191,6 +204,26 @@ mod pg {
             }
         }
 
+        fn take_matching(
+            &self,
+            address_lower: &str,
+            expected_nonce: &str,
+            now_unix_secs: u64,
+        ) -> bool {
+            match self.conn.with_client(|c| {
+                c.execute(
+                    "DELETE FROM _pylon_siwe_nonces WHERE address = $1 AND nonce = $2 AND expires_at > $3",
+                    &[&address_lower, &expected_nonce, &(now_unix_secs as i64)],
+                )
+            }) {
+                Ok(n) => n == 1,
+                Err(e) => {
+                    tracing::warn!("[siwe] PG take_matching failed: {e}");
+                    false
+                }
+            }
+        }
+
         fn prune_expired(&self, cutoff_unix_secs: u64) {
             if let Err(e) = self.conn.with_client(|c| {
                 c.execute(
@@ -225,6 +258,13 @@ mod tests {
         assert_eq!(b.take("0xabc", 1_500).as_deref(), Some("nonce-1"));
         // Single-use.
         assert_eq!(b.take("0xabc", 1_500), None);
+
+        // take_matching leaves a newer replacement nonce intact.
+        b.put("0xrace", "nonce-new", 2_000).unwrap();
+        assert!(!b.take_matching("0xrace", "nonce-old", 1_500));
+        assert_eq!(b.peek("0xrace", 1_500).as_deref(), Some("nonce-new"));
+        assert!(b.take_matching("0xrace", "nonce-new", 1_500));
+        assert_eq!(b.peek("0xrace", 1_500), None);
 
         // Expired row must NOT be deleted on peek or take (grace window preserved).
         b.put("0xexpired", "nonce-old", 1_000).unwrap();

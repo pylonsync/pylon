@@ -12867,6 +12867,7 @@ mod auth_store_persistence_tests {
         let pk = reopened
             .passkeys
             .get_passkey("cred-restart")
+            .unwrap()
             .expect("passkey survived restart");
         assert_eq!(pk.sign_count, 4);
         assert_eq!(pk.public_key, vec![0xa5, 0x01, 0x02, 0x03, 0x26]);
@@ -12874,6 +12875,7 @@ mod auth_store_persistence_tests {
         assert!(reopened
             .passkeys
             .take_challenge(&challenge, ChallengeKind::Assertion)
+            .unwrap()
             .is_some());
         assert!(reopened
             .phone_codes

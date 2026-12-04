@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use pylon_auth::webauthn::{
     ChallengeKind, Passkey, PasskeyBackend, PasskeyChallenge, MAX_PENDING_CHALLENGES,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 fn kind_to_str(kind: ChallengeKind) -> &'static str {
     match kind {
@@ -133,8 +133,11 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         Ok(())
     }
 
-    fn get(&self, id: &str) -> Option<Passkey> {
-        let guard = self.conn.lock().ok()?;
+    fn get(&self, id: &str) -> Result<Option<Passkey>, String> {
+        let guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on get");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
         guard
             .query_row(
                 "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
@@ -142,7 +145,11 @@ impl PasskeyBackend for SqlitePasskeyBackend {
                 rusqlite::params![id],
                 sqlite_row_to_passkey,
             )
-            .ok()
+            .optional()
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite get failed");
+                format!("sqlite get failed: {e}")
+            })
     }
 
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
@@ -176,16 +183,20 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             .unwrap_or(false)
     }
 
-    fn delete_for_user(&self, user_id: &str) -> usize {
-        let Ok(guard) = self.conn.lock() else {
-            return 0;
-        };
+    fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+        let guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on delete_for_user");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
         guard
             .execute(
                 "DELETE FROM _pylon_passkeys WHERE user_id = ?1",
                 rusqlite::params![user_id],
             )
-            .unwrap_or(0)
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite delete_for_user failed");
+                format!("sqlite delete_for_user failed: {e}")
+            })
     }
 
     fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String> {
@@ -284,11 +295,17 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         challenge: &str,
         kind: ChallengeKind,
         now_unix_secs: u64,
-    ) -> Option<PasskeyChallenge> {
-        let mut guard = self.conn.lock().ok()?;
+    ) -> Result<Option<PasskeyChallenge>, String> {
+        let mut guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on take_challenge");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
         let tx = guard
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .ok()?;
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite tx begin failed on take_challenge");
+                format!("sqlite tx begin failed: {e}")
+            })?;
         let row: Option<(String, String, String, i64)> = tx
             .query_row(
                 "DELETE FROM _pylon_passkey_challenges WHERE challenge = ?1
@@ -296,7 +313,11 @@ impl PasskeyBackend for SqlitePasskeyBackend {
                 rusqlite::params![challenge],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .ok();
+            .optional()
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite take_challenge delete failed");
+                format!("sqlite take_challenge failed: {e}")
+            })?;
         // Sweep expired challenges so abandoned ceremonies don't accumulate.
         let _ = tx.execute(
             "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= ?1",
@@ -304,18 +325,25 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         );
         // Only hand back the challenge after the delete commits so a rollback
         // cannot leave the row reusable.
-        tx.commit().ok()?;
-        let (challenge, user_id, kind_str, expires_at) = row?;
-        let stored_kind = str_to_kind(&kind_str)?;
+        tx.commit().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite take_challenge commit failed");
+            format!("sqlite take_challenge commit failed: {e}")
+        })?;
+        let Some((challenge, user_id, kind_str, expires_at)) = row else {
+            return Ok(None);
+        };
+        let Some(stored_kind) = str_to_kind(&kind_str) else {
+            return Ok(None);
+        };
         if (expires_at as u64) <= now_unix_secs || stored_kind != kind {
-            return None;
+            return Ok(None);
         }
-        Some(PasskeyChallenge {
+        Ok(Some(PasskeyChallenge {
             challenge,
             user_id,
             kind: stored_kind,
             expires_at: expires_at as u64,
-        })
+        }))
     }
 }
 
@@ -410,20 +438,20 @@ mod pg {
             Ok(())
         }
 
-        fn get(&self, id: &str) -> Option<Passkey> {
-            match self.conn.with_client(|c| {
-                c.query_opt(
-                    "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
-                     FROM _pylon_passkeys WHERE id = $1",
-                    &[&id],
-                )
-            }) {
-                Ok(row) => row.map(|r| pg_row_to_passkey(&r)),
-                Err(e) => {
-                    tracing::warn!("[passkey] PG get failed: {e}");
-                    None
-                }
-            }
+        fn get(&self, id: &str) -> Result<Option<Passkey>, String> {
+            self.conn
+                .with_client(|c| {
+                    c.query_opt(
+                        "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
+                         FROM _pylon_passkeys WHERE id = $1",
+                        &[&id],
+                    )
+                })
+                .map(|row| row.map(|r| pg_row_to_passkey(&r)))
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG get failed");
+                    format!("pg get failed: {e}")
+                })
         }
 
         fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
@@ -455,19 +483,19 @@ mod pg {
             }
         }
 
-        fn delete_for_user(&self, user_id: &str) -> usize {
-            match self.conn.with_client(|c| {
-                c.execute(
-                    "DELETE FROM _pylon_passkeys WHERE user_id = $1",
-                    &[&user_id],
-                )
-            }) {
-                Ok(n) => n as usize,
-                Err(e) => {
-                    tracing::warn!("[passkey] PG delete_for_user failed: {e}");
-                    0
-                }
-            }
+        fn delete_for_user(&self, user_id: &str) -> Result<usize, String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        "DELETE FROM _pylon_passkeys WHERE user_id = $1",
+                        &[&user_id],
+                    )
+                })
+                .map(|n| n as usize)
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG delete_for_user failed");
+                    format!("pg delete_for_user failed: {e}")
+                })
         }
 
         fn update_counter(
@@ -550,7 +578,7 @@ mod pg {
             challenge: &str,
             kind: ChallengeKind,
             now_unix_secs: u64,
-        ) -> Option<PasskeyChallenge> {
+        ) -> Result<Option<PasskeyChallenge>, String> {
             // DELETE … RETURNING guarantees single-use across concurrent replicas.
             let row = self
                 .conn
@@ -561,27 +589,33 @@ mod pg {
                         &[&challenge],
                     )
                 })
-                .ok()
-                .flatten();
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG take_challenge failed");
+                    format!("pg take_challenge failed: {e}")
+                })?;
             let _ = self.conn.with_client(|c| {
                 c.execute(
                     "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= $1",
                     &[&(now_unix_secs as i64)],
                 )
             });
-            let row = row?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
             let kind_str: String = row.get(2);
-            let stored_kind = str_to_kind(&kind_str)?;
+            let Some(stored_kind) = str_to_kind(&kind_str) else {
+                return Ok(None);
+            };
             let expires_at: i64 = row.get(3);
             if (expires_at as u64) <= now_unix_secs || stored_kind != kind {
-                return None;
+                return Ok(None);
             }
-            Some(PasskeyChallenge {
+            Ok(Some(PasskeyChallenge {
                 challenge: row.get(0),
                 user_id: row.get(1),
                 kind: stored_kind,
                 expires_at: expires_at as u64,
-            })
+            }))
         }
     }
 }
@@ -613,18 +647,18 @@ mod tests {
         b.put(&p2).unwrap();
         b.put(&p3).unwrap();
 
-        assert_eq!(b.get("cred-1"), Some(p1.clone()));
+        assert_eq!(b.get("cred-1").unwrap(), Some(p1.clone()));
         assert_eq!(b.list_for_user("u-1").len(), 2);
 
         assert!(b.update_counter("cred-1", 42, 1_700_000_500).unwrap());
-        let updated = b.get("cred-1").unwrap();
+        let updated = b.get("cred-1").unwrap().unwrap();
         assert_eq!(updated.sign_count, 42);
         assert_eq!(updated.last_used_at, Some(1_700_000_500));
 
         // Lower or equal counter must NOT overwrite a higher stored counter.
         assert!(!b.update_counter("cred-1", 42, 1_700_000_600).unwrap());
         assert!(!b.update_counter("cred-1", 10, 1_700_000_700).unwrap());
-        let still = b.get("cred-1").unwrap();
+        let still = b.get("cred-1").unwrap().unwrap();
         assert_eq!(still.sign_count, 42);
         assert_eq!(still.last_used_at, Some(1_700_000_500));
 
@@ -634,7 +668,7 @@ mod tests {
         b.put(&zero).unwrap();
         assert!(b.update_counter("cred-zero", 0, 1_700_000_800).unwrap());
         assert_eq!(
-            b.get("cred-zero").unwrap().last_used_at,
+            b.get("cred-zero").unwrap().unwrap().last_used_at,
             Some(1_700_000_800)
         );
         assert!(b.delete("cred-zero"));
@@ -643,7 +677,7 @@ mod tests {
         assert!(!b.delete("cred-2"));
         assert_eq!(b.list_for_user("u-1").len(), 1);
 
-        assert_eq!(b.delete_for_user("u-1"), 1);
+        assert_eq!(b.delete_for_user("u-1").unwrap(), 1);
         assert!(b.list_for_user("u-1").is_empty());
         assert_eq!(b.list_for_user("u-2").len(), 1);
     }
@@ -659,12 +693,14 @@ mod tests {
         };
         b.put_challenge(&c1, 1_500).unwrap();
         assert_eq!(
-            b.take_challenge("chal-1", ChallengeKind::Registration, 1_500),
+            b.take_challenge("chal-1", ChallengeKind::Registration, 1_500)
+                .unwrap(),
             Some(c1.clone())
         );
         // Single-use.
         assert_eq!(
-            b.take_challenge("chal-1", ChallengeKind::Registration, 1_500),
+            b.take_challenge("chal-1", ChallengeKind::Registration, 1_500)
+                .unwrap(),
             None
         );
 
@@ -677,11 +713,13 @@ mod tests {
         };
         b.put_challenge(&c2, 1_500).unwrap();
         assert_eq!(
-            b.take_challenge("chal-2", ChallengeKind::Assertion, 1_500),
+            b.take_challenge("chal-2", ChallengeKind::Assertion, 1_500)
+                .unwrap(),
             None
         );
         assert_eq!(
-            b.take_challenge("chal-2", ChallengeKind::Registration, 1_500),
+            b.take_challenge("chal-2", ChallengeKind::Registration, 1_500)
+                .unwrap(),
             None
         );
 
@@ -694,7 +732,8 @@ mod tests {
         };
         b.put_challenge(&c3, 900).unwrap();
         assert_eq!(
-            b.take_challenge("chal-expired", ChallengeKind::Assertion, 1_000),
+            b.take_challenge("chal-expired", ChallengeKind::Assertion, 1_000)
+                .unwrap(),
             None
         );
     }
@@ -759,12 +798,15 @@ mod tests {
         assert_eq!(challenge_count(), 3);
         assert!(b
             .take_challenge("live-1", ChallengeKind::Assertion, 1_500)
+            .unwrap()
             .is_none());
         assert!(b
             .take_challenge("live-2", ChallengeKind::Assertion, 1_500)
+            .unwrap()
             .is_none());
         assert!(b
             .take_challenge("live-5", ChallengeKind::Assertion, 1_500)
+            .unwrap()
             .is_some());
     }
 
@@ -790,6 +832,7 @@ mod tests {
             PasskeyStore::with_backend(Box::new(SqlitePasskeyBackend::open(path_str).unwrap()));
         let loaded = reopened
             .get_passkey("cred-persist")
+            .unwrap()
             .expect("passkey persisted across restart");
         assert_eq!(loaded.user_id, "u-persist");
         assert_eq!(
@@ -801,10 +844,12 @@ mod tests {
 
         let taken = reopened
             .take_challenge(&challenge, ChallengeKind::Assertion)
+            .unwrap()
             .expect("challenge persisted across restart");
         assert_eq!(taken.user_id, "u-persist");
         assert!(reopened
             .take_challenge(&challenge, ChallengeKind::Assertion)
+            .unwrap()
             .is_none());
     }
 }

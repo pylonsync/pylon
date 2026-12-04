@@ -6250,6 +6250,15 @@ pub(crate) fn handle(
             &rp_id,
         ) {
             Ok(o) => o,
+            Err(pylon_auth::webauthn::WebauthnError::StorageError) => {
+                return Some((
+                    503,
+                    json_error(
+                        "PASSKEY_STORE_FAILED",
+                        "Temporary storage error; please retry registration",
+                    ),
+                ));
+            }
             Err(e) => return Some((401, json_error("PASSKEY_REGISTER_FAILED", &e.to_string()))),
         };
         let now = std::time::SystemTime::now()
@@ -6423,9 +6432,19 @@ pub(crate) fn handle(
                 None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
             };
             match ctx.passkeys.get_passkey(id) {
-                Some(k) if k.user_id == user_id => {
+                Ok(Some(k)) if k.user_id == user_id => {
                     let removed = ctx.passkeys.delete(id);
                     return Some((200, serde_json::json!({"deleted": removed}).to_string()));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "[passkey] failed to load passkey for delete");
+                    return Some((
+                        503,
+                        json_error(
+                            "PASSKEY_STORE_FAILED",
+                            "Temporary storage error; please retry",
+                        ),
+                    ));
                 }
                 _ => return Some((404, json_error("NOT_FOUND", "Passkey not found"))),
             }
