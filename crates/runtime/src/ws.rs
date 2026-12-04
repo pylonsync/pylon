@@ -628,41 +628,40 @@ impl Shard {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            // An admin with NO active tenant bypasses every policy gate; an
+            // An admin with NO active tenant bypasses read-policy checks; an
             // admin WITH an active tenant is scoped like a member (matches the
             // policy engine + the entity-list/sync read paths — see
-            // AuthContext::is_unscoped_admin). A bare `is_admin` here would let
-            // an admin-with-tenant receive every tenant's change events.
-            let payload: &Arc<str> = if auth.is_unscoped_admin() {
-                json
-            } else {
-                let post_allowed = matches!(
-                    policy.check_entity_read(&event.entity, &auth, event.data.as_ref()),
-                    PolicyResult::Allowed
-                );
-                if post_allowed {
-                    json
-                } else if let Some(synth) = synth_delete_json {
-                    // Two-stage: check if PRE was allowed. If so this
-                    // subscriber WAS visible to the row before the
-                    // update — send the tombstone so their local
-                    // replica drops it. If pre also denied, the
-                    // subscriber never had visibility; skip silently.
-                    let pre_allowed = matches!(
-                        policy.check_entity_read(&event.entity, &auth, event.prev_data.as_ref(),),
+            // AuthContext::is_unscoped_admin). Replication `syncScope` applies
+            // on top for every subscriber, matching `/api/sync/pull` delta sync.
+            let row_visible = |row: Option<&serde_json::Value>| -> bool {
+                (auth.is_unscoped_admin()
+                    || matches!(
+                        policy.check_entity_read(&event.entity, &auth, row),
                         PolicyResult::Allowed
-                    );
-                    if pre_allowed {
-                        tombstoned += 1;
-                        synth
-                    } else {
-                        denied += 1;
-                        continue;
-                    }
+                    ))
+                    && matches!(
+                        policy.check_sync_scope(&event.entity, &auth, row),
+                        PolicyResult::Allowed
+                    )
+            };
+            let payload: &Arc<str> = if row_visible(event.data.as_ref()) {
+                json
+            } else if let Some(synth) = synth_delete_json {
+                // Two-stage: check if PRE was visible (both read policy and
+                // syncScope). If so this subscriber HAD the row before the
+                // update — send the tombstone so their local replica drops it.
+                // If pre also failed, the subscriber never had visibility;
+                // skip silently.
+                if row_visible(event.prev_data.as_ref()) {
+                    tombstoned += 1;
+                    synth
                 } else {
                     denied += 1;
                     continue;
                 }
+            } else {
+                denied += 1;
+                continue;
             };
             drop(auth);
             // Push to the per-client outbound channel rather than
@@ -4966,5 +4965,79 @@ mod tests {
             2,
             "filter_binary_recipients should also resolve identical exists(...) once across 5 clients"
         );
+    }
+
+    #[test]
+    fn ws_broadcast_change_enforces_sync_scope_and_synthesizes_delete() {
+        let shard = Shard::new();
+        let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let client = shard.add(
+            1,
+            WebSocket::from_raw_socket(stream, Role::Server, None),
+            AuthContext::user("u-1".into()),
+            None,
+            Vec::new(),
+        );
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("data.archived == false".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let payload: Arc<str> = Arc::from(r#"{"kind":"update"}"#);
+        let synth_delete: Arc<str> = Arc::from(r#"{"kind":"delete"}"#);
+
+        // 1. Out-of-scope insert is dropped.
+        let out_insert = ChangeEvent {
+            seq: 1,
+            entity: "Task".into(),
+            row_id: "t-1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "t-1", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&out_insert, &payload, None, &policy);
+        assert!(rx.try_recv().is_err());
+
+        // 2. Update moving row out of sync_scope sends synthesized delete tombstone.
+        let leave_scope = ChangeEvent {
+            seq: 2,
+            entity: "Task".into(),
+            row_id: "t-2".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            prev_data: Some(serde_json::json!({"id": "t-2", "archived": false})),
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&leave_scope, &payload, Some(&synth_delete), &policy);
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), synth_delete.as_ref()),
+            other => panic!("expected synthesized delete tombstone, got {other:?}"),
+        }
+
+        // 3. Update staying out of sync_scope is silently dropped.
+        let stay_out = ChangeEvent {
+            seq: 3,
+            entity: "Task".into(),
+            row_id: "t-2".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            prev_data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&stay_out, &payload, Some(&synth_delete), &policy);
+        assert!(rx.try_recv().is_err());
     }
 }

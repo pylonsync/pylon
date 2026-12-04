@@ -274,34 +274,32 @@ impl SseShard {
         };
         let mut deliveries: Vec<(u64, &Arc<str>)> = Vec::with_capacity(candidates.len());
         for (id, auth) in candidates {
-            // Match the WS dual-check: if post denies AND a synth-
-            // delete payload is available AND pre allows, ship the
-            // synthesized Delete instead so the subscriber drops
-            // the stale row from their local replica.
-            // Unscoped admin (no active tenant) bypasses; admin-with-tenant is
-            // scoped like a member via check_entity_read. See is_unscoped_admin.
-            let payload: &Arc<str> = if auth.is_unscoped_admin() {
-                frame
-            } else {
-                let post_allowed = matches!(
-                    policy.check_entity_read(&event.entity, &auth, event.data.as_ref()),
-                    PolicyResult::Allowed
-                );
-                if post_allowed {
-                    frame
-                } else if let Some(synth) = synth_delete_sse {
-                    let pre_allowed = matches!(
-                        policy.check_entity_read(&event.entity, &auth, event.prev_data.as_ref()),
+            // Match the WS dual-check: check BOTH read policy (with unscoped
+            // admin bypass) AND replication `syncScope`. If post fails AND a
+            // synth-delete payload is available AND pre was visible, ship the
+            // synthesized Delete instead so the subscriber drops the stale row
+            // from their local replica.
+            let row_visible = |row: Option<&serde_json::Value>| -> bool {
+                (auth.is_unscoped_admin()
+                    || matches!(
+                        policy.check_entity_read(&event.entity, &auth, row),
                         PolicyResult::Allowed
-                    );
-                    if pre_allowed {
-                        synth
-                    } else {
-                        continue;
-                    }
+                    ))
+                    && matches!(
+                        policy.check_sync_scope(&event.entity, &auth, row),
+                        PolicyResult::Allowed
+                    )
+            };
+            let payload: &Arc<str> = if row_visible(event.data.as_ref()) {
+                frame
+            } else if let Some(synth) = synth_delete_sse {
+                if row_visible(event.prev_data.as_ref()) {
+                    synth
                 } else {
                     continue;
                 }
+            } else {
+                continue;
             };
             deliveries.push((id, payload));
         }
@@ -1306,5 +1304,69 @@ mod tests {
             1,
             "identical exists(...) check across 5 SSE clients should resolve once"
         );
+    }
+
+    #[test]
+    fn sse_broadcast_change_enforces_sync_scope_and_synthesizes_delete() {
+        let shard = Arc::new(SseShard::new());
+        let (mut reader, writer) = socket_pair();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        shard.add(
+            1,
+            writer,
+            AuthContext::user("u-1".into()),
+            None,
+            Some(Duration::from_secs(1)),
+        );
+
+        let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("data.archived == false".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let frame: Arc<str> = Arc::from("data: {\"kind\":\"update\"}\n\n");
+        let synth_delete: Arc<str> = Arc::from("data: {\"kind\":\"delete\"}\n\n");
+
+        // 1. Out-of-scope insert is dropped.
+        let out_insert = ChangeEvent {
+            seq: 1,
+            entity: "Task".into(),
+            row_id: "t-1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "t-1", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        assert!(shard
+            .broadcast_change(&out_insert, &frame, None, &policy)
+            .is_empty());
+
+        // 2. Update moving row out of sync_scope delivers synthesized delete.
+        let leave_scope = ChangeEvent {
+            seq: 2,
+            entity: "Task".into(),
+            row_id: "t-2".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            prev_data: Some(serde_json::json!({"id": "t-2", "archived": false})),
+            timestamp: String::new(),
+        };
+        assert!(shard
+            .broadcast_change(&leave_scope, &frame, Some(&synth_delete), &policy)
+            .is_empty());
+        read_frame(&mut reader, &synth_delete);
     }
 }
