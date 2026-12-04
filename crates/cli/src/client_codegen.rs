@@ -62,8 +62,7 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     }
 
     // Entity field interfaces (omit `serverOnly` fields that the server strips
-    // on every client read/sync response). Also emit `<Entity>InsertInput`
-    // where fields with a manifest default are optional.
+    // on every client read/sync response).
     for entity in &manifest.entities {
         out.push_str(&format!("export interface {} {{\n", entity.name));
         out.push_str("  id: string;\n");
@@ -73,22 +72,6 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             }
             let ts = field_ts_type(field);
             let optional = if field.optional { "?" } else { "" };
-            out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
-        }
-        out.push_str("}\n\n");
-
-        out.push_str(&format!("export interface {}InsertInput {{\n", entity.name));
-        out.push_str("  id?: string;\n");
-        for field in &entity.fields {
-            if field.server_only {
-                continue;
-            }
-            let ts = field_ts_type(field);
-            let optional = if field.optional || field.default.is_some() {
-                "?"
-            } else {
-                ""
-            };
             out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
         }
         out.push_str("}\n\n");
@@ -224,13 +207,26 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("  listRooms(): Promise<Array<{ name: string; members: number }>>;\n");
     out.push_str("}\n\n");
 
-    // Typed CRUD input helpers
+    // Typed CRUD input helpers. Inline entity insert shapes inside
+    // `InsertInputs` so they can never collide with top-level `<Action>Input`
+    // or `<Query>Input` interface names (e.g. entity `Task` + action
+    // `taskInsert`). Keep `serverOnly` fields allowed on insert (the public
+    // insert route accepts them on non-User entities) while keeping them off
+    // client response interfaces above.
     out.push_str("export interface InsertInputs {\n");
     for entity in &manifest.entities {
-        out.push_str(&format!(
-            "  {name}: {name}InsertInput;\n",
-            name = entity.name
-        ));
+        out.push_str(&format!("  {}: {{\n", entity.name));
+        out.push_str("    id?: string;\n");
+        for field in &entity.fields {
+            let ts = field_ts_type(field);
+            let optional = if field.optional || field.default.is_some() {
+                "?"
+            } else {
+                ""
+            };
+            out.push_str(&format!("    {}{}: {};\n", field.name, optional, ts));
+        }
+        out.push_str("  };\n");
     }
     out.push_str("}\n\n");
     out.push_str("export type InsertInput<K extends EntityName> = InsertInputs[K];\n");
@@ -724,11 +720,42 @@ mod tests {
             max_length: None,
         });
 
+        manifest.actions.push(ManifestAction {
+            name: "todoInsert".into(),
+            input: vec![ManifestField {
+                name: "status".into(),
+                field_type: "string".into(),
+                optional: false,
+                unique: false,
+                crdt: None,
+                server_only: false,
+                readonly: false,
+                default: None,
+                enum_values: None,
+                encrypted: false,
+                sync_omit: false,
+                max_length: None,
+            }],
+            ..Default::default()
+        });
+
         let ts = generate_client_ts(&manifest);
         assert!(ts.contains("  status: \"open\" | \"in_progress\" | \"done\";"));
-        assert!(ts.contains("export interface TodoInsertInput {"));
-        assert!(ts.contains("  status?: \"open\" | \"in_progress\" | \"done\";"));
-        assert!(!ts.contains("stripeCustomerId"));
+        assert!(ts.contains("    status?: \"open\" | \"in_progress\" | \"done\";"));
+        // Action `todoInsert` generates `TodoInsertInput` with zero collision
+        // against entity `Todo`'s inline insert shape inside `InsertInputs`.
+        assert_eq!(ts.matches("export interface TodoInsertInput {").count(), 1);
+        // `serverOnly` field is omitted from client response `interface User`,
+        // while remaining accepted in `InsertInputs["User"]`.
+        let user_iface = ts
+            .split("export interface User {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(!user_iface.contains("stripeCustomerId"));
+        assert!(ts.contains("    stripeCustomerId?: string;"));
         assert!(ts.contains("export type InsertInput<K extends EntityName> = InsertInputs[K];"));
         assert!(ts.contains("list<K extends EntityName>(entity: K): Promise<Entities[K][]>;"));
         assert!(ts.contains(
