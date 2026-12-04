@@ -36,6 +36,7 @@ export class LocalStore {
    */
   private optimisticTombstones: Map<string, Set<string>> = new Map();
   private listeners = new Map<(entity?: string) => void, string | undefined>();
+  private globalListeners = new Set<() => void>();
   private versions = new Map<string, number>();
   private rowVersions = new Map<string, Map<string, number>>();
   private revision = 0;
@@ -317,6 +318,15 @@ export class LocalStore {
     };
   }
 
+  /** Subscribe only to global status/reset notifications (`notify()` / `clearAll()`).
+   *  Per-entity row writes do not wake these listeners. */
+  subscribeGlobal(listener: () => void): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
   /** No entity means a global status or reset signal. */
   notify(entity?: string): void {
     this.notifyEntities(entity === undefined ? undefined : new Set([entity]));
@@ -328,6 +338,11 @@ export class LocalStore {
       entities?.size === 1 ? entities.values().next().value : undefined;
     for (const [listener, entity] of this.listeners) {
       if (!entities || entity === undefined || entities.has(entity)) listener(changedEntity);
+    }
+    if (!entities) {
+      for (const listener of this.globalListeners) {
+        listener();
+      }
     }
   }
 
