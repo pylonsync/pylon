@@ -11876,20 +11876,29 @@ mod resolver_exists_tests {
             .expect("third permit must time out");
         assert_eq!(err.code, "MUTATION_BUSY");
 
-        // Releasing a permit wakes a blocked waiter before its deadline.
+        drop(p1);
+        drop(p2);
+        assert_eq!(gate.in_flight(), 0);
+    }
+
+    #[test]
+    fn mutation_gate_release_wakes_a_blocked_waiter() {
+        // The deadline is far longer than the release delay, so a slow
+        // scheduler cannot make the waiter time out first.
+        let gate = Arc::new(MutationGate::new(1, std::time::Duration::from_secs(10)));
+        let held = gate.try_acquire().expect("first permit");
+
         let gate_bg = Arc::clone(&gate);
         let waiter = std::thread::spawn(move || {
-            let p3 = gate_bg
+            let permit = gate_bg
                 .try_acquire()
-                .expect("waiter should acquire once permit drops");
-            assert!(gate_bg.in_flight() >= 1);
-            drop(p3);
+                .expect("waiter should acquire once the permit drops");
+            assert_eq!(gate_bg.in_flight(), 1);
+            drop(permit);
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        drop(p1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
         waiter.join().unwrap();
-
-        drop(p2);
         assert_eq!(gate.in_flight(), 0);
     }
 
