@@ -421,6 +421,105 @@ impl PolicyEngine {
         self.sync_scopes.contains_key(entity_name)
     }
 
+    /// True when `entity_name` declares a `sync_scope` whose evaluation
+    /// depends on live DB state (`exists(...)`) or wall-clock time (`now` /
+    /// `ago(...)`). Live delete fanout uses this so a delete is not suppressed
+    /// when post-delete DB state or clock drift makes the scope evaluate false.
+    pub fn sync_scope_is_dynamic(&self, entity_name: &str) -> bool {
+        let Some(expr) = self.sync_scopes.get(entity_name) else {
+            return false;
+        };
+        match self.compiled.get(expr.as_str()) {
+            Some(Ok(ast)) => ast.uses_exists_or_clock(),
+            _ => false,
+        }
+    }
+
+    /// The caller's read policy for `entity_name` as a store-side
+    /// [`pylon_kernel::row_filter::RowFilter`]: it keeps at least every row
+    /// [`Self::check_entity_read`] allows, and may keep more, so callers still
+    /// run `check_entity_read` per returned row.
+    ///
+    /// Returns:
+    /// - `RowFilter::All` for an unscoped admin (`is_admin` with no active
+    ///   tenant) or when the compiled read rules allow every row.
+    /// - `RowFilter::Nothing` on default-deny (no policy or no read rule),
+    ///   malformed expressions, or caller-only checks that evaluate false.
+    /// - A narrowed `RowFilter` combining all read policies on the entity
+    ///   with AND, matching [`Self::check_entity_read`].
+    pub fn read_policy_filter(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+    ) -> pylon_kernel::row_filter::RowFilter {
+        use pylon_kernel::row_filter::RowFilter;
+        if auth.is_unscoped_admin() {
+            return RowFilter::All;
+        }
+        let policies = self.entity_policies_for(entity_name);
+        if policies.is_empty() {
+            return RowFilter::Nothing;
+        }
+        let env = EvalEnv {
+            auth,
+            data: None,
+            input: None,
+            resolver: self.resolver(),
+            now_epoch: pylon_kernel::util::now_epoch_secs(),
+            now: std::cell::OnceCell::new(),
+        };
+        let scope_filter = ScopeFilter {
+            env: &env,
+            entity: entity_name,
+            field_types: &self.field_types,
+        };
+        let mut any_rule = false;
+        let mut combined = RowFilter::All;
+        for policy in policies {
+            let expr = Self::expr_for(policy, EntityAction::Read);
+            if expr.is_empty() {
+                continue;
+            }
+            any_rule = true;
+            let Some(Ok(ast)) = self.compiled.get(expr) else {
+                // Malformed or uncompiled expression denies every row.
+                return RowFilter::Nothing;
+            };
+            combined = RowFilter::and(combined, scope_filter.build(ast, true));
+            if combined == RowFilter::Nothing {
+                return RowFilter::Nothing;
+            }
+        }
+        if !any_rule {
+            return RowFilter::Nothing;
+        }
+        combined
+    }
+
+    /// Combine [`Self::read_policy_filter`] and (when `include_sync_scope` is
+    /// true) [`Self::sync_scope_filter`] into an optional store-side filter.
+    /// Returns `None` when the combined filter is `RowFilter::All` (nothing to
+    /// push down), or `Some(filter)` otherwise (including
+    /// `Some(RowFilter::Nothing)` so callers can short-circuit to empty).
+    pub fn effective_read_filter(
+        &self,
+        entity_name: &str,
+        auth: &AuthContext,
+        include_sync_scope: bool,
+    ) -> Option<pylon_kernel::row_filter::RowFilter> {
+        use pylon_kernel::row_filter::RowFilter;
+        let mut filter = self.read_policy_filter(entity_name, auth);
+        if include_sync_scope {
+            if let Some(scope) = self.sync_scope_filter(entity_name, auth) {
+                filter = RowFilter::and(filter, scope);
+            }
+        }
+        match filter {
+            RowFilter::All => None,
+            other => Some(other),
+        }
+    }
+
     /// The default-deny denial reason, with a casing hint when the name
     /// differs only by case from an entity that does have a policy.
     ///
@@ -1135,16 +1234,27 @@ impl ScopeFilter<'_> {
             _ => return unknown,
         };
         let value = self.env.value_of(value_ast);
+        // The policy evaluator compares numbers as IEEE-754 `f64`, where
+        // integers >= 2^53 lose exact precision (e.g. 2^53 + 1 rounds to
+        // 2^53). SQLite/Postgres `int` columns store exact 64-bit integers,
+        // so pushing down `|n| >= 2^53` on an `int` column could exclude a
+        // row that `f64` equality allows. Leave those to the per-row check.
+        const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
         if ord == Ordering::Equal {
             // `values_eq`: null equals only null; a string equals the same
             // string; numbers compare by value; a bool equals the same bool.
             let value = match (compare_as, value) {
                 (_, Value::Null) => return RowFilter::IsNull(name.to_string()),
                 (CompareAs::Text, Value::Str(s)) => serde_json::Value::String(s),
-                (CompareAs::Number, Value::Num(n)) => match serde_json::Number::from_f64(n) {
-                    Some(n) => serde_json::Value::Number(n),
-                    None => return unknown,
-                },
+                (CompareAs::Number, Value::Num(n)) => {
+                    if field_type == "int" && n.abs() >= MAX_EXACT_F64_INT {
+                        return unknown;
+                    }
+                    match serde_json::Number::from_f64(n) {
+                        Some(n) => serde_json::Value::Number(n),
+                        None => return unknown,
+                    }
+                }
                 (CompareAs::Bool, Value::Bool(b)) => serde_json::Value::Bool(b),
                 _ => return unknown,
             };
@@ -1157,10 +1267,15 @@ impl ScopeFilter<'_> {
         }
         // `compare_values`: numbers by value, RFC 3339 strings by instant.
         let value = match (compare_as, value) {
-            (CompareAs::Number, Value::Num(n)) => match serde_json::Number::from_f64(n) {
-                Some(n) => serde_json::Value::Number(n),
-                None => return unknown,
-            },
+            (CompareAs::Number, Value::Num(n)) => {
+                if field_type == "int" && n.abs() >= MAX_EXACT_F64_INT {
+                    return unknown;
+                }
+                match serde_json::Number::from_f64(n) {
+                    Some(n) => serde_json::Value::Number(n),
+                    None => return unknown,
+                }
+            }
             (CompareAs::Time, Value::Str(s)) => {
                 let Ok(at) = chrono::DateTime::parse_from_rfc3339(&s) else {
                     return unknown;
@@ -1707,6 +1822,31 @@ impl Ast {
             | Self::Str(_)
             | Self::Num(_)
             | Self::Ago(_)
+            | Self::Null
+            | Self::Bool(_) => false,
+        }
+    }
+
+    fn uses_exists_or_clock(&self) -> bool {
+        match self {
+            Self::Exists { .. } | Self::Ago(_) => true,
+            Self::Path(path) => path.len() == 1 && path[0] == "now",
+            Self::Not(value) => value.uses_exists_or_clock(),
+            Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Eq(a, b)
+            | Self::Neq(a, b)
+            | Self::Lt(a, b)
+            | Self::Lte(a, b)
+            | Self::Gt(a, b)
+            | Self::Gte(a, b) => a.uses_exists_or_clock() || b.uses_exists_or_clock(),
+            Self::True
+            | Self::False
+            | Self::HasRole(_)
+            | Self::HasAnyRole(_)
+            | Self::Len(_)
+            | Self::Str(_)
+            | Self::Num(_)
             | Self::Null
             | Self::Bool(_) => false,
         }
@@ -5015,6 +5155,216 @@ mod sync_dependency_tests {
 
             // No scope: no filter.
             assert!(engine.sync_scope_filter("Member", &guest).is_none());
+        }
+
+        #[test]
+        fn read_policy_filter_mirrors_check_entity_read_and_combines_policies() {
+            use serde_json::json;
+            let mut secret = field("secret", "string");
+            secret.encrypted = true;
+            let manifest = AppManifest {
+                entities: vec![
+                    ManifestEntity {
+                        name: "Invoice".into(),
+                        fields: vec![
+                            field("orgId", "string"),
+                            field("ownerId", "string"),
+                            field("archived", "bool"),
+                            secret,
+                        ],
+                        sync: true,
+                        sync_scope: Some("data.archived == false".into()),
+                        ..Default::default()
+                    },
+                    ManifestEntity {
+                        name: "Private".into(),
+                        fields: vec![field("orgId", "string")],
+                        ..Default::default()
+                    },
+                    ManifestEntity {
+                        name: "WriteOnly".into(),
+                        fields: vec![field("orgId", "string")],
+                        ..Default::default()
+                    },
+                ],
+                policies: vec![
+                    ManifestPolicy {
+                        name: "tenant".into(),
+                        entity: Some("Invoice".into()),
+                        allow_read: Some("auth.tenantId == data.orgId".into()),
+                        ..Default::default()
+                    },
+                    ManifestPolicy {
+                        name: "owner_or_admin".into(),
+                        entity: Some("Invoice".into()),
+                        allow_read: Some(
+                            "auth.hasRole(\"admin\") || auth.userId == data.ownerId".into(),
+                        ),
+                        ..Default::default()
+                    },
+                    ManifestPolicy {
+                        name: "write_only".into(),
+                        entity: Some("WriteOnly".into()),
+                        allow_insert: Some("true".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let engine = PolicyEngine::from_manifest(&manifest);
+
+            // Default-deny (no policies or no read rule) -> RowFilter::Nothing.
+            let member = AuthContext {
+                user_id: Some("u1".into()),
+                tenant_id: Some("org-a".into()),
+                roles: vec!["member".into()],
+                ..AuthContext::anonymous()
+            };
+            assert_eq!(
+                engine.read_policy_filter("Private", &member),
+                RowFilter::Nothing
+            );
+            assert_eq!(
+                engine.read_policy_filter("WriteOnly", &member),
+                RowFilter::Nothing
+            );
+
+            // Multiple read policies on Invoice are ANDed together for a regular member.
+            let member_filter = engine.read_policy_filter("Invoice", &member);
+            assert_eq!(
+                member_filter,
+                RowFilter::and(
+                    RowFilter::Compare {
+                        column: "orgId".into(),
+                        op: CompareOp::Eq,
+                        value: json!("org-a"),
+                        compare_as: CompareAs::Text,
+                    },
+                    RowFilter::Compare {
+                        column: "ownerId".into(),
+                        op: CompareOp::Eq,
+                        value: json!("u1"),
+                        compare_as: CompareAs::Text,
+                    },
+                )
+            );
+
+            // Effective filter with sync_scope ANDs `archived == false` on top.
+            let combined = engine
+                .effective_read_filter("Invoice", &member, true)
+                .expect("narrowed filter");
+            let members = Members(vec![]);
+            for org in ["org-a", "org-b"] {
+                for owner in ["u1", "u2"] {
+                    for archived in [false, true] {
+                        let row = json!({
+                            "orgId": org,
+                            "ownerId": owner,
+                            "archived": archived,
+                        });
+                        let allowed = matches!(
+                            engine.check_entity_read("Invoice", &member, Some(&row)),
+                            PolicyResult::Allowed
+                        ) && matches!(
+                            engine.check_sync_scope("Invoice", &member, Some(&row)),
+                            PolicyResult::Allowed
+                        );
+                        let kept = keeps(&combined, &row, &members);
+                        assert_eq!(kept, allowed, "row={row}");
+                    }
+                }
+            }
+
+            // Unscoped admin bypasses read_policy_filter (All -> None when !include_sync_scope),
+            // but STILL gets sync_scope when include_sync_scope is true.
+            let unscoped_admin = AuthContext::admin();
+            assert_eq!(
+                engine.read_policy_filter("Invoice", &unscoped_admin),
+                RowFilter::All
+            );
+            assert!(engine
+                .effective_read_filter("Invoice", &unscoped_admin, false)
+                .is_none());
+            assert_eq!(
+                engine.effective_read_filter("Invoice", &unscoped_admin, true),
+                Some(RowFilter::Compare {
+                    column: "archived".into(),
+                    op: CompareOp::Eq,
+                    value: json!(false),
+                    compare_as: CompareAs::Bool,
+                })
+            );
+
+            // Admin WITH active tenant is scoped to that tenant (NOT RowFilter::All).
+            let scoped_admin = AuthContext {
+                is_admin: true,
+                user_id: Some("admin-1".into()),
+                tenant_id: Some("org-b".into()),
+                roles: vec!["admin".into()],
+                ..AuthContext::anonymous()
+            };
+            assert_eq!(
+                engine.read_policy_filter("Invoice", &scoped_admin),
+                RowFilter::Compare {
+                    column: "orgId".into(),
+                    op: CompareOp::Eq,
+                    value: json!("org-b"),
+                    compare_as: CompareAs::Text,
+                }
+            );
+        }
+
+        #[test]
+        fn large_int_comparisons_skip_pushdown_to_preserve_f64_parity() {
+            use serde_json::json;
+            let manifest = AppManifest {
+                entities: vec![ManifestEntity {
+                    name: "Counter".into(),
+                    fields: vec![field("count", "int")],
+                    ..Default::default()
+                }],
+                policies: vec![ManifestPolicy {
+                    name: "large".into(),
+                    entity: Some("Counter".into()),
+                    // 2^53: 9007199254740993i64 rounds to this in f64, so
+                    // SQL integer comparison would miss that allowed row.
+                    allow_read: Some("data.count == 9007199254740992".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let engine = PolicyEngine::from_manifest(&manifest);
+            let auth = AuthContext::authenticated("u1".into());
+            assert_eq!(engine.read_policy_filter("Counter", &auth), RowFilter::All);
+            assert!(engine
+                .effective_read_filter("Counter", &auth, false)
+                .is_none());
+
+            // Safe integers (< 2^53) still push down.
+            let safe_manifest = AppManifest {
+                entities: vec![ManifestEntity {
+                    name: "Counter".into(),
+                    fields: vec![field("count", "int")],
+                    ..Default::default()
+                }],
+                policies: vec![ManifestPolicy {
+                    name: "safe".into(),
+                    entity: Some("Counter".into()),
+                    allow_read: Some("data.count == 42".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let safe_engine = PolicyEngine::from_manifest(&safe_manifest);
+            assert_eq!(
+                safe_engine.read_policy_filter("Counter", &auth),
+                RowFilter::Compare {
+                    column: "count".into(),
+                    op: CompareOp::Eq,
+                    value: json!(42.0),
+                    compare_as: CompareAs::Number,
+                }
+            );
         }
     }
 }

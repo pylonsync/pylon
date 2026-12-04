@@ -609,6 +609,7 @@ impl Shard {
         event: &ChangeEvent,
         json: &Arc<str>,
         synth_delete_json: Option<&Arc<str>>,
+        id_only_delete_json: Option<&Arc<str>>,
         policy: &PolicyEngine,
     ) {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
@@ -628,33 +629,39 @@ impl Shard {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            // An admin with NO active tenant bypasses every policy gate; an
-            // admin WITH an active tenant is scoped like a member (matches the
-            // policy engine + the entity-list/sync read paths — see
-            // AuthContext::is_unscoped_admin). A bare `is_admin` here would let
-            // an admin-with-tenant receive every tenant's change events.
-            let payload: &Arc<str> = if auth.is_unscoped_admin() {
-                json
-            } else {
-                let post_allowed = matches!(
-                    policy.check_entity_read(&event.entity, &auth, event.data.as_ref()),
-                    PolicyResult::Allowed
-                );
-                if post_allowed {
-                    json
-                } else if let Some(synth) = synth_delete_json {
-                    // Two-stage: check if PRE was allowed. If so this
-                    // subscriber WAS visible to the row before the
-                    // update — send the tombstone so their local
-                    // replica drops it. If pre also denied, the
-                    // subscriber never had visibility; skip silently.
-                    let pre_allowed = matches!(
-                        policy.check_entity_read(&event.entity, &auth, event.prev_data.as_ref(),),
+            let read_allowed = |row: Option<&serde_json::Value>| -> bool {
+                auth.is_unscoped_admin()
+                    || matches!(
+                        policy.check_entity_read(&event.entity, &auth, row),
                         PolicyResult::Allowed
-                    );
-                    if pre_allowed {
+                    )
+            };
+            let row_visible = |row: Option<&serde_json::Value>| -> bool {
+                read_allowed(row)
+                    && matches!(
+                        policy.check_sync_scope(&event.entity, &auth, row),
+                        PolicyResult::Allowed
+                    )
+            };
+            let payload: &Arc<str> = if matches!(event.kind, ChangeKind::Delete) {
+                if !read_allowed(event.data.as_ref()) {
+                    denied += 1;
+                    continue;
+                }
+                if matches!(
+                    policy.check_sync_scope(&event.entity, &auth, event.data.as_ref()),
+                    PolicyResult::Allowed
+                ) {
+                    json
+                } else if policy.sync_scope_is_dynamic(&event.entity) {
+                    // DB- or clock-dependent syncScope (e.g. `exists(...)`
+                    // or `ago(...)`) can evaluate false *after* deletion even
+                    // though the row was in-scope while alive. Deliver a safe
+                    // ID-only delete tombstone so the replica drops any cached
+                    // row without leaking row fields.
+                    if let Some(id_only) = id_only_delete_json {
                         tombstoned += 1;
-                        synth
+                        id_only
                     } else {
                         denied += 1;
                         continue;
@@ -663,6 +670,39 @@ impl Shard {
                     denied += 1;
                     continue;
                 }
+            } else if row_visible(event.data.as_ref()) {
+                json
+            } else if matches!(event.kind, ChangeKind::Update) {
+                // Two-stage: check if PRE was visible (both read policy and
+                // syncScope). If so this subscriber HAD the row before the
+                // update — send the tombstone so their local replica drops it.
+                // When syncScope is dynamic (`exists(...)` / `ago(...)`),
+                // checking `prev_data` against post-update DB/clock state can
+                // also fail even though the subscriber previously held the
+                // row; emit an ID-only tombstone for read-authorized clients
+                // so stale rows are evicted without leaking row fields.
+                if let Some(synth) =
+                    synth_delete_json.filter(|_| row_visible(event.prev_data.as_ref()))
+                {
+                    tombstoned += 1;
+                    synth
+                } else if (policy.sync_scope_is_dynamic(&event.entity) || event.prev_data.is_none())
+                    && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
+                {
+                    if let Some(id_only) = id_only_delete_json {
+                        tombstoned += 1;
+                        id_only
+                    } else {
+                        denied += 1;
+                        continue;
+                    }
+                } else {
+                    denied += 1;
+                    continue;
+                }
+            } else {
+                denied += 1;
+                continue;
             };
             drop(auth);
             // Push to the per-client outbound channel rather than
@@ -1074,6 +1114,11 @@ pub enum BroadcastJob {
         /// Update without a captured pre-row) — those events just
         /// drop denied subscribers without a tombstone.
         synth_delete_json: Option<Arc<str>>,
+        /// Pre-serialized JSON of a safe ID-only Delete tombstone (`data: None`)
+        /// for entities with dynamic (`exists(...)` / `ago(...)` / `now`)
+        /// `syncScope`, used on Delete or Update when post-mutation scope
+        /// evaluation fails for read-authorized subscribers.
+        id_only_delete_json: Option<Arc<str>>,
     },
     Plain(Arc<str>),
     /// Per-user text fanout: deliver `msg` to every client in this
@@ -1178,11 +1223,13 @@ impl WsHub {
                                 event,
                                 json,
                                 synth_delete_json,
+                                id_only_delete_json,
                             } => {
                                 shard_clone.broadcast_change(
                                     &event,
                                     &json,
                                     synth_delete_json.as_ref(),
+                                    id_only_delete_json.as_ref(),
                                     &policy_clone,
                                 );
                             }
@@ -1577,12 +1624,33 @@ impl WsHub {
             } else {
                 None
             };
+        let id_only_delete_arc: Option<Arc<str>> =
+            if (matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
+                && self.policy.sync_scope_is_dynamic(&event.entity))
+                || (matches!(event.kind, ChangeKind::Update) && event.prev_data.is_none())
+            {
+                let id_only = ChangeEvent {
+                    seq: event.seq,
+                    entity: event.entity.clone(),
+                    row_id: event.row_id.clone(),
+                    kind: ChangeKind::Delete,
+                    data: None,
+                    prev_data: None,
+                    timestamp: event.timestamp.clone(),
+                };
+                serde_json::to_string(&id_only)
+                    .ok()
+                    .map(|s| Arc::from(s.into_boxed_str()))
+            } else {
+                None
+            };
         let event_arc: Arc<ChangeEvent> = Arc::new(event.clone());
         for tx in &self.broadcast_txs {
             let job = BroadcastJob::Change {
                 event: Arc::clone(&event_arc),
                 json: Arc::clone(&json_arc),
                 synth_delete_json: synth_delete_arc.clone(),
+                id_only_delete_json: id_only_delete_arc.clone(),
             };
             match tx.try_send(job) {
                 Ok(()) => {}
@@ -4173,7 +4241,7 @@ mod tests {
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
             hub.subscriptions.subscribe(0, "Doc", "private");
             assert!(hub.revalidate_all_clients().is_empty());
-            hub.shards[0].broadcast_change(&event, &payload, None, &policy);
+            hub.shards[0].broadcast_change(&event, &payload, None, None, &policy);
             assert!(matches!(rx.try_recv(), Ok(OutboundMessage::Text(_))));
             privileged.store(false, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(hub.revalidate_all_clients(), vec![0]);
@@ -4183,7 +4251,7 @@ mod tests {
                 rx.try_recv(),
                 Ok(OutboundMessage::Control(Message::Close(_)))
             ));
-            hub.shards[0].broadcast_change(&event, &payload, None, &policy);
+            hub.shards[0].broadcast_change(&event, &payload, None, None, &policy);
             assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
     }
@@ -4947,7 +5015,7 @@ mod tests {
             timestamp: String::new(),
         };
         let payload: Arc<str> = Arc::from(r#"{"id":"doc-1"}"#);
-        shard.broadcast_change(&event, &payload, None, &policy);
+        shard.broadcast_change(&event, &payload, None, None, &policy);
         for rx in &receivers {
             assert!(matches!(rx.try_recv(), Ok(OutboundMessage::Text(_))));
         }
@@ -4966,5 +5034,169 @@ mod tests {
             2,
             "filter_binary_recipients should also resolve identical exists(...) once across 5 clients"
         );
+    }
+
+    #[test]
+    fn ws_broadcast_change_enforces_sync_scope_and_synthesizes_delete() {
+        let shard = Shard::new();
+        let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let client = shard.add(
+            1,
+            WebSocket::from_raw_socket(stream, Role::Server, None),
+            AuthContext::user("u-1".into()),
+            None,
+            Vec::new(),
+        );
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("data.archived == false".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let payload: Arc<str> = Arc::from(r#"{"kind":"update"}"#);
+        let synth_delete: Arc<str> = Arc::from(r#"{"kind":"delete"}"#);
+
+        // 1. Out-of-scope insert is dropped.
+        let out_insert = ChangeEvent {
+            seq: 1,
+            entity: "Task".into(),
+            row_id: "t-1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "t-1", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&out_insert, &payload, None, None, &policy);
+        assert!(rx.try_recv().is_err());
+
+        // 2. Update moving row out of sync_scope sends synthesized delete tombstone.
+        let leave_scope = ChangeEvent {
+            seq: 2,
+            entity: "Task".into(),
+            row_id: "t-2".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            prev_data: Some(serde_json::json!({"id": "t-2", "archived": false})),
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&leave_scope, &payload, Some(&synth_delete), None, &policy);
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), synth_delete.as_ref()),
+            other => panic!("expected synthesized delete tombstone, got {other:?}"),
+        }
+
+        // 3. Update staying out of sync_scope is silently dropped.
+        let stay_out = ChangeEvent {
+            seq: 3,
+            entity: "Task".into(),
+            row_id: "t-2".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            prev_data: Some(serde_json::json!({"id": "t-2", "archived": true})),
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(&stay_out, &payload, Some(&synth_delete), None, &policy);
+        assert!(rx.try_recv().is_err());
+
+        // 4. Delete on an entity with a DB-dependent `exists(...)` syncScope
+        //    is NOT suppressed when post-delete `exists` returns false: the
+        //    subscriber receives the safe ID-only delete tombstone.
+        let dynamic_policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                sync: true,
+                sync_scope: Some("exists(Task where id == data.id)".into()),
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let id_only_delete: Arc<str> = Arc::from(r#"{"kind":"delete","data":null}"#);
+        let delete_ev = ChangeEvent {
+            seq: 4,
+            entity: "Task".into(),
+            row_id: "t-3".into(),
+            kind: ChangeKind::Delete,
+            data: Some(serde_json::json!({"id": "t-3"})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(
+            &delete_ev,
+            &payload,
+            None,
+            Some(&id_only_delete),
+            &dynamic_policy,
+        );
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
+            other => panic!("expected ID-only delete tombstone, got {other:?}"),
+        }
+
+        // 5. Update on a dynamic `exists(...)` syncScope where both post-row
+        //    and pre-row fail against post-update DB state still delivers the
+        //    ID-only delete tombstone to read-authorized subscribers.
+        let dynamic_update = ChangeEvent {
+            seq: 5,
+            entity: "Task".into(),
+            row_id: "t-3".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-3", "status": "closed"})),
+            prev_data: Some(serde_json::json!({"id": "t-3", "status": "open"})),
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(
+            &dynamic_update,
+            &payload,
+            Some(&synth_delete),
+            Some(&id_only_delete),
+            &dynamic_policy,
+        );
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
+            other => panic!("expected ID-only delete tombstone on dynamic update, got {other:?}"),
+        }
+
+        // 6. Update without a pre-row snapshot (`prev_data: None`, e.g. link/unlink)
+        //    leaving a static syncScope still delivers the ID-only delete tombstone
+        //    to read-authorized subscribers so stale cached rows are evicted.
+        let update_no_prev = ChangeEvent {
+            seq: 6,
+            entity: "Task".into(),
+            row_id: "t-4".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-4", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(
+            &update_no_prev,
+            &payload,
+            None,
+            Some(&id_only_delete),
+            &policy,
+        );
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
+            other => panic!(
+                "expected ID-only delete tombstone on update without prev_data, got {other:?}"
+            ),
+        }
     }
 }
