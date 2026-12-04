@@ -289,9 +289,9 @@ pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// the row values without allocating; a fixed overhead covers the seq,
 /// kind, and field names.
 pub fn event_bytes(e: &ChangeEvent) -> usize {
-    64 + e.entity.len()
-        + e.row_id.len()
-        + e.timestamp.len()
+    64 + json_string_bytes(&e.entity)
+        + json_string_bytes(&e.row_id)
+        + json_string_bytes(&e.timestamp)
         + e.data.as_ref().map_or(0, json_bytes)
         + e.prev_data.as_ref().map_or(0, json_bytes)
 }
@@ -317,19 +317,33 @@ pub fn newest_within(
     kept
 }
 
+/// Exact serialized JSON byte length of `s` (including surrounding quotes and
+/// RFC 8259 escape sequences) without allocating.
+fn json_string_bytes(s: &str) -> usize {
+    let mut extra = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => extra += 1,
+            0x00..=0x1f => extra += 5,
+            _ => {}
+        }
+    }
+    s.len() + 2 + extra
+}
+
 fn json_bytes(v: &serde_json::Value) -> usize {
     match v {
         serde_json::Value::Null => 4,
         serde_json::Value::Bool(_) => 5,
         serde_json::Value::Number(_) => 8,
-        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::String(s) => json_string_bytes(s),
         serde_json::Value::Array(items) => {
             2 + items.iter().map(|i| json_bytes(i) + 1).sum::<usize>()
         }
         serde_json::Value::Object(map) => {
             2 + map
                 .iter()
-                .map(|(k, v)| k.len() + 4 + json_bytes(v))
+                .map(|(k, v)| json_string_bytes(k) + 2 + json_bytes(v))
                 .sum::<usize>()
         }
     }
@@ -1158,6 +1172,27 @@ mod tests {
         assert!(
             estimate >= serialized - 4 && estimate <= serialized + 16,
             "estimate {estimate} vs {serialized}"
+        );
+    }
+
+    #[test]
+    fn event_bytes_tracks_escaped_json_size() {
+        let mixed = "quote\"slash\\nl\ncr\rtab\tbs\x08ff\x0cctrl\x00\x01\x1futf8é🚀";
+        assert_eq!(
+            json_string_bytes(mixed),
+            serde_json::to_string(mixed).unwrap().len()
+        );
+
+        let control_blob: String = std::iter::repeat_n('\x01', 16 * 1024).collect();
+        let val = serde_json::json!({
+            "k\"\\\x01": control_blob,
+            "mixed": mixed,
+        });
+        let serialized = serde_json::to_string(&val).unwrap().len();
+        let estimate = json_bytes(&val);
+        assert!(
+            estimate >= serialized && estimate <= serialized + 16,
+            "escaped estimate {estimate} vs serialized {serialized}"
         );
     }
 
