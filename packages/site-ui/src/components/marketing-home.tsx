@@ -33,11 +33,11 @@ const AGENT_AFFORDANCES: {
 }[] = [
 	{
 		title: "Rules live in the repo",
-		desc: "New apps include AGENTS.md and the Pylon skill. The agent reads project rules before it edits code.",
+		desc: "New apps include an AGENTS.md that the agent reads before it edits code. The Pylon skill is one flag away.",
 		href: "/skill",
 		action: "Read the skill",
 		artifact: "Repository",
-		lines: ["AGENTS.md", ".agents/skills/pylon/SKILL.md", "app.ts"],
+		lines: ["AGENTS.md", "CLAUDE.md", "app.ts"],
 	},
 	{
 		title: "The path is command-line",

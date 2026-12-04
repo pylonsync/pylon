@@ -100,6 +100,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # Catches drift between /scripts and the installers the site serves.
       - run: bash tools/check-cli-vendored.sh
+      # Agent docs name only paths and env vars that exist, root rules have
+      # one source, and no env var switches off a verification step.
+      - name: Agent docs match the code
+        run: node tools/check-agent-docs.mjs
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
       # Cargo.lock must already agree with the manifests. Nothing else in CI
       # passes --locked, but every binary build in release.yml does, so a
@@ -238,7 +242,7 @@ jobs:
   # core data-plane op stays within a generous (~20x+) wall-clock bound, so a
   # slow shared runner won't flake but an algorithmic blowup (dropped index,
   # O(n)->O(n^2), lock storm) fails the build with a message naming the op.
-  # Release build is required: the bounds are calibrated to SIZING.md and the
+  # Release build is required: the bounds are calibrated to the sizing page (https://docs.pylonsync.com/operations/sizing) and the
   # tests cfg(not(debug_assertions)) themselves out of debug.
   perf-guard:
     name: perf guard
@@ -396,6 +400,11 @@ jobs:
           package-manager-cache: false
           node-version: 22
       - run: bash tools/smoke-create-pylon.sh
+      # Template conventions: ui-sdk only, /internal pages, gallery and token
+      # coverage, the generated AGENTS.md and CLAUDE.md.
+      - name: Template convention tests
+        run: node --test test/scaffold.test.mjs
+        working-directory: packages/create-pylon
 
   # The mobile template must bundle for iOS and Android with the packages
   # in this checkout. Metro resolves every import at build time, so a

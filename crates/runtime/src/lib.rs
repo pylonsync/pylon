@@ -972,7 +972,7 @@ pub struct Runtime {
     /// not configured — reads/writes to encrypted fields skip the
     /// crypto step but the runtime logs a warning per write when the
     /// manifest declares encrypted fields without a key (operator
-    /// surface: see `docs/security/encryption.md`).
+    /// surface: see https://docs.pylonsync.com/concepts/encryption).
     encryption_key: Option<encryption::EncryptionKey>,
     /// Cached `entity → encrypted field names` map, computed once
     /// from the manifest. Per-row encrypt/decrypt looks the entity

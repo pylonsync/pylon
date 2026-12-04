@@ -39,7 +39,7 @@
 //! don't need to declare it. Token fields are AEAD-encrypted at rest
 //! when `PYLON_ENCRYPTION_KEY` is set (which is required when
 //! manifest.connections has any entries). See
-//! `docs/auth/connections.md` for the full operator surface.
+//! https://docs.pylonsync.com/auth/connections for the full operator surface.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

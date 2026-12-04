@@ -2637,8 +2637,8 @@ pub(crate) fn build_persistent_change_log(runtime: &Arc<Runtime>) -> Arc<ChangeL
         }
     }
 
-    // Durable Object sync relay (Option C, docs/SYNC_DURABLE_OBJECTS_
-    // DESIGN.md): when PYLON_SYNC_RELAY_URL + _SECRET are set, every
+    // Durable Object sync relay (docs.pylonsync.com/operations/sync-relay):
+    // when PYLON_SYNC_RELAY_URL + _SECRET are set, every
     // locally-committed event also ships to the relay. Dual-write —
     // the machine's own WS/SSE fan-out is untouched.
     {

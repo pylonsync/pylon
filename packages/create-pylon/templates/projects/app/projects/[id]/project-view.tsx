@@ -63,12 +63,19 @@ export function ProjectView({
           const title = newTask.trim();
           if (!title) return;
           setNewTask("");
-          await db.insert("Task", {
-            projectId: current.id,
-            title,
-            status: "todo",
-            position: tasks.filter((t) => t.status === "todo").length,
-          });
+          try {
+            await db.insert("Task", {
+              projectId: current.id,
+              title,
+              status: "todo",
+              position: tasks.filter((t) => t.status === "todo").length,
+            });
+          } catch (err) {
+            // The server refused the write and rolled the row back. Put the
+            // title back unless the user has typed something new.
+            setNewTask((current) => current || title);
+            console.error(err);
+          }
         }
 
         return (

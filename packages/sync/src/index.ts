@@ -4,8 +4,8 @@
 // JSON live-query sync with optimistic mutations and an offline write queue.
 // CRDT-mode rows travel through the same WebSocket as binary Loro frames,
 // but this package intentionally keeps binary payloads opaque and routes
-// them to consumers such as @pylonsync/loro. See docs/SYNC.md for the full
-// projection + convergence model.
+// them to consumers such as @pylonsync/loro. See https://docs.pylonsync.com/clients/sync
+// for the projection + convergence model.
 // ---------------------------------------------------------------------------
 
 import {

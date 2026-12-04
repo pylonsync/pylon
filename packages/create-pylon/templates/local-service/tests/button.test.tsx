@@ -8,8 +8,8 @@ afterEach(cleanup);
 
 // A React component test. happy-dom + @testing-library/react are wired via
 // bunfig.toml — render a component and assert on the DOM. For a component that
-// reads Pylon data hooks (db.useQuery, callFn), mock the boundary first — see
-// AGENTS.md → Testing (Tier 2).
+// reads Pylon data hooks (db.useQuery, callFn), mock that module first with
+// Bun's mock.module.
 test("Button renders its label", () => {
   render(<Button>Click me</Button>);
   expect(screen.getByRole("button", { name: "Click me" })).toBeDefined();

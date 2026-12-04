@@ -9,8 +9,8 @@ import { PRODUCTS, productBySlug } from "../lib/site.config";
 // and data transforms.
 //
 // To test functions that read or write the database, run `pylon dev` in another
-// terminal and call the API over HTTP — see AGENTS.md → Testing for the
-// resetDb() isolation pattern.
+// terminal and call the API over HTTP. resetDb() from @pylonsync/functions
+// isolates each test.
 
 test("productBySlug finds a product by its slug", () => {
   expect(PRODUCTS.length).toBeGreaterThan(0);

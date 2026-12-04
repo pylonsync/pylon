@@ -258,14 +258,9 @@ const flags = {
 	template: takeValue(args, "--template"),
 	platforms: takeValue(args, "--platforms"),
 	skipInstall: args.includes("--skip-install"),
-	// --skill / --no-skill: install the Pylon skill into the new project via
-	// the skills.sh CLI, from the public pylon-skills repo, which each release
-	// copies from skills/. undefined => prompt (default yes).
-	skill: args.includes("--skill")
-		? true
-		: args.includes("--no-skill")
-			? false
-			: undefined,
+	// --skill: install the Pylon skill into the new project. Off by default.
+	// --no-skill is still accepted and changes nothing.
+	skill: args.includes("--skill"),
 	help: args.includes("--help") || args.includes("-h"),
 };
 
@@ -361,9 +356,7 @@ function recoverNpmSwallowedFlags(flags, positionals, env) {
 		);
 	}
 	if (env.npm_config_skip_install === "true") flags.skipInstall = true;
-	if (flags.skill === undefined && env.npm_config_skill !== undefined) {
-		flags.skill = env.npm_config_skill === "true";
-	}
+	if (env.npm_config_skill === "true") flags.skill = true;
 	if (env.npm_config_help === "true") flags.help = true;
 }
 
@@ -385,7 +378,7 @@ ${tmplLines.join("\n")}
                          template is a single full-stack app and ignores it
   --bun|--pnpm|--yarn|--npm
   --skip-install         scaffold only, don't run install
-  --skill | --no-skill   add the Pylon skill to the project for Claude Code, Codex and Cursor
+  --skill                add the Pylon skill to the project for Claude Code, Codex and Cursor
 
 Examples:
   npm create @pylonsync/pylon@latest my-app                 # default — the smallest SSR app that runs
@@ -506,22 +499,6 @@ if (!flags.pm) {
 		flags.pm = ["bun", "pnpm", "yarn", "npm"].includes(choice) ? choice : def;
 	} else {
 		flags.pm = def;
-	}
-}
-if (flags.skill === undefined) {
-	if (isInteractive) {
-		const ans = (
-			await ask(
-				"Add the Pylon skill to your coding agent (Claude Code / Codex / Cursor)? [Y/n]: ",
-			)
-		)
-			.trim()
-			.toLowerCase();
-		flags.skill = ans !== "n" && ans !== "no";
-	} else {
-		// Non-interactive: no prompt. The skill file ships in this package, so
-		// adding it needs no network.
-		flags.skill = true;
 	}
 }
 rl.close();
@@ -715,6 +692,16 @@ if (isUnified) {
 
 walkAndSubstitute(root);
 
+// Agent rules: one file for every template, kept short on purpose. A blinded
+// eval found the 21 KB per-template AGENTS.md and the 106 KB skill made agents
+// no better than these lines (the CLAUDE.md import lets Claude Code read it).
+{
+	const source = join(HERE, "..", "agents", isUnified ? "app.md" : "monorepo.md");
+	const rules = readFileSync(source, "utf8").replaceAll("{{PM}}", flags.pm);
+	writeFileSync(join(root, "AGENTS.md"), rules);
+	writeFileSync(join(root, "CLAUDE.md"), "@AGENTS.md\n");
+}
+
 // ---------------------------------------------------------------------------
 // Root package.json — generated based on selected platforms (monorepo
 // templates only). Unified templates ship their own single-app
@@ -890,12 +877,9 @@ const skillLine = skillInstalled
 		? `\nAdd the Pylon skill to your coding agent:\n  cd ${projectName} && ${SKILL_INSTALL_CMD}\n`
 		: "";
 
-// Surface the in-repo operating manual. Pylon is agent-native: a coding agent
-// (Claude Code / Cursor / Codex) auto-reads AGENTS.md, so point the human at it
-// too. Only the full-stack templates ship one (platform sub-templates don't).
+// Coding agents (Claude Code / Cursor / Codex) read AGENTS.md on their own.
 const agentsLine = existsSync(join(root, "AGENTS.md"))
-	? "AGENTS.md is your coding agent's operating manual for this repo — it reads it first.\n" +
-		"It starts by replacing the placeholder branding (Acme, example.com, demo data) with your product.\n"
+	? "AGENTS.md has the rules your coding agent reads first.\n"
 	: "";
 
 console.log(`

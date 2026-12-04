@@ -4744,9 +4744,8 @@ pub(crate) fn handle(
     //   302 to the IdP's SingleSignOnService.
     // POST /api/auth/orgs/<org_id>/saml/acs
     //   AssertionConsumerService — the IdP POSTs the SAMLResponse here.
-    //   Refuses with 501 unless PYLON_SAML_INSECURE_NO_VERIFY is set
-    //   (signature verification is a follow-up — see saml.rs module
-    //   header).
+    //   `handle_saml_acs` verifies the signature and the SAML conditions
+    //   with samael before it mints a session.
     if let Some(rest) = url.strip_prefix("/api/auth/orgs/") {
         let path = rest.split('?').next().unwrap_or(rest);
         if let Some(org_id) = path.strip_suffix("/saml/start") {

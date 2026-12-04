@@ -137,6 +137,12 @@
       ]
     },
     {
+      "path": "/pylon-skill.md",
+      "mode": "ssr",
+      "component": "web/app/pylon-skill.md/route",
+      "kind": "route"
+    },
+    {
       "path": "/robots.txt",
       "mode": "ssr",
       "component": "web/app/robots",
