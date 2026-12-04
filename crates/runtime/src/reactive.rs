@@ -36,15 +36,16 @@
 //! `(client_id, sub_id)` tuples; the protocol still exposes sub_id
 //! to the client.
 //!
-//! ## Off-WS-thread handler execution
+//! ## Bounded worker pool with per-subscription serialization
 //!
-//! Both the initial subscribe run AND every re-run go through the
-//! single re-runner thread. The WS reader thread NEVER blocks on
-//! `fn_ops.call`. Without that discipline, a slow handler (a query
-//! touching 10k rows, a TS handler doing `await` against an external
-//! API) would hold the per-client socket mutex for the duration of
-//! the call — ping/pong stalls, broadcast back-pressure breaks,
-//! and the client looks frozen.
+//! Both initial subscribe runs and change-driven re-runs execute on a
+//! bounded worker pool (`PYLON_REACTIVE_WORKERS`, defaulting to
+//! `available_parallelism().clamp(2, 8)`). The WS reader thread NEVER
+//! blocks on `fn_ops.call`, and one slow handler cannot head-of-line
+//! block unrelated subscribers. At most one worker runs a given
+//! `(client_id, sub_id)` at a time (concurrent invalidations coalesce
+//! into `rerun_on_finish`), preserving strict push ordering per
+//! subscription.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -82,6 +83,12 @@ const DIRTY_QUEUE_CAP: usize = 10_000;
 /// Separate from the function call limit (`PYLON_FN_RATE_LIMIT_MAX`, 30 a
 /// minute by default): one page mounts dozens of subscriptions at once.
 const DEFAULT_SUBSCRIBES_PER_MIN: u32 = 600;
+
+/// Default upper/lower bounds for the reactive worker pool when
+/// `PYLON_REACTIVE_WORKERS` is unset.
+const DEFAULT_MIN_WORKERS: usize = 2;
+const DEFAULT_MAX_WORKERS: usize = 8;
+const MAX_CONFIGURED_WORKERS: usize = 64;
 
 /// How long a subscription's (identity, function, sub_id, args) stays
 /// known, so the client re-sending it after a reconnect is not counted.
@@ -150,10 +157,11 @@ pub struct ReactiveRegistry {
     /// When the limiter and `replays` were last pruned.
     last_prune: Mutex<std::time::Instant>,
     /// `FnOps::definitions_generation` when the subscriptions were last
-    /// checked against the function definitions. The re-runner compares
-    /// it on every wake and re-checks every subscription when a reload
-    /// replaced the definitions.
+    /// checked against the function definitions. Workers compare it on
+    /// wake and at most one worker re-checks subscriptions per reload.
     checked_generation: AtomicU64,
+    /// Signals worker threads to exit cleanly when set.
+    shutdown: AtomicBool,
 }
 
 struct RegistryInner {
@@ -164,20 +172,24 @@ struct RegistryInner {
     by_client: HashMap<u64, HashSet<SubKey>>,
     /// Sub keys waiting to be run (initial or re-run). VecDeque so
     /// we drain in insertion order — slightly fairer when one chatty
-    /// entity dominates the bus.
+    /// entity dominates the bus. Disjoint from `running` so two workers
+    /// never execute the same `(client_id, sub_id)` concurrently.
     dirty: VecDeque<SubKey>,
     /// Dedup the dirty queue: a sub that's already pending doesn't
     /// get enqueued twice in the same tick.
     pending: HashSet<SubKey>,
-    /// Subs whose handler is CURRENTLY executing on the re-runner
-    /// thread. Indexed deps for these subs may be stale (the run is
-    /// computing fresh deps right now). on_change MUST dirty any
-    /// sub in here regardless of dep match — without that, a write
-    /// that lands between "handler reads" and "deps get indexed"
-    /// is invisible to the sub forever. The runner clears the entry
-    /// in `update_deps_and_hash` once new deps are committed; if a
-    /// write dirtied during the run, the next iteration picks it up.
+    /// Subs whose handler is CURRENTLY executing (or pushing its
+    /// result) on a worker thread. Indexed deps for these subs may be
+    /// stale (the run is computing fresh deps right now). `on_change`
+    /// MUST mark any sub in here for rerun regardless of dep match —
+    /// without that, a write that lands between "handler reads" and
+    /// "deps get indexed" is invisible to the sub forever.
     running: HashSet<SubKey>,
+    /// Subs invalidated (or re-registered) while present in `running`.
+    /// Coalesces any number of concurrent writes into a single follow-up
+    /// enqueue when the active worker finishes and releases `running`,
+    /// preserving strict per-subscription push ordering.
+    rerun_on_finish: HashSet<SubKey>,
 }
 
 /// Result of running a reactive handler. Captured by the re-runner;
@@ -212,6 +224,7 @@ impl ReactiveRegistry {
                 dirty: VecDeque::new(),
                 pending: HashSet::new(),
                 running: HashSet::new(),
+                rerun_on_finish: HashSet::new(),
             }),
             dirty_notify: Condvar::new(),
             fn_ops: Mutex::new(None),
@@ -224,6 +237,7 @@ impl ReactiveRegistry {
             replays: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(std::time::Instant::now()),
             checked_generation: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
         })
     }
 
@@ -260,12 +274,15 @@ impl ReactiveRegistry {
             updated_keys.push(key.clone());
         }
         let count = updated_keys.len();
+        let mut enqueued = 0usize;
         for key in updated_keys {
-            if inner.pending.insert(key.clone()) {
-                inner.dirty.push_back(key);
+            if schedule_dirty_locked(&mut inner, key) {
+                enqueued += 1;
             }
         }
-        if count > 0 {
+        if enqueued == 1 {
+            self.dirty_notify.notify_one();
+        } else if enqueued > 1 {
             self.dirty_notify.notify_all();
         }
         count
@@ -284,18 +301,32 @@ impl ReactiveRegistry {
         self.fn_ops.lock().unwrap().as_ref().map(Arc::clone)
     }
 
-    /// Spawn the re-runner thread. Idempotent — calling twice does
+    /// Spawn the reactive worker pool. Idempotent — calling twice does
     /// nothing. Called once from `start_server` after the registry is
     /// constructed and `set_fn_ops` is wired.
     pub fn start_runner(self: &Arc<Self>) {
+        self.start_runner_with_workers(reactive_worker_count());
+    }
+
+    /// Spawn a fixed-size reactive worker pool. Idempotent.
+    pub fn start_runner_with_workers(self: &Arc<Self>, workers: usize) {
         if self.runner_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let me = Arc::clone(self);
-        thread::Builder::new()
-            .name("pylon-reactive-rerunner".into())
-            .spawn(move || me.runner_loop())
-            .expect("spawn reactive re-runner");
+        let workers = workers.clamp(1, MAX_CONFIGURED_WORKERS);
+        for i in 0..workers {
+            let me = Arc::clone(self);
+            thread::Builder::new()
+                .name(format!("pylon-reactive-worker-{i}"))
+                .spawn(move || me.runner_loop(i))
+                .expect("spawn reactive worker");
+        }
+    }
+
+    /// Signal worker threads to exit once idle.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.dirty_notify.notify_all();
     }
 
     /// Register a subscription with empty deps + queue its initial
@@ -443,9 +474,12 @@ impl ReactiveRegistry {
 
     /// Remove the subscription at `key` if it is still the registration
     /// `version`. Returns whether it was removed.
+    ///
+    /// Does NOT touch `inner.running`: only the worker actively executing
+    /// `key` releases its `running` slot (via `RunGuard`), so a concurrent
+    /// re-registration can never start a second overlapping execution.
     fn remove_if_current(&self, key: &SubKey, version: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        inner.running.remove(key);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let current = inner.subs.get(key).is_some_and(|s| s.version == version);
         if current {
             remove_locked(&mut inner, key);
@@ -453,12 +487,30 @@ impl ReactiveRegistry {
         current
     }
 
-    /// Whether a reload replaced the function definitions since the
-    /// subscriptions were last checked.
-    fn definitions_changed(&self) -> bool {
-        self.current_fn_ops().is_some_and(|ops| {
-            ops.definitions_generation() != self.checked_generation.load(Ordering::SeqCst)
-        })
+    /// Release `key` from `running` once a worker finishes (including its
+    /// outbound WS push) and promote any coalesced `rerun_on_finish` mark
+    /// onto `dirty`.
+    fn finish_run(&self, key: &SubKey) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.running.remove(key);
+        if inner.rerun_on_finish.remove(key)
+            && inner.subs.contains_key(key)
+            && enqueue_dirty_locked(&mut inner, key.clone())
+        {
+            self.dirty_notify.notify_one();
+        }
+    }
+
+    /// Revalidate subscriptions at most once per function-definition reload
+    /// across all workers in the pool.
+    fn maybe_revalidate_on_reload(&self) {
+        let Some(ops) = self.current_fn_ops() else {
+            return;
+        };
+        let gen = ops.definitions_generation();
+        if self.checked_generation.swap(gen, Ordering::SeqCst) != gen {
+            self.revalidate_all();
+        }
     }
 
     pub fn register_pending(
@@ -512,8 +564,9 @@ impl ReactiveRegistry {
             .or_default()
             .insert(key.clone());
         inner.subs.insert(key.clone(), sub);
-        enqueue_dirty_locked(&mut inner, key);
-        self.dirty_notify.notify_one();
+        if schedule_dirty_locked(&mut inner, key) {
+            self.dirty_notify.notify_one();
+        }
         RegisterOutcome::Queued
     }
 
@@ -587,45 +640,60 @@ impl ReactiveRegistry {
         if to_mark.is_empty() {
             return;
         }
-        let mut newly_dirty = false;
+        let mut newly_dirty = 0usize;
         for k in to_mark {
-            if enqueue_dirty_locked(&mut inner, k) {
-                newly_dirty = true;
+            if schedule_dirty_locked(&mut inner, k) {
+                newly_dirty += 1;
             }
         }
-        if newly_dirty {
+        if newly_dirty == 1 {
             self.dirty_notify.notify_one();
+        } else if newly_dirty > 1 {
+            self.dirty_notify.notify_all();
         }
     }
 
-    /// Re-runner thread body. Sleeps on the condvar until something
-    /// goes dirty, then drains the dirty queue, running each sub
-    /// (initial or re-run) and pushing changed results.
-    fn runner_loop(self: Arc<Self>) {
+    /// Worker thread body. Sleeps on the condvar until something goes dirty,
+    /// then pops a subscription that is not currently running on any other
+    /// worker, runs it, commits fresh deps/hash, pushes any changed result,
+    /// and releases the `running` slot via `RunGuard`.
+    fn runner_loop(self: Arc<Self>, worker_id: usize) {
         loop {
             // Leave queued subscriptions pending until their handler starts.
-            // Only the active handler needs the concurrent-change guard.
+            // Only active handlers need the concurrent-change guard.
             let sub = {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
                     while inner.dirty.is_empty() {
+                        if self.shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
                         inner = self
                             .dirty_notify
                             .wait_timeout(inner, Duration::from_secs(5))
-                            .unwrap()
+                            .unwrap_or_else(|p| p.into_inner())
                             .0;
-                        if self.definitions_changed() {
-                            drop(inner);
-                            self.revalidate_all();
-                            inner = self.inner.lock().unwrap();
+                        if self.shutdown.load(Ordering::SeqCst) && inner.dirty.is_empty() {
+                            return;
                         }
-                        self.prune_limits();
+                        if worker_id == 0 {
+                            drop(inner);
+                            self.maybe_revalidate_on_reload();
+                            self.prune_limits();
+                            inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        }
                     }
                     let key = inner.dirty.pop_front().unwrap();
                     // Unsubscribe leaves stale queue entries. A later
                     // registration can reuse the same key, so consume it
                     // only while pending to avoid a duplicate run.
                     if !inner.pending.remove(&key) {
+                        continue;
+                    }
+                    // Defensive guard: if another worker somehow holds `key`,
+                    // defer to `rerun_on_finish` rather than running concurrently.
+                    if inner.running.contains(&key) {
+                        inner.rerun_on_finish.insert(key);
                         continue;
                     }
                     if let Some(sub) = inner.subs.get(&key).cloned() {
@@ -636,6 +704,10 @@ impl ReactiveRegistry {
             };
 
             let key = sub.key();
+            let _run_guard = RunGuard {
+                registry: &self,
+                key: key.clone(),
+            };
             // Every run passes the subscribe-time gate again: a reload
             // may have removed the function or tightened its `auth`
             // mode since the subscription was checked.
@@ -659,23 +731,24 @@ impl ReactiveRegistry {
                     // result — it would deliver the OLD answer
                     // to either nobody or, worse, to the NEW
                     // logical sub. Codex P1.2.
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.running.remove(&key);
-                    let still_current = inner
-                        .subs
-                        .get(&key)
-                        .map(|s| s.version == sub.version)
-                        .unwrap_or(false);
-                    if !still_current {
-                        drop(inner);
-                        continue;
-                    }
-                    let prev_hash = sub.last_hash;
-                    let should_push = prev_hash.map(|h| h != outcome.hash).unwrap_or(true);
-                    // Update state INSIDE the lock so the new
-                    // deps are visible to the next on_change.
-                    update_deps_and_hash_locked(&mut inner, &key, &outcome);
-                    drop(inner);
+                    let should_push = {
+                        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        let still_current = inner
+                            .subs
+                            .get(&key)
+                            .map(|s| s.version == sub.version)
+                            .unwrap_or(false);
+                        if !still_current {
+                            false
+                        } else {
+                            let prev_hash = sub.last_hash;
+                            let changed = prev_hash.map(|h| h != outcome.hash).unwrap_or(true);
+                            // Update state INSIDE the lock so the new
+                            // deps are visible to the next on_change.
+                            update_deps_and_hash_locked(&mut inner, &key, &outcome);
+                            changed
+                        }
+                    };
                     if should_push {
                         self.push_result(&sub.sub_id, &outcome.value, sub.client_id);
                     }
@@ -684,14 +757,14 @@ impl ReactiveRegistry {
                     // Same version + currency check before
                     // pushing an error frame — don't surface a
                     // stale error to a freshly re-registered sub.
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.running.remove(&key);
-                    let still_current = inner
-                        .subs
-                        .get(&key)
-                        .map(|s| s.version == sub.version)
-                        .unwrap_or(false);
-                    drop(inner);
+                    let still_current = {
+                        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        inner
+                            .subs
+                            .get(&key)
+                            .map(|s| s.version == sub.version)
+                            .unwrap_or(false)
+                    };
                     if !still_current {
                         continue;
                     }
@@ -707,14 +780,14 @@ impl ReactiveRegistry {
                     }
                 }
                 HandlerResult::RuntimeUnavailable => {
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.running.remove(&key);
-                    let still_current = inner
-                        .subs
-                        .get(&key)
-                        .map(|s| s.version == sub.version)
-                        .unwrap_or(false);
-                    drop(inner);
+                    let still_current = {
+                        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        inner
+                            .subs
+                            .get(&key)
+                            .map(|s| s.version == sub.version)
+                            .unwrap_or(false)
+                    };
                     if !still_current {
                         continue;
                     }
@@ -788,8 +861,20 @@ impl ReactiveRegistry {
     }
 }
 
+struct RunGuard<'a> {
+    registry: &'a ReactiveRegistry,
+    key: SubKey,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.finish_run(&self.key);
+    }
+}
+
 /// The subscribe-time checks for `fn_name` under `auth`: registered, not
-/// internal (unless admin), the declared `auth` mode passes, and a query.
+/// internal (unless unscoped global admin), the declared `auth` mode passes,
+/// and a query.
 fn fn_gate(
     fn_ops: &dyn pylon_router::FnOps,
     fn_name: &str,
@@ -802,7 +887,7 @@ fn fn_gate(
         )
     };
     let def = match fn_ops.get_fn(fn_name) {
-        Some(d) if d.internal && !auth.is_admin => return Err(not_found()),
+        Some(d) if d.internal && !auth.is_unscoped_admin() => return Err(not_found()),
         Some(d) => d,
         None => return Err(not_found()),
     };
@@ -843,10 +928,36 @@ fn subscribes_per_min() -> u32 {
         .unwrap_or(DEFAULT_SUBSCRIBES_PER_MIN)
 }
 
+fn reactive_worker_count() -> usize {
+    std::env::var("PYLON_REACTIVE_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(MAX_CONFIGURED_WORKERS))
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(DEFAULT_MIN_WORKERS, DEFAULT_MAX_WORKERS)
+        })
+}
+
 enum HandlerResult {
     Ok(ReactiveOutcome),
     Err { code: String, message: String },
     RuntimeUnavailable,
+}
+
+/// Schedule `key` for execution. If `key` is already active on a worker,
+/// mark it in `rerun_on_finish` so it is re-enqueued when that worker
+/// finishes (preserving strict per-subscription push ordering). Returns
+/// `true` iff a new entry was pushed onto `inner.dirty`.
+fn schedule_dirty_locked(inner: &mut RegistryInner, key: SubKey) -> bool {
+    if inner.running.contains(&key) {
+        inner.rerun_on_finish.insert(key);
+        return false;
+    }
+    enqueue_dirty_locked(inner, key)
 }
 
 fn enqueue_dirty_locked(inner: &mut RegistryInner, key: SubKey) -> bool {
@@ -882,12 +993,16 @@ fn update_deps_and_hash_locked(inner: &mut RegistryInner, key: &SubKey, outcome:
     let Some(sub_cloned) = inner.subs.get(key).cloned() else {
         return;
     };
-    // A change during execution can already have queued another run.
-    // Replacing dependency indexes must keep that pending work.
+    // A change during execution can already have scheduled another run.
+    // Replacing dependency indexes must keep that pending / rerun work.
     let pending = inner.pending.contains(key);
+    let rerun = inner.rerun_on_finish.contains(key);
     remove_locked(inner, key);
     if pending {
         inner.pending.insert(key.clone());
+    }
+    if rerun {
+        inner.rerun_on_finish.insert(key.clone());
     }
     let new_sub = Subscription {
         deps: outcome.deps.clone(),
@@ -961,6 +1076,7 @@ fn remove_locked(inner: &mut RegistryInner, key: &SubKey) {
         }
     }
     inner.pending.remove(key);
+    inner.rerun_on_finish.remove(key);
     // Leave the queue entry in place. The runner skips it when this
     // key is no longer pending.
 }
@@ -1373,7 +1489,10 @@ mod tests {
     fn wait_for_idle(reg: &ReactiveRegistry) {
         wait_until("reactive queue drained", || {
             let inner = reg.inner.lock().unwrap();
-            inner.dirty.is_empty() && inner.pending.is_empty() && inner.running.is_empty()
+            inner.dirty.is_empty()
+                && inner.pending.is_empty()
+                && inner.running.is_empty()
+                && inner.rerun_on_finish.is_empty()
         });
     }
 
@@ -1394,7 +1513,7 @@ mod tests {
                 RegisterOutcome::Queued,
             );
         }
-        reg.start_runner();
+        reg.start_runner_with_workers(1);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         {
             let inner = reg.inner.lock().unwrap();
@@ -1415,6 +1534,74 @@ mod tests {
             &(0..64).map(|i| serde_json::json!(i)).collect::<Vec<_>>()
         );
         assert_eq!(calls[64], serde_json::json!(0));
+        reg.shutdown();
+    }
+
+    #[test]
+    fn worker_pool_does_not_stall_fast_subscriptions_behind_slow_one() {
+        let reg = ReactiveRegistry::new(make_hub());
+        let (fns, entered, release) = blocking_fns();
+        reg.set_fn_ops(fns.clone());
+        for i in 0..8 {
+            assert_eq!(
+                reg.register_pending(
+                    format!("s{i}"),
+                    "feed".into(),
+                    serde_json::json!(i),
+                    make_auth(),
+                    7,
+                ),
+                RegisterOutcome::Queued,
+            );
+        }
+        reg.start_runner_with_workers(4);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // While the first subscription is still blocked inside `fn_ops.call`,
+        // the other 3 workers must execute all 7 remaining subscriptions.
+        wait_until(
+            "fast subscriptions completed while slow sub is blocked",
+            || fns.calls.lock().unwrap().len() == 8,
+        );
+        {
+            let inner = reg.inner.lock().unwrap();
+            assert_eq!(
+                inner.running.len(),
+                1,
+                "only the blocked subscription should still be running"
+            );
+            assert!(inner.dirty.is_empty());
+        }
+
+        // Invalidate the blocked subscription repeatedly while it is running;
+        // it must coalesce into a single follow-up run after release, never
+        // running two concurrent instances of the same key.
+        for _ in 0..4 {
+            reg.on_change(&dummy_change("Anything", "r1", ChangeKind::Insert));
+        }
+        release.send(()).unwrap();
+        wait_for_idle(&reg);
+        assert_eq!(fns.calls.lock().unwrap().len(), 9);
+        reg.shutdown();
+    }
+
+    #[test]
+    fn tenant_scoped_admin_cannot_subscribe_to_internal_query() {
+        let fns = ReloadableFns::new(vec![def(
+            "secret_stats",
+            pylon_functions::protocol::FnType::Query,
+            pylon_functions::registry::FnAuthMode::Admin,
+            true,
+        )]);
+        let mut tenant_admin =
+            pylon_auth::AuthContext::user("u1".into()).with_tenant("org-a".into());
+        tenant_admin.is_admin = true;
+        let err = fn_gate(fns.as_ref(), "secret_stats", &tenant_admin)
+            .expect_err("tenant-scoped admin must not subscribe to internal query");
+        assert_eq!(err.0, "FN_NOT_FOUND");
+
+        let global_admin = pylon_auth::AuthContext::admin();
+        assert!(fn_gate(fns.as_ref(), "secret_stats", &global_admin).is_ok());
     }
 
     #[test]
@@ -1431,7 +1618,7 @@ mod tests {
                 7,
             );
         }
-        reg.start_runner();
+        reg.start_runner_with_workers(1);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         reg.unsubscribe(7, "s1");
         reg.register_pending(
@@ -1447,6 +1634,7 @@ mod tests {
             *fns.calls.lock().unwrap(),
             vec![serde_json::json!(0), serde_json::json!("replacement")],
         );
+        reg.shutdown();
     }
 
     /// A public query subscribed anonymously, whose function then turns
@@ -1905,8 +2093,8 @@ mod tests {
         reg.on_change(&dummy_change("Anything", "r1", ChangeKind::Insert));
         let inner = reg.inner.lock().unwrap();
         assert!(
-            inner.pending.contains(&(7, "s1".to_string())),
-            "running sub must be dirtied by any change event"
+            inner.rerun_on_finish.contains(&(7, "s1".to_string())),
+            "running sub must be marked for rerun by any change event"
         );
     }
 
