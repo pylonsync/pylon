@@ -118,7 +118,7 @@ Workers scale-to-zero doesn't help if:
 - You need Postgres (`postgres-live` feature); Workers is D1-only
 - You need large file uploads; Workers has a 100 MB request cap
 
-For those cases, see `DEPLOY.md` shape 2 (AWS ECS + Aurora).
+For those cases, see the AWS ECS + Aurora shape in https://docs.pylonsync.com/operations/deploy.
 
 ## TL;DR
 

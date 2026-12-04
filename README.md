@@ -90,7 +90,7 @@ powershell -c "irm https://www.pylonsync.com/install.ps1 | iex"
 
 Prebuilt binaries: macOS arm64, Linux x64, Windows x64. Other platforms build
 from source with `cargo install`, which needs libxmlsec1 and libxml2 — see
-[docs/ops/DEPLOY.md](docs/ops/DEPLOY.md#building-from-source).
+[CONTRIBUTING.md](CONTRIBUTING.md#set-up).
 
 The schema and policies for this backend fit in one `app.ts`:
 
@@ -215,23 +215,21 @@ PYLON_DEV_MODE=false
 - **Managed cloud**: [pylonsync.com](https://www.pylonsync.com) hosts the same
   binary; sign up and run `pylon deploy`
 - **Self-host**: use `curl … | bash` or `docker run`; see
-  [docs/ops/DEPLOY.md](docs/ops/DEPLOY.md)
+  [the deploy guide](https://docs.pylonsync.com/operations/deploy)
 - **Horizontal scaling**: use Postgres and a cluster bus; see
   [apps/docs/operations/scaling.mdx](apps/docs/operations/scaling.mdx)
 - **AWS ECS**: see `deploy/terraform/` and `deploy/sst/`
 - **Cloudflare Workers**: see `crates/workers/README.md` (experimental)
 
 Architecture docs:
-- [RUNTIME.md](docs/RUNTIME.md): how TypeScript functions execute, which JS
-  engine Pylon uses, and the alternatives evaluated
-- [SYNC.md](docs/SYNC.md): sync semantics, CRDT-backed rows, and offline behavior
-- [ARCHITECTURE.md](ARCHITECTURE.md): crate-by-crate map of the system
+- [ARCHITECTURE.md](ARCHITECTURE.md): boundaries and deliberate choices
+- [Sync](https://docs.pylonsync.com/clients/sync): sync semantics, CRDT-backed rows, and offline behavior
 
 Operational docs:
-- [DEPLOY.md](docs/ops/DEPLOY.md): env vars, reverse proxy, and health checks
+- [Deploy](https://docs.pylonsync.com/operations/deploy): env vars, reverse proxy, and health checks
 - [SIZING.md](docs/ops/SIZING.md): measured throughput and capacity planning
-- [TOKEN_ROTATION.md](docs/ops/TOKEN_ROTATION.md): admin token rotation
-- [INCIDENT.md](docs/ops/INCIDENT.md): incident response playbook
+- [Token rotation](https://docs.pylonsync.com/operations/token-rotation): admin token rotation
+- [Incident response](https://docs.pylonsync.com/operations/incident): incident response playbook
 - [WORKERS_COSTS.md](docs/ops/WORKERS_COSTS.md): cost patterns on Cloudflare
 
 ## Project status

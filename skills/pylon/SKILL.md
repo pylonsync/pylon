@@ -919,22 +919,21 @@ To show signed-in nav on a cacheable page, read `props.session.exists` (bucketed
 Ordered by how much they actually cost. The first two are where nearly all real
 latency lives; the rest matter once those are clean.
 
-**1. Don't serialize waterfalls.** `serverData` reads are promises — start them
-all, then await together. Awaiting one before creating the next turns two 50ms
-reads into 100ms:
+**1. Don't serialize waterfalls.** `serverData` reads are cached thenables.
+Start every read before the first `use()`, then `use()` each one. Never wrap
+them in `Promise.all`: it makes a new uncached promise on every render, the
+page suspends forever, and `pylon verify` rejects it.
 
 ```tsx
 // Waterfall: the second read doesn't start until the first resolves.
 const org = use(serverData.get("Organization", id));
 const members = use(serverData.query("OrgMember", { orgId: id }));
 
-// Parallel: both in flight, one wait.
-const [org, members] = use(
-  Promise.all([
-    serverData.get("Organization", id),
-    serverData.query("OrgMember", { orgId: id }),
-  ]),
-);
+// Parallel: both reads start, then each use() finds its cached result.
+const orgRead = serverData.get("Organization", id);
+const membersRead = serverData.query("OrgMember", { orgId: id });
+const org = use(orgRead);
+const members = use(membersRead);
 ```
 
 Independent sections should be separate `<Suspense>` boundaries so a slow one

@@ -1,86 +1,61 @@
-# Contributing to pylon
+# Contributing to Pylon
 
-Thanks for your interest! Here's how to get set up.
+## Set up
 
-## Development setup
-
-You need:
-
-- Rust (stable) — `rustup install stable`
-- Bun — `curl -fsSL https://bun.sh/install | bash`
-
-Clone and build:
+You need stable Rust, Bun, and the libraries that SAML signature
+verification links: libxml2 and libxmlsec1 1.3 or newer (1.2 declares
+`xmlSecSize` as `unsigned int`; the bindings expect `size_t`).
 
 ```sh
-git clone https://github.com/pylonsync/pylon.git
-cd pylon
-cargo build
+# Debian / Ubuntu
+sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl libclang-dev clang
+# macOS
+brew install libxmlsec1 libxml2 pkg-config
+```
+
+On Windows, install the libraries with vcpkg and point the build at them:
+
+```powershell
+vcpkg install xmlsec:x64-windows-static-md
+$env:VCPKG_ROOT = "C:\path\to\vcpkg"
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+```
+
+Then:
+
+```sh
 bun install
+cargo build
+cargo install --path crates/cli   # puts `pylon` on your PATH
 ```
 
-Run tests:
+## Before you open a PR
+
+CI runs every check in `.github/workflows/ci.yml`. To run the main ones
+locally:
 
 ```sh
-cargo test --workspace -- --test-threads=1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+bun run check
+(cd packages/sync && bun test)   # likewise packages/react, realtime, cli
+node tools/check-agent-docs.mjs
 ```
 
-The `--test-threads=1` is only needed for integration tests that start real
-servers. Unit tests run fine in parallel.
+Add a test that fails without your change. Keep a PR to one change.
 
-Run the dev server against the todo example:
+## Judgment calls CI does not make
 
-```sh
-cargo run -p pylon-cli -- dev examples/todo-app/app.pylon
-```
+- Server code paths return `Result` instead of panicking. `.unwrap()` is fine
+  in tests and CLI entry points.
+- Comments say why, and describe the code as it is now. Put history in the
+  commit message.
 
-## Project layout
+## Security issues
 
-- `crates/core` — shared types, error codes, utilities
-- `crates/http` — platform-agnostic HTTP types (`HttpMethod`, `DataStore` trait)
-- `crates/runtime` — SQLite-backed server (dev target)
-- `crates/router` — HTTP routing logic, reused across platforms
-- `crates/workers` — Cloudflare Workers adapter (experimental)
-- `crates/functions` — Rust side of the TypeScript function runtime
-- `crates/realtime` — sharded game/collab server
-- `crates/auth`, `crates/policy`, `crates/sync` — self-describing
-- `crates/cli` — the `pylon` binary
-- `packages/*` — TypeScript SDK, React hooks, Next.js adapters, function runtime
-
-## Guidelines
-
-**Before opening a PR:**
-
-1. `cargo fmt --all -- --check` — formatting
-2. `cargo clippy --workspace --all-targets -- -D warnings` — no clippy warnings
-3. `cargo test --workspace -- --test-threads=1` — tests pass
-4. Add tests for new functionality
-5. Update relevant README/docs
-
-**Commit messages:** imperative present tense. `Fix FTS5 trigger on empty tables`
-is good; `fixed the trigger` or `fixing trigger` is not.
-
-**Small PRs over large ones.** A focused PR with one change + tests lands
-faster than a rewrite.
-
-## Filing an issue
-
-- **Bug reports:** include a minimal reproduction. A failing test is ideal.
-- **Feature requests:** describe the use case before the proposed API.
-- **Security vulnerabilities:** email security@pylonsync.com, not a GitHub issue.
-  See `SECURITY.md`.
-
-## Code style
-
-- Naming: Rust uses `snake_case` for functions/variables, `CamelCase` for types,
-  `SCREAMING_SNAKE_CASE` for constants. TypeScript uses `camelCase` for
-  functions/variables, `PascalCase` for types.
-- Comments: explain **why**, not **what**. The code explains what.
-- Doc comments (`///`) on every public API. Include an example for anything
-  non-obvious.
-- No panics in server code paths. Return `Result<_, _>` and let the caller
-  decide. `.unwrap()` is OK in tests and CLI entry points.
+Email security@pylonsync.com instead of opening an issue. See `SECURITY.md`.
 
 ## License
 
-By contributing, you agree that your contributions will be dual-licensed under
-the MIT and Apache-2.0 licenses matching the project.
+Contributions are licensed under the project license in `LICENSE.md`.

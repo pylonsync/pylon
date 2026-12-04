@@ -55,8 +55,8 @@ COPY --chown=pylon:pylon apps/site/public /app/public
 
 # /pylon-skill.md is the agent skill we tell people to load ("Teach Claude to
 # write Pylon"). The canonical file is skills/pylon/SKILL.md in this repo, and
-# the build context is the repo root, so copy it over the committed copy under
-# public/ instead of keeping a hand-synced duplicate current.
+# the build context is the repo root, so it is copied in here. The repo has no
+# copy under public/.
 COPY --chown=pylon:pylon skills/pylon/SKILL.md /app/public/pylon-skill.md
 
 # Install frontend deps (react, react-dom, ui-sdk, lucide, next-themes,

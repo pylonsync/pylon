@@ -159,7 +159,7 @@ Once a month, check what the daily scans cannot see:
   private unless an app marked them public.
 - Keys and tokens: deploy tokens, fleet tokens, provider keys and GitHub
   tokens older than a year or belonging to people who left; rotate them
-  (docs/ops/TOKEN_ROTATION.md).
+  (https://docs.pylonsync.com/operations/token-rotation).
 - GitHub: repository and organization admins, Actions settings, and secrets
   nothing uses any more.
 

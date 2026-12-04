@@ -148,25 +148,17 @@ a ciphertext blob from one (row, column) to another in the DB file
 cannot make decryption succeed because the tag check fails when the AAD
 mismatches.
 
-## Known gaps (tracked, not yet covered)
+## Known gaps
 
-These paths are not yet wrapped. Writes through them store plaintext, and reads
-through them return ciphertext:
-
-- `Runtime::transact` (atomic batch `/api/transact`): the SQLite path
-  uses raw `insert_with_conn`/`update_with_conn`, but
-  `pg_transact_with_crdt` (Postgres) bypasses the encryption layer
-  entirely. Until this is fixed, **do not use `/api/transact` to
-  write rows with encrypted fields on a Postgres-backed deploy**.
-- `Runtime::query_filtered`, `Runtime::query_graph`, `Runtime::search`
-  return rows without decrypting. Callers see
-  ciphertext for encrypted fields. Fix: thread `maybe_decrypt_row`
-  through these methods.
+- `Runtime::search` returns rows from the full-text index without a decrypt
+  step. Do not put `encrypted()` fields in an entity's `search:` config.
 
 The wrapper covers standard reads (`ctx.db.get`, `ctx.db.list`,
-`ctx.db.lookup`), standard writes (`ctx.db.insert`, `ctx.db.update`), and the
-action-handler transaction path (`TxStore`, `PgBufferedTxStore` via
-`*_with_conn`). This covers the main access paths on both SQLite and Postgres
+`ctx.db.lookup`), filtered and graph queries (test
+`query_filtered_and_graph_decrypt_encrypted_fields_like_get`), standard writes
+(`ctx.db.insert`, `ctx.db.update`), `/api/transact` on SQLite and Postgres
+(`crates/runtime/tests/postgres_backend.rs`), and the action-handler
+transaction path (`TxStore`, `PgBufferedTxStore` via `*_with_conn`). This covers the main access paths on both SQLite and Postgres
 deploys.
 
 ## Operational notes

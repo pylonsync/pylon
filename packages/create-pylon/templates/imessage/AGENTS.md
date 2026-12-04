@@ -37,7 +37,7 @@ transports, the owner model, and production setup.
 - `functions/`: server functions, one per file, `default`-exported.
 - `.pylon/`: local dev state (SQLite, jobs, sessions, uploads). Created by `pylon dev`. Do not commit.
 
-**Monorepo app:** backend is `apps/api/` (entry `apps/api/schema.ts`, handlers in `apps/api/functions/`); frontend in `apps/web/`. `pylon.manifest.json` / `pylon.client.ts` are generated; do not hand-edit.
+**Monorepo app:** backend is `apps/api/` (entry `apps/api/app.ts`, handlers in `apps/api/functions/`); native apps in `apps/expo/` and `apps/ios/`. `pylon.manifest.json` / `pylon.client.ts` are generated; do not hand-edit.
 
 ## The core authoring loop
 

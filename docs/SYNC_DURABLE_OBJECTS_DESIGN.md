@@ -34,7 +34,7 @@ duplicate retries and assigns a relay sequence for reconnect replay.
 
 ## Why
 
-`apps/control-plane/lib/fly/machineConfig.ts:79` sets `autostop = input.autostop ?? false`
+The control plane (`lib/fly/machineConfig.ts` in the Cloud repo) sets `autostop = input.autostop ?? false`
 with `min_machines_running: 1`. Every paid project runs a Fly machine 24 hours a day
 whether or not anyone connects. `meterFlyUsage.ts` confirms it: "paid tier,
 autostop=false."

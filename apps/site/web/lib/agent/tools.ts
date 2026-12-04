@@ -94,15 +94,16 @@ export function listTemplates(): TemplateInfo[] {
 
 /**
  * The Pylon agent skill: the single file that teaches a coding agent to write
- * Pylon that compiles. Served from this app's own `public/` copy, which the
- * image build refreshes from the framework repo — so the tool answers with the
- * same bytes as `https://www.pylonsync.com/pylon-skill.md`.
+ * Pylon that compiles. The image build copies skills/pylon/SKILL.md to
+ * `public/pylon-skill.md`, so the tool answers with the same bytes as
+ * `https://www.pylonsync.com/pylon-skill.md`. In a repo checkout, where that
+ * copy does not exist, it reads the canonical file.
  */
 export async function readSkill(): Promise<{ url: string; markdown: string }> {
   const url = `${SITE_URL}/pylon-skill.md`;
-  const file = Bun.file("public/pylon-skill.md");
-  if (await file.exists()) {
-    return { url, markdown: await file.text() };
+  for (const path of ["public/pylon-skill.md", "../../skills/pylon/SKILL.md"]) {
+    const file = Bun.file(path);
+    if (await file.exists()) return { url, markdown: await file.text() };
   }
   // The file ships in the image; a miss means someone changed the build. Say
   // so plainly rather than returning an empty document that reads as "the

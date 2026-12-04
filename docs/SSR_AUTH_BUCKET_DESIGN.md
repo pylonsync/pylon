@@ -1,6 +1,6 @@
 # SSR auth-bucketed caching (PPR Phase 0): design
 
-Status: proposal · 2026-06-28 · builds on the cache-path hardening in v0.3.298
+Status: shipped (`props.session.exists`). Written 2026-06-28.
 
 ## Goal
 
@@ -115,7 +115,7 @@ replayed to another. Ship all three as one reviewed unit.
 6. Docs/skill: the `session.exists` pattern + when to use bucketing vs PPR.
 
 ## Implementation status (2026-06-28)
-Steps 1–4 shipped (unreleased and off by default). Resolved open questions:
+Steps 1–4 shipped. Resolved open questions:
 - **O-INVALID changed**: `session.exists` reflects resolved auth
   (`auth.user_id.is_some()`), not raw cookie presence. An expired or invalid cookie
   maps to the signed-out bucket. The read path resolves only for cookie-bearing

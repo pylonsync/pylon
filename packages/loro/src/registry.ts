@@ -11,7 +11,7 @@
 //
 // Architectural note: the server-side broadcast is currently
 // "send every CRDT update to every connected client" (see
-// docs/RUNTIME.md / loro_store.rs). The registry honors the same
+// loro_store.rs). The registry honors the same
 // shape — it doesn't filter incoming frames by interest. Apps that
 // don't subscribe to a row still create+update its LoroDoc as
 // frames arrive; harmless extra work, kept here so that when the
