@@ -7,7 +7,7 @@
 //! worldwide shared one bucket per (action, "anon") and a single
 //! attacker could starve all anon traffic.
 
-use crate::{json_error, parse_json, query_param, require_admin, RouterContext};
+use crate::{json_error, parse_json, query_param, require_global_admin, RouterContext};
 use pylon_auth::AuthContext;
 use pylon_functions::registry::FnAuthMode;
 use pylon_http::HttpMethod;
@@ -281,7 +281,7 @@ pub(crate) fn handle(
 ) -> Option<(u16, String)> {
     // GET /api/fn — admin-only enumeration of registered functions.
     if url == "/api/fn" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(match ctx.functions {
@@ -295,7 +295,7 @@ pub(crate) fn handle(
 
     // GET /api/fn/traces — admin-only execution traces.
     if url.starts_with("/api/fn/traces") && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(match ctx.functions {
@@ -436,7 +436,7 @@ pub(crate) fn handle(
             // operators can manually kick crons + debug helper functions
             // from Studio without round-tripping through the scheduler.
             let fn_def = match fn_ops.get_fn(fn_name) {
-                Some(def) if def.internal && !ctx.auth_ctx.is_admin => {
+                Some(def) if def.internal && !ctx.auth_ctx.is_unscoped_admin() => {
                     return Some((
                         404,
                         json_error(

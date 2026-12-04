@@ -3,7 +3,7 @@
 //! sensitive operational data. Apps that surface workflow state to
 //! end users do it through server functions with explicit policy.
 
-use crate::{json_error, json_error_safe, require_admin, RouterContext};
+use crate::{json_error, json_error_safe, require_global_admin, RouterContext};
 use pylon_http::HttpMethod;
 
 pub(crate) fn handle(
@@ -14,7 +14,7 @@ pub(crate) fn handle(
     _auth_token: Option<&str>,
 ) -> Option<(u16, String)> {
     if url == "/api/workflows/definitions" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let defs = ctx.workflows.definitions();
@@ -25,7 +25,7 @@ pub(crate) fn handle(
     }
 
     if url == "/api/workflows/start" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let data: serde_json::Value = match serde_json::from_str(body) {
@@ -63,7 +63,7 @@ pub(crate) fn handle(
     // GET /api/workflows?status=&name=&key=&limit=
     if (url == "/api/workflows" || url.starts_with("/api/workflows?")) && method == HttpMethod::Get
     {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let params = crate::parse_query(url.split_once('?').map(|(_, q)| q).unwrap_or(""));
@@ -103,7 +103,7 @@ pub(crate) fn handle(
         if !wf_id.is_empty() && !wf_id.starts_with("definitions") {
             match (method, sub) {
                 (HttpMethod::Get, None) => {
-                    if let Some(err) = require_admin(ctx) {
+                    if let Some(err) = require_global_admin(ctx) {
                         return Some(err);
                     }
                     return Some(match ctx.workflows.get(wf_id) {
@@ -118,7 +118,7 @@ pub(crate) fn handle(
                     });
                 }
                 (HttpMethod::Post, Some("advance")) => {
-                    if let Some(err) = require_admin(ctx) {
+                    if let Some(err) = require_global_admin(ctx) {
                         return Some(err);
                     }
                     return Some(match ctx.workflows.advance(wf_id) {
@@ -127,7 +127,7 @@ pub(crate) fn handle(
                     });
                 }
                 (HttpMethod::Post, Some("event")) => {
-                    if let Some(err) = require_admin(ctx) {
+                    if let Some(err) = require_global_admin(ctx) {
                         return Some(err);
                     }
                     let data: serde_json::Value = match serde_json::from_str(body) {
@@ -163,7 +163,7 @@ pub(crate) fn handle(
                     });
                 }
                 (HttpMethod::Post, Some("cancel")) => {
-                    if let Some(err) = require_admin(ctx) {
+                    if let Some(err) = require_global_admin(ctx) {
                         return Some(err);
                     }
                     // Body is optional: `{ "reason": "..." }`.

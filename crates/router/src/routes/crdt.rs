@@ -165,7 +165,7 @@ pub fn apply_crdt_update(
 ) -> Result<CrdtApplied, CrdtApplyError> {
     // Framework entities have no policies of their own; only server code
     // with server trust writes them.
-    if check_policy && entity.starts_with('_') && !auth.is_admin {
+    if check_policy && entity.starts_with('_') && !auth.is_unscoped_admin() {
         return Err(CrdtApplyError::new(
             404,
             "ROW_NOT_FOUND",

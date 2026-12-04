@@ -8,7 +8,8 @@
 //! - `POST /api/shards/<id>/input`: send an input.
 
 use crate::{
-    json_error, parse_json, query_decode, query_param, require_admin, RouterContext, ShardOps,
+    json_error, parse_json, query_decode, query_param, require_global_admin, RouterContext,
+    ShardOps,
 };
 use pylon_http::HttpMethod;
 
@@ -46,7 +47,7 @@ pub(crate) fn handle(
 ) -> Option<(u16, String)> {
     // GET /api/shards (admin-only enumeration).
     if url == "/api/shards" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(match ctx.shards {
@@ -79,7 +80,7 @@ pub(crate) fn handle(
                 // Shard ids may hold `:`, which a client encodes.
                 let shard_id = query_decode(shard_id);
                 let shard_id = shard_id.as_str();
-                if let Some(err) = require_admin(ctx) {
+                if let Some(err) = require_global_admin(ctx) {
                     return Some(err);
                 }
                 let Some(shards) = ctx.shards else {
@@ -221,7 +222,7 @@ pub(crate) fn handle(
         if let Some(shard_id) = url.strip_prefix("/api/shards/") {
             let shard_id = shard_id.split('?').next().unwrap_or(shard_id);
             if !shard_id.is_empty() && !shard_id.contains('/') {
-                if let Some(err) = require_admin(ctx) {
+                if let Some(err) = require_global_admin(ctx) {
                     return Some(err);
                 }
                 let shard_id = query_decode(shard_id);
