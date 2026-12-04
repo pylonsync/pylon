@@ -4282,9 +4282,14 @@ pub(crate) fn handle(
         let secret_b32 = pylon_auth::totp::base32_encode(&secret);
         let url_otp = pylon_auth::totp::provisioning_url(&issuer, &account, &secret_b32);
         // Persist the secret as PENDING (totpVerified=false), encrypted
-        // at rest with PYLON_TOTP_ENCRYPTION_KEY. The app's user
-        // entity needs `totpSecret: string?` + `totpVerified: bool?`.
-        let sealed = pylon_auth::totp::seal_secret(&secret_b32);
+        // at rest with PYLON_TOTP_ENCRYPTION_KEY (fail closed in production
+        // so 2FA seeds are never silently stored in plaintext).
+        let sealed = match pylon_auth::totp::seal_secret_checked(&secret_b32, !ctx.is_dev) {
+            Ok(s) => s,
+            Err(msg) => {
+                return Some((503, json_error("TOTP_ENCRYPTION_KEY_REQUIRED", &msg)));
+            }
+        };
         match ctx.store.update(
             &ctx.store.manifest().auth.user.entity,
             &user_id,
