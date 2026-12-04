@@ -262,6 +262,7 @@ impl SseShard {
         event: &ChangeEvent,
         frame: &Arc<str>,
         synth_delete_sse: Option<&Arc<str>>,
+        id_only_delete_sse: Option<&Arc<str>>,
         policy: &PolicyEngine,
     ) -> Vec<u64> {
         let _exists_memo = pylon_policy::ExistsMemo::scope();
@@ -298,7 +299,7 @@ impl SseShard {
                 ) {
                     frame
                 } else if policy.sync_scope_is_dynamic(&event.entity) {
-                    if let Some(id_only) = synth_delete_sse {
+                    if let Some(id_only) = id_only_delete_sse {
                         id_only
                     } else {
                         continue;
@@ -308,9 +309,19 @@ impl SseShard {
                 }
             } else if row_visible(event.data.as_ref()) {
                 frame
-            } else if let Some(synth) = synth_delete_sse {
-                if row_visible(event.prev_data.as_ref()) {
+            } else if matches!(event.kind, ChangeKind::Update) {
+                if let Some(synth) =
+                    synth_delete_sse.filter(|_| row_visible(event.prev_data.as_ref()))
+                {
                     synth
+                } else if policy.sync_scope_is_dynamic(&event.entity)
+                    && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
+                {
+                    if let Some(id_only) = id_only_delete_sse {
+                        id_only
+                    } else {
+                        continue;
+                    }
                 } else {
                     continue;
                 }
@@ -380,6 +391,10 @@ pub enum SseJob {
         /// synthesized Delete (visibility-flip tombstone). See
         /// `BroadcastJob::Change::synth_delete_json` in `ws.rs`.
         synth_delete_sse: Option<Arc<str>>,
+        /// Pre-serialized SSE-framed ID-only Delete tombstone (`data: None`)
+        /// for entities with dynamic (`exists(...)` / `ago(...)` / `now`)
+        /// `syncScope`. See `BroadcastJob::Change::id_only_delete_json` in `ws.rs`.
+        id_only_delete_sse: Option<Arc<str>>,
     },
     Plain(Arc<str>),
     /// A `sync-reconcile` hint for one user's clients that may read one
@@ -442,11 +457,13 @@ impl SseHub {
                                 event,
                                 frame,
                                 synth_delete_sse,
+                                id_only_delete_sse,
                             } => {
                                 shard_clone.broadcast_change(
                                     &event,
                                     &frame,
                                     synth_delete_sse.as_ref(),
+                                    id_only_delete_sse.as_ref(),
                                     &policy_clone,
                                 );
                             }
@@ -583,7 +600,11 @@ impl SseHub {
                 serde_json::to_string(&synth)
                     .ok()
                     .map(|s| Arc::from(format!("data: {s}\n\n").into_boxed_str()))
-            } else if matches!(event.kind, ChangeKind::Delete)
+            } else {
+                None
+            };
+        let id_only_delete_sse: Option<Arc<str>> =
+            if matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
                 && self.policy.sync_scope_is_dynamic(&event.entity)
             {
                 let id_only = ChangeEvent {
@@ -607,6 +628,7 @@ impl SseHub {
                 event: Arc::clone(&event_arc),
                 frame: Arc::clone(&frame),
                 synth_delete_sse: synth_delete_sse.clone(),
+                id_only_delete_sse: id_only_delete_sse.clone(),
             });
         }
     }
@@ -975,6 +997,7 @@ mod tests {
                 event: raw,
                 frame,
                 synth_delete_sse: Some(delete),
+                id_only_delete_sse: None,
             } = receiver.try_recv().unwrap()
             else {
                 panic!("missing change frame");
@@ -1072,6 +1095,7 @@ mod tests {
             &tenant_event(),
             &Arc::from("data: healthy\n\n"),
             None,
+            None,
             &tenant_policy(),
         );
         read_frame(&mut healthy_reader, "data: healthy\n\n");
@@ -1148,6 +1172,7 @@ mod tests {
             &tenant_event(),
             &Arc::from("data: post-row\n\n"),
             Some(&Arc::from("data: deleted\n\n")),
+            None,
             &tenant_policy(),
         );
         read_frame(&mut old_reader, "data: deleted\n\n");
@@ -1325,7 +1350,7 @@ mod tests {
             timestamp: String::new(),
         };
         let frame: Arc<str> = Arc::from("data: {\"id\":\"doc-1\"}\n\n");
-        let dead = shard.broadcast_change(&event, &frame, None, &policy);
+        let dead = shard.broadcast_change(&event, &frame, None, None, &policy);
         assert!(dead.is_empty());
         for reader in &mut readers {
             read_frame(reader, &frame);
@@ -1382,7 +1407,7 @@ mod tests {
             timestamp: String::new(),
         };
         assert!(shard
-            .broadcast_change(&out_insert, &frame, None, &policy)
+            .broadcast_change(&out_insert, &frame, None, None, &policy)
             .is_empty());
 
         // 2. Update moving row out of sync_scope delivers synthesized delete.
@@ -1396,7 +1421,7 @@ mod tests {
             timestamp: String::new(),
         };
         assert!(shard
-            .broadcast_change(&leave_scope, &frame, Some(&synth_delete), &policy)
+            .broadcast_change(&leave_scope, &frame, Some(&synth_delete), None, &policy)
             .is_empty());
         read_frame(&mut reader, &synth_delete);
 
@@ -1428,7 +1453,36 @@ mod tests {
             timestamp: String::new(),
         };
         assert!(shard
-            .broadcast_change(&delete_ev, &frame, Some(&id_only_delete), &dynamic_policy)
+            .broadcast_change(
+                &delete_ev,
+                &frame,
+                None,
+                Some(&id_only_delete),
+                &dynamic_policy
+            )
+            .is_empty());
+        read_frame(&mut reader, &id_only_delete);
+
+        // 4. Update on a dynamic `exists(...)` syncScope where both post-row
+        //    and pre-row fail against post-update DB state still delivers the
+        //    ID-only delete tombstone to read-authorized subscribers.
+        let dynamic_update = ChangeEvent {
+            seq: 4,
+            entity: "Task".into(),
+            row_id: "t-3".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-3", "status": "closed"})),
+            prev_data: Some(serde_json::json!({"id": "t-3", "status": "open"})),
+            timestamp: String::new(),
+        };
+        assert!(shard
+            .broadcast_change(
+                &dynamic_update,
+                &frame,
+                Some(&synth_delete),
+                Some(&id_only_delete),
+                &dynamic_policy
+            )
             .is_empty());
         read_frame(&mut reader, &id_only_delete);
     }
