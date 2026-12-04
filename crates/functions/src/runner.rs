@@ -56,6 +56,17 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// `timeout: 600` on its def for a 100-minute ceiling.
 pub const MAX_CALL_LIFETIME_MULTIPLIER: u32 = 10;
 
+/// Tighter default idle timeout for transactional `Mutation` handlers, which
+/// hold a SQLite write lock or a pooled Postgres transaction across Bun IPC
+/// round-trips. Override via [`FnRunner::set_mutation_timeout`],
+/// `PYLON_MUTATION_TIMEOUT`, or a per-function `timeout` declaration.
+pub const DEFAULT_MUTATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tighter runaway lifetime multiplier for mutations (`timeout × 3`, i.e.
+/// 30s default instead of 300s) so a chatty mutation cannot pin database
+/// locks for minutes.
+pub const MAX_MUTATION_LIFETIME_MULTIPLIER: u32 = 3;
+
 /// Clone the call's auth context while applying its current mutable admin
 /// state. In-call elevation changes only `is_admin`; identity, tenancy, and
 /// roles remain anchored to the entry auth snapshot.
@@ -548,6 +559,11 @@ pub struct FnRunner {
     /// Timeout for `recv()` between protocol messages. A handler that doesn't
     /// reply within this window is treated as stuck.
     call_timeout: Mutex<Duration>,
+    /// Optional explicit idle timeout override for `FnType::Mutation` calls.
+    /// When `None`, mutations use `call_timeout.min(DEFAULT_MUTATION_TIMEOUT)`
+    /// so raising `PYLON_FN_CALL_TIMEOUT` for long-running actions never
+    /// silently stretches DB transaction lock holds.
+    mutation_timeout: Mutex<Option<Duration>>,
     /// The command and args that started the runtime. Stored so the supervisor
     /// can respawn on crash without the caller re-passing them.
     started_with: Mutex<Option<(String, Vec<String>)>>,
@@ -604,6 +620,7 @@ impl FnRunner {
             auth_op_hook: Mutex::new(None),
             connection_hook: Mutex::new(None),
             call_timeout: Mutex::new(DEFAULT_CALL_TIMEOUT),
+            mutation_timeout: Mutex::new(None),
             started_with: Mutex::new(None),
             policy_gate: Mutex::new(None),
             per_fn_timeouts: Mutex::new(std::collections::HashMap::new()),
@@ -645,11 +662,39 @@ impl FnRunner {
 
     /// The call deadline for `fn_name`: its per-function `timeout` override if
     /// set, else the global `call_timeout`.
+    #[cfg(test)]
     fn deadline_for(&self, fn_name: &str) -> Duration {
         if let Some(&secs) = self.per_fn_timeouts.lock().unwrap().get(fn_name) {
             return Duration::from_secs(secs);
         }
         *self.call_timeout.lock().unwrap()
+    }
+
+    /// The `(idle_timeout, max_lifetime)` budgets for `fn_name` + `fn_type`:
+    /// per-function `timeout` override wins; otherwise `Mutation` calls use the
+    /// tighter mutation budget (`mutation_timeout` if set, else
+    /// `call_timeout.min(DEFAULT_MUTATION_TIMEOUT)`) and `MAX_MUTATION_LIFETIME_MULTIPLIER`
+    /// so DB locks aren't held across multi-minute action ceilings.
+    fn budgets_for(&self, fn_name: &str, fn_type: FnType) -> (Duration, Duration) {
+        let multiplier = if matches!(fn_type, FnType::Mutation) {
+            MAX_MUTATION_LIFETIME_MULTIPLIER
+        } else {
+            MAX_CALL_LIFETIME_MULTIPLIER
+        };
+        if let Some(&secs) = self.per_fn_timeouts.lock().unwrap().get(fn_name) {
+            let t = Duration::from_secs(secs);
+            return (t, t.saturating_mul(multiplier));
+        }
+        let global = *self.call_timeout.lock().unwrap();
+        let timeout = if matches!(fn_type, FnType::Mutation) {
+            match *self.mutation_timeout.lock().unwrap() {
+                Some(mt) => mt,
+                None => global.min(DEFAULT_MUTATION_TIMEOUT),
+            }
+        } else {
+            global
+        };
+        (timeout, timeout.saturating_mul(multiplier))
     }
 
     /// The largest per-function timeout (seconds) any registered function
@@ -686,6 +731,12 @@ impl FnRunner {
     /// Override the per-call timeout. The default is 30s.
     pub fn set_call_timeout(&self, timeout: Duration) {
         *self.call_timeout.lock().unwrap() = timeout;
+    }
+
+    /// Override the idle timeout specifically for `Mutation` calls. When unset,
+    /// mutations default to `call_timeout.min(DEFAULT_MUTATION_TIMEOUT)` (10s).
+    pub fn set_mutation_timeout(&self, timeout: Duration) {
+        *self.mutation_timeout.lock().unwrap() = Some(timeout);
     }
 
     /// Install a callback to handle `ctx.scheduler` requests from functions.
@@ -1688,9 +1739,9 @@ impl FnRunner {
         // demonstrably making progress. `hard_deadline` is the runaway
         // backstop: no call outlives timeout × MAX_CALL_LIFETIME_MULTIPLIER
         // however chatty it is.
-        let timeout = self.deadline_for(fn_name);
+        let (timeout, max_lifetime) = self.budgets_for(fn_name, fn_type);
         let mut deadline = Instant::now() + timeout;
-        let hard_deadline = Instant::now() + timeout.saturating_mul(MAX_CALL_LIFETIME_MULTIPLIER);
+        let hard_deadline = Instant::now() + max_lifetime;
         let call_started_ms = now_millis();
 
         let call_id = format!("c_{}", self.call_counter.fetch_add(1, Ordering::Relaxed));
@@ -5457,5 +5508,67 @@ mod tests {
         ] {
             assert!(!allowed(op), "{op:?} must be rejected during SSR");
         }
+    }
+
+    #[test]
+    fn mutation_budgets_stay_bounded_independently_of_action_call_timeout() {
+        let runner = FnRunner::new(16);
+
+        // Default: queries/actions get 30s / 300s; mutations get 10s / 30s.
+        assert_eq!(
+            runner.budgets_for("listItems", FnType::Query),
+            (
+                DEFAULT_CALL_TIMEOUT,
+                DEFAULT_CALL_TIMEOUT * MAX_CALL_LIFETIME_MULTIPLIER
+            )
+        );
+        assert_eq!(
+            runner.budgets_for("createItem", FnType::Mutation),
+            (
+                DEFAULT_MUTATION_TIMEOUT,
+                DEFAULT_MUTATION_TIMEOUT * MAX_MUTATION_LIFETIME_MULTIPLIER
+            )
+        );
+
+        // Raising global call_timeout for long-running actions must NOT
+        // silently stretch mutation DB lock holds.
+        runner.set_call_timeout(Duration::from_secs(120));
+        assert_eq!(
+            runner.budgets_for("deployAction", FnType::Action),
+            (Duration::from_secs(120), Duration::from_secs(1200))
+        );
+        assert_eq!(
+            runner.budgets_for("createItem", FnType::Mutation),
+            (
+                DEFAULT_MUTATION_TIMEOUT,
+                DEFAULT_MUTATION_TIMEOUT * MAX_MUTATION_LIFETIME_MULTIPLIER
+            )
+        );
+
+        // Lowering global call_timeout (e.g. in tests) still tightens mutations.
+        runner.set_call_timeout(Duration::from_millis(250));
+        assert_eq!(
+            runner.budgets_for("createItem", FnType::Mutation),
+            (Duration::from_millis(250), Duration::from_millis(750))
+        );
+
+        // Explicit mutation timeout override and per-function timeout both work.
+        runner.set_mutation_timeout(Duration::from_secs(6));
+        assert_eq!(
+            runner.budgets_for("createItem", FnType::Mutation),
+            (Duration::from_secs(6), Duration::from_secs(18))
+        );
+        runner.record_fn_timeouts(&[crate::registry::FnDef {
+            name: "heavyMutation".into(),
+            fn_type: FnType::Mutation,
+            args_schema: None,
+            auth: crate::registry::FnAuthMode::default(),
+            internal: false,
+            timeout_secs: Some(25),
+        }]);
+        assert_eq!(
+            runner.budgets_for("heavyMutation", FnType::Mutation),
+            (Duration::from_secs(25), Duration::from_secs(75))
+        );
     }
 }

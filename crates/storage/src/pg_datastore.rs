@@ -234,6 +234,21 @@ enum ScanOrder {
     Descending,
 }
 
+/// Transaction-scoped Postgres safety timeouts applied via `SET LOCAL`
+/// right after `BEGIN` so they never leak onto the pooled connection after
+/// commit/rollback. Used by mutation handlers to bound lock contention and
+/// stalled Bun IPC round-trips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgTxTimeouts {
+    pub lock_timeout: Option<Duration>,
+    pub idle_in_transaction_session_timeout: Option<Duration>,
+}
+
+fn format_pg_local_timeout_sql(setting: &str, timeout: Duration) -> String {
+    let ms = timeout.as_millis().clamp(1, u32::MAX as u128);
+    format!("SET LOCAL {setting} = '{ms}ms'")
+}
+
 impl PostgresDataStore {
     pub fn connect(url: &str, manifest: AppManifest) -> Result<Self, DataError> {
         let pool = PgPool::connect(url, pool_size_from_env(), checkout_timeout_from_env())?;
@@ -496,7 +511,7 @@ impl PostgresDataStore {
         F: FnOnce(&dyn DataStore) -> Result<T, E>,
         E: From<DataError>,
     {
-        self.with_transaction_inner(None, body)
+        self.with_transaction_inner(None, PgTxTimeouts::default(), body)
     }
 
     /// Variant of `with_transaction` that installs a runtime-supplied
@@ -515,12 +530,29 @@ impl PostgresDataStore {
         F: FnOnce(&dyn DataStore) -> Result<T, E>,
         E: From<DataError>,
     {
-        self.with_transaction_inner(Some(crdt_hook), body)
+        self.with_transaction_inner(Some(crdt_hook), PgTxTimeouts::default(), body)
+    }
+
+    /// Variant of [`with_transaction_crdt`] that also applies transaction-local
+    /// `lock_timeout` and `idle_in_transaction_session_timeout` via `SET LOCAL`
+    /// right after `BEGIN`, bounding lock waits and stalled Bun IPC calls.
+    pub fn with_transaction_crdt_timeouts<F, T, E>(
+        &self,
+        crdt_hook: std::sync::Arc<dyn pg_tx_store::PgCrdtHook>,
+        timeouts: PgTxTimeouts,
+        body: F,
+    ) -> Result<T, E>
+    where
+        F: FnOnce(&dyn DataStore) -> Result<T, E>,
+        E: From<DataError>,
+    {
+        self.with_transaction_inner(Some(crdt_hook), timeouts, body)
     }
 
     fn with_transaction_inner<F, T, E>(
         &self,
         crdt_hook: Option<std::sync::Arc<dyn pg_tx_store::PgCrdtHook>>,
+        timeouts: PgTxTimeouts,
         body: F,
     ) -> Result<T, E>
     where
@@ -528,12 +560,31 @@ impl PostgresDataStore {
         E: From<DataError>,
     {
         let mut conn = self.checkout().map_err(E::from)?;
-        let tx = conn.client_mut().transaction().map_err(|e| {
+        let mut tx = conn.client_mut().transaction().map_err(|e| {
             E::from(DataError {
                 code: "PG_BEGIN_FAILED".into(),
                 message: format!("BEGIN failed: {e}"),
             })
         })?;
+        if let Some(lock_timeout) = timeouts.lock_timeout {
+            let sql = format_pg_local_timeout_sql("lock_timeout", lock_timeout);
+            tx.batch_execute(&sql).map_err(|e| {
+                E::from(DataError {
+                    code: "PG_BEGIN_FAILED".into(),
+                    message: format!("SET LOCAL lock_timeout failed: {e}"),
+                })
+            })?;
+        }
+        if let Some(idle_timeout) = timeouts.idle_in_transaction_session_timeout {
+            let sql =
+                format_pg_local_timeout_sql("idle_in_transaction_session_timeout", idle_timeout);
+            tx.batch_execute(&sql).map_err(|e| {
+                E::from(DataError {
+                    code: "PG_BEGIN_FAILED".into(),
+                    message: format!("SET LOCAL idle_in_transaction_session_timeout failed: {e}"),
+                })
+            })?;
+        }
         let store = match crdt_hook {
             Some(hook) => pg_tx_store::PgTxStore::with_crdt(tx, &self.manifest, hook),
             None => pg_tx_store::PgTxStore::new(tx, &self.manifest),
@@ -1120,6 +1171,18 @@ mod tests {
         assert_eq!(
             parse_checkout_timeout(Some("250")),
             Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn format_pg_local_timeout_sql_clamps_and_formats() {
+        assert_eq!(
+            format_pg_local_timeout_sql("lock_timeout", Duration::from_secs(5)),
+            "SET LOCAL lock_timeout = '5000ms'"
+        );
+        assert_eq!(
+            format_pg_local_timeout_sql("idle_in_transaction_session_timeout", Duration::ZERO),
+            "SET LOCAL idle_in_transaction_session_timeout = '1ms'"
         );
     }
 }
