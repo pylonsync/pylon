@@ -234,7 +234,7 @@ pub(crate) fn in_mutation_tx() -> bool {
 // Bounded mutation concurrency gate (DB lock & PgPool isolation)
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MUTATION_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_MUTATION_ACQUIRE_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_PG_LOCK_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_IDLE_IN_TX_TIMEOUT_MS: u64 = 15_000;
 
