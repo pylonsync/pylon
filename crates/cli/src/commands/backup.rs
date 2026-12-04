@@ -242,23 +242,25 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
 
         let mut summary = BackupSummary::default();
 
-        if paths.db.exists() {
+        let db_exists = path_exists_checked(&paths.db, "database")?;
+        if db_exists {
             snapshot_sqlite_db(&paths.db, &stage.join(DB_FILE))
                 .map_err(|e| format!("Cannot snapshot {}: {e}", paths.db.display()))?;
             summary.db = true;
         }
 
+        let session_exists = path_exists_checked(&paths.session_db, "session database")?;
         let same_db_source = paths.session_db == paths.db
-            || (paths.db.exists()
-                && paths.session_db.exists()
+            || (db_exists
+                && session_exists
                 && fs::canonicalize(&paths.db).ok() == fs::canonicalize(&paths.session_db).ok());
-        if !same_db_source && paths.session_db.exists() {
+        if !same_db_source && session_exists {
             snapshot_sqlite_db(&paths.session_db, &stage.join(SESSION_DB_FILE))
                 .map_err(|e| format!("Cannot snapshot {}: {e}", paths.session_db.display()))?;
             summary.session_db = true;
         }
 
-        if paths.manifest.exists() {
+        if path_exists_checked(&paths.manifest, "manifest")? {
             copy_file_atomically(&paths.manifest, &stage.join(MANIFEST_FILE))
                 .map_err(|e| format!("Cannot copy manifest: {e}"))?;
             summary.manifest = true;
@@ -450,9 +452,9 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
     let manifest_src = source.join(MANIFEST_FILE);
     let uploads_src = source.join(UPLOADS_DIR);
 
-    let has_db = db_src.exists();
-    let has_session_db_in_bundle = session_db_src.exists();
-    let has_manifest = manifest_src.exists();
+    let has_db = path_exists_checked(&db_src, "backup database")?;
+    let has_session_db_in_bundle = path_exists_checked(&session_db_src, "backup session database")?;
+    let has_manifest = path_exists_checked(&manifest_src, "backup manifest")?;
     let has_uploads = match fs::symlink_metadata(&uploads_src) {
         Ok(_) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -1055,6 +1057,11 @@ fn resolve_manifest_path() -> String {
 
 fn resolve_uploads_dir() -> String {
     std::env::var("PYLON_FILES_DIR").unwrap_or_else(|_| "uploads".to_string())
+}
+
+fn path_exists_checked(path: &Path, label: &str) -> Result<bool, String> {
+    path.try_exists()
+        .map_err(|e| format!("Cannot inspect {label} {}: {e}", path.display()))
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
