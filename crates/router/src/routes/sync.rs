@@ -1196,10 +1196,16 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     // diverges from truth as retention evicts old events.
     let mut max_seq: u64 = 0;
     // Per-op result envelope: { op_id, row_id, entity, kind, status,
-    // seq?, error? }. Clients map each entry back to its op_id (or
-    // array index when op_id is absent) to know exactly which
+    // seq?, error?, server_seq?, server_row? }. Clients map each entry back to
+    // its op_id (or array index when op_id is absent) to know exactly which
     // mutations applied, were deduplicated, or failed.
     let mut op_results: Vec<serde_json::Value> = Vec::with_capacity(push_req.changes.len());
+    // Tracks rows already applied (or replayed) earlier in THIS batch so
+    // sequential offline writes to one row (e.g. Insert → Update, or multiple
+    // Updates stamped with the same offline `base_seq`) advance their
+    // effective watermark instead of self-conflicting.
+    let mut batch_row_seqs: std::collections::HashMap<(String, String), BatchRowSeq> =
+        std::collections::HashMap::new();
 
     let manifest = ctx.store.manifest();
 
@@ -1321,6 +1327,14 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     if seq > max_seq {
                         max_seq = seq;
                     }
+                    record_batch_row_seq(
+                        &mut batch_row_seqs,
+                        &change.entity,
+                        &change.row_id,
+                        &change.kind,
+                        change.base_seq,
+                        seq,
+                    );
                     op_results.push(serde_json::json!({
                         "op_id": op_id,
                         "entity": change.entity,
@@ -1333,14 +1347,68 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                 }
             }
         }
+        // Serialize Update/Delete on `(entity, row_id)` across concurrent push
+        // requests so a `base_seq` conflict check and the subsequent mutation
+        // execute atomically with respect to other pushes targeting the same row.
+        let _row_guard = if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+            Some(ctx.change_log.lock_row_push(&change.entity, &change.row_id))
+        } else {
+            None
+        };
+
+        let op_id_opt = change.op_id.clone();
+        let kind_label = change_kind_label(&change.kind);
+
+        // Optimistic-concurrency guard when the client supplies `base_seq` on
+        // Update or Delete. Omitting `base_seq` preserves legacy LWW behavior.
+        if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+            if let Some(base_seq) = change.base_seq {
+                let effective_base = effective_batch_base_seq(
+                    &batch_row_seqs,
+                    &change.entity,
+                    &change.row_id,
+                    base_seq,
+                );
+                let conflict_check = ctx.change_log.check_row_conflict(
+                    &change.entity,
+                    &change.row_id,
+                    effective_base,
+                );
+                if !matches!(conflict_check, pylon_sync::RowConflictCheck::Clean) {
+                    if let Some(conflict_entry) = build_push_conflict_entry(
+                        ctx,
+                        manifest,
+                        change,
+                        op_id_opt.as_deref(),
+                        kind_label,
+                        base_seq,
+                        conflict_check,
+                    ) {
+                        let msg = conflict_entry
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("conflict");
+                        errors.push(format!(
+                            "{} {}/{}: {}",
+                            kind_label, change.entity, change.row_id, msg
+                        ));
+                        op_results.push(conflict_entry);
+                        if let Some(ref op_id) = op_id_opt {
+                            ctx.change_log.forget_op_id(op_id);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Map the wire change kind onto a typed MutationOp so the
         // shared pipeline runs identical policy + plugin + reread +
         // broadcast logic as the entity REST handlers and
         // /api/link/unlink. Returns the assigned seq (Some on apply,
         // None when the reread missed and no event was appended).
         let mctx = MutationCtx::from_router(ctx);
-        let op_id_opt = change.op_id.clone();
-        let kind_label = change_kind_label(&change.kind);
         // Wrap the mutation pipeline so a panic inside it (a plugin/policy/
         // store `.unwrap()`) can't unwind past the complete/forget bookkeeping
         // below and leave this op_id stuck `Pending` forever — every client
@@ -1390,6 +1458,14 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     max_seq = out.seq;
                 }
                 applied += 1;
+                record_batch_row_seq(
+                    &mut batch_row_seqs,
+                    &change.entity,
+                    &out.row_id,
+                    &change.kind,
+                    change.base_seq,
+                    out.seq,
+                );
                 op_results.push(result_envelope(
                     "applied",
                     Some(&out.row_id),
@@ -1445,6 +1521,174 @@ fn change_kind_label(kind: &ChangeKind) -> &'static str {
         ChangeKind::Update => "update",
         ChangeKind::Delete => "delete",
     }
+}
+
+#[derive(Clone, Copy)]
+struct BatchRowSeq {
+    /// The original `base_seq` accepted for this row in this batch, or `None`
+    /// when the row was inserted in this batch (so subsequent ops in the same
+    /// batch stamped with an earlier offline cursor do not self-conflict).
+    accepted_base: Option<u64>,
+    /// Highest seq assigned to this row by an earlier op in this batch.
+    last_seq: u64,
+}
+
+fn record_batch_row_seq(
+    batch_row_seqs: &mut std::collections::HashMap<(String, String), BatchRowSeq>,
+    entity: &str,
+    row_id: &str,
+    kind: &ChangeKind,
+    base_seq: Option<u64>,
+    seq: u64,
+) {
+    let key = (entity.to_string(), row_id.to_string());
+    match batch_row_seqs.get_mut(&key) {
+        Some(entry) => {
+            if matches!(kind, ChangeKind::Insert) {
+                entry.accepted_base = None;
+            }
+            if seq > entry.last_seq {
+                entry.last_seq = seq;
+            }
+        }
+        None => {
+            let accepted_base = if matches!(kind, ChangeKind::Insert) {
+                None
+            } else {
+                base_seq
+            };
+            batch_row_seqs.insert(
+                key,
+                BatchRowSeq {
+                    accepted_base,
+                    last_seq: seq,
+                },
+            );
+        }
+    }
+}
+
+fn effective_batch_base_seq(
+    batch_row_seqs: &std::collections::HashMap<(String, String), BatchRowSeq>,
+    entity: &str,
+    row_id: &str,
+    base_seq: u64,
+) -> u64 {
+    let Some(prev) = batch_row_seqs.get(&(entity.to_string(), row_id.to_string())) else {
+        return base_seq;
+    };
+    match prev.accepted_base {
+        None if base_seq <= prev.last_seq => prev.last_seq,
+        Some(ab) if base_seq >= ab && base_seq <= prev.last_seq => prev.last_seq,
+        _ => base_seq,
+    }
+}
+
+/// Build the per-op `CONFLICT` result envelope after verifying the caller is
+/// authorized to target the row (preventing unauthorized callers from using
+/// `base_seq` probes as a row-existence or modification-sequence oracle).
+/// Returns `None` when the caller should fall through to `run_push_op` (e.g.
+/// policy denial or transient store read error).
+fn build_push_conflict_entry(
+    ctx: &RouterContext,
+    manifest: &pylon_kernel::AppManifest,
+    change: &pylon_sync::ClientChange,
+    op_id: Option<&str>,
+    kind_label: &str,
+    base_seq: u64,
+    check: pylon_sync::RowConflictCheck,
+) -> Option<serde_json::Value> {
+    if matches!(change.kind, ChangeKind::Update) && change.data.is_none() {
+        return None;
+    }
+
+    let (server_seq, message, is_modified) = match check {
+        pylon_sync::RowConflictCheck::Clean => return None,
+        pylon_sync::RowConflictCheck::Modified { server_seq } => (
+            server_seq,
+            format!(
+                "Row {}/{} was modified at seq {} (base_seq {})",
+                change.entity, change.row_id, server_seq, base_seq
+            ),
+            true,
+        ),
+        pylon_sync::RowConflictCheck::HistoryUnavailable { server_seq } => (
+            server_seq,
+            format!(
+                "Conflict check history unavailable for {}/{} at base_seq {} (server_seq {}); resync and retry",
+                change.entity, change.row_id, base_seq, server_seq
+            ),
+            false,
+        ),
+    };
+
+    let current_row = match ctx.store.get_by_id(&change.entity, &change.row_id) {
+        Ok(row) => row,
+        Err(_) => return None,
+    };
+
+    // Authorize against the authoritative row (or the pre-delete snapshot when
+    // the row was deleted at `server_seq`) before disclosing `CONFLICT` or
+    // `server_seq`. Unauthorized callers fall through to `run_push_op` and
+    // receive the normal `POLICY_DENIED` / `NOT_FOUND` response.
+    let auth_target = match &current_row {
+        Some(row) => Some(row.clone()),
+        None if is_modified => ctx.change_log.event_data_at_seq(server_seq),
+        None => None,
+    };
+    let write_policy = match change.kind {
+        ChangeKind::Update => ctx.policy_engine.check_entity_update(
+            &change.entity,
+            ctx.auth_ctx,
+            auth_target.as_ref(),
+            change.data.as_ref(),
+        ),
+        ChangeKind::Delete => ctx.policy_engine.check_entity_delete(
+            &change.entity,
+            ctx.auth_ctx,
+            auth_target.as_ref(),
+        ),
+        ChangeKind::Insert => return None,
+    };
+    if !matches!(write_policy, pylon_policy::PolicyResult::Allowed) {
+        return None;
+    }
+
+    let mut entry = serde_json::json!({
+        "op_id": op_id,
+        "entity": change.entity,
+        "row_id": change.row_id,
+        "kind": kind_label,
+        "status": "error",
+        "server_seq": server_seq,
+        "error": { "code": "CONFLICT", "message": message },
+    });
+
+    // Include `server_row` ONLY when the row currently exists and passes BOTH
+    // read policy and syncScope, projected with replication field stripping
+    // (`serverOnly` / `sync: false` fields removed).
+    if let Some(row) = current_row {
+        let readable = matches!(
+            ctx.policy_engine
+                .check_entity_read(&change.entity, ctx.auth_ctx, Some(&row)),
+            pylon_policy::PolicyResult::Allowed
+        ) && matches!(
+            ctx.policy_engine
+                .check_sync_scope(&change.entity, ctx.auth_ctx, Some(&row)),
+            pylon_policy::PolicyResult::Allowed
+        );
+        if readable {
+            let projected = crate::project_row_for_replication(
+                manifest,
+                &manifest.auth.user,
+                &change.entity,
+                row,
+            );
+            entry["server_row"] = projected;
+        }
+    }
+
+    Some(entry)
 }
 
 fn run_push_op(

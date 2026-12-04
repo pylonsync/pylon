@@ -27,6 +27,10 @@ export class MutationRejectedError extends Error {
   readonly entity: string;
   readonly rowId: string;
   readonly kind: "insert" | "update" | "delete";
+  /** Authoritative server sequence on a `CONFLICT` rejection, when provided. */
+  readonly serverSeq?: number;
+  /** Authoritative projected server row on a `CONFLICT` rejection, when visible. */
+  readonly serverRow?: Row | null;
 
   constructor(
     message: string,
@@ -36,6 +40,8 @@ export class MutationRejectedError extends Error {
       entity: string;
       rowId: string;
       kind: "insert" | "update" | "delete";
+      serverSeq?: number;
+      serverRow?: Row | null;
     },
   ) {
     super(message);
@@ -45,6 +51,8 @@ export class MutationRejectedError extends Error {
     this.entity = opts.entity;
     this.rowId = opts.rowId;
     this.kind = opts.kind;
+    if (opts.serverSeq !== undefined) this.serverSeq = opts.serverSeq;
+    if (opts.serverRow !== undefined) this.serverRow = opts.serverRow;
   }
 }
 
@@ -55,6 +63,10 @@ export interface PendingMutation {
   error?: string;
   /** Server error code for a failed mutation, when the server sent one. */
   errorCode?: string;
+  /** Authoritative server sequence on a `CONFLICT` rejection, when provided. */
+  serverSeq?: number;
+  /** Authoritative projected server row on a `CONFLICT` rejection, when visible. */
+  serverRow?: Row | null;
   /** When the write was made, in ms since the epoch. Missing on writes
    *  queued by an older client; those sort first. */
   createdAt?: number;
@@ -93,6 +105,10 @@ export interface OutboxItem {
   /** The server's error code (`POLICY_DENIED`, `VALIDATION_FAILED`, ...),
    *  for a failed write. */
   errorCode?: string;
+  /** Authoritative server sequence on a `CONFLICT` failure, when provided. */
+  serverSeq?: number;
+  /** Authoritative server row on a `CONFLICT` failure, when visible. */
+  serverRow?: Row | null;
 }
 
 /** Writes not yet on the server, and writes the server rejected. */
@@ -113,6 +129,8 @@ export function toOutboxItem(m: PendingMutation): OutboxItem {
   if (m.status === "failed") {
     if (m.error !== undefined) item.error = m.error;
     if (m.errorCode !== undefined) item.errorCode = m.errorCode;
+    if (m.serverSeq !== undefined) item.serverSeq = m.serverSeq;
+    if (m.serverRow !== undefined) item.serverRow = m.serverRow;
   }
   return item;
 }
@@ -264,13 +282,23 @@ export class MutationQueue {
    * The server forgets a rejected op id (it never applied it), so the new
    * id cannot be applied alongside the old one.
    */
-  retry(id: string, data: Row | undefined, prevRow: Row | null | undefined): string {
+  retry(
+    id: string,
+    data: Row | undefined,
+    prevRow: Row | null | undefined,
+    baseSeq?: number | null,
+  ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
       throw new Error(`no failed write with id ${id}`);
     }
     const newId = newOpId();
     const change: ClientChange = { ...m.change, op_id: newId };
+    if (baseSeq === null) {
+      delete change.base_seq;
+    } else if (baseSeq !== undefined) {
+      change.base_seq = baseSeq;
+    }
     if (data !== undefined && m.change.kind !== "delete") {
       change.data = { ...(m.change.data ?? {}), ...data };
       if (m.change.kind === "insert") change.data.id = m.change.row_id;
@@ -377,12 +405,19 @@ export class MutationQueue {
     for (const id of ids) this.resolveWaiters(id);
   }
 
-  markFailed(id: string, error: string, errorCode?: string): void {
+  markFailed(
+    id: string,
+    error: string,
+    errorCode?: string,
+    meta?: { serverSeq?: number; serverRow?: Row | null },
+  ): void {
     const m = this.queue.get(id);
     if (m) {
       m.status = "failed";
       m.error = error;
       if (errorCode) m.errorCode = errorCode;
+      if (meta?.serverSeq !== undefined) m.serverSeq = meta.serverSeq;
+      if (meta?.serverRow !== undefined) m.serverRow = meta.serverRow;
     }
     if (m) {
       this.flush([m]);
@@ -399,6 +434,8 @@ export class MutationQueue {
           entity: "",
           rowId: "",
           kind: "insert",
+          serverSeq: meta?.serverSeq,
+          serverRow: meta?.serverRow,
         });
     for (const w of waiters) w.reject(err);
   }
@@ -540,5 +577,7 @@ function rejectionFor(m: PendingMutation): MutationRejectedError {
     entity: m.change.entity,
     rowId: m.change.row_id,
     kind: m.change.kind,
+    serverSeq: m.serverSeq,
+    serverRow: m.serverRow,
   });
 }
