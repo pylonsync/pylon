@@ -585,22 +585,22 @@ pub(crate) fn handle(
             _ => None,
         };
 
-        // Reject readonly-field writes BEFORE policy evaluation —
-        // closes the IDOR-via-update-payload shape (attacker rewrites
-        // `authorId` / `orgId` in the PATCH payload to flip
-        // ownership). Insert is allowed because readonly means
-        // "settable on creation, immutable after." Admin bypasses
-        // so migrations + ops scripts can still rewrite. See
-        // `reject_readonly_payload` for the field-level semantics.
-        if method == HttpMethod::Patch {
+        // Reject forbidden client writes (privileged auth-owned `User` columns
+        // on POST and PATCH, plus `.readonly()` fields on PATCH) BEFORE policy
+        // evaluation — closes both privilege escalation on `User` and
+        // IDOR-via-update-payload shapes. See `reject_client_forbidden_fields`
+        // for the field-level semantics.
+        if matches!(method, HttpMethod::Post | HttpMethod::Patch) {
             if let Some(payload) = parsed_body_for_policy.as_ref() {
-                if let Err((code, message)) = crate::reject_readonly_payload(
+                if let Err((code, message)) = crate::reject_client_forbidden_fields(
                     ctx.store.manifest(),
                     entity_name,
                     payload,
                     ctx.auth_ctx,
+                    method == HttpMethod::Patch,
                 ) {
-                    return Some((400, crate::json_error(code, &message)));
+                    let status = if code == "READONLY_FIELD" { 400 } else { 403 };
+                    return Some((status, crate::json_error(code, &message)));
                 }
             }
         }
