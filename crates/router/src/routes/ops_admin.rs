@@ -8,7 +8,7 @@
 //! here — re-enqueue/retry/cancel each have dedicated endpoints under
 //! `/api/jobs/*` and `/api/workflows/*` already (also admin-gated).
 
-use crate::{json_error, require_admin, RouterContext};
+use crate::{json_error, require_global_admin, RouterContext};
 use pylon_http::HttpMethod;
 
 pub(crate) fn handle(
@@ -25,7 +25,7 @@ pub(crate) fn handle(
             json_error("METHOD_NOT_ALLOWED", "Only GET is supported here"),
         ));
     }
-    if let Some(err) = require_admin(ctx) {
+    if let Some(err) = require_global_admin(ctx) {
         return Some(err);
     }
 

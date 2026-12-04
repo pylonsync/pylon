@@ -1341,12 +1341,12 @@ pub(crate) fn handle(
     // Historically this route was ungated and any caller could become any
     // user. Now: dev mode OR admin token required.
     if url == "/api/auth/session" && method == HttpMethod::Post {
-        if !ctx.is_dev && !ctx.auth_ctx.is_admin {
+        if !ctx.is_dev && !ctx.auth_ctx.is_unscoped_admin() {
             return Some((
                 403,
                 json_error(
                     "FORBIDDEN",
-                    "/api/auth/session requires admin auth in non-dev mode",
+                    "/api/auth/session requires global admin auth in non-dev mode",
                 ),
             ));
         }
@@ -1495,12 +1495,12 @@ pub(crate) fn handle(
     // verify or OAuth callback, which consume the previous guest token and
     // issue a fresh user token server-side.
     if url == "/api/auth/upgrade" && method == HttpMethod::Post {
-        if !ctx.is_dev && !ctx.auth_ctx.is_admin {
+        if !ctx.is_dev && !ctx.auth_ctx.is_unscoped_admin() {
             return Some((
                 403,
                 json_error(
                     "FORBIDDEN",
-                    "/api/auth/upgrade requires admin auth in non-dev mode",
+                    "/api/auth/upgrade requires global admin auth in non-dev mode",
                 ),
             ));
         }
@@ -3990,7 +3990,7 @@ pub(crate) fn handle(
         // create / list / revoke API keys. Same posture as Stripe
         // restricted keys — the user must hold a real session to manage
         // their keys. Admin tokens (server-issued) bypass.
-        if ctx.auth_ctx.is_api_key_auth() && !ctx.auth_ctx.is_admin {
+        if ctx.auth_ctx.is_api_key_auth() && !ctx.auth_ctx.is_unscoped_admin() {
             return Some((
                 403,
                 json_error(
@@ -4282,9 +4282,14 @@ pub(crate) fn handle(
         let secret_b32 = pylon_auth::totp::base32_encode(&secret);
         let url_otp = pylon_auth::totp::provisioning_url(&issuer, &account, &secret_b32);
         // Persist the secret as PENDING (totpVerified=false), encrypted
-        // at rest with PYLON_TOTP_ENCRYPTION_KEY. The app's user
-        // entity needs `totpSecret: string?` + `totpVerified: bool?`.
-        let sealed = pylon_auth::totp::seal_secret(&secret_b32);
+        // at rest with PYLON_TOTP_ENCRYPTION_KEY (fail closed in production
+        // so 2FA seeds are never silently stored in plaintext).
+        let sealed = match pylon_auth::totp::seal_secret_checked(&secret_b32, !ctx.is_dev) {
+            Ok(s) => s,
+            Err(msg) => {
+                return Some((503, json_error("TOTP_ENCRYPTION_KEY_REQUIRED", &msg)));
+            }
+        };
         match ctx.store.update(
             &ctx.store.manifest().auth.user.entity,
             &user_id,

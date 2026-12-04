@@ -718,7 +718,7 @@ jobs:
           fi
       # Publish to the private source repo (so internal tooling, the
       # release-please flow, and crates/npm jobs all observe the same tag).
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           files: |
             pylon-${{ github.ref_name }}-${{ matrix.target }}.*
@@ -727,7 +727,7 @@ jobs:
       # binaries reachable while the source repo is still private. Append-only
       # against an existing release tag (idempotent across matrix jobs).
       - name: Publish to public release repo
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           repository: pylonsync/pylon-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}

@@ -32,61 +32,126 @@ use std::time::{SystemTime, UNIX_EPOCH};
 type HmacSha1 = Hmac<Sha1>;
 
 // ---------------------------------------------------------------------------
-// At-rest encryption for TOTP secrets
+// At-rest authenticated encryption for TOTP secrets
 // ---------------------------------------------------------------------------
 //
 // TOTP secrets are 2FA seeds — one DB dump leaks every user's 2FA
-// indefinitely. We encrypt them with HMAC-SHA256 stream-cipher style
-// (no AEAD dep) keyed off `PYLON_TOTP_ENCRYPTION_KEY`. The encrypted
-// blob is what gets stored on the User row's `totpSecret` field.
+// indefinitely. We protect them with Encrypt-then-MAC (pure-Rust
+// HMAC-SHA256 CTR stream + domain-separated HMAC-SHA256 authentication tag,
+// compiling cleanly on both native and wasm32) keyed off
+// `PYLON_TOTP_ENCRYPTION_KEY`.
 //
-// Output format: `enc:<nonce-hex>:<ciphertext-hex>`. Plain base32
-// secrets without the `enc:` prefix are still accepted on read for
-// migration — apps with existing plaintext seeds keep working until
-// the user re-enrolls.
+// Current format: `enc:v2:<nonce-hex>:<ciphertext-hex>:<mac-hex>`.
+// Legacy v1 blobs (`enc:<nonce-hex>:<ciphertext-hex>`) and legacy plain
+// base32 secrets without the `enc:` prefix are still accepted on read for
+// seamless migration.
 
-/// Encrypt a base32-encoded secret for at-rest storage. Stamps the
-/// `enc:` prefix so reads can distinguish encrypted from legacy.
-/// Apps that haven't set `PYLON_TOTP_ENCRYPTION_KEY` get the plain
-/// base32 back with a `tracing::warn!` once per process — better
-/// than refusing TOTP entirely.
-pub fn seal_secret(secret_b32: &str) -> String {
+const ENC_V2_PREFIX: &str = "enc:v2:";
+
+/// Encrypt a base32-encoded secret for at-rest storage using authenticated
+/// Encrypt-then-MAC (`enc:v2:...`).
+///
+/// When `require_key` is `true` (production mode), returns `Err` instead of
+/// silently storing plaintext 2FA seeds if `PYLON_TOTP_ENCRYPTION_KEY` is
+/// unset or blank. When `require_key` is `false` (dev mode), emits a one-time
+/// warning and returns the plaintext base32 secret.
+pub fn seal_secret_checked(secret_b32: &str, require_key: bool) -> Result<String, String> {
     let key = match std::env::var("PYLON_TOTP_ENCRYPTION_KEY") {
-        Ok(k) if !k.is_empty() => k,
+        Ok(k) if !k.trim().is_empty() => k,
         _ => {
+            if require_key {
+                return Err(
+                    "PYLON_TOTP_ENCRYPTION_KEY must be set in production to encrypt TOTP secrets at rest"
+                        .to_string(),
+                );
+            }
             warn_once();
-            return secret_b32.to_string();
+            return Ok(secret_b32.to_string());
         }
     };
+    Ok(seal_v2_with_key(secret_b32, key.as_bytes()))
+}
+
+/// Encrypt a base32-encoded secret for at-rest storage. Stamps the `enc:v2:`
+/// prefix so reads verify integrity before decrypting. Apps that haven't set
+/// `PYLON_TOTP_ENCRYPTION_KEY` get the plain base32 back with a one-time
+/// `tracing::warn!`; production HTTP handlers should prefer
+/// [`seal_secret_checked`] with `require_key = !is_dev`.
+pub fn seal_secret(secret_b32: &str) -> String {
+    seal_secret_checked(secret_b32, false).expect("unchecked seal_secret cannot fail")
+}
+
+fn seal_v2_with_key(secret_b32: &str, master_key: &[u8]) -> String {
     use rand::RngCore;
     let mut nonce = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut nonce);
+    let enc_key = derive_subkey(master_key, b"pylon:totp:enc:v2");
+    let mac_key = derive_subkey(master_key, b"pylon:totp:mac:v2");
     let plaintext = secret_b32.as_bytes();
-    let keystream = derive_keystream(key.as_bytes(), &nonce, plaintext.len());
+    let keystream = derive_keystream(&enc_key, &nonce, plaintext.len());
     let ciphertext: Vec<u8> = plaintext
         .iter()
         .zip(keystream.iter())
         .map(|(p, k)| p ^ k)
         .collect();
-    format!("enc:{}:{}", hex(&nonce), hex(&ciphertext))
+    let tag = compute_v2_tag(&mac_key, &nonce, &ciphertext);
+    format!(
+        "{ENC_V2_PREFIX}{}:{}:{}",
+        hex(&nonce),
+        hex(&ciphertext),
+        hex(&tag)
+    )
 }
 
-/// Reverse of [`seal_secret`]. Accepts both `enc:…` blobs and
-/// legacy plain base32 (returned as-is).
+/// Reverse of [`seal_secret`] / [`seal_secret_checked`]. Accepts authenticated
+/// `enc:v2:...` blobs, legacy `enc:...` v1 blobs, and legacy plain base32.
 pub fn unseal_secret(blob: &str) -> Result<String, String> {
     if !blob.starts_with("enc:") {
         return Ok(blob.to_string());
     }
-    let key = std::env::var("PYLON_TOTP_ENCRYPTION_KEY").map_err(|_| {
-        "PYLON_TOTP_ENCRYPTION_KEY not set but stored secret is encrypted".to_string()
-    })?;
+    let key = match std::env::var("PYLON_TOTP_ENCRYPTION_KEY") {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => {
+            return Err(
+                "PYLON_TOTP_ENCRYPTION_KEY not set but stored secret is encrypted".to_string(),
+            );
+        }
+    };
+    unseal_with_key(blob, key.as_bytes())
+}
+
+fn unseal_with_key(blob: &str, master_key: &[u8]) -> Result<String, String> {
+    if let Some(rest) = blob.strip_prefix(ENC_V2_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return Err("totp seed: malformed enc:v2 blob".into());
+        }
+        let nonce = unhex(parts[0]).map_err(|_| "totp seed: bad nonce hex")?;
+        if nonce.len() != 16 {
+            return Err("totp seed: bad nonce length".into());
+        }
+        let ciphertext = unhex(parts[1]).map_err(|_| "totp seed: bad ciphertext hex")?;
+        let tag = unhex(parts[2]).map_err(|_| "totp seed: bad mac hex")?;
+        let mac_key = derive_subkey(master_key, b"pylon:totp:mac:v2");
+        verify_v2_tag(&mac_key, &nonce, &ciphertext, &tag)?;
+        let enc_key = derive_subkey(master_key, b"pylon:totp:enc:v2");
+        let keystream = derive_keystream(&enc_key, &nonce, ciphertext.len());
+        let plaintext: Vec<u8> = ciphertext
+            .iter()
+            .zip(keystream.iter())
+            .map(|(c, k)| c ^ k)
+            .collect();
+        return String::from_utf8(plaintext).map_err(|e| format!("totp seed: not utf-8: {e}"));
+    }
+
+    // Legacy v1 format: `enc:<nonce-hex>:<ciphertext-hex>` (unauthenticated).
     let parts: Vec<&str> = blob.splitn(3, ':').collect();
     if parts.len() != 3 {
         return Err("totp seed: malformed enc blob".into());
     }
     let nonce = unhex(parts[1]).map_err(|_| "totp seed: bad nonce hex")?;
     let ciphertext = unhex(parts[2]).map_err(|_| "totp seed: bad ciphertext hex")?;
-    let keystream = derive_keystream(key.as_bytes(), &nonce, ciphertext.len());
+    let keystream = derive_keystream(master_key, &nonce, ciphertext.len());
     let plaintext: Vec<u8> = ciphertext
         .iter()
         .zip(keystream.iter())
@@ -95,11 +160,48 @@ pub fn unseal_secret(blob: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| format!("totp seed: not utf-8: {e}"))
 }
 
-/// Derive a `len`-byte keystream from `(key, nonce)` via HMAC-SHA256
-/// in counter mode. Not AEAD — there's no integrity tag — but the
-/// secret is also stored alongside `totpVerified`, so if an attacker
-/// flips bits, the TOTP code just stops verifying and the user
-/// re-enrolls. Acceptable trade-off vs adding a real AEAD dep.
+fn derive_subkey(master_key: &[u8], purpose: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
+    mac.update(purpose);
+    mac.finalize().into_bytes().into()
+}
+
+fn compute_v2_tag(mac_key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(mac_key).expect("HMAC accepts any key length");
+    mac.update(ENC_V2_PREFIX.as_bytes());
+    mac.update(&(nonce.len() as u32).to_be_bytes());
+    mac.update(nonce);
+    mac.update(&(ciphertext.len() as u32).to_be_bytes());
+    mac.update(ciphertext);
+    mac.finalize().into_bytes().into()
+}
+
+fn verify_v2_tag(
+    mac_key: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> Result<(), String> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(mac_key).expect("HMAC accepts any key length");
+    mac.update(ENC_V2_PREFIX.as_bytes());
+    mac.update(&(nonce.len() as u32).to_be_bytes());
+    mac.update(nonce);
+    mac.update(&(ciphertext.len() as u32).to_be_bytes());
+    mac.update(ciphertext);
+    mac.verify_slice(tag)
+        .map_err(|_| "totp seed: authentication tag mismatch".to_string())
+}
+
+/// Derive a `len`-byte keystream from `(key, nonce)` via HMAC-SHA256 in CTR mode.
 fn derive_keystream(key: &[u8], nonce: &[u8], len: usize) -> Vec<u8> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -413,11 +515,67 @@ mod tests {
         );
         let secret = "JBSWY3DPEHPK3PXP";
         let sealed = seal_secret(secret);
-        assert!(sealed.starts_with("enc:"));
+        assert!(sealed.starts_with("enc:v2:"));
         assert_ne!(sealed, secret);
         let unsealed = unseal_secret(&sealed).unwrap();
         assert_eq!(unsealed, secret);
         std::env::remove_var("PYLON_TOTP_ENCRYPTION_KEY");
+    }
+
+    #[test]
+    fn seal_v2_detects_tampering_and_wrong_key() {
+        let secret = "JBSWY3DPEHPK3PXP";
+        let sealed = seal_v2_with_key(secret, b"correct-key");
+        assert_eq!(unseal_with_key(&sealed, b"correct-key").unwrap(), secret);
+
+        // Wrong key must fail authentication tag verification.
+        let err = unseal_with_key(&sealed, b"wrong-key").unwrap_err();
+        assert!(err.contains("authentication tag mismatch"), "got: {err}");
+
+        // Tampering with ciphertext must fail authentication tag verification.
+        let mut parts: Vec<String> = sealed
+            .strip_prefix(ENC_V2_PREFIX)
+            .unwrap()
+            .split(':')
+            .map(String::from)
+            .collect();
+        let mut ct = unhex(&parts[1]).unwrap();
+        ct[0] ^= 0x01;
+        parts[1] = hex(&ct);
+        let tampered = format!("{ENC_V2_PREFIX}{}", parts.join(":"));
+        let err = unseal_with_key(&tampered, b"correct-key").unwrap_err();
+        assert!(err.contains("authentication tag mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn unseal_still_decrypts_legacy_v1_enc_blobs() {
+        let secret = "JBSWY3DPEHPK3PXP";
+        let nonce = [7u8; 16];
+        let keystream = derive_keystream(b"legacy-key", &nonce, secret.len());
+        let ct: Vec<u8> = secret
+            .as_bytes()
+            .iter()
+            .zip(keystream.iter())
+            .map(|(p, k)| p ^ k)
+            .collect();
+        let legacy_blob = format!("enc:{}:{}", hex(&nonce), hex(&ct));
+        assert_eq!(
+            unseal_with_key(&legacy_blob, b"legacy-key").unwrap(),
+            secret
+        );
+    }
+
+    #[test]
+    fn seal_secret_checked_fails_closed_when_required_and_key_missing() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("PYLON_TOTP_ENCRYPTION_KEY");
+        let err = seal_secret_checked("JBSWY3DPEHPK3PXP", true).unwrap_err();
+        assert!(err.contains("PYLON_TOTP_ENCRYPTION_KEY"));
+        // Dev mode (require_key = false) still falls back to plaintext.
+        assert_eq!(
+            seal_secret_checked("JBSWY3DPEHPK3PXP", false).unwrap(),
+            "JBSWY3DPEHPK3PXP"
+        );
     }
 
     #[test]

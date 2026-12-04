@@ -56,7 +56,21 @@ fn capped_replication_page(
     let fresh_start = before.is_none();
     let scope_filter = ctx
         .policy_engine
-        .sync_scope_filter(entity_name, ctx.auth_ctx);
+        .effective_read_filter(entity_name, ctx.auth_ctx, true);
+    if matches!(
+        scope_filter,
+        Some(pylon_kernel::row_filter::RowFilter::Nothing)
+    ) {
+        return Some((
+            200,
+            serde_json::json!({
+                "data": [],
+                "next_cursor": null,
+                "has_more": false,
+            })
+            .to_string(),
+        ));
+    }
     let chunk = match scope_filter {
         Some(_) => FILTERED_CHUNK,
         None => RAW_CHUNK,
@@ -273,16 +287,29 @@ pub(crate) fn handle(
                 // `next_cursor` returned to the client is the last
                 // visible id (the contract callers depend on).
                 const RAW_BATCH: usize = 200;
-                // A replication fetch reads only the rows its scope can keep
-                // (the store runs the scope in its query where it can); the
-                // checks below still decide each row. Those rows mostly pass,
-                // so they come in larger batches.
-                let scope_filter = replication_fetch
-                    .then(|| {
-                        ctx.policy_engine
-                            .sync_scope_filter(entity_name, ctx.auth_ctx)
-                    })
-                    .flatten();
+                // Push down read policy (and replication scope on `?sync=1`)
+                // into the storage query where possible so multi-tenant scans
+                // don't walk other tenants' rows. The per-row checks below
+                // still decide each returned row.
+                let scope_filter = ctx.policy_engine.effective_read_filter(
+                    entity_name,
+                    ctx.auth_ctx,
+                    replication_fetch,
+                );
+                if matches!(
+                    scope_filter,
+                    Some(pylon_kernel::row_filter::RowFilter::Nothing)
+                ) {
+                    return Some((
+                        200,
+                        serde_json::json!({
+                            "data": [],
+                            "next_cursor": null,
+                            "has_more": false,
+                        })
+                        .to_string(),
+                    ));
+                }
                 let raw_batch = match scope_filter {
                     Some(_) => (limit + 1).clamp(RAW_BATCH, 1000),
                     None => RAW_BATCH,

@@ -79,7 +79,7 @@ jobs:
       - name: Daily review
         id: daily
         if: steps.plan.outputs.daily == 'true'
-        uses: anthropics/claude-code-action@5a856893345e332afa621934082d8c660c26d689  # v1
+        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8  # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -100,7 +100,7 @@ jobs:
       - name: Deep review of one area (Sundays)
         id: deep
         if: steps.plan.outputs.deep == 'true'
-        uses: anthropics/claude-code-action@5a856893345e332afa621934082d8c660c26d689  # v1
+        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8  # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}

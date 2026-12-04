@@ -61,6 +61,7 @@ fn backup_code_rotation_requires_current_totp() {
     // SAFETY: this binary has one test; no server thread exists yet.
     unsafe {
         std::env::set_var("PYLON_DEV_MODE", "0");
+        std::env::remove_var("PYLON_TOTP_ENCRYPTION_KEY");
         std::env::set_var("PYLON_ADMIN_TOKEN", "totp-test-admin");
         std::env::set_var("PYLON_CORS_ORIGIN", "https://app.example.test");
         std::env::set_var("PYLON_JOBS_IN_MEMORY", "1");
@@ -256,4 +257,68 @@ fn backup_code_rotation_requires_current_totp() {
             json!(["keep-hash"])
         );
     }
+
+    // In production mode (PYLON_DEV_MODE=0), TOTP enrollment must fail closed
+    // when PYLON_TOTP_ENCRYPTION_KEY is unset rather than persisting plaintext.
+    let enroll_uid = rt
+        .insert("User", &json!({"email": "enroll@example.test"}))
+        .unwrap();
+    let (status, enroll_session) = call(
+        port,
+        "POST",
+        "/api/auth/session",
+        Some("totp-test-admin"),
+        &json!({"user_id": enroll_uid}).to_string(),
+    );
+    assert_eq!(status, 201);
+    let enroll_token = enroll_session["token"].as_str().unwrap();
+    let (enroll_status, enroll_body) = call(
+        port,
+        "POST",
+        "/api/auth/totp/enroll",
+        Some(enroll_token),
+        "{}",
+    );
+    assert_eq!(enroll_status, 503);
+    assert_eq!(enroll_body["error"]["code"], "TOTP_ENCRYPTION_KEY_REQUIRED");
+    assert!(
+        rt.get_by_id("User", &enroll_uid)
+            .unwrap()
+            .unwrap()
+            .get("totpSecret")
+            .is_none_or(|v| v.is_null()),
+        "totpSecret must not be persisted when encryption key is missing in prod"
+    );
+
+    // Once PYLON_TOTP_ENCRYPTION_KEY is configured, enrollment succeeds and
+    // persists an authenticated enc:v2 ciphertext (never plaintext).
+    // SAFETY: single-test binary; server thread only reads env var on request.
+    unsafe {
+        std::env::set_var(
+            "PYLON_TOTP_ENCRYPTION_KEY",
+            "totp-security-integration-test-key",
+        );
+    }
+    let (enroll_ok_status, enroll_ok_body) = call(
+        port,
+        "POST",
+        "/api/auth/totp/enroll",
+        Some(enroll_token),
+        "{}",
+    );
+    assert_eq!(enroll_ok_status, 200);
+    let returned_secret = enroll_ok_body["secret"].as_str().unwrap();
+    let stored_secret = rt.get_by_id("User", &enroll_uid).unwrap().unwrap()["totpSecret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        stored_secret.starts_with("enc:v2:"),
+        "expected authenticated enc:v2 ciphertext, got: {stored_secret}"
+    );
+    assert_ne!(stored_secret, returned_secret);
+    assert_eq!(
+        pylon_auth::totp::unseal_secret(&stored_secret).unwrap(),
+        returned_secret
+    );
 }
