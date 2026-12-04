@@ -611,6 +611,7 @@ impl Shard {
         synth_delete_json: Option<&Arc<str>>,
         policy: &PolicyEngine,
     ) {
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
         let handles: Vec<(u64, ClientSocket)> = {
             let clients = self.clients.lock().unwrap();
             clients.iter().map(|(id, h)| (*id, Arc::clone(h))).collect()
@@ -729,6 +730,7 @@ impl Shard {
         row: Option<&serde_json::Value>,
         policy: &PolicyEngine,
     ) -> (Vec<u64>, Vec<u64>) {
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
         let handles: Vec<(u64, ClientSocket)> = {
             let clients = self.clients.lock().unwrap();
             ids.iter()
@@ -906,6 +908,7 @@ impl Shard {
         msg: &Arc<str>,
         allow: impl Fn(&AuthContext) -> bool,
     ) {
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
         let handles: Vec<(u64, ClientSocket)> = {
             let clients = self.clients.lock().unwrap();
             clients
@@ -1746,6 +1749,7 @@ impl WsHub {
         // just signal "drop it"). Suppress the unused-variable
         // warning explicitly.
         let _ = row;
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
         for (idx, ids) in by_shard.iter().enumerate() {
             if ids.is_empty() {
                 continue;
@@ -4874,5 +4878,93 @@ mod tests {
 
         let _ = client_ws.send(Message::Close(None));
         handle.join().expect("server thread exited cleanly");
+    }
+
+    #[test]
+    fn ws_broadcast_change_memoizes_exists_across_clients() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolver {
+            calls: AtomicUsize,
+        }
+        impl pylon_policy::PolicyDataResolver for CountingResolver {
+            fn entity_exists(
+                &self,
+                entity: &str,
+                conditions: &[(Vec<String>, serde_json::Value)],
+            ) -> bool {
+                assert_eq!(entity, "Subscription");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                conditions
+                    .iter()
+                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
+                    && conditions
+                        .iter()
+                        .any(|(path, value)| path == &["status"] && value == "active")
+            }
+        }
+
+        let shard = Shard::new();
+        let mut receivers = Vec::with_capacity(5);
+        for id in 1..=5u64 {
+            let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+            let client = shard.add(
+                id,
+                WebSocket::from_raw_socket(stream, Role::Server, None),
+                AuthContext::user(format!("user-{id}")).with_tenant("org-1".into()),
+                None,
+                Vec::new(),
+            );
+            let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+            receivers.push(rx);
+        }
+
+        let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "sub_active".into(),
+                entity: Some("Doc".into()),
+                allow_read: Some(
+                    "exists(Subscription where orgId == data.orgId and status == \"active\")"
+                        .into(),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let resolver = Arc::new(CountingResolver {
+            calls: AtomicUsize::new(0),
+        });
+        policy.set_resolver(resolver.clone());
+
+        let row = serde_json::json!({"id": "doc-1", "orgId": "org-1"});
+        let event = ChangeEvent {
+            seq: 1,
+            entity: "Doc".into(),
+            row_id: "doc-1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(row.clone()),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        let payload: Arc<str> = Arc::from(r#"{"id":"doc-1"}"#);
+        shard.broadcast_change(&event, &payload, None, &policy);
+        for rx in &receivers {
+            assert!(matches!(rx.try_recv(), Ok(OutboundMessage::Text(_))));
+        }
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            1,
+            "identical exists(...) check across 5 WS clients should resolve once"
+        );
+
+        let (allowed, denied) =
+            shard.filter_binary_recipients(&[1, 2, 3, 4, 5], "Doc", Some(&row), &policy);
+        assert_eq!(allowed, vec![1, 2, 3, 4, 5]);
+        assert!(denied.is_empty());
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            2,
+            "filter_binary_recipients should also resolve identical exists(...) once across 5 clients"
+        );
     }
 }

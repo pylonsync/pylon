@@ -204,6 +204,7 @@ impl SseShard {
         frame: &Arc<str>,
         allow: impl Fn(&AuthContext) -> bool,
     ) -> Vec<u64> {
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
         let candidates: Vec<(u64, AuthContext)> = {
             let clients = self.clients.lock().unwrap();
             clients
@@ -263,31 +264,34 @@ impl SseShard {
         synth_delete_sse: Option<&Arc<str>>,
         policy: &PolicyEngine,
     ) -> Vec<u64> {
-        let mut clients = self.clients.lock().unwrap();
-        let mut dead = Vec::new();
-        for (id, client) in clients.iter_mut() {
+        let _exists_memo = pylon_policy::ExistsMemo::scope();
+        let candidates: Vec<(u64, AuthContext)> = {
+            let clients = self.clients.lock().unwrap();
+            clients
+                .iter()
+                .map(|(id, c)| (*id, c.auth.clone()))
+                .collect()
+        };
+        let mut deliveries: Vec<(u64, &Arc<str>)> = Vec::with_capacity(candidates.len());
+        for (id, auth) in candidates {
             // Match the WS dual-check: if post denies AND a synth-
             // delete payload is available AND pre allows, ship the
             // synthesized Delete instead so the subscriber drops
             // the stale row from their local replica.
             // Unscoped admin (no active tenant) bypasses; admin-with-tenant is
             // scoped like a member via check_entity_read. See is_unscoped_admin.
-            let payload: &Arc<str> = if client.auth.is_unscoped_admin() {
+            let payload: &Arc<str> = if auth.is_unscoped_admin() {
                 frame
             } else {
                 let post_allowed = matches!(
-                    policy.check_entity_read(&event.entity, &client.auth, event.data.as_ref(),),
+                    policy.check_entity_read(&event.entity, &auth, event.data.as_ref()),
                     PolicyResult::Allowed
                 );
                 if post_allowed {
                     frame
                 } else if let Some(synth) = synth_delete_sse {
                     let pre_allowed = matches!(
-                        policy.check_entity_read(
-                            &event.entity,
-                            &client.auth,
-                            event.prev_data.as_ref(),
-                        ),
+                        policy.check_entity_read(&event.entity, &auth, event.prev_data.as_ref()),
                         PolicyResult::Allowed
                     );
                     if pre_allowed {
@@ -299,8 +303,19 @@ impl SseShard {
                     continue;
                 }
             };
+            deliveries.push((id, payload));
+        }
+        if deliveries.is_empty() {
+            return Vec::new();
+        }
+        let mut clients = self.clients.lock().unwrap();
+        let mut dead = Vec::new();
+        for (id, payload) in deliveries {
+            let Some(client) = clients.get_mut(&id) else {
+                continue;
+            };
             if !client.enqueue(payload) {
-                dead.push(*id);
+                dead.push(id);
             }
         }
         for id in &dead {
@@ -1208,6 +1223,88 @@ mod tests {
         assert!(
             shard.client_write_timeout(id).is_some(),
             "a registered SSE client must carry a bounded async write deadline"
+        );
+    }
+
+    #[test]
+    fn sse_broadcast_change_memoizes_exists_and_releases_clients_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingLockCheckingResolver {
+            calls: AtomicUsize,
+            shard: Arc<SseShard>,
+        }
+        impl pylon_policy::PolicyDataResolver for CountingLockCheckingResolver {
+            fn entity_exists(
+                &self,
+                entity: &str,
+                conditions: &[(Vec<String>, serde_json::Value)],
+            ) -> bool {
+                assert_eq!(entity, "Subscription");
+                // Acquires `self.clients.lock()`; would deadlock if
+                // `broadcast_change` held the shard lock during policy eval.
+                assert_eq!(self.shard.count(), 5);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                conditions
+                    .iter()
+                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
+                    && conditions
+                        .iter()
+                        .any(|(path, value)| path == &["status"] && value == "active")
+            }
+        }
+
+        let shard = Arc::new(SseShard::new());
+        let mut readers = Vec::with_capacity(5);
+        for id in 1..=5u64 {
+            let (reader, writer) = socket_pair();
+            shard.add(
+                id,
+                writer,
+                AuthContext::user(format!("user-{id}")).with_tenant("org-1".into()),
+                None,
+                Some(Duration::from_secs(1)),
+            );
+            readers.push(reader);
+        }
+
+        let policy = PolicyEngine::from_manifest(&AppManifest {
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "sub_active".into(),
+                entity: Some("Doc".into()),
+                allow_read: Some(
+                    "exists(Subscription where orgId == data.orgId and status == \"active\")"
+                        .into(),
+                ),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let resolver = Arc::new(CountingLockCheckingResolver {
+            calls: AtomicUsize::new(0),
+            shard: Arc::clone(&shard),
+        });
+        policy.set_resolver(resolver.clone());
+
+        let event = ChangeEvent {
+            seq: 1,
+            entity: "Doc".into(),
+            row_id: "doc-1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "doc-1", "orgId": "org-1"})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        let frame: Arc<str> = Arc::from("data: {\"id\":\"doc-1\"}\n\n");
+        let dead = shard.broadcast_change(&event, &frame, None, &policy);
+        assert!(dead.is_empty());
+        for reader in &mut readers {
+            read_frame(reader, &frame);
+        }
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            1,
+            "identical exists(...) check across 5 SSE clients should resolve once"
         );
     }
 }

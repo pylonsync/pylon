@@ -245,6 +245,7 @@ pub(crate) fn handle(
             }
             return Some(match ctx.store.query_filtered(entity, &filter) {
                 Ok(rows) => {
+                    let _exists_memo = pylon_policy::ExistsMemo::scope();
                     let manifest = ctx.store.manifest();
                     let auth_user = &manifest.auth.user;
                     let allowed: Vec<serde_json::Value> = rows
@@ -431,6 +432,7 @@ pub(crate) fn handle(
                 }
                 collect_graph_entities(entity_name, opts, manifest, &mut touched);
             }
+            let _exists_memo = pylon_policy::ExistsMemo::scope();
             for entity_name in &touched {
                 if let pylon_policy::PolicyResult::Denied {
                     policy_name,
