@@ -2459,7 +2459,7 @@ fn pg_transact_encrypts_fields_canonicalizes_datetimes_and_preserves_crdt_id() {
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let row = client
         .query_one(
-            "SELECT secret, \"recordedAt\" FROM \"VaultNote\" WHERE id = $1",
+            "SELECT secret, to_char(\"recordedAt\" AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM \"VaultNote\" WHERE id = $1",
             &[&client_id],
         )
         .unwrap();
@@ -2509,7 +2509,7 @@ fn pg_transact_encrypts_fields_canonicalizes_datetimes_and_preserves_crdt_id() {
 
     let row = client
         .query_one(
-            "SELECT secret, \"recordedAt\" FROM \"VaultNote\" WHERE id = $1",
+            "SELECT secret, to_char(\"recordedAt\" AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM \"VaultNote\" WHERE id = $1",
             &[&client_id],
         )
         .unwrap();
