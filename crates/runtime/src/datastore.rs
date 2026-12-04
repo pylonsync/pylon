@@ -256,24 +256,31 @@ fn compute_pg_mutation_cap(pool_size: usize, env_override: Option<&str>) -> usiz
     }
 }
 
+/// Parse an optional millisecond timeout env value:
+/// - `Some("0")` explicitly disables the timeout (`None`), matching Postgres
+///   and `PgPool` session-limit conventions.
+/// - Positive integers set `Some(Duration::from_millis(ms))`.
+/// - Missing, empty, or unparseable values fall back to `Some(default_ms)`.
+fn parse_optional_timeout_ms(raw: Option<&str>, default_ms: u64) -> Option<std::time::Duration> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(std::time::Duration::from_millis(ms)),
+            Err(_) => Some(std::time::Duration::from_millis(default_ms)),
+        },
+        None => Some(std::time::Duration::from_millis(default_ms)),
+    }
+}
+
 fn pg_mutation_tx_timeouts() -> pylon_storage::pg_datastore::PgTxTimeouts {
-    let parse_ms = |var: &str, default_ms: u64| -> std::time::Duration {
-        let ms = std::env::var(var)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(default_ms);
-        std::time::Duration::from_millis(ms)
-    };
+    let lock_raw = std::env::var("PYLON_PG_LOCK_TIMEOUT_MS").ok();
+    let idle_raw = std::env::var("PYLON_PG_IDLE_IN_TX_TIMEOUT_MS").ok();
     pylon_storage::pg_datastore::PgTxTimeouts {
-        lock_timeout: Some(parse_ms(
-            "PYLON_PG_LOCK_TIMEOUT_MS",
-            DEFAULT_PG_LOCK_TIMEOUT_MS,
-        )),
-        idle_in_transaction_session_timeout: Some(parse_ms(
-            "PYLON_PG_IDLE_IN_TX_TIMEOUT_MS",
+        lock_timeout: parse_optional_timeout_ms(lock_raw.as_deref(), DEFAULT_PG_LOCK_TIMEOUT_MS),
+        idle_in_transaction_session_timeout: parse_optional_timeout_ms(
+            idle_raw.as_deref(),
             DEFAULT_PG_IDLE_IN_TX_TIMEOUT_MS,
-        )),
+        ),
     }
 }
 
@@ -11899,5 +11906,23 @@ mod resolver_exists_tests {
         assert_eq!(compute_pg_mutation_cap(8, Some("nope")), 4);
         // Single-connection pool still permits 1 mutation.
         assert_eq!(compute_pg_mutation_cap(1, None), 1);
+    }
+
+    #[test]
+    fn parse_optional_timeout_ms_honors_explicit_zero_as_disabled() {
+        assert_eq!(
+            parse_optional_timeout_ms(None, 15_000),
+            Some(std::time::Duration::from_millis(15_000))
+        );
+        assert_eq!(parse_optional_timeout_ms(Some("0"), 15_000), None);
+        assert_eq!(parse_optional_timeout_ms(Some("  0  "), 15_000), None);
+        assert_eq!(
+            parse_optional_timeout_ms(Some("2500"), 15_000),
+            Some(std::time::Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_optional_timeout_ms(Some("bad"), 15_000),
+            Some(std::time::Duration::from_millis(15_000))
+        );
     }
 }

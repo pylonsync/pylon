@@ -702,7 +702,8 @@ impl FnRunner {
     /// `max(global call timeout, this)` so a busy-but-progressing worker
     /// running a long call isn't respawned out from under it.
     pub fn max_fn_timeout_secs(&self) -> u64 {
-        self.per_fn_timeouts
+        let per_fn_max = self
+            .per_fn_timeouts
             .lock()
             .unwrap()
             .iter()
@@ -714,7 +715,14 @@ impl FnRunner {
             .filter(|(name, _)| !name.starts_with("__pylon_"))
             .map(|(_, secs)| *secs)
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let mutation_override = self
+            .mutation_timeout
+            .lock()
+            .unwrap()
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        per_fn_max.max(mutation_override)
     }
 
     /// Install the caller-aware policy gate. The runtime crate
@@ -5552,12 +5560,14 @@ mod tests {
             (Duration::from_millis(250), Duration::from_millis(750))
         );
 
-        // Explicit mutation timeout override and per-function timeout both work.
-        runner.set_mutation_timeout(Duration::from_secs(6));
+        // Explicit mutation timeout override feeds supervisor wedge sizing and
+        // per-function timeout still wins for that function.
+        runner.set_mutation_timeout(Duration::from_secs(45));
         assert_eq!(
             runner.budgets_for("createItem", FnType::Mutation),
-            (Duration::from_secs(6), Duration::from_secs(18))
+            (Duration::from_secs(45), Duration::from_secs(135))
         );
+        assert_eq!(runner.max_fn_timeout_secs(), 45);
         runner.record_fn_timeouts(&[crate::registry::FnDef {
             name: "heavyMutation".into(),
             fn_type: FnType::Mutation,
@@ -5570,5 +5580,6 @@ mod tests {
             runner.budgets_for("heavyMutation", FnType::Mutation),
             (Duration::from_secs(25), Duration::from_secs(75))
         );
+        assert_eq!(runner.max_fn_timeout_secs(), 45);
     }
 }
