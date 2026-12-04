@@ -52,6 +52,8 @@ pub enum PhoneCodeError {
         retry_after_secs: u64,
     },
     InvalidPhone,
+    /// Persistent backend failed while storing or consuming the code.
+    StorageError,
 }
 
 impl std::fmt::Display for PhoneCodeError {
@@ -68,15 +70,36 @@ impl std::fmt::Display for PhoneCodeError {
                 write!(f, "too many wrong codes; try again in {retry_after_secs}s")
             }
             Self::InvalidPhone => f.write_str("phone number not in E.164 format"),
+            Self::StorageError => f.write_str("temporary storage error; please retry"),
         }
     }
 }
 
 pub trait PhoneCodeBackend: Send + Sync {
-    fn put(&self, phone: &str, code: &PhoneCode);
-    fn get(&self, phone: &str) -> Option<PhoneCode>;
+    /// Atomically upsert `code` for `phone` iff no existing row was issued
+    /// within the last `throttle_secs` seconds (`now_unix_secs - existing.issued_at < throttle_secs`).
+    /// Returns:
+    /// - `Ok(Ok(()))` when the new code was written
+    /// - `Ok(Err(retry_after_secs))` when an existing row is still within the resend throttle
+    /// - `Err(msg)` on storage failure
+    fn put(
+        &self,
+        phone: &str,
+        code: &PhoneCode,
+        throttle_secs: u64,
+        now_unix_secs: u64,
+    ) -> Result<Result<(), u64>, String>;
+    fn get(&self, phone: &str) -> Result<Option<PhoneCode>, String>;
     fn remove(&self, phone: &str);
+    /// Atomically delete the pending code iff it matches `(phone, code)` and
+    /// has not expired (`expires_at > now_unix_secs`). Returns `Ok(true)` only
+    /// when exactly one row was deleted, preventing concurrent replay across
+    /// threads or replicas.
+    fn consume(&self, phone: &str, code: &str, now_unix_secs: u64) -> Result<bool, String>;
     fn put_attempts(&self, phone: &str, attempts: u32);
+    /// Delete expired codes (`expires_at <= now_unix_secs`), preserving
+    /// unexpired codes and their resend timestamps.
+    fn prune_expired(&self, now_unix_secs: u64);
 }
 
 pub struct InMemoryPhoneCodeBackend {
@@ -92,21 +115,62 @@ impl Default for InMemoryPhoneCodeBackend {
 }
 
 impl PhoneCodeBackend for InMemoryPhoneCodeBackend {
-    fn put(&self, phone: &str, code: &PhoneCode) {
-        self.codes
+    fn put(
+        &self,
+        phone: &str,
+        code: &PhoneCode,
+        throttle_secs: u64,
+        now_unix_secs: u64,
+    ) -> Result<Result<(), u64>, String> {
+        let mut codes = self
+            .codes
             .lock()
-            .unwrap()
-            .insert(phone.to_string(), code.clone());
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        if throttle_secs > 0 {
+            if let Some(existing) = codes.get(phone) {
+                let elapsed = now_unix_secs.saturating_sub(existing.issued_at);
+                if elapsed < throttle_secs {
+                    return Ok(Err(throttle_secs - elapsed));
+                }
+            }
+        }
+        codes.insert(phone.to_string(), code.clone());
+        Ok(Ok(()))
     }
-    fn get(&self, phone: &str) -> Option<PhoneCode> {
-        self.codes.lock().unwrap().get(phone).cloned()
+    fn get(&self, phone: &str) -> Result<Option<PhoneCode>, String> {
+        let codes = self
+            .codes
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        Ok(codes.get(phone).cloned())
     }
     fn remove(&self, phone: &str) {
         self.codes.lock().unwrap().remove(phone);
     }
+    fn consume(&self, phone: &str, code: &str, now_unix_secs: u64) -> Result<bool, String> {
+        let mut codes = self
+            .codes
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        let matches = codes.get(phone).is_some_and(|entry| {
+            entry.expires_at > now_unix_secs
+                && crate::constant_time_eq(entry.code.as_bytes(), code.as_bytes())
+        });
+        if matches {
+            codes.remove(phone);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     fn put_attempts(&self, phone: &str, attempts: u32) {
         if let Some(c) = self.codes.lock().unwrap().get_mut(phone) {
             c.attempts = attempts;
+        }
+    }
+    fn prune_expired(&self, now_unix_secs: u64) {
+        if let Ok(mut codes) = self.codes.lock() {
+            codes.retain(|_, c| c.expires_at > now_unix_secs);
         }
     }
 }
@@ -163,13 +227,6 @@ impl PhoneCodeStore {
         {
             return Err(PhoneCodeError::Locked { retry_after_secs });
         }
-        if let Some(existing) = self.backend.get(&normalized) {
-            if now - existing.issued_at < Self::RESEND_THROTTLE_SECS {
-                return Err(PhoneCodeError::Throttled {
-                    retry_after_secs: Self::RESEND_THROTTLE_SECS - (now - existing.issued_at),
-                });
-            }
-        }
         let code = self.guard.policy.generate();
         let pc = PhoneCode {
             phone: normalized.clone(),
@@ -178,8 +235,14 @@ impl PhoneCodeStore {
             expires_at: now + Self::TTL_SECS,
             attempts: 0,
         };
-        self.backend.put(&normalized, &pc);
-        Ok(code)
+        match self
+            .backend
+            .put(&normalized, &pc, Self::RESEND_THROTTLE_SECS, now)
+        {
+            Ok(Ok(())) => Ok(code),
+            Ok(Err(retry_after_secs)) => Err(PhoneCodeError::Throttled { retry_after_secs }),
+            Err(_) => Err(PhoneCodeError::StorageError),
+        }
     }
 
     /// Verify a code. Equalizes timing between "no pending code"
@@ -196,7 +259,10 @@ impl PhoneCodeStore {
             let _ = crate::constant_time_eq(b"nocode", code.trim().as_bytes());
             return Err(PhoneCodeError::Locked { retry_after_secs });
         }
-        let entry = self.backend.get(&normalized);
+        let entry = self
+            .backend
+            .get(&normalized)
+            .map_err(|_| PhoneCodeError::StorageError)?;
         match entry {
             None => {
                 // P3-2 (codex Wave-5 review): equalize timing.
@@ -212,11 +278,17 @@ impl PhoneCodeStore {
                     self.backend.remove(&normalized);
                     return Err(PhoneCodeError::TooManyAttempts);
                 }
-                let ok = crate::constant_time_eq(entry.code.as_bytes(), code.trim().as_bytes());
+                let submitted = code.trim();
+                let ok = crate::constant_time_eq(entry.code.as_bytes(), submitted.as_bytes());
                 if ok {
-                    self.backend.remove(&normalized);
-                    self.guard.record_success(&key);
-                    Ok(())
+                    match self.backend.consume(&normalized, submitted, now) {
+                        Ok(true) => {
+                            self.guard.record_success(&key);
+                            Ok(())
+                        }
+                        Ok(false) => Err(PhoneCodeError::NotFound),
+                        Err(_) => Err(PhoneCodeError::StorageError),
+                    }
                 } else {
                     entry.attempts += 1;
                     self.guard.record_failure(&key, now);
@@ -508,5 +580,95 @@ mod tests {
             ledger.record("phone:+15551234567", old);
         }
         assert!(store.try_verify("+15551234567", &code).is_ok());
+    }
+
+    #[test]
+    fn failing_backend_propagates_put_and_consume_errors() {
+        struct FailingBackend {
+            code: Result<Option<PhoneCode>, String>,
+            put_result: Result<Result<(), u64>, String>,
+            consume_result: Result<bool, String>,
+        }
+        impl PhoneCodeBackend for FailingBackend {
+            fn put(
+                &self,
+                _phone: &str,
+                _code: &PhoneCode,
+                _throttle_secs: u64,
+                _now_unix_secs: u64,
+            ) -> Result<Result<(), u64>, String> {
+                self.put_result.clone()
+            }
+            fn get(&self, _phone: &str) -> Result<Option<PhoneCode>, String> {
+                self.code.clone()
+            }
+            fn remove(&self, _phone: &str) {}
+            fn consume(&self, _phone: &str, _code: &str, _now: u64) -> Result<bool, String> {
+                self.consume_result.clone()
+            }
+            fn put_attempts(&self, _phone: &str, _attempts: u32) {}
+            fn prune_expired(&self, _now_unix_secs: u64) {}
+        }
+
+        let put_fail = PhoneCodeStore::with_backend(Box::new(FailingBackend {
+            code: Ok(None),
+            put_result: Err("disk full".into()),
+            consume_result: Ok(false),
+        }));
+        assert_eq!(
+            put_fail.try_create("+15551234567"),
+            Err(PhoneCodeError::StorageError)
+        );
+
+        let throttle_race = PhoneCodeStore::with_backend(Box::new(FailingBackend {
+            code: Ok(None),
+            put_result: Ok(Err(19)),
+            consume_result: Ok(false),
+        }));
+        assert_eq!(
+            throttle_race.try_create("+15551234567"),
+            Err(PhoneCodeError::Throttled {
+                retry_after_secs: 19
+            })
+        );
+
+        let get_fail = PhoneCodeStore::with_backend(Box::new(FailingBackend {
+            code: Err("db unreachable".into()),
+            put_result: Ok(Ok(())),
+            consume_result: Ok(false),
+        }));
+        assert_eq!(
+            get_fail.try_verify("+15551234567", "123456"),
+            Err(PhoneCodeError::StorageError)
+        );
+
+        let live = PhoneCode {
+            phone: "+15551234567".into(),
+            code: "123456".into(),
+            issued_at: now_secs(),
+            expires_at: now_secs() + 600,
+            attempts: 0,
+        };
+        // Concurrent consumer won the race -> Ok(false) must reject verification.
+        let lost_race = PhoneCodeStore::with_backend(Box::new(FailingBackend {
+            code: Ok(Some(live.clone())),
+            put_result: Ok(Ok(())),
+            consume_result: Ok(false),
+        }));
+        assert_eq!(
+            lost_race.try_verify("+15551234567", "123456"),
+            Err(PhoneCodeError::NotFound)
+        );
+
+        // Storage error during consume -> Err(StorageError).
+        let consume_err = PhoneCodeStore::with_backend(Box::new(FailingBackend {
+            code: Ok(Some(live)),
+            put_result: Ok(Ok(())),
+            consume_result: Err("io error".into()),
+        }));
+        assert_eq!(
+            consume_err.try_verify("+15551234567", "123456"),
+            Err(PhoneCodeError::StorageError)
+        );
     }
 }

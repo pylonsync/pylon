@@ -5858,6 +5858,15 @@ pub(crate) fn handle(
                     json_error("INVALID_PHONE", "Phone must be E.164 (+15551234567)"),
                 ));
             }
+            Err(pylon_auth::phone::PhoneCodeError::StorageError) => {
+                return Some((
+                    503,
+                    json_error(
+                        "PHONE_CODE_FAILED",
+                        "Could not persist sign-in code; please retry",
+                    ),
+                ));
+            }
             Err(e) => return Some((500, json_error("PHONE_CODE_FAILED", &e.to_string()))),
         };
         let mut sent = false;
@@ -5919,9 +5928,15 @@ pub(crate) fn handle(
             let http_code = match e {
                 pylon_auth::phone::PhoneCodeError::TooManyAttempts => 429,
                 pylon_auth::phone::PhoneCodeError::InvalidPhone => 400,
+                pylon_auth::phone::PhoneCodeError::StorageError => 503,
                 _ => 401,
             };
-            return Some((http_code, json_error("INVALID_CODE", &e.to_string())));
+            let err_code = if matches!(e, pylon_auth::phone::PhoneCodeError::StorageError) {
+                "PHONE_VERIFY_FAILED"
+            } else {
+                "INVALID_CODE"
+            };
+            return Some((http_code, json_error(err_code, &e.to_string())));
         }
         let normalized = pylon_auth::phone::normalize(phone).expect("verified above");
         let entity = &ctx.store.manifest().auth.user.entity;
@@ -5995,7 +6010,19 @@ pub(crate) fn handle(
                     json_error("INVALID_ADDRESS", "address must be 0x + 40 hex chars"),
                 ));
             }
-            let nonce = ctx.siwe.issue(addr);
+            let nonce = match ctx.siwe.issue(addr) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::error!(error = %e, "[siwe] failed to store nonce");
+                    return Some((
+                        503,
+                        json_error(
+                            "SIWE_NONCE_FAILED",
+                            "Could not issue sign-in nonce; please retry",
+                        ),
+                    ));
+                }
+            };
             return Some((200, serde_json::json!({"nonce": nonce}).to_string()));
         }
     }
@@ -6125,10 +6152,22 @@ pub(crate) fn handle(
             Ok(p) => p,
             Err(reason) => return Some((500, json_error("WEBAUTHN_NOT_CONFIGURED", &reason))),
         };
-        let challenge = ctx.passkeys.mint_challenge(
+        let challenge = match ctx.passkeys.mint_challenge(
             user_id.clone(),
             pylon_auth::webauthn::ChallengeKind::Registration,
-        );
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "[passkey] failed to store registration challenge");
+                return Some((
+                    503,
+                    json_error(
+                        "PASSKEY_CHALLENGE_FAILED",
+                        "Could not start passkey registration; please retry",
+                    ),
+                ));
+            }
+        };
         return Some((
             200,
             serde_json::json!({
@@ -6211,6 +6250,15 @@ pub(crate) fn handle(
             &rp_id,
         ) {
             Ok(o) => o,
+            Err(pylon_auth::webauthn::WebauthnError::StorageError) => {
+                return Some((
+                    503,
+                    json_error(
+                        "PASSKEY_STORE_FAILED",
+                        "Temporary storage error; please retry registration",
+                    ),
+                ));
+            }
             Err(e) => return Some((401, json_error("PASSKEY_REGISTER_FAILED", &e.to_string()))),
         };
         let now = std::time::SystemTime::now()
@@ -6218,7 +6266,7 @@ pub(crate) fn handle(
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let cred_id = outcome.credential_id.clone();
-        ctx.passkeys.store_passkey(pylon_auth::webauthn::Passkey {
+        if let Err(e) = ctx.passkeys.store_passkey(pylon_auth::webauthn::Passkey {
             id: outcome.credential_id,
             user_id,
             public_key: outcome.public_key_cose,
@@ -6226,7 +6274,16 @@ pub(crate) fn handle(
             name,
             created_at: now,
             last_used_at: None,
-        });
+        }) {
+            tracing::error!(error = %e, "[passkey] failed to store registered passkey");
+            return Some((
+                500,
+                json_error(
+                    "PASSKEY_STORE_FAILED",
+                    "Could not save passkey; please retry registration",
+                ),
+            ));
+        }
         return Some((
             200,
             serde_json::json!({"registered": true, "id": cred_id}).to_string(),
@@ -6253,10 +6310,22 @@ pub(crate) fn handle(
             Ok(p) => p,
             Err(reason) => return Some((500, json_error("WEBAUTHN_NOT_CONFIGURED", &reason))),
         };
-        let challenge = ctx.passkeys.mint_challenge(
+        let challenge = match ctx.passkeys.mint_challenge(
             String::new(),
             pylon_auth::webauthn::ChallengeKind::Assertion,
-        );
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "[passkey] failed to store login challenge");
+                return Some((
+                    503,
+                    json_error(
+                        "PASSKEY_CHALLENGE_FAILED",
+                        "Could not start passkey sign-in; please retry",
+                    ),
+                ));
+            }
+        };
         return Some((
             200,
             serde_json::json!({"challenge": challenge, "rpId": rp_id}).to_string(),
@@ -6313,6 +6382,15 @@ pub(crate) fn handle(
             None,
         ) {
             Ok(k) => k,
+            Err(pylon_auth::webauthn::WebauthnError::StorageError) => {
+                return Some((
+                    503,
+                    json_error(
+                        "PASSKEY_STORE_FAILED",
+                        "Temporary storage error; please retry sign-in",
+                    ),
+                ));
+            }
             Err(e) => return Some((401, json_error("PASSKEY_VERIFY_FAILED", &e.to_string()))),
         };
         let session = ctx.session_store.create(key.user_id.clone());
@@ -6354,9 +6432,19 @@ pub(crate) fn handle(
                 None => return Some((401, json_error("AUTH_REQUIRED", "Login required"))),
             };
             match ctx.passkeys.get_passkey(id) {
-                Some(k) if k.user_id == user_id => {
+                Ok(Some(k)) if k.user_id == user_id => {
                     let removed = ctx.passkeys.delete(id);
                     return Some((200, serde_json::json!({"deleted": removed}).to_string()));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "[passkey] failed to load passkey for delete");
+                    return Some((
+                        503,
+                        json_error(
+                            "PASSKEY_STORE_FAILED",
+                            "Temporary storage error; please retry",
+                        ),
+                    ));
                 }
                 _ => return Some((404, json_error("NOT_FOUND", "Passkey not found"))),
             }
