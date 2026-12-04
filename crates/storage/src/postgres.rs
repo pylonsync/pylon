@@ -110,6 +110,19 @@ pub fn build_count_matching_sql_pub(
     live::LivePostgresAdapter::build_filtered_sql(entity, filter, valid_columns, true)
 }
 
+/// The `SELECT EXISTS(SELECT 1 FROM ...)` statement for whether at least one
+/// row matches `filter`, preserving any caller-supplied `$limit` and defaulting
+/// to `$limit: 1` when omitted. Same operators as
+/// [`build_query_filtered_sql_pub`].
+#[cfg(feature = "postgres-live")]
+pub fn build_exists_matching_sql_pub(
+    entity: &str,
+    filter: &serde_json::Value,
+    valid_columns: &[String],
+) -> Result<(String, Vec<JsonParam>), StorageError> {
+    live::LivePostgresAdapter::build_exists_matching_sql(entity, filter, valid_columns)
+}
+
 /// Public re-export of the aggregate builder. Returns
 /// `(sql, params, column_names)` — the column_names list drives the
 /// per-row projection in `aggregate_rows_to_json_pub`.
@@ -1843,12 +1856,11 @@ pub mod live {
             Ok(row.get::<_, i64>(0) as usize)
         }
 
-        pub fn exists_matching(
-            &mut self,
+        pub(crate) fn build_exists_matching_sql(
             entity: &str,
             filter: &serde_json::Value,
             valid_columns: &[String],
-        ) -> Result<bool, StorageError> {
+        ) -> Result<(String, Vec<JsonParam>), StorageError> {
             let mut limited = match filter.as_object() {
                 Some(obj) => obj.clone(),
                 None => serde_json::Map::new(),
@@ -1859,10 +1871,20 @@ pub mod live {
             let limited = serde_json::Value::Object(limited);
             let (sql, params) = Self::build_query_filtered_sql(entity, &limited, valid_columns)?;
             let exists_sql = rewrite_select_star_to_one(&sql);
+            Ok((format!("SELECT EXISTS({exists_sql})"), params))
+        }
+
+        pub fn exists_matching(
+            &mut self,
+            entity: &str,
+            filter: &serde_json::Value,
+            valid_columns: &[String],
+        ) -> Result<bool, StorageError> {
+            let (sql, params) = Self::build_exists_matching_sql(entity, filter, valid_columns)?;
             let pg_params = as_pg_params(&params);
             let row = self
                 .client
-                .query_one(&format!("SELECT EXISTS({exists_sql})"), &pg_params)
+                .query_one(sql.as_str(), &pg_params)
                 .map_err(pg_err)?;
             Ok(row.get::<_, bool>(0))
         }
@@ -3552,5 +3574,35 @@ mod tests {
         assert!(!rewritten.contains("SELECT *"));
         assert!(rewritten.contains("LIMIT 1"));
         assert_eq!(params.len(), 2);
+    }
+
+    #[cfg(feature = "postgres-live")]
+    #[test]
+    fn build_exists_matching_sql_pub_wraps_select_one_and_preserves_limit() {
+        let cols = vec!["orgId".to_string(), "userId".to_string()];
+        let (sql, params) = build_exists_matching_sql_pub(
+            "OrgMember",
+            &serde_json::json!({ "orgId": "org_1", "userId": "usr_1" }),
+            &cols,
+        )
+        .unwrap();
+        assert!(
+            sql.starts_with("SELECT EXISTS(SELECT 1 FROM \"OrgMember\"") && sql.ends_with(')'),
+            "unexpected exists SQL: {sql}"
+        );
+        assert!(!sql.contains("SELECT *"));
+        assert!(sql.contains("LIMIT 1"));
+        assert_eq!(params.len(), 2);
+
+        let (explicit_sql, _) = build_exists_matching_sql_pub(
+            "OrgMember",
+            &serde_json::json!({ "orgId": "org_1", "$limit": 5 }),
+            &cols,
+        )
+        .unwrap();
+        assert!(
+            explicit_sql.contains("LIMIT 5"),
+            "explicit $limit should be preserved: {explicit_sql}"
+        );
     }
 }
