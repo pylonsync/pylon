@@ -1,5 +1,5 @@
 //! Sync-relay core — the platform-independent half of the `PylonSync`
-//! Durable Object (docs/SYNC_DURABLE_OBJECTS_DESIGN.md, Option C).
+//! Durable Object (https://docs.pylonsync.com/operations/sync-relay).
 //!
 //! Ungated so it compiles + tests on the host: the DO class in
 //! `sync_do.rs` is thin wasm plumbing around this module.

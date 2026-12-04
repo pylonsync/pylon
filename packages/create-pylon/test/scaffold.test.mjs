@@ -29,7 +29,7 @@ const CLI = resolve(HERE, "..", "bin", "create-pylon.js");
 
 function runScaffold({ name, template, cwd, templatesDir, platforms }) {
 	// Pass EVERY flag the scaffolder would otherwise prompt for (name positional,
-	// --template, --bun for the package manager, --no-skill) so the run is fully
+	// --template, --bun for the package manager) so the run is fully
 	// non-interactive; --skip-install keeps it offline. input:"" is a belt-and-
 	// suspenders EOF in case a prompt branch is ever added.
 	const env = { ...process.env };
@@ -43,7 +43,6 @@ function runScaffold({ name, template, cwd, templatesDir, platforms }) {
 			template,
 			"--bun",
 			"--skip-install",
-			"--no-skill",
 			...(platforms ? ["--platforms", platforms] : []),
 		],
 		{ cwd, env, encoding: "utf8", input: "" },
@@ -91,6 +90,24 @@ test("all template Git rules protect local credentials", () => {
 			);
 			assert.equal(result.status, status, name + "/" + path);
 		}
+	}
+});
+
+test("every scaffold gets the one canonical AGENTS.md and a CLAUDE.md that imports it", () => {
+	const agentsDir = resolve(HERE, "..", "agents");
+	for (const [template, platforms, file] of [
+		["barebones", undefined, "app.md"],
+		["saas", undefined, "app.md"],
+		["imessage", undefined, "app.md"],
+		["mobile", "expo", "monorepo.md"],
+	]) {
+		const dir = mkdtempSync(join(tmpdir(), "cp-agents-"));
+		const res = runScaffold({ name: "myapp", template, cwd: dir, platforms });
+		assert.equal(res.status, 0, res.stderr);
+		const root = join(dir, "myapp");
+		const want = readFileSync(join(agentsDir, file), "utf8").replaceAll("{{PM}}", "bun");
+		assert.equal(readFileSync(join(root, "AGENTS.md"), "utf8"), want, template);
+		assert.equal(readFileSync(join(root, "CLAUDE.md"), "utf8"), "@AGENTS.md\n", template);
 	}
 });
 
@@ -411,10 +428,25 @@ test("a flag value before the project name is not taken as the name", () => {
 	assert.match(res.stdout, /Creating myapp \(todo\)/);
 });
 
-test("a non-interactive scaffold adds the skill with no network, git, or prompt", () => {
+test("a default scaffold adds no skill and asks nothing about it", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cp-default-noskill-"));
+	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install"], {
+		cwd: dir,
+		env: { PATH: "" },
+		encoding: "utf8",
+		input: "",
+		timeout: 30000,
+	});
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
+	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
+	assert.doesNotMatch(res.stdout, /Pylon skill/);
+});
+
+test("--skill adds the skill with no network, git, or prompt", () => {
 	const dir = mkdtempSync(join(tmpdir(), "cp-skill-"));
 	// An empty PATH hides npx and git, so only the bundled file can succeed.
-	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install"], {
+	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install", "--skill"], {
 		cwd: dir,
 		env: { PATH: "" },
 		encoding: "utf8",
@@ -520,13 +552,7 @@ for (const name of FRONTEND_TEMPLATES) {
 		assert.deepEqual([...new Set(missing)], []);
 	});
 
-	test(`${name}: AGENTS.md has the component rules`, () => {
-		const agents = read("AGENTS.md");
-		assert.match(agents, /## UI: design tokens and components/);
-		assert.match(agents, /\/internal\/components/);
-		assert.match(agents, /node_modules\/@ui-sdk\/react\/docs\/llms\.txt/);
-		assert.doesNotMatch(agents, /shadcn/i);
-	});
+
 }
 
 test("generated iOS consumer sends upload credentials only to the API origin", { skip: process.platform !== "darwin" }, () => {

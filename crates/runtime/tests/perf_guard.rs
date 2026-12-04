@@ -1,10 +1,10 @@
 //! Catastrophic-performance-regression guard rails.
 //!
 //! These are NOT precise microbenchmarks — those live in `benches/` +
-//! `docs/ops/SIZING.md` and are run on demand. These run in the normal
+//! https://docs.pylonsync.com/operations/sizing and are run on demand. These run in the normal
 //! `cargo test` (and a dedicated CI `perf-guard` job), so every PR gates on
 //! them. Each asserts a core data-plane op stays within a GENEROUS wall-clock
-//! bound — roughly 20–100× the reference-laptop numbers in SIZING.md — so a
+//! bound — roughly 20–100× the reference-laptop numbers on the sizing page — so a
 //! slow, shared CI runner won't flake, but an ALGORITHMIC blowup (a dropped
 //! index turning a lookup into a full scan, an O(n)→O(n²) query, a lock
 //! storm, an accidental clone-per-row) trips the alarm loudly with a message
@@ -13,7 +13,7 @@
 //! If one fails: it is almost never "the machine was slow" (the bounds have
 //! 20×+ headroom) — it's a real complexity regression. Profile the named op.
 //!
-//! RELEASE ONLY: the bounds are calibrated against the release-build SIZING.md
+//! RELEASE ONLY: the bounds are calibrated against the release-build sizing page
 //! numbers, and debug Rust is ~10–30× slower (which would false-positive). So
 //! the whole file compiles out of debug `cargo test`; the dedicated CI
 //! `perf-guard` job runs `cargo test --release --test perf_guard`.

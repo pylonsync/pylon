@@ -1,5 +1,5 @@
 //! E2E: `GET /api/sync/relay-token` — the machine side of the Durable
-//! Object sync relay handshake (docs/SYNC_DURABLE_OBJECTS_DESIGN.md).
+//! Object sync relay handshake (https://docs.pylonsync.com/operations/sync-relay).
 //!
 //! The route mints an HMAC-signed auth blob the relay verifies with
 //! the shared secret. This drives the REAL request loop and then

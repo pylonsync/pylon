@@ -178,7 +178,7 @@ pub(crate) fn handle(
 // ---------------------------------------------------------------------------
 
 /// GET /api/sync/relay-token — mint a signed auth blob for the Durable
-/// Object sync relay (docs/SYNC_DURABLE_OBJECTS_DESIGN.md).
+/// Object sync relay (https://docs.pylonsync.com/operations/sync-relay).
 ///
 /// The relay filters change events per subscriber with `pylon-policy`
 /// but has no session store, so the machine authenticates + enriches

@@ -1,6 +1,6 @@
 //! Machine → Durable Object sync-relay push (`ChangeLogSink` impl).
 //!
-//! Option C from docs/SYNC_DURABLE_OBJECTS_DESIGN.md: the machine owns
+//! See https://docs.pylonsync.com/operations/sync-relay. The machine owns
 //! the change log and `seq`; the relay owns delivery. After every
 //! commit the sink enqueues the `ChangeEvent` (WITH raw `data` +
 //! `prev_data` — the DO needs both for policy filtering and the

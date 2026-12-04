@@ -78,4 +78,9 @@ That is the whole client change (TS and Swift both take `relay: true`). Before e
 
 ## Design
 
-The full design is in `docs/SYNC_DURABLE_OBJECTS_DESIGN.md` in the repo. It covers why the machine keeps `seq` and the change log, why the DO owns delivery but never truth, and the rejected alternatives.
+The machine owns the row data, the change log, and `seq`. The Durable Object owns delivery only: it fans each event out to subscribers after it filters the event by policy for each one.
+
+Two alternatives were rejected:
+
+- The DO owns the data, the change log, and `seq`. DO storage would become the database, which drops Postgres, volume-snapshot backups, and the runtime's mutation pipeline.
+- The DO owns the change log and `seq`, and the machine owns the rows. A mutation commits rows in a SQLite or Postgres transaction and appends to the change log in the same operation. Across a network boundary, it could commit the rows and fail to append, and no transaction spans both.

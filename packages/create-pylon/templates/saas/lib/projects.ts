@@ -1,4 +1,4 @@
-// Pure project helpers. AGENTS.md's testing guidance: keep the decision logic
+// Pure project helpers. The decision logic stays
 // out of the handler and in a pure function here, so it's exhaustively testable
 // without a running server (see tests/projects.test.ts). functions/updateProject.ts
 // is a thin wrapper around this.

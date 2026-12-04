@@ -37,10 +37,16 @@ function TodoList() {
     const text = title.trim();
     if (!text) return;
     setTitle("");
-    // We don't send userId — `field.owner()` stamps it from the session
-    // server-side and rejects any forged value, so this optimistic insert is
-    // safe.
-    await db.insert("Todo", { title: text, done: false });
+    try {
+      // We don't send userId — `field.owner()` stamps it from the session
+      // server-side and rejects any forged value, so this optimistic insert is
+      // safe.
+      await db.insert("Todo", { title: text, done: false });
+    } catch {
+      // The server refused the write and rolled the row back. Put the text
+      // back so it is not lost.
+      setTitle(text);
+    }
   }
 
   const remaining = todos.filter((t) => !t.done).length;

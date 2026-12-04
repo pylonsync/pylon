@@ -13,6 +13,7 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "files": [
+    "agents",
     "bin",
     "templates",
     "skill",

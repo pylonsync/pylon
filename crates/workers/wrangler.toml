@@ -24,7 +24,7 @@ PYLON_DEV_MODE = "false"
 #   PYLON_EMAIL_WEBHOOK_URL         (optional; mail-provider HTTP endpoint)
 #   PYLON_EMAIL_WEBHOOK_BEARER      (optional; bearer for the above)
 
-# Sync relay (docs/SYNC_DURABLE_OBJECTS_DESIGN.md) — one PylonSync DO
+# Sync relay (https://docs.pylonsync.com/operations/sync-relay) — one PylonSync DO
 # per app, routed via /sync/*?app=<id>. The machine pushes committed
 # change events here; the DO holds hibernating client sockets and fans
 # out per-subscriber policy-filtered frames.

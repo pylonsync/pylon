@@ -34,8 +34,14 @@ function List() {
     const value = text.trim();
     if (!value) return;
     setText("");
-    // No userId sent — `field.owner()` stamps it server-side.
-    await db.insert("Item", { text: value });
+    try {
+      // No userId sent — `field.owner()` stamps it server-side.
+      await db.insert("Item", { text: value });
+    } catch {
+      // The server refused the write and rolled the row back. Put the text
+      // back so it is not lost.
+      setText(value);
+    }
   }
 
   return (

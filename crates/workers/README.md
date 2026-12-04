@@ -44,8 +44,8 @@ The fix is to make the trait boundary async — `DataStore`, `RoomOps`,
 **Scope note:** the Durable Object *classes* are already fully async and free
 of `block_on` (`rooms_do.rs:88-288`). Only the Worker-side adapters are
 affected. A design that uses DOs without running the router on Workers does
-not need this refactor. See
-[`docs/SYNC_DURABLE_OBJECTS_DESIGN.md`](../../docs/SYNC_DURABLE_OBJECTS_DESIGN.md).
+not need this refactor. The sync relay is that design; see
+<https://docs.pylonsync.com/operations/sync-relay>.
 
 ## What a full Workers deployment would still need
 

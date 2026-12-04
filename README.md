@@ -222,15 +222,14 @@ PYLON_DEV_MODE=false
 - **Cloudflare Workers**: see `crates/workers/README.md` (experimental)
 
 Architecture docs:
-- [ARCHITECTURE.md](ARCHITECTURE.md): boundaries and deliberate choices
 - [Sync](https://docs.pylonsync.com/clients/sync): sync semantics, CRDT-backed rows, and offline behavior
 
 Operational docs:
 - [Deploy](https://docs.pylonsync.com/operations/deploy): env vars, reverse proxy, and health checks
-- [SIZING.md](docs/ops/SIZING.md): measured throughput and capacity planning
+- [Sizing](https://docs.pylonsync.com/operations/sizing): measured throughput and capacity planning
 - [Token rotation](https://docs.pylonsync.com/operations/token-rotation): admin token rotation
 - [Incident response](https://docs.pylonsync.com/operations/incident): incident response playbook
-- [WORKERS_COSTS.md](docs/ops/WORKERS_COSTS.md): cost patterns on Cloudflare
+- [Workers costs](https://docs.pylonsync.com/operations/workers-costs): cost patterns on Cloudflare
 
 ## Project status
 

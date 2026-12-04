@@ -1,4 +1,7 @@
-# Pylon: `field.encrypted()` for at-rest AEAD encryption
+---
+title: "Field encryption"
+description: "encrypted() fields are sealed with ChaCha20-Poly1305 at rest and decrypted only on the server."
+---
 
 Mark a manifest field `encrypted()` and Pylon AEAD-encrypts it
 before the storage backend sees the value. Reads through any
@@ -17,7 +20,7 @@ export PYLON_ENCRYPTION_KEY=$(cat .pylon-encryption-key)
 ```
 
 ```ts
-// schema.ts
+// app.ts
 import { field, entity } from "@pylonsync/sdk";
 
 export default entity("Customer", {

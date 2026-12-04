@@ -35,13 +35,12 @@ const read = (f) => readFileSync(join(ROOT, f), "utf8");
 const AGENT_DOCS = tracked(
   "AGENTS.md",
   "CLAUDE.md",
-  "ARCHITECTURE.md",
   "CONTRIBUTING.md",
   ".github/RELEASING.md",
   "docs/*.md",
   "docs/**/*.md",
   "skills/**/*.md",
-  "packages/create-pylon/templates/*/AGENTS.md",
+  "packages/create-pylon/agents/*.md",
 ).filter((f) => !/^docs\/ops\/(SECURITY_|security-daily\/)/.test(f));
 
 // ── 1. One source for the root rules ──────────────────────────────────────
@@ -85,7 +84,7 @@ for (const f of CODE) {
 
 // ── 3 + 4. Paths and env vars named in agent docs ─────────────────────────
 const REPO_PATH = /^(crates|packages|apps|docs|tools|scripts|skills|examples|\.github)\/[\w.@()[\]/-]+$/;
-// The skill and the template AGENTS.md describe a scaffolded app, so their
+// The skill and the scaffolder's AGENTS.md describe a scaffolded app, so their
 // paths resolve against the template trees, not the repo root.
 const TEMPLATES = "packages/create-pylon/templates";
 // A template tree is templates/<name>, or templates/<platform>/<name> for the
@@ -102,7 +101,7 @@ const APP_TREES = [...new Set(tracked(TEMPLATES).map(templateTree))];
 // the reader creates.
 const APP_PATH = /^apps\/[\w.@()[\]/-]*$/;
 function describesApp(doc) {
-  return doc.startsWith("skills/") || doc.startsWith(`${TEMPLATES}/`);
+  return doc.startsWith("skills/") || doc.startsWith("packages/create-pylon/agents/");
 }
 // Env var names that appear in code outside comments. A name that only a
 // comment mentions is not read by anything.

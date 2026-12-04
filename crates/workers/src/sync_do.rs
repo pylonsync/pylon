@@ -1,5 +1,5 @@
 //! `PylonSync` — the Durable Object sync relay
-//! (docs/SYNC_DURABLE_OBJECTS_DESIGN.md, Option C).
+//! (https://docs.pylonsync.com/operations/sync-relay).
 //!
 //! The machine owns the change log and `seq`; this DO owns DELIVERY:
 //! hibernating client WebSockets, a bounded recent-event ring in DO

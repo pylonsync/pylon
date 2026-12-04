@@ -274,7 +274,7 @@ Policies are boolean string expressions. They guard direct `/api/entities/*` acc
 
 **Bindings available in expressions:**
 - `auth.userId` — `string | null`
-- `auth.isAdmin` — `boolean` (true for the `admin` role / admin token / Studio cookie)
+- `auth.isAdmin` — `boolean` (true for the admin token and the Studio cookie; an org role named `admin` sets `auth.hasRole('admin')`, not this)
 - `auth.tenantId` — `string | null` (the selected org, for multi-tenant apps)
 - `data.*` — the row: incoming payload on insert; the **stored row** on read/delete; on update, see below
 - `existing.*` — synonym for `data.*`; use whichever reads clearer
@@ -288,7 +288,7 @@ Roles are checked with the **`auth.hasRole("x")` / `auth.hasAnyRole("a", "b")` f
 - `allowInsert` / `allowUpdate` / `allowDelete` — reject the op with `POLICY_DENIED` if false.
 - **`allowUpdate` runs twice: on the stored row, then on the row after the write** (stored row + patched fields). Both must pass. With `auth.tenantId == data.orgId`, a member can edit their org's rows but a patch of `{ orgId: "<other org>" }` is denied. This applies to every client write path: `PATCH /api/entities`, `/api/sync/push`, `/api/link`, `/api/unlink`, and CRDT pushes. A state change the rule forbids for the new row (`data.status == "draft"` and an edit that publishes) is denied too; do that change in a server function.
 - `allowDelete` runs on the stored row.
-- **Omitted actions default to deny.**
+- **An omitted action falls back:** `allowInsert`/`allowUpdate`/`allowDelete` → `allowWrite` → `allow`. If none is set, the action is denied.
 
 **Operators — the COMPLETE set (the policy language is deliberately tiny):**
 ```
@@ -430,7 +430,7 @@ Every `query` / `mutation` / `action` carries an `auth` level. **The default is 
 | `"public"` | Anyone, including fully unauthenticated | Webhook receivers, healthchecks, landing-page form submits. |
 | `"admin"` | `ctx.auth.isAdmin === true` | Ops endpoints. |
 
-**THE gotcha (this bites everyone): a guest session cannot call a default (`auth: "user"`) function.** If you mint a guest with `POST /api/auth/guest` and then `callFn("addToCart", …)`, the call fails with `401 AUTH_REQUIRED` ("requires a session — sign in or POST /api/auth/guest first") **unless that function declares `auth: "guest"`**. Public demos, pre-login carts, and anonymous "kick the tires" flows must set `auth: "guest"` (or `"public"`) on **every** function they call. Forgetting this is the #1 reason a scaffolded public demo returns 401s.
+**THE gotcha (this bites everyone): a guest session cannot call a default (`auth: "user"`) function.** If you mint a guest with `POST /api/auth/guest` and then `callFn("addToCart", …)`, the call fails with `401 AUTH_REQUIRED` ("requires a signed-in user") **unless that function declares `auth: "guest"`**. Public demos, pre-login carts, and anonymous "kick the tires" flows must set `auth: "guest"` (or `"public"`) on **every** function they call. Forgetting this is the #1 reason a scaffolded public demo returns 401s.
 
 ```ts
 export default mutation({
@@ -540,7 +540,7 @@ export default action({
 
 ### `ctx` surface (inside handlers)
 
-**The three ctx shapes are NOT the same.** In particular an `action` has **no `ctx.db`**, and a `query` ctx has no `error`/`scheduler`/writes. Don't reach for a field the flavor doesn't have.
+**The three ctx shapes are NOT the same.** In particular an `action` has **no `ctx.db`**, and a `query` ctx has no `scheduler` and no writes. Don't reach for a field the flavor doesn't have.
 
 ```ts
 // ---- On EVERY ctx (query / mutation / action) ----
@@ -554,7 +554,7 @@ ctx.requireMember(orgId, { role })     // assert org membership/role — throws 
 // NOTE: there is NO ctx.auth.email on the handler ctx.
 // Need the email? -> const u = await ctx.db.get("User", ctx.auth.userId)  (query/mutation only)
 
-// ---- query ctx — ctx.db is a READ-ONLY reader (no error, no scheduler, no writes) ----
+// ---- query ctx — ctx.db is a READ-ONLY reader (no scheduler, no writes) ----
 ctx.db.get(entity, id)                 // => row | null
 ctx.db.list(entity)                    // => row[]
 ctx.db.query(entity, filter)           // => row[]   filter: { field: value, $gt, $lt, $in, $like, $order, $limit }
@@ -652,7 +652,7 @@ rows without re-checking membership is an IDOR. Use `ctx.requireMember(orgId, { 
 looks up the membership row and throws `UNAUTHENTICATED`/`FORBIDDEN`) rather than trusting
 `args` or a client-supplied id.
 
-`ctx.error` exists on **mutation/action** ctx but **not on query ctx** — a `query` handler that needs to signal "forbidden" should return a discriminated result (`{ authorized: false }`) rather than throw, or a plain throw will reach the client as a stripped generic `HANDLER_ERROR`.
+`ctx.error` exists on every ctx, query included. Throw `ctx.error(code, msg)`; a plain throw reaches the client as a generic `HANDLER_ERROR` with the message stripped.
 
 ### Typed errors
 
@@ -744,7 +744,8 @@ Use `db.useReactiveQuery` for **server-side joins / computed values rendered in 
 import { storageKey } from "@pylonsync/react";
 
 async function ensureGuest(): Promise<string> {
-  const BASE_URL = import.meta.env.VITE_PYLON_URL ?? "http://localhost:4321";
+  // Same origin in an SSR app; set this to the API origin for a separate frontend.
+  const BASE_URL = "";
   let token = localStorage.getItem(storageKey("token"));
   let userId = localStorage.getItem(storageKey("user"));
   if (!token || !userId) {
@@ -1100,7 +1101,7 @@ Keeping a project current: `pylon update` bumps every @pylonsync/* dependency (w
 - **`functions/*.ts` file names are the RPC names.** `functions/create-issue.ts` would be called as `create-issue` — prefer camelCase to match JS identifier conventions.
 - **Generated files** (`pylon.manifest.json`, `pylon.client.ts`) are rebuilt on every `pylon dev` invocation. Never edit by hand.
 - **Workspace deps** in examples use `workspace:*` — if you scaffold outside the Pylon monorepo, replace with the published version.
-- **Dev mode is generous by default** (CORS `*`, rate limits raised). Production requires explicit `PYLON_CORS_ORIGIN` — `*` is rejected.
+- **Dev mode trusts loopback origins** for CORS and raises rate limits. Production needs `PYLON_CORS_ORIGIN` or `auth({ trustedOrigins })`; `*` is rejected.
 - **Policies filter silently on read** but throw `POLICY_DENIED` on write. If a list query returns fewer rows than expected, check read policies.
 - **Live queries need indexes** on filter columns. A `db.useQuery("Message", { where: { roomId } })` with no index on `roomId` will still work but scale O(N) per change.
 - **Always call `ctx.error(code, msg)`** instead of throwing plain `Error` — plain errors become generic `HANDLER_ERROR` on the client with the real message stripped.
@@ -1126,7 +1127,7 @@ Keeping a project current: `pylon update` bumps every @pylonsync/* dependency (w
 | A recurring job | a **cron**: `cron("0 * * * *", "fnName")` (import `cron` from `@pylonsync/sdk`) in `buildManifest({ crons: [...] })`; point it at an `internal: true` function |
 | An LLM agent with tools + a persistent conversation | **`agent()`** — default-export `agent({ system, tools: { name: { description, args: {v...}, handler(ctx, input) } }, model?, maxSteps? })` from `functions/<name>.ts` (import `agent` from `@pylonsync/functions`). Compiles to a streaming action: call with `streamFn("<name>", { input, runId? })`. The framework runs the tool loop, validates tool args, streams tokens + `event: tool` frames, and persists every turn into the injected synced entities `AgentRun`/`AgentMessage` (owner-scoped; clients can't write them). Live transcript on any device: `useAgentRun(runId)`; token-level tail from another device: `resumeStream(run.streamId)`. Continue a conversation by passing `runId`. Sending while it generates QUEUES the message (`queued: true`) and the loop folds it in at its next turn boundary, so a chat composer never has to be disabled. Stop a run with `cancelAgentRun(agentName, runId)` (or `{ runId, cancel: true }`) — durable on the run row, so it reaches a loop on another machine; within ~2s it aborts a model response in flight (the provider stops generating) or a running tool's `ctx.signal`. `maxSteps` defaults to 64 per invocation. Failures mark the run `failed` with the error on the row. Requires a signed-in caller (auth "user" default) + a configured LLM provider. Webhooks/jobs have no user: from an `internal: true` or admin (elevated) action call `ctx.agents.run("<name>", { input, as: { userId, admin? }, context?, runId? })` — the run belongs to that user, and every tool handler gets `(ctx, input, run)` with `run.context` = the server-set context (stored on `AgentRun.context`), so tools find their conversation without smuggling ids through the title. Never mint a session over loopback for this. |
 | A multi-step process that must survive restarts (onboarding sequence, agent pipeline with approval gates, dunning) | a **durable workflow**: default-export `workflow(name, async (wf, ctx) => {...})` (import `workflow` from `@pylonsync/functions`) from a file in `workflows/` (sibling of `functions/`). `wf.step(name, fn)` runs exactly once (replayed from its recorded output after that); `wf.sleep("24h")` and `wf.waitForEvent(name)` pause without burning compute. Start from app code with `await ctx.workflows.start("name", input)` (mutations/actions; returns `{id}` immediately), deliver events with `ctx.workflows.sendEvent(id, event, data)` (buffered when the run isn't waiting yet, so none are lost); `wf.waitForEvent(name, { timeout: "60s" })` resolves `null` on timeout; `ctx.workflows.start(name, input, { key })` keeps one active run per key; `ctx.workflows.list({ key, status: "active" })` + `ctx.workflows.cancel(id, { reason })` stop runs from code; the admin HTTP routes (`POST /api/workflows/start`, `/api/workflows/<id>/event`) drive the same engine for operators. RULE: the step/sleep/waitForEvent call sequence must be deterministic across replays — branch on `wf.input` and step outputs only, and give steps unique names. |
-| Deploy | `pylon deploy --target fly` then `fly deploy . --config fly.toml` |
+| Deploy | `pylon deploy` (Stack0 Cloud); self-host with `pylon build` + `pylon start dist` |
 
 ### Agent tooling — verify, policy dry-runs, MCP (pylon ≥ 0.3.313)
 
@@ -1186,8 +1187,8 @@ Dev-mode failures are disclosed where you'll see them: unhandled function errors
 - Run `pylon lint` — flags wide-open dev policies (`allow*: "true"`) and other policy smells before they ship. Tighten what it reports.
 - **Test in tiers, cheapest first.** Tier 1: pure helpers in `lib/` (milliseconds, no DOM). Tier 2: components with fixture props via `@testing-library/react` (happy-dom is preloaded through `bunfig.toml`). Tier 3: functions/policies through `pylon policy test` and `pylon verify`. If a component is hard to test, it's usually because it fetches its own data — lift that to the container.
 - Run `pylon test` — discovers `*.test.ts` / `*.test.tsx` under `tests/` (or `functions/`) and runs them with Bun's test runner (`import { test, expect } from "bun:test"`).
-- If you added a function, verify it's discoverable by opening the project and checking that `pylon dev` logs list your new function name in the `Loaded N functions` output.
-- If you changed an entity, schema auto-migration runs — but destructive changes (dropping a required column) will refuse to apply without bumping `manifest.version`.
+- If you added a function, verify it's discoverable by opening the project and checking that the `pylon dev` log line `Loaded N function(s)` counts it.
+- If you changed an entity, auto-migration adds columns but never drops one. Destructive changes need `pylon migrate --allow-destructive`.
 - If you wrote or changed a policy, dry-run it: `pylon policy test '<expr>' --auth ... --row ...` for both the allow case AND the deny case.
 
 ## Beyond the React quickstart — what's available
@@ -1200,22 +1201,21 @@ This skill focused on the React/TS happy path. Pylon has more — fetch the docs
 - **OAuth** — Google + GitHub built in (`/api/auth/login/:provider` + `/callback/:provider`). CSRF-protected via state tokens.
 - **Sessions** — opaque 256-bit tokens, 30-day default. `/api/auth/refresh`, `/sessions` GET/DELETE for management.
 - **Trusted server-side mint** — `POST /api/auth/sessions/trusted-mint`. HMAC-signed (`X-Pylon-Trusted-Signature: hex(HMAC_SHA256(PYLON_TRUSTED_SECRET, ts + "." + body))`), ±5min freshness window. Reach for this when another trusted system (Stripe Checkout, custom IdP) has verified the email and you want to skip the magic-link roundtrip. Opt-in: 404 unless `PYLON_TRUSTED_SECRET` is set.
-- **RBAC** — roles on the session; `auth.hasRole('x')` in policies. `admin` role bypasses everything.
+- **RBAC** — roles on the session; `auth.hasRole('x')` in policies. An admin session (admin token or Studio) bypasses policies except reads while a tenant is selected. An org role named `admin` is a role, not `auth.isAdmin`.
 - **Multi-tenant** — `auth.tenantId` from `/api/auth/select-org`; row-scoped policies via `data.orgId == auth.tenantId`.
-- **API keys** — via the `api_keys` plugin, scoped + rotatable + Argon2-hashed.
+- **API keys** — built in (`ctx.apiKeys` and `/api/auth/api-keys`), scoped, rotatable, Argon2-hashed.
 
 ### Plugins (`/plugins/*` in the docs)
-Built-ins, declared in `manifest.plugins`:
-- **Security**: `rate_limit`, `cors`, `csrf`, `net_guard` (SSRF defense), `totp`, `jwt`, `api_keys`, `session_expiry`, `password_auth`
-- **Data hygiene**: `validation`, `slugify`, `timestamps`, `computed`, `cascade`, `versioning`, `soft_delete`, `tenant_scope`, `organizations`
-- **Search & AI**: `search` (FTS5 + facets — configured on the entity via `.search({...})`, not the plugin list), `ai_proxy`
-- **Integrations**: `file_storage` (S3/R2/Stack0), `cache`, `cache_client` (Redis), `email`, `webhooks`, `stripe`, `feature_flags`, `audit_log`
+There is no `manifest.plugins` field. The runtime registers its built-in plugins
+itself: rate limiting, `tenant_scope` (any entity with a `tenantId` field),
+`owner_stamp` (any `field.X().owner()`), and the audit log (entities with
+`audit: true`). You turn them on through the schema, not a plugin list.
 
-**npm plugins** (imported, not declared in `manifest.plugins`): `@pylonsync/stripe` (web billing: checkout, portal, webhook, plan limits, trials), `@pylonsync/revenuecat` (native in-app purchases: the RevenueCat webhook and a server-verified `syncEntitlements` action write one `RcEntitlement` row per user + entitlement that syncs to every device; `syncEntitlements` accepts guests by default (`syncAuth: "user"` to require an account); app code gates with `hasEntitlement(rows, "pro")` from **`@pylonsync/revenuecat/client`** — the package root imports `@pylonsync/functions` and breaks Metro/browser bundles). Native sign-in for mobile apps: `POST /api/auth/native/apple|google` verifies a platform id_token against the provider's JWKS (audiences from `PYLON_APPLE_NATIVE_CLIENT_IDS` / `PYLON_GOOGLE_NATIVE_CLIENT_IDS`); `@pylonsync/react-native` exposes `nativeSignIn`, `guestSession`, `sendEmailCode`/`verifyEmailCode`, `signOut`, `deleteAccount`. **Account deletion:** `DELETE /api/auth/account` removes the User row and Pylon's auth rows only. Declare `auth({ onDeleteAccount: "deleteMyData" })` and write that function (`internal: true`, args `{ userId }`, runs as the user) to delete the app's own rows; a throw aborts the deletion. **Mobile session boot:** call `init()` (`@pylonsync/react-native`) before anything reads `db.sync`, and read `useSession().resolved` — `userId` is null until `/api/auth/me` answers, which is not "signed out".
+**npm plugins** (imported): `@pylonsync/stripe` (web billing: checkout, portal, webhook, plan limits, trials), `@pylonsync/revenuecat` (native in-app purchases: the RevenueCat webhook and a server-verified `syncEntitlements` action write one `RcEntitlement` row per user + entitlement that syncs to every device; `syncEntitlements` accepts guests by default (`syncAuth: "user"` to require an account); app code gates with `hasEntitlement(rows, "pro")` from **`@pylonsync/revenuecat/client`** — the package root imports `@pylonsync/functions` and breaks Metro/browser bundles). Native sign-in for mobile apps: `POST /api/auth/native/apple|google` verifies a platform id_token against the provider's JWKS (audiences from `PYLON_APPLE_NATIVE_CLIENT_IDS` / `PYLON_GOOGLE_NATIVE_CLIENT_IDS`); `@pylonsync/react-native` exposes `nativeSignIn`, `guestSession`, `sendEmailCode`/`verifyEmailCode`, `signOut`, `deleteAccount`. **Account deletion:** `DELETE /api/auth/account` removes the User row and Pylon's auth rows only. Declare `auth({ onDeleteAccount: "deleteMyData" })` and write that function (`internal: true`, args `{ userId }`, runs as the user) to delete the app's own rows; a throw aborts the deletion. **Mobile session boot:** call `init()` (`@pylonsync/react-native`) before anything reads `db.sync`, and read `useSession().resolved` — `userId` is null until `/api/auth/me` answers, which is not "signed out".
 
-**Vector search is a field type, not a plugin.** Declare `embedding: field.vector(1536)` (always server-only; dims must match the embedding model), fill it with `ctx.llm.embed(texts)` (OpenAI `text-embedding-3-small` by default when `OPENAI_API_KEY` is set; `PYLON_EMBEDDINGS_PROVIDER=voyage` + `VOYAGE_API_KEY` for Voyage), and query with `ctx.db.vectorSearch("Doc", { field: "embedding", vector, limit, metric?, filter? })` — exact k-NN, cosine default, hits `{id, score, doc}` best-first with vector fields stripped from `doc`. HTTP: `POST /api/vector-search/<Entity>`. Ctx rules compose the usual way: `vectorSearch` lives on `ctx.db` (queries + mutations; actions have no `ctx.db`), and `embed` is NOT available in queries (reactive re-runs re-bill). Standard flow: action embeds → `ctx.runQuery` a query that searches, or `ctx.runMutation` to store the vector. Do NOT put `vector_search` in `manifest.plugins`; that key does nothing.
+**Vector search is a field type, not a plugin.** Declare `embedding: field.vector(1536)` (always server-only; dims must match the embedding model), fill it with `ctx.llm.embed(texts)` (OpenAI `text-embedding-3-small` by default when `OPENAI_API_KEY` is set; `PYLON_EMBEDDINGS_PROVIDER=voyage` + `VOYAGE_API_KEY` for Voyage), and query with `ctx.db.vectorSearch("Doc", { field: "embedding", vector, limit, metric?, filter? })` — exact k-NN, cosine default, hits `{id, score, doc}` best-first with vector fields stripped from `doc`. HTTP: `POST /api/vector-search/<Entity>`. Ctx rules compose the usual way: `vectorSearch` lives on `ctx.db` (queries + mutations; actions have no `ctx.db`), and `embed` is NOT available in queries (reactive re-runs re-bill). Standard flow: action embeds → `ctx.runQuery` a query that searches, or `ctx.runMutation` to store the vector.
 
-**Not implemented — do NOT declare this.** `mcp` appears in the roadmap catalog (`pylon plugins list`) but has no implementation behind it; putting it in `manifest.plugins` does nothing. For MCP, use the CLI's `pylon mcp` (see above) — it is not a manifest plugin.
+For MCP, use the CLI's `pylon mcp` (see above).
 
 ### Clients (`/clients/*` in the docs)
 - `@pylonsync/sdk` — schema DSL + manifest builder
@@ -1231,9 +1231,8 @@ Built-ins, declared in `manifest.plugins`:
 Managed Pylon at `cloud.stack0.dev`. Same binary, same APIs.
 - `pylon login` → `pylon projects create <slug>` → `pylon deploy`
 - Custom domains via `pylon domains add`
-- Environment vars via `pylon env set/list/unset`
+- Environment vars via `pylon secrets` (`pylon env` only prints the reference list)
 - Includes: managed Postgres, TLS, magic-link email, OAuth (your creds), file storage, Studio, logs/metrics
-- Pricing: usage-based, no monthly minimums; free tier covers small projects
 
 ### Stack0 Analytics — the relay is a FUNCTION, not a route
 Hosted at `analytics.stack0.dev`. No package to install; a script tag plus one HTTP endpoint. Full code: https://www.stack0.dev/docs/sdk/analytics

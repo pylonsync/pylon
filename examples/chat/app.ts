@@ -6,7 +6,7 @@ import { entity, field, policy, buildManifest } from "@pylonsync/sdk";
 // Intentionally single-tenant — this demo drops `tenantId` fields so it
 // works without a workspace-selection flow. Real multi-tenant apps re-add
 // tenantId everywhere the tenant_scope plugin should stamp/enforce; see
-// docs/ops/SIZING.md for the scaling story.
+// https://docs.pylonsync.com/operations/sizing for the scaling story.
 // ---------------------------------------------------------------------------
 
 const User = entity("User", {

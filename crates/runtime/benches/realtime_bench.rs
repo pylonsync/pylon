@@ -1,6 +1,6 @@
 //! Realtime-path microbenchmarks.
 //!
-//! These feed the SIZING.md table. Run with:
+//! These feed the table at https://docs.pylonsync.com/operations/sizing. Run with:
 //!
 //! ```sh
 //! cargo bench -p pylon-runtime --bench realtime_bench
