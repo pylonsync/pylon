@@ -10928,4 +10928,444 @@ mod privileged_user_write_tests {
         assert!(!sync_rfs.is_empty(), "expected pushed sync pull filter");
         assert!(sync_rfs.iter().all(|rf| rf == &expected_rf));
     }
+
+    #[test]
+    fn sync_push_base_seq_detects_conflicts_and_strips_server_only_fields() {
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "conflict-test".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Note".into(),
+                fields: vec![
+                    field("title", "string"),
+                    ManifestField {
+                        server_only: true,
+                        ..field("secretNote", "string")
+                    },
+                ],
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "note_open".into(),
+                entity: Some("Note".into()),
+                allow: "true".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // 1. Insert n1 -> seq 1
+            let insert_body = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-ins",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "insert",
+                    "data": { "id": "n1", "title": "v1", "secretNote": "classified" }
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &insert_body, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let seq1 = v["results"][0]["seq"].as_u64().expect("seq1");
+
+            // 2. Concurrent update lands -> seq 2
+            let update_body = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-srv-upd",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v2-server" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &update_body, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            let seq2 = v["results"][0]["seq"].as_u64().expect("seq2");
+            assert!(seq2 > seq1);
+
+            // 3. Stale offline update with base_seq = seq1 -> CONFLICT + projected server_row
+            let stale_upd = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-stale-upd",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v2-offline-stale" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &stale_upd, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["applied"], 0);
+            assert_eq!(v["results"][0]["status"], "error", "{resp}");
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(v["results"][0]["server_seq"], seq2, "{resp}");
+            assert_eq!(
+                v["results"][0]["server_row"]["title"], "v2-server",
+                "{resp}"
+            );
+            assert!(
+                v["results"][0]["server_row"].get("secretNote").is_none(),
+                "serverOnly field must be stripped from conflict server_row: {resp}"
+            );
+            // Store must remain untouched.
+            let stored = store.get_by_id("Note", "n1").unwrap().unwrap();
+            assert_eq!(stored["title"], "v2-server");
+            // Failed op_id must be forgotten so a resolved retry is not deduped.
+            assert!(!ctx.change_log.has_seen_op_id("op-stale-upd"));
+
+            // 4. Stale delete with base_seq = seq1 -> CONFLICT, row preserved
+            let stale_del = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-stale-del",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "delete",
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &stale_del, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert!(store.get_by_id("Note", "n1").unwrap().is_some());
+
+            // 5. Resolved retry with base_seq = seq2 succeeds
+            let resolved = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-resolved",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v3-merged" },
+                    "base_seq": seq2
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &resolved, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n1").unwrap().unwrap()["title"],
+                "v3-merged"
+            );
+
+            // 6. Legacy update omitting base_seq still applies (LWW backwards compat)
+            let legacy = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-legacy-lww",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v4-lww" }
+                }]
+            })
+            .to_string();
+            let (status, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &legacy, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n1").unwrap().unwrap()["title"],
+                "v4-lww"
+            );
+        });
+    }
+
+    #[test]
+    fn sync_push_base_seq_same_batch_sequential_ops_do_not_self_conflict() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Seed one initial event so cursor starts at seq 1.
+            let seed = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-seed",
+                    "entity": "Note",
+                    "row_id": "n0",
+                    "kind": "insert",
+                    "data": { "id": "n0", "title": "seed" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed, None);
+            let seq1 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Offline client creates n_off and edits it twice while cursor is still seq1.
+            let batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "b1",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "insert",
+                        "data": { "id": "n_off", "title": "draft-1" }
+                    },
+                    {
+                        "op_id": "b2",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-2" },
+                        "base_seq": seq1
+                    },
+                    {
+                        "op_id": "b3",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-3" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &batch, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["applied"], 3, "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n_off").unwrap().unwrap()["title"],
+                "draft-3"
+            );
+
+            // Retry scenario: b3 replays while a fourth offline op b4 with the
+            // same base_seq=seq1 follows in the same retried batch.
+            let retry_batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "b3",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-3" },
+                        "base_seq": seq1
+                    },
+                    {
+                        "op_id": "b4",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-4" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &retry_batch, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][1]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n_off").unwrap().unwrap()["title"],
+                "draft-4"
+            );
+        });
+    }
+
+    #[test]
+    fn sync_push_base_seq_does_not_leak_conflict_to_unauthorized_caller() {
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "conflict-auth-test".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Note".into(),
+                fields: vec![field("userId", "string"), field("title", "string")],
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "owner_only".into(),
+                entity: Some("Note".into()),
+                allow: "false".into(),
+                allow_read: Some("auth.userId == data.userId".into()),
+                allow_insert: Some("auth.userId == data.userId".into()),
+                allow_update: Some("auth.userId == data.userId".into()),
+                allow_delete: Some("auth.userId == data.userId".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let bob = AuthContext::authenticated("bob".into());
+        let alice = AuthContext::authenticated("alice".into());
+
+        with_ctx(false, &bob, |base| {
+            let bob_ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let alice_ctx = RouterContext {
+                auth_ctx: &alice,
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Bob creates and updates bob_n1 (seq 1 -> seq 2).
+            let ins = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-1",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "insert",
+                    "data": { "id": "bob_n1", "userId": "bob", "title": "private-1" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &ins, None);
+            let seq1 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let upd = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-2",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "private-2" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &upd, None);
+            let seq2 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Alice probes bob_n1 with stale base_seq -> MUST get POLICY_DENIED,
+            // never CONFLICT / server_seq / server_row.
+            let probe = serde_json::json!({
+                "changes": [{
+                    "op_id": "alice-probe-1",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "hacked" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&alice_ctx, HttpMethod::Post, "/api/sync/push", &probe, None);
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "POLICY_DENIED", "{resp}");
+            assert!(v["results"][0].get("server_seq").is_none(), "{resp}");
+            assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+
+            // Bob deletes bob_n1 (seq 3).
+            let del = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-3",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "delete",
+                    "base_seq": seq2
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &del, None);
+            let seq3 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Alice probes deleted bob_n1 -> NOT_FOUND (never leaks seq3).
+            let probe2 = serde_json::json!({
+                "changes": [{
+                    "op_id": "alice-probe-2",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "hacked" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &alice_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &probe2,
+                None,
+            );
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "NOT_FOUND", "{resp}");
+            assert!(v["results"][0].get("server_seq").is_none(), "{resp}");
+
+            // Bob's stale offline device targeting his own deleted row DOES get CONFLICT at seq3.
+            let bob_stale = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-stale-after-del",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "late-edit" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &bob_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &bob_stale,
+                None,
+            );
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(v["results"][0]["server_seq"], seq3, "{resp}");
+            assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+        });
+    }
 }

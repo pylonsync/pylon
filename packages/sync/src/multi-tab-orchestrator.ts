@@ -84,7 +84,13 @@ export interface MultiTabOrchestratorHooks {
   onMutationsAcked(opIds: string[]): void;
   /** Leader → follower: op_ids that failed server-side validation. */
   onMutationsFailed(
-    ops: { opId: string; error: string; code?: string }[],
+    ops: {
+      opId: string;
+      error: string;
+      code?: string;
+      serverSeq?: number;
+      serverRow?: Record<string, unknown> | null;
+    }[],
   ): void;
   /** Leader → followers: the leader completed a pull (see
    *  `SyncEngine.isSynced`). */
@@ -305,7 +311,13 @@ export class MultiTabOrchestrator {
 
   /** Leader → followers: per-op failures with error strings. */
   broadcastMutationsFailed(
-    ops: { opId: string; error: string; code?: string }[],
+    ops: {
+      opId: string;
+      error: string;
+      code?: string;
+      serverSeq?: number;
+      serverRow?: Record<string, unknown> | null;
+    }[],
   ): void {
     this.broadcastRaw({ type: "mutations-failed", ops });
   }
@@ -389,7 +401,13 @@ export class MultiTabOrchestrator {
       }
       case "mutations-failed": {
         const ops = msg.ops as
-          | { opId: string; error: string; code?: string }[]
+          | {
+              opId: string;
+              error: string;
+              code?: string;
+              serverSeq?: number;
+              serverRow?: Record<string, unknown> | null;
+            }[]
           | undefined;
         if (Array.isArray(ops)) this.hooks.onMutationsFailed(ops);
         break;

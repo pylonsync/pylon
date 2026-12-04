@@ -185,6 +185,27 @@ pub struct ClientChange {
     /// clients stay functional but lose idempotency on retry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
+    /// Optional optimistic-concurrency sequence watermark. When supplied on
+    /// `Update` or `Delete`, the server rejects the op with `CONFLICT` if
+    /// `(entity, row_id)` was modified at any `seq > base_seq` (or if the
+    /// change-log history between `base_seq` and the current sequence is no
+    /// longer retained). When omitted, legacy last-write-wins applies.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseSeq")]
+    pub base_seq: Option<u64>,
+}
+
+/// Outcome of [`ChangeLog::check_row_conflict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowConflictCheck {
+    /// No event for `(entity, row_id)` exists after `base_seq` across the
+    /// complete retained history back to `base_seq`.
+    Clean,
+    /// A newer event for `(entity, row_id)` exists at `server_seq > base_seq`.
+    Modified { server_seq: u64 },
+    /// The change log cannot verify whether `(entity, row_id)` changed since
+    /// `base_seq` (either `base_seq` was evicted without a contiguous disk
+    /// log, or `base_seq > current_seq` after a non-persistent restart).
+    HistoryUnavailable { server_seq: u64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +415,13 @@ pub struct ChangeLog {
     /// `append_peer` does NOT fire sinks: a peer event was already
     /// pushed to the relay by the machine that minted it.
     sinks: Vec<std::sync::Arc<dyn ChangeLogSink>>,
+    /// Set once `append_peer` has been called; peer events can arrive slightly
+    /// out of seq order, so conflict scans check the full ring instead of
+    /// stopping at the first `e.seq <= base_seq`.
+    has_peer_events: std::sync::atomic::AtomicBool,
+    /// Striped locks serializing optimistic-concurrency `base_seq` checks with
+    /// the subsequent write on `(entity, row_id)`.
+    row_push_locks: [Mutex<()>; 64],
 }
 
 /// A post-commit destination for locally-committed change events.
@@ -534,6 +562,8 @@ impl ChangeLog {
             store: None,
             op_tracker: Mutex::new(OpTracker::with_capacity(10_000)),
             sinks: Vec::new(),
+            has_peer_events: std::sync::atomic::AtomicBool::new(false),
+            row_push_locks: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 
@@ -692,6 +722,173 @@ impl ChangeLog {
     /// removes Pending entries; Applied entries are immutable history.
     pub fn forget_op_id(&self, op_id: &str) {
         self.op_tracker.lock().unwrap().forget(op_id);
+    }
+
+    /// Acquire a striped lock for `(entity, row_id)` to serialize
+    /// optimistic-concurrency `base_seq` checks with the write that follows.
+    /// Callers must never hold two row-push locks simultaneously on one thread.
+    pub fn lock_row_push(&self, entity: &str, row_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        let idx = row_lock_stripe(entity, row_id, self.row_push_locks.len());
+        self.row_push_locks[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Check whether `(entity, row_id)` has any change event recorded after
+    /// `base_seq`. Walks the in-memory ring newest-first and falls back to the
+    /// persisted `ChangeLogStore` when `base_seq` predates the in-memory window.
+    ///
+    /// Returns [`RowConflictCheck::HistoryUnavailable`] (fail-closed) when
+    /// `base_seq > current_seq` or when events between `base_seq` and the
+    /// in-memory window were evicted without a contiguous persisted log.
+    pub fn check_row_conflict(
+        &self,
+        entity: &str,
+        row_id: &str,
+        base_seq: u64,
+    ) -> RowConflictCheck {
+        let (current_seq, front_seq, store) = {
+            let events = self.events.lock().unwrap();
+            let current_seq = *self.seq.lock().unwrap();
+
+            if base_seq > current_seq {
+                return RowConflictCheck::HistoryUnavailable {
+                    server_seq: current_seq,
+                };
+            }
+            if base_seq == current_seq {
+                return RowConflictCheck::Clean;
+            }
+
+            let has_peers = self
+                .has_peer_events
+                .load(std::sync::atomic::Ordering::Acquire);
+            let mut max_in_mem: Option<u64> = None;
+            for e in events.iter().rev() {
+                if !has_peers && e.seq <= base_seq {
+                    break;
+                }
+                if e.seq > base_seq && e.entity == entity && e.row_id == row_id {
+                    max_in_mem = Some(max_in_mem.map_or(e.seq, |m| m.max(e.seq)));
+                    if !has_peers {
+                        break;
+                    }
+                }
+            }
+            if let Some(server_seq) = max_in_mem {
+                return RowConflictCheck::Modified { server_seq };
+            }
+
+            let oldest = if has_peers {
+                events.iter().map(|e| e.seq).min()
+            } else {
+                events.front().map(|e| e.seq)
+            };
+            match oldest {
+                Some(front_seq) if base_seq.saturating_add(1) >= front_seq => {
+                    return RowConflictCheck::Clean;
+                }
+                Some(front_seq) => (current_seq, front_seq, self.store.clone()),
+                None => (
+                    current_seq,
+                    current_seq.saturating_add(1),
+                    self.store.clone(),
+                ),
+            }
+        };
+
+        let Some(store) = store else {
+            return RowConflictCheck::HistoryUnavailable {
+                server_seq: current_seq,
+            };
+        };
+
+        // `base_seq` predates the in-memory ring. Page through the persisted
+        // log from `base_seq` up to `front_seq - 1`, checking contiguity so a
+        // pruned or dropped gap never masks a real modification.
+        const PAGE_SIZE: usize = 512;
+        let mut cursor = base_seq;
+        let mut latest_match: Option<u64> = None;
+        while cursor.saturating_add(1) < front_seq {
+            let Some(page) = store.pull_range(cursor, PAGE_SIZE) else {
+                return match latest_match {
+                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                    None => RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    },
+                };
+            };
+            if page.is_empty() {
+                return match latest_match {
+                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                    None => RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    },
+                };
+            }
+            let expected_first = cursor.saturating_add(1);
+            let mut prev_seq: Option<u64> = None;
+            let mut contiguous = page.first().map(|e| e.seq) == Some(expected_first);
+            for e in &page {
+                if let Some(p) = prev_seq {
+                    if e.seq != p.saturating_add(1) {
+                        contiguous = false;
+                    }
+                }
+                prev_seq = Some(e.seq);
+                if e.seq >= front_seq {
+                    break;
+                }
+                if e.entity == entity && e.row_id == row_id {
+                    latest_match = Some(latest_match.map_or(e.seq, |m| m.max(e.seq)));
+                }
+            }
+            if !contiguous {
+                return match latest_match {
+                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                    None => RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    },
+                };
+            }
+            let last_seq = page.last().map(|e| e.seq).unwrap_or(cursor);
+            if last_seq <= cursor {
+                return match latest_match {
+                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                    None => RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    },
+                };
+            }
+            cursor = last_seq;
+        }
+
+        match latest_match {
+            Some(server_seq) => RowConflictCheck::Modified { server_seq },
+            None => RowConflictCheck::Clean,
+        }
+    }
+
+    /// Look up the recorded `data` payload (post-row for Insert/Update, or
+    /// pre-delete snapshot for Delete) for a specific `seq`. Used on conflict
+    /// paths when a row was deleted so policy checks can still evaluate
+    /// against the pre-delete snapshot without leaking existence to
+    /// unauthorized callers.
+    pub fn event_data_at_seq(&self, target_seq: u64) -> Option<serde_json::Value> {
+        let store = {
+            let events = self.events.lock().unwrap();
+            if let Some(ev) = events.iter().rev().find(|e| e.seq == target_seq) {
+                return ev.data.clone();
+            }
+            self.store.clone()
+        };
+        let store = store?;
+        let since = target_seq.saturating_sub(1);
+        store
+            .pull_range(since, 8)?
+            .into_iter()
+            .find(|e| e.seq == target_seq)
+            .and_then(|e| e.data)
     }
 
     /// Current highest assigned sequence number. Reads the seq counter
@@ -866,6 +1063,8 @@ impl ChangeLog {
     pub fn append_peer(&self, event: ChangeEvent) {
         let mut events = self.events.lock().unwrap();
         let mut seq = self.seq.lock().unwrap();
+        self.has_peer_events
+            .store(true, std::sync::atomic::Ordering::Release);
         if event.seq > *seq {
             *seq = event.seq;
         }
@@ -1088,6 +1287,21 @@ fn now_iso8601() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{}Z", ts)
+}
+
+fn row_lock_stripe(entity: &str, row_id: &str, stripes: usize) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in entity.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= 0x1f;
+    hash = hash.wrapping_mul(0x100000001b3);
+    for b in row_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % stripes
 }
 
 // ---------------------------------------------------------------------------
@@ -1528,6 +1742,7 @@ mod tests {
                 kind: ChangeKind::Insert,
                 data: Some(serde_json::json!({"name": "Alice"})),
                 op_id: None,
+                base_seq: None,
             }],
             client_id: Some("cl_123".into()),
         };
@@ -2155,5 +2370,133 @@ mod tests {
         assert_eq!(resp.changes.first().map(|e| e.seq), Some(2));
         assert_eq!(resp.changes.last().map(|e| e.seq), Some(5));
         assert_eq!(resp.cursor.last_seq, 5);
+    }
+
+    #[test]
+    fn client_change_deserializes_base_seq_and_camel_case_alias() {
+        let snake: ClientChange = serde_json::from_str(
+            r#"{"entity":"Task","row_id":"t1","kind":"update","data":{"title":"x"},"base_seq":42}"#,
+        )
+        .unwrap();
+        assert_eq!(snake.base_seq, Some(42));
+
+        let camel: ClientChange =
+            serde_json::from_str(r#"{"entity":"Task","row_id":"t1","kind":"delete","baseSeq":99}"#)
+                .unwrap();
+        assert_eq!(camel.base_seq, Some(99));
+
+        let omitted: ClientChange =
+            serde_json::from_str(r#"{"entity":"Task","row_id":"t1","kind":"delete"}"#).unwrap();
+        assert_eq!(omitted.base_seq, None);
+    }
+
+    #[test]
+    fn check_row_conflict_detects_in_memory_modifications_and_clean_rows() {
+        let log = ChangeLog::new();
+        let s1 = log.append("Task", "t1", ChangeKind::Insert, None);
+        let s2 = log.append("Task", "t2", ChangeKind::Insert, None);
+        let s3 = log.append("Task", "t1", ChangeKind::Update, None);
+        let s4 = log.append("Task", "t2", ChangeKind::Update, None);
+
+        // t1 was updated at s3; base_seq=s1 or s2 conflicts at s3, base_seq=s3 or s4 is clean.
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s1),
+            RowConflictCheck::Modified { server_seq: s3 }
+        );
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s2),
+            RowConflictCheck::Modified { server_seq: s3 }
+        );
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s3),
+            RowConflictCheck::Clean
+        );
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s4),
+            RowConflictCheck::Clean
+        );
+        // base_seq ahead of current_seq fails closed (server restarted without log).
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s4 + 5),
+            RowConflictCheck::HistoryUnavailable { server_seq: s4 }
+        );
+    }
+
+    #[test]
+    fn check_row_conflict_falls_back_to_store_when_evicted_and_fails_closed_on_gap() {
+        // Intact store: detects evicted modification and confirms clean rows.
+        let intact = std::sync::Arc::new(GappedStore {
+            events: Mutex::new(Vec::new()),
+            drop_seq: 0,
+        });
+        let log = ChangeLog::with_capacity(2).with_store(intact);
+        let s1 = log.append("Task", "t1", ChangeKind::Insert, None);
+        let s2 = log.append("Task", "t1", ChangeKind::Update, None);
+        let _s3 = log.append("Task", "t2", ChangeKind::Insert, None);
+        let _s4 = log.append("Task", "t3", ChangeKind::Insert, None);
+        let _s5 = log.append("Task", "t4", ChangeKind::Insert, None);
+
+        // Ring holds [4, 5]; s2 is only in the persisted store.
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", s1),
+            RowConflictCheck::Modified { server_seq: s2 }
+        );
+        // t99 was never modified; intact store proves clean back to s1.
+        assert_eq!(
+            log.check_row_conflict("Task", "t99", s1),
+            RowConflictCheck::Clean
+        );
+
+        // Without a store, evicted history fails closed.
+        let mem_only = ChangeLog::with_capacity(2);
+        for i in 1..=5 {
+            mem_only.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+        }
+        assert_eq!(
+            mem_only.check_row_conflict("Task", "t99", 1),
+            RowConflictCheck::HistoryUnavailable { server_seq: 5 }
+        );
+
+        // Gapped store also fails closed when no match was found.
+        let gapped = std::sync::Arc::new(GappedStore {
+            events: Mutex::new(Vec::new()),
+            drop_seq: 3,
+        });
+        let gapped_log = ChangeLog::with_capacity(2).with_store(gapped);
+        for i in 1..=5 {
+            gapped_log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+        }
+        assert_eq!(
+            gapped_log.check_row_conflict("Task", "t99", 1),
+            RowConflictCheck::HistoryUnavailable { server_seq: 5 }
+        );
+    }
+
+    #[test]
+    fn check_row_conflict_handles_out_of_order_peer_events() {
+        let log = ChangeLog::new();
+        log.append_peer(ChangeEvent {
+            seq: 10,
+            entity: "Task".into(),
+            row_id: "t1".into(),
+            kind: ChangeKind::Update,
+            data: None,
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        });
+        // Out-of-order peer event with lower seq appended after seq 10.
+        log.append_peer(ChangeEvent {
+            seq: 5,
+            entity: "Task".into(),
+            row_id: "t2".into(),
+            kind: ChangeKind::Update,
+            data: None,
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        });
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", 8),
+            RowConflictCheck::Modified { server_seq: 10 }
+        );
     }
 }

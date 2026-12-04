@@ -80,6 +80,34 @@ export interface PushOpResult {
   status: "applied" | "replayed" | "pending" | "error" | "deduped";
   seq?: number;
   error?: { code: string; message: string } | string;
+  /** Authoritative sequence that superseded `base_seq` on a `CONFLICT` error. */
+  server_seq?: number;
+  /** Policy-checked, replication-projected server row returned on `CONFLICT` when visible. */
+  server_row?: Row | null;
+}
+
+/**
+ * Conflict detail delivered to `SyncEngineConfig.onConflict` (and attached
+ * to `MutationRejectedError`) when an update/delete carrying `base_seq`
+ * collides with a newer server change.
+ */
+export interface SyncConflict {
+  opId: string;
+  entity: string;
+  rowId: string;
+  kind: "update" | "delete";
+  /** Local patch that was attempted (`undefined` for deletes). */
+  localData?: Row;
+  /** Local row snapshot captured before the optimistic mutation, if any. */
+  prevRow?: Row | null;
+  /** Client's optimistic-concurrency watermark (`base_seq`). */
+  baseSeq?: number;
+  /** Authoritative server sequence that superseded `baseSeq`. */
+  serverSeq?: number;
+  /** Current server row (projected) when visible to the caller. */
+  serverRow?: Row | null;
+  /** Server error message. */
+  message: string;
 }
 
 export interface PushResponse {
@@ -101,6 +129,12 @@ export interface ClientChange {
    * the same logical mutation — the `MutationQueue` does so automatically.
    */
   op_id?: string;
+  /**
+   * Optional optimistic-concurrency watermark. When supplied on `update` or
+   * `delete`, the server rejects the op with `CONFLICT` (plus `server_seq`
+   * and visible `server_row`) if the row changed after `base_seq`.
+   */
+  base_seq?: number;
 }
 
 /**

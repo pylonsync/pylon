@@ -142,6 +142,7 @@ export type {
   ReactiveSpec,
   ResolvedSession,
   Row,
+  SyncConflict,
   SyncConnectionStatus,
   SyncCursor,
   TransportType,
@@ -167,6 +168,7 @@ import type {
   ReactiveSpec,
   ResolvedSession,
   Row,
+  SyncConflict,
   SyncConnectionStatus,
   SyncCursor,
   TransportType,
@@ -305,6 +307,21 @@ export interface SyncEngineConfig {
   /** Cap on the bytes `queueUpload` keeps on the device. Default 200 MB.
    *  Past it `queueUpload` throws `UploadQueueFullError`. */
   maxQueuedUploadBytes?: number;
+  /**
+   * Enable optimistic-concurrency conflict detection on `update()` and
+   * `delete()` writes. When `true` and the client has synced past seq 0,
+   * queued updates/deletes carry `base_seq: cursor.last_seq`. If another
+   * writer modified the row at a higher seq before the push lands, the server
+   * rejects that op with `CONFLICT` instead of silently overwriting it.
+   * Default `false` (last-write-wins).
+   */
+  conflictDetection?: boolean;
+  /**
+   * Callback fired whenever a pushed update/delete is rejected with `CONFLICT`
+   * (whether `conflictDetection` is enabled globally or `{ baseSeq }` was
+   * passed on a single call).
+   */
+  onConflict?: (conflict: SyncConflict) => void;
 }
 
 /**
@@ -794,7 +811,11 @@ export class SyncEngine {
    * is signed in, and `OWNER_UNKNOWN` when it is not yet known who is
    * signed in (or the write predates owner tracking). Dismiss those.
    */
-  async retryWrite(id: string, data?: Row): Promise<string> {
+  async retryWrite(
+    id: string,
+    data?: Row,
+    opts?: { baseSeq?: number },
+  ): Promise<string> {
     if (this.uploads.get(id)) {
       // An upload is sent as it was queued; `data` does not apply.
       await this.uploads.retry(id);
@@ -828,7 +849,25 @@ export class SyncEngine {
     const { entity, row_id: rowId, kind } = m.change;
     const before = this.store.get(entity, rowId);
     const prev = before ? { ...before } : null;
-    const newId = this.mutations.retry(id, data, kind === "insert" ? undefined : prev);
+    // Refresh `base_seq` on retry when conflict detection is active (or the
+    // original op used `base_seq`), taking max(cursor.last_seq, m.serverSeq)
+    // so an immediate retry inside `onConflict` succeeds against the observed
+    // server version without re-sending the stale watermark.
+    let refreshedBaseSeq: number | null | undefined;
+    if (kind !== "insert") {
+      if (opts?.baseSeq !== undefined) {
+        refreshedBaseSeq = opts.baseSeq;
+      } else if (this.config.conflictDetection || m.change.base_seq !== undefined) {
+        const latest = Math.max(this.cursor.last_seq, m.serverSeq ?? 0);
+        refreshedBaseSeq = latest > 0 ? latest : null;
+      }
+    }
+    const newId = this.mutations.retry(
+      id,
+      data,
+      kind === "insert" ? undefined : prev,
+      refreshedBaseSeq,
+    );
     const change = this.mutations.get(newId)!.change;
     if (kind === "insert") {
       this.store.optimisticInsertWithId(entity, rowId, change.data ?? { id: rowId });
@@ -1450,24 +1489,35 @@ export class SyncEngine {
         }
       },
       onMutationsFailed: (
-        ops: { opId: string; error: string; code?: string }[],
+        ops: {
+          opId: string;
+          error: string;
+          code?: string;
+          serverSeq?: number;
+          serverRow?: Row | null;
+        }[],
       ) => {
         // The leader pushed this follower's forwarded mutation and the
         // server rejected it. Roll back the follower's OWN optimistic
         // ghost (the leader already rolled back its copy) — calling
         // markFailed alone left the ghost row stuck in the very tab the
-        // user is looking at. failPushedMutation restores prevRow for
-        // update/delete and removes the insert ghost, then marks failed.
+        // user is looking at. failPushedMutation restores prevRow (or
+        // serverRow on CONFLICT) for update/delete and removes the insert
+        // ghost, then marks failed.
         for (const op of ops) {
           const m = this.mutations.get(op.opId);
+          const meta =
+            op.serverSeq !== undefined || op.serverRow !== undefined
+              ? { serverSeq: op.serverSeq, serverRow: op.serverRow }
+              : undefined;
           if (op.code === "DISCARDED") {
             // Another user is signed in: drop it without restoring rows
             // of the old identity's replica.
             this.mutations.discard(op.opId);
           } else if (m) {
-            this.failPushedMutation(m, op.error, op.code);
+            this.failPushedMutation(m, op.error, op.code, meta);
           } else {
-            this.mutations.markFailed(op.opId, op.error, op.code);
+            this.mutations.markFailed(op.opId, op.error, op.code, meta);
           }
         }
       },
@@ -4104,6 +4154,7 @@ export class SyncEngine {
       // Test: `push_partial_failure_maps_results_by_op_id`.
       const appliedIds: string[] = [];
       let maxAppliedSeq = 0;
+      let maxConflictSeq = 0;
       let hasInFlightDedupe = false;
       if (Array.isArray(resp.results)) {
         const byOpId = new Map<string, PushOpResult>();
@@ -4147,7 +4198,18 @@ export class SyncEngine {
               typeof r.error === "object" && r.error !== null
                 ? r.error.code
                 : undefined;
-            this.failPushedMutation(m, msg, code);
+            const serverSeq =
+              typeof r.server_seq === "number" ? r.server_seq : undefined;
+            const serverRow =
+              r.server_row !== undefined ? r.server_row : undefined;
+            if (serverSeq !== undefined && serverSeq > maxConflictSeq) {
+              maxConflictSeq = serverSeq;
+            }
+            const meta =
+              serverSeq !== undefined || serverRow !== undefined
+                ? { serverSeq, serverRow }
+                : undefined;
+            this.failPushedMutation(m, msg, code, meta);
           }
         }
       } else {
@@ -4180,14 +4242,26 @@ export class SyncEngine {
       // dedupe) get neither — the leader will retry, and a later push
       // will broadcast a real ack.
       const ackedOpIds: string[] = [];
-      const failedOps: { opId: string; error: string; code?: string }[] = [];
+      const failedOps: {
+        opId: string;
+        error: string;
+        code?: string;
+        serverSeq?: number;
+        serverRow?: Row | null;
+      }[] = [];
       for (const m of pending) {
         const opId = m.change.op_id;
         if (typeof opId !== "string") continue;
         if (m.status === "applied") {
           ackedOpIds.push(opId);
         } else if (m.status === "failed") {
-          failedOps.push({ opId, error: m.error ?? "unknown", code: m.errorCode });
+          failedOps.push({
+            opId,
+            error: m.error ?? "unknown",
+            code: m.errorCode,
+            ...(m.serverSeq !== undefined ? { serverSeq: m.serverSeq } : {}),
+            ...(m.serverRow !== undefined ? { serverRow: m.serverRow } : {}),
+          });
         }
       }
       if (ackedOpIds.length > 0) {
@@ -4199,13 +4273,11 @@ export class SyncEngine {
 
       this.mutations.clear();
 
-      // Catch-up pull: if the server confirmed an apply at a seq
-      // ahead of our local cursor, request the delta now so the
-      // local replica picks up server-side defaults / plugin fields
-      // / linked rows without waiting for the WS broadcast (the WS
-      // event is the happy path; this is the fallback for
-      // dropped/delayed frames).
-      if (maxAppliedSeq > this.cursor.last_seq) {
+      // Catch-up pull: if the server confirmed an apply OR reported a newer
+      // conflict seq ahead of our local cursor, pull now so the local replica
+      // converges to the server's latest state (including deletes/defaults)
+      // without waiting for WS broadcast.
+      if (Math.max(maxAppliedSeq, maxConflictSeq) > this.cursor.last_seq) {
         // Fire-and-forget — pull() is internally serialized via
         // inFlightPull so concurrent triggers from WS + this branch
         // coalesce.
@@ -4374,26 +4446,45 @@ export class SyncEngine {
     m: PendingMutation,
     error: string,
     code?: string,
+    meta?: { serverSeq?: number; serverRow?: Row | null },
   ): void {
     const { entity, row_id, kind } = m.change;
     if (kind === "insert") {
       // No tombstone — a future legitimate insert of this id must work.
       this.store.rollbackOptimisticInsert(entity, row_id);
     } else if (kind === "update" || kind === "delete") {
-      // Restore the captured pre-mutation row (update: prior field
-      // values; delete: bring it back AND clear the optimistic tombstone
-      // fence). `prevRow === null` means the row didn't exist pre-mutation
-      // → remove + un-fence. `prevRow === undefined` means THIS engine
-      // never captured a snapshot — i.e. the optimistic change wasn't
-      // applied to this store (a forwarded op whose prevRow didn't
-      // thread). Touching the store then would delete a canonical row we
-      // still hold, so leave it untouched and let pull/reconcile
-      // reconverge. The `!== undefined` guard distinguishes the two.
-      if (m.prevRow !== undefined) {
+      // On CONFLICT with a visible authoritative `serverRow`, converge the
+      // local store directly to the server's latest row rather than rolling
+      // back to an older `prevRow`. Otherwise restore the captured `prevRow`.
+      if (code === "CONFLICT" && meta?.serverRow !== undefined) {
+        this.store.restoreRow(entity, row_id, meta.serverRow);
+      } else if (m.prevRow !== undefined) {
         this.store.restoreRow(entity, row_id, m.prevRow);
       }
     }
-    this.mutations.markFailed(m.id, error, code);
+    this.mutations.markFailed(m.id, error, code, meta);
+    if (
+      code === "CONFLICT" &&
+      (kind === "update" || kind === "delete") &&
+      this.config.onConflict
+    ) {
+      try {
+        this.config.onConflict({
+          opId: m.id,
+          entity,
+          rowId: row_id,
+          kind,
+          localData: m.change.data,
+          prevRow: m.prevRow,
+          baseSeq: m.change.base_seq,
+          serverSeq: meta?.serverSeq,
+          serverRow: meta?.serverRow,
+          message: error,
+        });
+      } catch (err) {
+        console.warn("[sync] onConflict handler threw:", err);
+      }
+    }
   }
 
   /** Insert a row with optimistic local update.
@@ -4458,20 +4549,31 @@ export class SyncEngine {
 
   /** Update a row with optimistic local update. Settles like `insert`:
    *  rejects with a `MutationRejectedError` (after restoring the prior
-   *  value) when the server rejects the write. */
-  async update(entity: string, id: string, data: Partial<Row>): Promise<void> {
+   *  value, or the server row on `CONFLICT`) when the server rejects the write. */
+  async update(
+    entity: string,
+    id: string,
+    data: Partial<Row>,
+    opts?: { baseSeq?: number },
+  ): Promise<void> {
     // Snapshot the pre-update row BEFORE applying the optimistic merge so
     // a rejected push can restore the exact prior value (see
     // failPushedMutation). Clone — the live row is mutated in place.
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
     this.store.optimisticUpdate(entity, id, data);
+    const baseSeq =
+      opts?.baseSeq ??
+      (this.config.conflictDetection && this.cursor.last_seq > 0
+        ? this.cursor.last_seq
+        : undefined);
     const opId = this.mutations.add(
       {
         entity,
         row_id: id,
         kind: "update",
         data: data as Row,
+        ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
       },
       prev,
       this.currentOwner(),
@@ -4481,19 +4583,29 @@ export class SyncEngine {
   }
 
   /** Delete a row with optimistic local update. Settles like `insert`:
-   *  rejects with a `MutationRejectedError` (after restoring the row)
-   *  when the server rejects the delete. */
-  async delete(entity: string, id: string): Promise<void> {
+   *  rejects with a `MutationRejectedError` (after restoring the row, or
+   *  the server row on `CONFLICT`) when the server rejects the delete. */
+  async delete(
+    entity: string,
+    id: string,
+    opts?: { baseSeq?: number },
+  ): Promise<void> {
     // Snapshot the row before removing it so a rejected delete can bring
     // it back (and clear the optimistic tombstone).
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
     this.store.optimisticDelete(entity, id);
+    const baseSeq =
+      opts?.baseSeq ??
+      (this.config.conflictDetection && this.cursor.last_seq > 0
+        ? this.cursor.last_seq
+        : undefined);
     const opId = this.mutations.add(
       {
         entity,
         row_id: id,
         kind: "delete",
+        ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
       },
       prev,
       this.currentOwner(),
