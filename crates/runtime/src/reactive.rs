@@ -1558,20 +1558,17 @@ mod tests {
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
 
         // While the first subscription is still blocked inside `fn_ops.call`,
-        // the other 3 workers must execute all 7 remaining subscriptions.
+        // the other 3 workers must execute and finish all 7 remaining
+        // subscriptions (leaving only the blocked subscription in `running`).
         wait_until(
             "fast subscriptions completed while slow sub is blocked",
-            || fns.calls.lock().unwrap().len() == 8,
+            || {
+                let inner = reg.inner.lock().unwrap();
+                fns.calls.lock().unwrap().len() == 8
+                    && inner.running.len() == 1
+                    && inner.dirty.is_empty()
+            },
         );
-        {
-            let inner = reg.inner.lock().unwrap();
-            assert_eq!(
-                inner.running.len(),
-                1,
-                "only the blocked subscription should still be running"
-            );
-            assert!(inner.dirty.is_empty());
-        }
 
         // Invalidate the blocked subscription repeatedly while it is running;
         // it must coalesce into a single follow-up run after release, never
