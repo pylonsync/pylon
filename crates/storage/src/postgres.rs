@@ -1929,6 +1929,31 @@ pub mod live {
             valid_columns: &[String],
             count: bool,
         ) -> Result<(String, Vec<JsonParam>), StorageError> {
+            Self::build_filtered_sql_with_extra(
+                entity,
+                filter,
+                valid_columns,
+                count,
+                false,
+                |_, _| None,
+            )
+        }
+
+        /// Variant of [`Self::build_filtered_sql`] that aliases the main table
+        /// as `t` when `alias_t` is true and invokes `extra_where(first_param,
+        /// &mut params)` to append a store-side `RowFilter` SQL predicate to
+        /// the `WHERE` clause before `ORDER BY` / `LIMIT` / `OFFSET`.
+        pub(crate) fn build_filtered_sql_with_extra<F>(
+            entity: &str,
+            filter: &serde_json::Value,
+            valid_columns: &[String],
+            count: bool,
+            alias_t: bool,
+            extra_where: F,
+        ) -> Result<(String, Vec<JsonParam>), StorageError>
+        where
+            F: FnOnce(usize, &mut Vec<JsonParam>) -> Option<String>,
+        {
             let empty = serde_json::Map::new();
             let obj = filter.as_object().unwrap_or(&empty);
 
@@ -1942,11 +1967,16 @@ pub mod live {
                     })
                 }
             };
+            let col_ref = |col: &str| -> String {
+                if alias_t {
+                    format!("t.{}", quote_ident(col))
+                } else {
+                    quote_ident(col)
+                }
+            };
 
             let mut where_clauses: Vec<String> = Vec::new();
             let mut order_clause = String::new();
-            let mut limit_clause = String::new();
-            let mut offset_clause = String::new();
             // Captured raw, then bounded before the SQL is built (see
             // query_max_limit): clamp a client $limit and default a missing
             // one to the cap so an uncapped SELECT can't scan a whole table
@@ -1961,34 +1991,20 @@ pub mod live {
             for (key, val) in obj {
                 match key.as_str() {
                     "$search" => {
-                        // PG full-text via the entity's `_fts_<entity>`
-                        // shadow table: `id IN (SELECT entity_id FROM
-                        // _fts_<E> WHERE tsv @@ plainto_tsquery(...))`.
-                        // Mirrors the SQLite path that joins the FTS5
-                        // virtual table; the join here is a subquery so
-                        // it composes with arbitrary other predicates
-                        // (`$gt`, `$in`, etc.) in the same WHERE.
                         let raw = match val {
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        // Bind as a normal text param so all the
-                        // existing placeholder-numbering and binding
-                        // logic applies. The SQL uses the placeholder
-                        // inside `plainto_tsquery('english', $N)`.
-                        // Positioning logic mirrors the `$in` arm: the
-                        // value will land at `planned.len()+1` because
-                        // the materialization pass below pushes one
-                        // param per planned item in order.
                         let placeholder_n = planned.len() + 1;
+                        let id_ref = if alias_t {
+                            "t.id".to_string()
+                        } else {
+                            format!("{}.id", quote_ident(entity))
+                        };
                         where_clauses.push(format!(
-                            "{}.id IN (SELECT entity_id FROM \"_fts_{entity}\" \
+                            "{id_ref} IN (SELECT entity_id FROM \"_fts_{entity}\" \
                                        WHERE tsv @@ plainto_tsquery('english', ${placeholder_n}))",
-                            quote_ident(entity),
                         ));
-                        // Reuse the IN-style sentinel so the
-                        // materialization pass below pushes the param
-                        // without re-emitting a where_clause for it.
                         planned.push((
                             format!("__search_{}", planned.len()),
                             "__INLINE__".into(),
@@ -2004,7 +2020,7 @@ pub mod live {
                                     "desc" | "DESC" => "DESC",
                                     _ => "ASC",
                                 };
-                                parts.push(format!("{} {d}", quote_ident(col)));
+                                parts.push(format!("{} {d}", col_ref(col)));
                             }
                             if !parts.is_empty() {
                                 order_clause = format!(" ORDER BY {}", parts.join(", "));
@@ -2027,10 +2043,8 @@ pub mod live {
                             serde_json::Value::Object(ops) => {
                                 for (op, v) in ops {
                                     match op.as_str() {
-                                        // `{ $not: null }` is "has a value".
-                                        // SQL's `!= NULL` is never true.
                                         "$not" if v.is_null() => where_clauses
-                                            .push(format!("{} IS NOT NULL", quote_ident(field))),
+                                            .push(format!("{} IS NOT NULL", col_ref(field))),
                                         "$not" => planned.push((
                                             field.into(),
                                             "!=".into(),
@@ -2053,16 +2067,6 @@ pub mod live {
                                             value_to_pg(v),
                                         )),
                                         "$like" => {
-                                            // Wrap in `%...%` to match the
-                                            // SQLite path's substring
-                                            // semantics. Pre-fix divergence:
-                                            // SQLite wrapped, PG forwarded
-                                            // literally — `{name: {$like: "ann"}}`
-                                            // matched "Joanne" on SQLite but
-                                            // nothing on PG. Caller-supplied
-                                            // wildcards inside the value still
-                                            // work (`%j_n%` etc.) because we
-                                            // only add wraps, never strip.
                                             let raw = match v {
                                                 serde_json::Value::String(s) => s.clone(),
                                                 other => other.to_string(),
@@ -2076,16 +2080,6 @@ pub mod live {
                                         "$in" => {
                                             if let Some(arr) = v.as_array() {
                                                 if arr.is_empty() {
-                                                    // `field IN ()` is invalid
-                                                    // SQL on PG (and on SQLite
-                                                    // too, technically — its
-                                                    // path also short-circuits).
-                                                    // An empty $in matches
-                                                    // nothing; emit a guaranteed-
-                                                    // false predicate so the
-                                                    // parser doesn't choke and
-                                                    // the result set comes back
-                                                    // empty.
                                                     where_clauses.push("FALSE".into());
                                                 } else {
                                                     let placeholders: Vec<String> = (0..arr.len())
@@ -2095,7 +2089,7 @@ pub mod live {
                                                         .collect();
                                                     where_clauses.push(format!(
                                                         "{} IN ({})",
-                                                        quote_ident(field),
+                                                        col_ref(field),
                                                         placeholders.join(", "),
                                                     ));
                                                     for x in arr {
@@ -2112,10 +2106,8 @@ pub mod live {
                                     }
                                 }
                             }
-                            // `{ field: null }` is "has no value". SQL's
-                            // `= NULL` is never true.
                             serde_json::Value::Null => {
-                                where_clauses.push(format!("{} IS NULL", quote_ident(field)))
+                                where_clauses.push(format!("{} IS NULL", col_ref(field)))
                             }
                             _ => planned.push((field.into(), "=".into(), value_to_pg(val))),
                         }
@@ -2127,12 +2119,17 @@ pub mod live {
             let mut params: Vec<JsonParam> = Vec::with_capacity(planned.len());
             for (field, op, v) in &planned {
                 if op == "__INLINE__" {
-                    // Already emitted via the IN-clause path; just push the value.
                     params.push(v.clone());
                 } else {
                     let placeholder = format!("${}", params.len() + 1);
-                    where_clauses.push(format!("{} {} {}", quote_ident(field), op, placeholder));
+                    where_clauses.push(format!("{} {} {}", col_ref(field), op, placeholder));
                     params.push(v.clone());
+                }
+            }
+
+            if let Some(extra) = extra_where(params.len() + 1, &mut params) {
+                if extra != "TRUE" {
+                    where_clauses.push(format!("({extra})"));
                 }
             }
 
@@ -2141,34 +2138,29 @@ pub mod live {
             } else {
                 format!(" WHERE {}", where_clauses.join(" AND "))
             };
+            let from_sql = if alias_t {
+                format!("{} t", quote_ident(entity))
+            } else {
+                quote_ident(entity)
+            };
             if count {
-                let sql = format!("SELECT COUNT(*) FROM {}{}", quote_ident(entity), where_sql);
+                let sql = format!("SELECT COUNT(*) FROM {from_sql}{where_sql}");
                 return Ok((sql, params));
             }
-            // Default deterministic order when the caller didn't pass
-            // `$order` — matches the SQLite path. Without this,
-            // identical queries return rows in different orders across
-            // backends, which makes paginated APIs flaky.
             let final_order = if order_clause.is_empty() {
-                format!(" ORDER BY {}", quote_ident("id"))
+                format!(" ORDER BY {}", col_ref("id"))
             } else {
                 order_clause
             };
-            // Bound the result set: clamp a client $limit and default a
-            // missing one to the cap.
             let effective_limit = pylon_kernel::util::effective_query_limit(client_limit);
-            limit_clause = format!(" LIMIT {effective_limit}");
-            offset_clause = match client_offset {
+            let limit_clause = format!(" LIMIT {effective_limit}");
+            let offset_clause = match client_offset {
                 Some(off) => format!(" OFFSET {off}"),
                 None => String::new(),
             };
+            let select_cols = if alias_t { "t.*" } else { "*" };
             let sql = format!(
-                "SELECT * FROM {}{}{}{}{}",
-                quote_ident(entity),
-                where_sql,
-                final_order,
-                limit_clause,
-                offset_clause,
+                "SELECT {select_cols} FROM {from_sql}{where_sql}{final_order}{limit_clause}{offset_clause}"
             );
 
             Ok((sql, params))
@@ -3604,5 +3596,46 @@ mod tests {
             explicit_sql.contains("LIMIT 5"),
             "explicit $limit should be preserved: {explicit_sql}"
         );
+    }
+
+    #[cfg(feature = "postgres-live")]
+    #[test]
+    fn build_filtered_sql_with_extra_aliases_table_and_appends_row_filter() {
+        let cols = vec!["orgId".to_string(), "status".to_string()];
+        let filter = serde_json::json!({
+            "status": "open",
+            "$search": "urgent",
+            "$order": { "status": "desc" },
+            "$limit": 10,
+            "$offset": 5,
+        });
+        let (sql, params) = live::LivePostgresAdapter::build_filtered_sql_with_extra(
+            "Task",
+            &filter,
+            &cols,
+            false,
+            true,
+            |first_param, params| {
+                params.push(JsonParam::Text("org_me".into()));
+                Some(format!("t.\"orgId\" = ${first_param}"))
+            },
+        )
+        .unwrap();
+
+        assert!(
+            sql.starts_with("SELECT t.* FROM \"Task\" t WHERE "),
+            "expected aliased SELECT: {sql}"
+        );
+        assert!(
+            sql.contains("t.id IN (SELECT entity_id FROM \"_fts_Task\""),
+            "expected aliased $search id ref: {sql}"
+        );
+        assert!(
+            sql.contains("(t.\"orgId\" = $3)"),
+            "expected pushed row filter with next param index: {sql}"
+        );
+        assert!(sql.contains("ORDER BY t.\"status\" DESC"), "{sql}");
+        assert!(sql.contains("LIMIT 10 OFFSET 5"), "{sql}");
+        assert_eq!(params.len(), 3);
     }
 }
