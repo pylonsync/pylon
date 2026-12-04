@@ -26,15 +26,23 @@
  * ```
  */
 
-import type { Row } from "@pylonsync/sync";
+import type { Row, SyncEngine } from "@pylonsync/sync";
 import { db as untypedDb } from "./db";
 import type {
   QueryOptions,
+  OptimisticBuilder,
+  AggregateSpec,
+  SearchSpec,
   UseQueryReturn,
   UseQueryOneReturn,
+  UseReactiveQueryReturn,
   UseMutationReturn,
   UseInfiniteQueryReturn,
+  UseAggregateReturn,
+  UseSearchReturn,
 } from "./hooks";
+import type { QueuedUploadHandle, QueueUploadOptions } from "./offlineUploads";
+import type { UploadedFile, UploadFileOptions } from "./index";
 
 // ---------------------------------------------------------------------------
 // Schema shape
@@ -52,8 +60,15 @@ export interface AgentDBSchema {
   queries: Record<string, { input: unknown; output: unknown }>;
 }
 
+/** Typed entity-level optimistic CRUD handles returned by `db.useEntity(entity)`. */
+export interface TypedEntityMutation<T> {
+  insert: (data: Partial<T>) => ReturnType<typeof untypedDb.insert>;
+  update: (id: string, data: Partial<T>) => ReturnType<typeof untypedDb.update>;
+  remove: (id: string) => ReturnType<typeof untypedDb.delete>;
+}
+
 // ---------------------------------------------------------------------------
-// TypedDb — mirrors `db` but with generics keyed on the schema
+// TypedDb — mirrors `db` with generics keyed on the generated schema
 // ---------------------------------------------------------------------------
 
 export interface TypedDb<S extends AgentDBSchema> {
@@ -69,9 +84,16 @@ export interface TypedDb<S extends AgentDBSchema> {
     id: string
   ): UseQueryOneReturn<S["entities"][K]>;
 
-  /** Server-side function call with typed input/output. */
+  /** Convex-style reactive server query with typed input/output. */
+  useReactiveQuery<K extends keyof S["queries"]>(
+    fnName: K,
+    args?: S["queries"][K]["input"]
+  ): UseReactiveQueryReturn<S["queries"][K]["output"]>;
+
+  /** Server-side function call with typed input/output and optional optimistic builder. */
   useMutation<K extends keyof S["functions"]>(
-    fnName: K
+    fnName: K,
+    options?: { optimistic?: OptimisticBuilder<S["functions"][K]["input"]> }
   ): UseMutationReturn<S["functions"][K]["input"], S["functions"][K]["output"]>;
 
   /** Paginated live query. */
@@ -80,27 +102,71 @@ export interface TypedDb<S extends AgentDBSchema> {
     options?: { pageSize?: number }
   ): UseInfiniteQueryReturn<S["entities"][K]>;
 
+  /** Live aggregate query (count / sum / avg / groupBy). */
+  useAggregate<K extends keyof S["entities"], R = Record<string, unknown>>(
+    entity: K,
+    spec: AggregateSpec
+  ): UseAggregateReturn<R>;
+
+  /** Live faceted full-text search with typed hit rows. */
+  useSearch<K extends keyof S["entities"]>(
+    entity: K,
+    spec: SearchSpec
+  ): UseSearchReturn<S["entities"][K]>;
+
+  /** Entity-level optimistic CRUD (insert / update / remove). */
+  useEntity<K extends keyof S["entities"]>(
+    entity: K
+  ): TypedEntityMutation<S["entities"][K]>;
+
   /** Call a server-side function directly (outside React). */
   fn<K extends keyof S["functions"]>(
     name: K,
     args: S["functions"][K]["input"]
   ): Promise<S["functions"][K]["output"]>;
 
+  /** Stream output from a server-side function as SSE chunks. */
+  streamFn<K extends keyof S["functions"]>(
+    name: K,
+    args?: S["functions"][K]["input"]
+  ): ReturnType<typeof untypedDb.streamFn>;
+
   /** Insert a row (optimistic). */
   insert<K extends keyof S["entities"]>(
     entity: K,
     data: Partial<S["entities"][K]>
-  ): unknown;
+  ): ReturnType<typeof untypedDb.insert>;
 
   /** Update a row (optimistic). */
   update<K extends keyof S["entities"]>(
     entity: K,
     id: string,
     data: Partial<S["entities"][K]>
-  ): unknown;
+  ): ReturnType<typeof untypedDb.update>;
 
   /** Delete a row (optimistic). */
-  delete<K extends keyof S["entities"]>(entity: K, id: string): unknown;
+  delete<K extends keyof S["entities"]>(
+    entity: K,
+    id: string
+  ): ReturnType<typeof untypedDb.delete>;
+
+  /** Upload a file through /api/files/init, PUT, and /api/files/confirm. */
+  uploadFile(
+    input: File | Blob | ArrayBuffer | Uint8Array,
+    options?: UploadFileOptions
+  ): Promise<UploadedFile>;
+
+  /** Queue an offline-resilient upload bound to a record. */
+  queueUpload(file: Blob, options: QueueUploadOptions): Promise<QueuedUploadHandle>;
+
+  /** Set presence data. */
+  setPresence(data: Record<string, unknown>): void;
+
+  /** Publish to a room topic. */
+  publishTopic(topic: string, data: unknown): void;
+
+  /** Underlying sync engine instance (lazy). */
+  readonly sync: SyncEngine;
 
   /** Underlying untyped db (escape hatch). */
   readonly untyped: typeof untypedDb;
@@ -109,41 +175,47 @@ export interface TypedDb<S extends AgentDBSchema> {
 /**
  * Create a typed client from a generated `AppSchema`.
  *
- * At runtime this is literally the same object as `db`; types are narrowed
+ * At runtime this forwards directly to `db`; types are narrowed
  * at compile time via generics.
  */
 export function createTypedDb<S extends AgentDBSchema>(): TypedDb<S> {
-  const d = untypedDb as unknown as {
-    useQuery: <T>(entity: string, options?: QueryOptions) => UseQueryReturn<T>;
-    useQueryOne: <T>(entity: string, id: string) => UseQueryOneReturn<T>;
-    useMutation: <A, R>(fn: string) => UseMutationReturn<A, R>;
-    useInfiniteQuery: <T>(
-      entity: string,
-      options?: { pageSize?: number }
-    ) => UseInfiniteQueryReturn<T>;
-    fn: <R>(name: string, args?: Record<string, unknown>) => Promise<R>;
-    insert: (entity: string, data: Row) => unknown;
-    update: (entity: string, id: string, data: Partial<Row>) => unknown;
-    delete: (entity: string, id: string) => unknown;
-  };
-
   return {
     useQuery: ((entity, options) =>
-      d.useQuery(entity as string, options)) as TypedDb<S>["useQuery"],
+      untypedDb.useQuery(entity as string, options)) as TypedDb<S>["useQuery"],
     useQueryOne: ((entity, id) =>
-      d.useQueryOne(entity as string, id)) as TypedDb<S>["useQueryOne"],
-    useMutation: ((fnName) =>
-      d.useMutation(fnName as string)) as TypedDb<S>["useMutation"],
+      untypedDb.useQueryOne(entity as string, id)) as TypedDb<S>["useQueryOne"],
+    useReactiveQuery: ((fnName, args) =>
+      untypedDb.useReactiveQuery(fnName as string, args)) as TypedDb<S>["useReactiveQuery"],
+    useMutation: ((fnName, options) =>
+      untypedDb.useMutation(
+        fnName as string,
+        options as { optimistic?: OptimisticBuilder<Record<string, unknown>> } | undefined
+      )) as TypedDb<S>["useMutation"],
     useInfiniteQuery: ((entity, options) =>
-      d.useInfiniteQuery(entity as string, options)) as TypedDb<S>["useInfiniteQuery"],
+      untypedDb.useInfiniteQuery(entity as string, options)) as TypedDb<S>["useInfiniteQuery"],
+    useAggregate: ((entity, spec) =>
+      untypedDb.useAggregate(entity as string, spec)) as TypedDb<S>["useAggregate"],
+    useSearch: ((entity, spec) =>
+      untypedDb.useSearch(entity as string, spec)) as TypedDb<S>["useSearch"],
+    useEntity: ((entity) =>
+      untypedDb.useEntity(entity as string)) as TypedDb<S>["useEntity"],
     fn: ((name, args) =>
-      d.fn(name as string, args as Record<string, unknown>)) as TypedDb<S>["fn"],
+      untypedDb.fn(name as string, args as Record<string, unknown>)) as TypedDb<S>["fn"],
+    streamFn: ((name, args) =>
+      untypedDb.streamFn(name as string, args as Record<string, unknown> | undefined)) as TypedDb<S>["streamFn"],
     insert: ((entity, data) =>
-      d.insert(entity as string, data as Row)) as TypedDb<S>["insert"],
+      untypedDb.insert(entity as string, data as Row)) as TypedDb<S>["insert"],
     update: ((entity, id, data) =>
-      d.update(entity as string, id, data as Partial<Row>)) as TypedDb<S>["update"],
+      untypedDb.update(entity as string, id, data as Partial<Row>)) as TypedDb<S>["update"],
     delete: ((entity, id) =>
-      d.delete(entity as string, id)) as TypedDb<S>["delete"],
+      untypedDb.delete(entity as string, id)) as TypedDb<S>["delete"],
+    uploadFile: (input, options) => untypedDb.uploadFile(input, options),
+    queueUpload: (file, options) => untypedDb.queueUpload(file, options),
+    setPresence: (data) => untypedDb.setPresence(data),
+    publishTopic: (topic, data) => untypedDb.publishTopic(topic, data),
+    get sync() {
+      return untypedDb.sync;
+    },
     untyped: untypedDb,
   };
 }
