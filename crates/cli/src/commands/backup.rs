@@ -180,6 +180,17 @@ pub fn run_restore(args: &[String], json_mode: bool) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, String> {
+    let has_uploads = match fs::symlink_metadata(&paths.uploads) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect uploads directory {}: {e}",
+                paths.uploads.display()
+            ));
+        }
+    };
+
     let target_existed = if target.exists() {
         let mut entries = fs::read_dir(target)
             .map_err(|e| format!("Cannot read backup target {}: {e}", target.display()))?;
@@ -191,14 +202,36 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
         }
         true
     } else {
-        ensure_parent_dir(target)?;
         false
     };
 
-    // Build the entire bundle inside a private sibling staging directory and
-    // publish it to `target` only after every selected component succeeds, so a
-    // failed backup never leaves partial files at `target`.
-    let stage = sibling_temp_path(target, "backup-stage");
+    if has_uploads {
+        let canon_uploads = canonicalize_best_effort(&paths.uploads);
+        let canon_target = canonicalize_best_effort(target);
+        if canon_target.starts_with(&canon_uploads) {
+            return Err(format!(
+                "Refusing to write backup at {} inside uploads directory {}",
+                target.display(),
+                paths.uploads.display()
+            ));
+        }
+    }
+
+    if !target_existed {
+        ensure_parent_dir(target)?;
+    }
+
+    // Build the entire bundle inside a private staging directory and publish it
+    // to `target` only after every selected component succeeds, so a failed
+    // backup never leaves partial files at `target`.
+    // When `target` already exists (e.g., an empty mountpoint), stage inside
+    // `target` so publication moves entries within the same filesystem without
+    // hitting cross-device EXDEV errors.
+    let stage = if target_existed {
+        inner_temp_path(target, "backup-stage")
+    } else {
+        sibling_temp_path(target, "backup-stage")
+    };
     let _ = fs::remove_dir_all(&stage);
     create_private_dir(&stage)
         .map_err(|e| format!("Cannot create staging directory {}: {e}", stage.display()))?;
@@ -231,7 +264,7 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
             summary.manifest = true;
         }
 
-        if fs::symlink_metadata(&paths.uploads).is_ok() {
+        if has_uploads {
             let uploads_target = stage.join(UPLOADS_DIR);
             let mut count = 0u64;
             let staged_uploads = stage_tree(&paths.uploads, &uploads_target, &mut count)
@@ -256,36 +289,33 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
     };
 
     if target_existed {
-        // Target already existed and was verified empty. Replace it atomically
-        // where possible; if it is a mountpoint that cannot be unlinked, move
-        // staged entries into it instead.
-        if fs::remove_dir(target).is_ok() {
-            if let Err(e) = fs::rename(&stage, target) {
-                let _ = fs::create_dir(target);
-                let _ = fs::remove_dir_all(&stage);
-                return Err(format!(
-                    "Cannot publish backup to {}: {e}",
-                    target.display()
-                ));
+        // `stage` lives inside `target`, so every rename stays on the same
+        // mountpoint even when `target` itself is a mounted filesystem root.
+        let mut published_entries: Vec<PathBuf> = Vec::new();
+        let move_res = (|| -> io::Result<()> {
+            for entry in fs::read_dir(&stage)? {
+                let entry = entry?;
+                let dst = target.join(entry.file_name());
+                fs::rename(entry.path(), &dst)?;
+                published_entries.push(dst);
             }
-            sync_parent_dir(target);
-        } else {
-            let move_res = (|| -> io::Result<()> {
-                for entry in fs::read_dir(&stage)? {
-                    let entry = entry?;
-                    fs::rename(entry.path(), target.join(entry.file_name()))?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&stage);
+        if let Err(e) = move_res {
+            for dst in published_entries {
+                if dst.is_dir() {
+                    let _ = fs::remove_dir_all(&dst);
+                } else {
+                    let _ = fs::remove_file(&dst);
                 }
-                Ok(())
-            })();
-            let _ = fs::remove_dir_all(&stage);
-            if let Err(e) = move_res {
-                return Err(format!(
-                    "Cannot publish backup to {}: {e}",
-                    target.display()
-                ));
             }
-            sync_dir(target);
+            return Err(format!(
+                "Cannot publish backup to {}: {e}",
+                target.display()
+            ));
         }
+        sync_dir(target);
     } else {
         if let Err(e) = fs::rename(&stage, target) {
             let _ = fs::remove_dir_all(&stage);
@@ -422,9 +452,21 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
 
     let has_db = db_src.exists();
     let has_session_db_in_bundle = session_db_src.exists();
+    let has_manifest = manifest_src.exists();
+    let has_uploads = match fs::symlink_metadata(&uploads_src) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect backup uploads directory {}: {e}",
+                uploads_src.display()
+            ));
+        }
+    };
 
     // Validate database destinations up-front (rejecting symlinks, directories,
-    // and two-file restores whose resolved destinations collide).
+    // same-destination collisions including session-only restores targeting the
+    // main DB, and SQLite -wal/-shm sidecar path collisions).
     let canon_db = if has_db {
         Some(validate_db_target(&paths.db, "database")?)
     } else {
@@ -435,12 +477,62 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
     } else {
         None
     };
-    if let (Some(ref a), Some(ref b)) = (&canon_db, &canon_session_db) {
-        if a == b {
-            return Err(format!(
-                "Refusing to restore both {DB_FILE} and {SESSION_DB_FILE} onto the same destination {}",
-                a.display()
-            ));
+    let resolved_db = canon_db
+        .clone()
+        .unwrap_or_else(|| canonicalize_best_effort(&paths.db));
+    let resolved_session = canon_session_db
+        .clone()
+        .unwrap_or_else(|| canonicalize_best_effort(&paths.session_db));
+    if (has_session_db_in_bundle && sqlite_paths_collide(&resolved_db, &resolved_session))
+        || (has_db
+            && (resolved_db == sidecar_path(&resolved_session, "-wal")
+                || resolved_db == sidecar_path(&resolved_session, "-shm")))
+    {
+        return Err(format!(
+            "Refusing to restore when database ({}) and session database ({}) resolve to the same or SQLite sidecar path",
+            resolved_db.display(),
+            resolved_session.display()
+        ));
+    }
+
+    // Reject an uploads directory swap that would overlap with (and remove) any
+    // restored database or manifest destination, or overwrite a symlink target.
+    if has_uploads {
+        match fs::symlink_metadata(&paths.uploads) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing to overwrite symlink uploads destination: {}",
+                    paths.uploads.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect uploads destination {}: {e}",
+                    paths.uploads.display()
+                ));
+            }
+        }
+        let canon_uploads = canonicalize_best_effort(&paths.uploads);
+        let mut protected: Vec<(&str, PathBuf)> = Vec::new();
+        if let Some(ref p) = canon_db {
+            protected.push(("database", p.clone()));
+        }
+        if let Some(ref p) = canon_session_db {
+            protected.push(("session database", p.clone()));
+        }
+        if has_manifest {
+            protected.push(("manifest", canonicalize_best_effort(&paths.manifest)));
+        }
+        for (label, dest) in protected {
+            if dest.starts_with(&canon_uploads) || canon_uploads.starts_with(&dest) {
+                return Err(format!(
+                    "Refusing to swap uploads directory {} because it overlaps with {label} destination {}",
+                    paths.uploads.display(),
+                    dest.display()
+                ));
+            }
         }
     }
     let has_session_db = canon_session_db.is_some();
@@ -497,7 +589,7 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
         }
     }
 
-    if manifest_src.exists() {
+    if has_manifest {
         match stage_file_copy(&manifest_src, &paths.manifest) {
             Ok(staged) => staged_manifest = Some(staged),
             Err(e) => {
@@ -507,9 +599,16 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
         }
     }
 
-    if fs::symlink_metadata(&uploads_src).is_ok() {
+    if has_uploads {
         match stage_tree(&uploads_src, &paths.uploads, &mut restored_files) {
-            Ok(staged) => staged_uploads = Some(staged),
+            Ok(staged) => {
+                if let Err(e) = preserve_target_access(&staged, &paths.uploads) {
+                    let _ = fs::remove_dir_all(&staged);
+                    cleanup_staged(&staged_dbs, &staged_manifest, &staged_uploads);
+                    return Err(format!("Cannot preserve uploads access: {e}"));
+                }
+                staged_uploads = Some(staged);
+            }
             Err(e) => {
                 cleanup_staged(&staged_dbs, &staged_manifest, &staged_uploads);
                 return Err(format!("Cannot restore uploads: {e}"));
@@ -719,6 +818,24 @@ fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<P
                 bundle_db.display()
             ));
         }
+        if db_len == 0 {
+            let schema_count: i64 = Connection::open_with_flags(
+                &staged,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0)))
+            .map_err(|e| {
+                let _ = fs::remove_file(&staged);
+                format!("Cannot verify recovered WAL snapshot: {e}")
+            })?;
+            if schema_count == 0 {
+                let _ = fs::remove_file(&staged);
+                return Err(format!(
+                    "Refusing to restore corrupt database {}: 0-byte file with unrecoverable WAL produced an empty database",
+                    bundle_db.display()
+                ));
+            }
+        }
         sync_file(&staged).map_err(|e| {
             let _ = fs::remove_file(&staged);
             format!("fsync staged restore: {e}")
@@ -743,6 +860,23 @@ fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<P
             let _ = fs::remove_file(&staged);
             return Err(format!("Cannot stage {}: {e}", bundle_db.display()));
         }
+    }
+
+    // Reject empty recovered snapshots as well: a zero-byte legacy DB paired
+    // with an unrecoverable WAL can make SQLite produce an empty database that
+    // still passes `PRAGMA integrity_check`.
+    let staged_len = fs::metadata(&staged)
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged);
+            format!("Cannot stat staged restore {}: {e}", staged.display())
+        })?
+        .len();
+    if staged_len == 0 {
+        let _ = fs::remove_file(&staged);
+        return Err(format!(
+            "Refusing to restore corrupt database {}: recovered snapshot is empty (0 bytes)",
+            bundle_db.display()
+        ));
     }
 
     if let Err(e) = verify_sqlite_integrity(&staged) {
@@ -872,14 +1006,20 @@ fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
 
 /// Matches `pylon start`'s SQLite path resolution: a non-Postgres
 /// `DATABASE_URL` without a URL scheme wins over `PYLON_DB_PATH`, falling back
-/// to `pylon.db`.
+/// to `pylon.db` when an existing legacy `pylon.db` is present without
+/// `.pylon/dev.db`, and otherwise `.pylon/dev.db` (the default workspace path).
 fn resolve_db_path() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let database_url = std::env::var("DATABASE_URL").ok();
     let pylon_db_path = std::env::var("PYLON_DB_PATH").ok();
-    resolve_db_path_from(database_url.as_deref(), pylon_db_path.as_deref())
+    resolve_db_path_in(&cwd, database_url.as_deref(), pylon_db_path.as_deref())
 }
 
-fn resolve_db_path_from(database_url: Option<&str>, pylon_db_path: Option<&str>) -> String {
+fn resolve_db_path_in(
+    cwd: &Path,
+    database_url: Option<&str>,
+    pylon_db_path: Option<&str>,
+) -> String {
     if let Some(url) = database_url.map(str::trim).filter(|u| !u.is_empty()) {
         if !url.starts_with("postgres://")
             && !url.starts_with("postgresql://")
@@ -891,7 +1031,10 @@ fn resolve_db_path_from(database_url: Option<&str>, pylon_db_path: Option<&str>)
     if let Some(path) = pylon_db_path.map(str::trim).filter(|p| !p.is_empty()) {
         return path.to_string();
     }
-    "pylon.db".to_string()
+    if cwd.join("pylon.db").exists() && !cwd.join(".pylon/dev.db").exists() {
+        return "pylon.db".to_string();
+    }
+    ".pylon/dev.db".to_string()
 }
 
 fn resolve_session_db_path(db_path: &str) -> String {
@@ -928,6 +1071,63 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     let mut os = base.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
+}
+
+fn sqlite_paths_collide(a: &Path, b: &Path) -> bool {
+    a == b
+        || b == sidecar_path(a, "-wal")
+        || b == sidecar_path(a, "-shm")
+        || a == sidecar_path(b, "-wal")
+        || a == sidecar_path(b, "-shm")
+}
+
+/// Resolve `path` to an absolute, symlink-resolved path even when the leaf or
+/// intermediate subdirectories do not yet exist on disk.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(c) = fs::canonicalize(&normalized) {
+        return c;
+    }
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = existing.parent() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        existing = parent;
+        if let Ok(mut canon) = fs::canonicalize(existing) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+    }
+    normalized
+}
+
+fn inner_temp_path(dir: &Path, tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    dir.join(format!(".pylon-{tag}.{pid}.{nanos}"))
 }
 
 fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
@@ -1115,6 +1315,7 @@ fn stage_tree(src: &Path, dst: &Path, counter: &mut u64) -> io::Result<PathBuf> 
     }
     let tmp = sibling_temp_path(dst, "tree-tmp");
     let _ = fs::remove_dir_all(&tmp);
+    create_private_dir(&tmp)?;
     if let Err(e) = copy_tree(src, &tmp, counter) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
@@ -1177,8 +1378,13 @@ mod tests {
 
     #[test]
     fn resolve_db_path_matches_start_precedence() {
+        let empty = unique_tmp_dir("resolve_empty");
         assert_eq!(
-            resolve_db_path_from(Some("/srv/pylon/app.db"), Some("/other/pylon.db")),
+            resolve_db_path_in(
+                empty.path(),
+                Some("/srv/pylon/app.db"),
+                Some("/other/pylon.db")
+            ),
             "/srv/pylon/app.db"
         );
         assert_eq!(
@@ -1190,10 +1396,22 @@ mod tests {
             "/custom/sessions.db"
         );
         assert_eq!(
-            resolve_db_path_from(Some("postgres://user:pass@host/db"), Some("/data/app.db")),
+            resolve_db_path_in(
+                empty.path(),
+                Some("postgres://user:pass@host/db"),
+                Some("/data/app.db")
+            ),
             "/data/app.db"
         );
-        assert_eq!(resolve_db_path_from(None, None), "pylon.db");
+        assert_eq!(
+            resolve_db_path_in(empty.path(), None, None),
+            ".pylon/dev.db"
+        );
+
+        // Legacy workspace with only `pylon.db` still resolves to `pylon.db`.
+        let legacy = unique_tmp_dir("resolve_legacy");
+        fs::write(legacy.path().join("pylon.db"), b"").unwrap();
+        assert_eq!(resolve_db_path_in(legacy.path(), None, None), "pylon.db");
     }
 
     #[test]
@@ -1527,9 +1745,110 @@ mod tests {
         };
         let collide_err = restore_from_dir(&colliding, &bundle2).unwrap_err();
         assert!(
-            collide_err.contains("same destination"),
+            collide_err.contains("same or SQLite sidecar path"),
             "unexpected err: {collide_err}"
         );
+
+        // 3. Session-only restore targeting main DB -> refused.
+        let session_only_bundle = root.path().join("session_only");
+        fs::create_dir_all(&session_only_bundle).unwrap();
+        {
+            let conn = Connection::open(session_only_bundle.join(SESSION_DB_FILE)).unwrap();
+            conn.execute_batch("CREATE TABLE s (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let session_only_err = restore_from_dir(&colliding, &session_only_bundle).unwrap_err();
+        assert!(
+            session_only_err.contains("same or SQLite sidecar path"),
+            "unexpected err: {session_only_err}"
+        );
+
+        // 4. Session DB targeting main DB's -wal sidecar -> refused.
+        let sidecar_colliding = BackupPaths {
+            db: live_dir.join("pylon.db"),
+            session_db: sidecar_path(&live_dir.join("pylon.db"), "-wal"),
+            manifest: live_dir.join("pylon.manifest.json"),
+            uploads: live_dir.join("uploads"),
+        };
+        let sidecar_err = restore_from_dir(&sidecar_colliding, &bundle2).unwrap_err();
+        assert!(
+            sidecar_err.contains("same or SQLite sidecar path"),
+            "unexpected err: {sidecar_err}"
+        );
+
+        // 5. Zero-byte legacy DB paired with an unrecoverable garbage WAL -> refused.
+        let bad_wal_bundle = root.path().join("bad_wal");
+        fs::create_dir_all(&bad_wal_bundle).unwrap();
+        fs::write(bad_wal_bundle.join(DB_FILE), b"").unwrap();
+        fs::write(
+            sidecar_path(&bad_wal_bundle.join(DB_FILE), "-wal"),
+            b"not-a-valid-sqlite-wal-frame-at-all",
+        )
+        .unwrap();
+        let bad_wal_err = restore_from_dir(&paths, &bad_wal_bundle).unwrap_err();
+        assert!(
+            bad_wal_err.contains("unrecoverable WAL")
+                || bad_wal_err.contains("empty (0 bytes)")
+                || bad_wal_err.contains("invalid"),
+            "unexpected err: {bad_wal_err}"
+        );
+
+        // 6. Backup target inside uploads source -> refused before staging.
+        fs::create_dir_all(&paths.uploads).unwrap();
+        let nested_backup = paths.uploads.join("backups/nightly");
+        let inside_err = backup_to_dir(&paths, &nested_backup).unwrap_err();
+        assert!(
+            inside_err.contains("inside uploads directory"),
+            "unexpected err: {inside_err}"
+        );
+
+        // 7. Restore uploads swap overlapping a restored DB destination -> refused.
+        let overlap_bundle = root.path().join("overlap_bundle");
+        fs::create_dir_all(overlap_bundle.join(UPLOADS_DIR)).unwrap();
+        fs::write(overlap_bundle.join(UPLOADS_DIR).join("a.txt"), "hi").unwrap();
+        {
+            let conn = Connection::open(overlap_bundle.join(DB_FILE)).unwrap();
+            conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let overlapping_paths = BackupPaths {
+            db: live_dir.join("uploads/state/app.db"),
+            session_db: live_dir.join("sessions.db"),
+            manifest: live_dir.join("pylon.manifest.json"),
+            uploads: live_dir.join("uploads"),
+        };
+        let overlap_err = restore_from_dir(&overlapping_paths, &overlap_bundle).unwrap_err();
+        assert!(
+            overlap_err.contains("overlaps with database destination"),
+            "unexpected err: {overlap_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preserves_private_uploads_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_tmp_dir("uploads_mode");
+        let live_dir = root.path().join("live");
+        let bundle_dir = root.path().join("bundle");
+        let live_uploads = live_dir.join("uploads");
+        fs::create_dir_all(&live_uploads).unwrap();
+        fs::set_permissions(&live_uploads, fs::Permissions::from_mode(0o700)).unwrap();
+
+        fs::create_dir_all(bundle_dir.join(UPLOADS_DIR)).unwrap();
+        fs::write(bundle_dir.join(UPLOADS_DIR).join("doc.txt"), "secret").unwrap();
+
+        let paths = BackupPaths {
+            db: live_dir.join("pylon.db"),
+            session_db: live_dir.join("pylon.db.sessions.db"),
+            manifest: live_dir.join("pylon.manifest.json"),
+            uploads: live_uploads.clone(),
+        };
+        let summary = restore_from_dir(&paths, &bundle_dir).unwrap();
+        assert_eq!(summary.uploaded_files, 1);
+        let mode = fs::metadata(&live_uploads).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "live uploads root must preserve 0700 mode");
     }
 
     #[cfg(unix)]
