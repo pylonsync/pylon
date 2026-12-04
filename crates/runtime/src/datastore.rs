@@ -231,6 +231,158 @@ pub(crate) fn in_mutation_tx() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded mutation concurrency gate (DB lock & PgPool isolation)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MUTATION_ACQUIRE_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_PG_LOCK_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_PG_IDLE_IN_TX_TIMEOUT_MS: u64 = 15_000;
+
+/// Compute the maximum number of concurrent TS mutation transactions allowed
+/// against a Postgres pool of `pool_size` connections. Defaults to half the
+/// pool (minimum 1) and caps at `pool_size - 1` when `pool_size > 1` so reads,
+/// auth/session checks, SSE/WS, and health probes always keep dedicated pool
+/// headroom even under a burst of slow Bun mutations.
+fn compute_pg_mutation_cap(pool_size: usize, env_override: Option<&str>) -> usize {
+    let default_cap = (pool_size / 2).max(1);
+    let requested = env_override
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cap);
+    if pool_size > 1 {
+        requested.clamp(1, pool_size - 1)
+    } else {
+        1
+    }
+}
+
+/// Parse an optional millisecond timeout env value:
+/// - `Some("0")` explicitly disables the timeout (`None`), matching Postgres
+///   and `PgPool` session-limit conventions.
+/// - Positive integers set `Some(Duration::from_millis(ms))`.
+/// - Missing, empty, or unparseable values fall back to `Some(default_ms)`.
+fn parse_optional_timeout_ms(raw: Option<&str>, default_ms: u64) -> Option<std::time::Duration> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(std::time::Duration::from_millis(ms)),
+            Err(_) => Some(std::time::Duration::from_millis(default_ms)),
+        },
+        None => Some(std::time::Duration::from_millis(default_ms)),
+    }
+}
+
+fn pg_mutation_tx_timeouts() -> pylon_storage::pg_datastore::PgTxTimeouts {
+    let lock_raw = std::env::var("PYLON_PG_LOCK_TIMEOUT_MS").ok();
+    let idle_raw = std::env::var("PYLON_PG_IDLE_IN_TX_TIMEOUT_MS").ok();
+    pylon_storage::pg_datastore::PgTxTimeouts {
+        lock_timeout: parse_optional_timeout_ms(lock_raw.as_deref(), DEFAULT_PG_LOCK_TIMEOUT_MS),
+        idle_in_transaction_session_timeout: parse_optional_timeout_ms(
+            idle_raw.as_deref(),
+            DEFAULT_PG_IDLE_IN_TX_TIMEOUT_MS,
+        ),
+    }
+}
+
+/// Bounded semaphore with timed acquire placed in front of TS mutation
+/// transactions on both SQLite and Postgres:
+///
+/// - **Postgres**: caps concurrent mutations below `PgPool::max_size()` so a
+///   burst of slow Bun IPC mutations can never exhaust the pool and starve
+///   reads, auth lookups, or health probes.
+/// - **SQLite**: serializes waiting mutations behind a timed `Condvar` before
+///   touching the non-timed `write_conn` `Mutex`, failing fast with
+///   `MUTATION_BUSY` instead of piling up unbounded HTTP worker threads.
+pub struct MutationGate {
+    max_in_flight: usize,
+    acquire_timeout: std::time::Duration,
+    in_flight: std::sync::Mutex<usize>,
+    available: std::sync::Condvar,
+}
+
+pub struct MutationPermit<'a> {
+    gate: &'a MutationGate,
+}
+
+impl Drop for MutationPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        self.gate.available.notify_one();
+    }
+}
+
+impl MutationGate {
+    pub fn new(max_in_flight: usize, acquire_timeout: std::time::Duration) -> Self {
+        Self {
+            max_in_flight: max_in_flight.max(1),
+            acquire_timeout,
+            in_flight: std::sync::Mutex::new(0),
+            available: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn from_runtime(runtime: &Runtime) -> Self {
+        let timeout_ms = std::env::var("PYLON_MUTATION_ACQUIRE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MUTATION_ACQUIRE_TIMEOUT_MS);
+        let max_in_flight = if let Some(pg) = runtime.pg_backend() {
+            let env_cap = std::env::var("PYLON_MAX_CONCURRENT_MUTATIONS").ok();
+            compute_pg_mutation_cap(pg.store.shared_pool().max_size(), env_cap.as_deref())
+        } else {
+            1
+        };
+        Self::new(max_in_flight, std::time::Duration::from_millis(timeout_ms))
+    }
+
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    pub fn in_flight(&self) -> usize {
+        *self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn try_acquire(&self) -> Result<MutationPermit<'_>, FnCallError> {
+        let deadline = std::time::Instant::now() + self.acquire_timeout;
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard >= self.max_in_flight {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(FnCallError {
+                    code: "MUTATION_BUSY".into(),
+                    message: format!(
+                        "Mutation concurrency limit ({}) saturated for {:?}; retry shortly",
+                        self.max_in_flight, self.acquire_timeout
+                    ),
+                });
+            };
+            let (next_guard, wait_res) = self
+                .available
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && *guard >= self.max_in_flight {
+                return Err(FnCallError {
+                    code: "MUTATION_BUSY".into(),
+                    message: format!(
+                        "Mutation concurrency limit ({}) saturated for {:?}; retry shortly",
+                        self.max_in_flight, self.acquire_timeout
+                    ),
+                });
+            }
+        }
+        *guard += 1;
+        Ok(MutationPermit { gate: self })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PG /api/transact CRDT-aware impl
 // ---------------------------------------------------------------------------
 
@@ -5542,6 +5694,9 @@ pub struct FnOpsImpl {
     pub plugins: Arc<pylon_plugin::PluginRegistry>,
     /// The shards `ctx.shards.send` from a mutation reaches after COMMIT.
     pub shards: Option<Arc<crate::shard_wasm::WasmShardHost>>,
+    /// Bounded mutation concurrency gate isolating DB locks / PgPool capacity
+    /// from slow Bun IPC mutation handlers.
+    pub mutation_gate: Arc<MutationGate>,
     /// This value, for registering job handlers when the definitions
     /// change. Set once, right after construction.
     this: std::sync::OnceLock<std::sync::Weak<FnOpsImpl>>,
@@ -5697,6 +5852,11 @@ impl FnOpsImpl {
 
         match def.fn_type {
             FnType::Mutation => {
+                // Bound concurrent mutation transactions before acquiring a
+                // SQLite write lock or Postgres pool slot so a burst of slow
+                // Bun IPC calls cannot starve reads/auth or pile up HTTP threads.
+                let mutation_permit = self.mutation_gate.try_acquire()?;
+
                 // Postgres backend: route through PostgresDataStore::with_transaction
                 // so the TS handler runs against a held PG transaction. Reads
                 // see the handler's own pending writes; an error rolls
@@ -5747,69 +5907,79 @@ impl FnOpsImpl {
                     let tx_result: Result<
                         (serde_json::Value, FnTrace, Vec<pylon_sync::ChangeEvent>),
                         FnCallError,
-                    > = pg.with_transaction_crdt(crdt_hook, move |inner_store: &dyn DataStore| {
-                        let buffered = PgBufferedTxStore::new(inner_store, self.runtime.as_ref());
-                        // Wrap in HookEnforcingDataStore so TS-mutation
-                        // ctx.db.X writes fire the same plugin chain as
-                        // the entity-API path. Outside the buffer so
-                        // a hook rejection rolls back atomically.
-                        let hook_auth = auth_info_to_context(&auth);
-                        let hooked =
-                            HookEnforcingDataStore::new(&buffered, Arc::clone(&plugins), hook_auth);
-                        // A call with this key committed already: its result,
-                        // and nothing runs or is written.
-                        if let Some((key, hash)) = &once_owned {
-                            let stored =
-                                inner_store
+                    > = pg.with_transaction_crdt_timeouts(
+                        crdt_hook,
+                        pg_mutation_tx_timeouts(),
+                        move |inner_store: &dyn DataStore| {
+                            let buffered =
+                                PgBufferedTxStore::new(inner_store, self.runtime.as_ref());
+                            // Wrap in HookEnforcingDataStore so TS-mutation
+                            // ctx.db.X writes fire the same plugin chain as
+                            // the entity-API path. Outside the buffer so
+                            // a hook rejection rolls back atomically.
+                            let hook_auth = auth_info_to_context(&auth);
+                            let hooked = HookEnforcingDataStore::new(
+                                &buffered,
+                                Arc::clone(&plugins),
+                                hook_auth,
+                            );
+                            // A call with this key committed already: its result,
+                            // and nothing runs or is written.
+                            if let Some((key, hash)) = &once_owned {
+                                let stored = inner_store
                                     .fn_call_result(&fn_name_owned, key)
                                     .map_err(|e| FnCallError {
                                         code: e.code,
                                         message: e.message,
                                     })?;
-                            if let Some(stored) = stored {
-                                let value =
-                                    crate::fn_calls::answer(&fn_name_owned, key, hash, stored)?;
-                                let trace = pylon_functions::trace::TraceBuilder::new(
-                                    format!("once:{key}"),
-                                    fn_name_owned.clone(),
-                                    fn_type,
-                                    auth.user_id.clone(),
-                                )
-                                .finish_ok_ref(&value);
-                                return Ok((value, trace, Vec::new()));
+                                if let Some(stored) = stored {
+                                    let value =
+                                        crate::fn_calls::answer(&fn_name_owned, key, hash, stored)?;
+                                    let trace = pylon_functions::trace::TraceBuilder::new(
+                                        format!("once:{key}"),
+                                        fn_name_owned.clone(),
+                                        fn_type,
+                                        auth.user_id.clone(),
+                                    )
+                                    .finish_ok_ref(&value);
+                                    return Ok((value, trace, Vec::new()));
+                                }
                             }
-                        }
-                        let (value, trace) = runner.call_with_caller_internal(
-                            &hooked,
-                            &fn_name_owned,
-                            fn_type,
-                            args,
-                            auth,
-                            on_stream,
-                            request,
-                            stream_id,
-                            caller_internal,
-                        )?;
-                        // The key and the result commit with the writes.
-                        if let Some((key, hash)) = &once_owned {
-                            let call = pylon_http::StoredCall {
-                                result: value.clone(),
-                                args_hash: hash.clone(),
-                            };
-                            inner_store
-                                .record_fn_call(&fn_name_owned, key, &call)
-                                .map_err(|e| FnCallError {
-                                    code: e.code,
-                                    message: e.message,
-                                })?;
-                        }
-                        Self::persist_pending_schedules_in_tx(
-                            tx_job_queue.as_ref(),
-                            inner_store,
-                            ScheduleBufferGuard::take_current(),
-                        )?;
-                        Ok((value, trace, buffered.take_pending()))
-                    });
+                            let (value, trace) = runner.call_with_caller_internal(
+                                &hooked,
+                                &fn_name_owned,
+                                fn_type,
+                                args,
+                                auth,
+                                on_stream,
+                                request,
+                                stream_id,
+                                caller_internal,
+                            )?;
+                            // The key and the result commit with the writes.
+                            if let Some((key, hash)) = &once_owned {
+                                let call = pylon_http::StoredCall {
+                                    result: value.clone(),
+                                    args_hash: hash.clone(),
+                                };
+                                inner_store
+                                    .record_fn_call(&fn_name_owned, key, &call)
+                                    .map_err(|e| FnCallError {
+                                        code: e.code,
+                                        message: e.message,
+                                    })?;
+                            }
+                            Self::persist_pending_schedules_in_tx(
+                                tx_job_queue.as_ref(),
+                                inner_store,
+                                ScheduleBufferGuard::take_current(),
+                            )?;
+                            Ok((value, trace, buffered.take_pending()))
+                        },
+                    );
+                    // Release the mutation concurrency slot as soon as the DB
+                    // transaction completes (before post-commit broadcast/flush).
+                    drop(mutation_permit);
 
                     return match tx_result {
                         Ok((value, trace, pending)) => {
@@ -5991,6 +6161,7 @@ impl FnOpsImpl {
                 // then drop the guard.
                 drop(tx_store);
                 drop(conn_guard);
+                drop(mutation_permit);
 
                 // Phase 2 (write_conn RELEASED): append to the change log,
                 // then broadcast (crdt_snapshot now re-locks write_conn
@@ -6875,6 +7046,14 @@ pub fn try_spawn_functions(
     if let Some(t) = call_timeout_override {
         tracing::info!("[functions] PYLON_FN_CALL_TIMEOUT override active: {t:?}");
     }
+    let mutation_timeout_override = std::env::var("PYLON_MUTATION_TIMEOUT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(std::time::Duration::from_secs);
+    if let Some(t) = mutation_timeout_override {
+        tracing::info!("[functions] PYLON_MUTATION_TIMEOUT override active: {t:?}");
+    }
     for runner in &runners {
         install_schedule_hook(runner, &registry, Arc::clone(&job_queue));
         install_email_hook(runner, Arc::clone(&email_adapter));
@@ -6887,9 +7066,13 @@ pub fn try_spawn_functions(
         if let Some(t) = call_timeout_override {
             runner.set_call_timeout(t);
         }
+        if let Some(t) = mutation_timeout_override {
+            runner.set_mutation_timeout(t);
+        }
     }
 
     let pool = Arc::new(pylon_functions::pool::FnRunnerPool::new(runners));
+    let mutation_gate = Arc::new(MutationGate::from_runtime(&runtime));
 
     let ops = Arc::new(FnOpsImpl {
         pool: Arc::clone(&pool),
@@ -6902,6 +7085,7 @@ pub fn try_spawn_functions(
         audit: std::sync::OnceLock::new(),
         plugins,
         shards: shards.clone(),
+        mutation_gate,
         this: std::sync::OnceLock::new(),
     });
     let _ = ops.this.set(Arc::downgrade(&ops));
@@ -8490,6 +8674,11 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                         ));
                     }
 
+                    let mutation_permit = ops
+                        .mutation_gate
+                        .try_acquire()
+                        .map_err(|e| (e.code, e.message))?;
+
                     // Postgres backend: route through the PG with_transaction
                     // closure, mirroring the top-level mutation path. Without
                     // this, action -> ctx.runMutation(...) errors with
@@ -8522,7 +8711,10 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                         let tx_result: Result<
                             (serde_json::Value, Vec<pylon_sync::ChangeEvent>),
                             FnCallError,
-                        > = pg.with_transaction_crdt(crdt_hook, move |inner_store: &dyn DataStore| {
+                        > = pg.with_transaction_crdt_timeouts(
+                            crdt_hook,
+                            pg_mutation_tx_timeouts(),
+                            move |inner_store: &dyn DataStore| {
                             let buffered = PgBufferedTxStore::new(inner_store, tx_runtime.as_ref());
                             // Same wrap-with-hooks dance as the top-level
                             // mutation path so nested ctx.runMutation
@@ -8549,6 +8741,7 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                             )?;
                             Ok((value, buffered.take_pending()))
                         });
+                        drop(mutation_permit);
                         return match tx_result {
                             Ok((value, pending)) => {
                                 ops.publish_committed(pending);
@@ -8631,6 +8824,7 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                     // it. End the tx_store borrow first, then drop the guard.
                     drop(tx_store);
                     drop(conn_guard);
+                    drop(mutation_permit);
 
                     // Phase 2 (write_conn RELEASED): append + broadcast +
                     // flush so nested mutations (action → runMutation(...))
@@ -11664,5 +11858,71 @@ mod resolver_exists_tests {
             ],
         ));
         assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn mutation_gate_caps_concurrency_and_fails_fast_when_saturated() {
+        let gate = Arc::new(MutationGate::new(2, std::time::Duration::from_millis(40)));
+        assert_eq!(gate.max_in_flight(), 2);
+        assert_eq!(gate.in_flight(), 0);
+
+        let p1 = gate.try_acquire().expect("first permit");
+        let p2 = gate.try_acquire().expect("second permit");
+        assert_eq!(gate.in_flight(), 2);
+
+        let err = gate
+            .try_acquire()
+            .err()
+            .expect("third permit must time out");
+        assert_eq!(err.code, "MUTATION_BUSY");
+
+        // Releasing a permit wakes a blocked waiter before its deadline.
+        let gate_bg = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            let p3 = gate_bg
+                .try_acquire()
+                .expect("waiter should acquire once permit drops");
+            assert!(gate_bg.in_flight() >= 1);
+            drop(p3);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        drop(p1);
+        waiter.join().unwrap();
+
+        drop(p2);
+        assert_eq!(gate.in_flight(), 0);
+    }
+
+    #[test]
+    fn compute_pg_mutation_cap_always_reserves_read_headroom() {
+        // Default 8-conn pool -> 4 mutation slots (4 reserved for reads/auth).
+        assert_eq!(compute_pg_mutation_cap(8, None), 4);
+        // Even an oversized env override leaves at least 1 read/auth connection.
+        assert_eq!(compute_pg_mutation_cap(8, Some("8")), 7);
+        assert_eq!(compute_pg_mutation_cap(8, Some("99")), 7);
+        assert_eq!(compute_pg_mutation_cap(8, Some("2")), 2);
+        // Invalid/zero env falls back to default.
+        assert_eq!(compute_pg_mutation_cap(8, Some("0")), 4);
+        assert_eq!(compute_pg_mutation_cap(8, Some("nope")), 4);
+        // Single-connection pool still permits 1 mutation.
+        assert_eq!(compute_pg_mutation_cap(1, None), 1);
+    }
+
+    #[test]
+    fn parse_optional_timeout_ms_honors_explicit_zero_as_disabled() {
+        assert_eq!(
+            parse_optional_timeout_ms(None, 15_000),
+            Some(std::time::Duration::from_millis(15_000))
+        );
+        assert_eq!(parse_optional_timeout_ms(Some("0"), 15_000), None);
+        assert_eq!(parse_optional_timeout_ms(Some("  0  "), 15_000), None);
+        assert_eq!(
+            parse_optional_timeout_ms(Some("2500"), 15_000),
+            Some(std::time::Duration::from_millis(2500))
+        );
+        assert_eq!(
+            parse_optional_timeout_ms(Some("bad"), 15_000),
+            Some(std::time::Duration::from_millis(15_000))
+        );
     }
 }
