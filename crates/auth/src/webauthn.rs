@@ -99,13 +99,21 @@ pub enum ChallengeKind {
 /// Pluggable storage. Same in-memory default + runtime SQLite/PG
 /// pattern as ApiKeyBackend.
 pub trait PasskeyBackend: Send + Sync {
-    fn put(&self, passkey: &Passkey);
+    fn put(&self, passkey: &Passkey) -> Result<(), String>;
     fn get(&self, id: &str) -> Option<Passkey>;
     fn list_for_user(&self, user_id: &str) -> Vec<Passkey>;
     fn delete(&self, id: &str) -> bool;
     fn delete_for_user(&self, user_id: &str) -> usize;
-    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64);
-    fn put_challenge(&self, challenge: &PasskeyChallenge);
+    /// Atomically advance the credential's `sign_count` and `last_used_at`
+    /// iff the stored counter is 0 (counterless authenticator) or strictly
+    /// less than `sign_count`. Returns `Ok(true)` when updated, `Ok(false)`
+    /// when a concurrent higher-counter assertion already won or the row is
+    /// gone, and `Err(...)` on storage failure.
+    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String>;
+    /// Persist a pending challenge, pruning expired entries and bounding
+    /// live pending challenges to [`MAX_PENDING_CHALLENGES`].
+    fn put_challenge(&self, challenge: &PasskeyChallenge, now_unix_secs: u64)
+        -> Result<(), String>;
     fn take_challenge(
         &self,
         challenge: &str,
@@ -129,8 +137,12 @@ impl Default for InMemoryPasskeyBackend {
 }
 
 impl PasskeyBackend for InMemoryPasskeyBackend {
-    fn put(&self, p: &Passkey) {
-        self.keys.lock().unwrap().insert(p.id.clone(), p.clone());
+    fn put(&self, p: &Passkey) -> Result<(), String> {
+        self.keys
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?
+            .insert(p.id.clone(), p.clone());
+        Ok(())
     }
     fn get(&self, id: &str) -> Option<Passkey> {
         self.keys.lock().unwrap().get(id).cloned()
@@ -153,20 +165,35 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
         keys.retain(|_, k| k.user_id != user_id);
         before - keys.len()
     }
-    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
-        if let Some(k) = self.keys.lock().unwrap().get_mut(id) {
-            k.sign_count = sign_count;
-            k.last_used_at = Some(last_used);
+    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String> {
+        let mut keys = self
+            .keys
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
+        let Some(k) = keys.get_mut(id) else {
+            return Ok(false);
+        };
+        if k.sign_count > 0 && sign_count <= k.sign_count {
+            return Ok(false);
         }
+        k.sign_count = sign_count;
+        k.last_used_at = Some(last_used);
+        Ok(true)
     }
-    fn put_challenge(&self, challenge: &PasskeyChallenge) {
-        let now = now_secs();
-        let mut map = self.challenges.lock().unwrap();
+    fn put_challenge(
+        &self,
+        challenge: &PasskeyChallenge,
+        now_unix_secs: u64,
+    ) -> Result<(), String> {
+        let mut map = self
+            .challenges
+            .lock()
+            .map_err(|e| format!("mutex poisoned: {e}"))?;
         // Login begin is public, and an unused challenge used to stay until
         // the process restarted. Keep the map bounded: drop expired entries
         // when it is full, then the ones closest to expiring.
         if map.len() >= MAX_PENDING_CHALLENGES {
-            map.retain(|_, c| c.expires_at > now);
+            map.retain(|_, c| c.expires_at > now_unix_secs);
             while map.len() >= MAX_PENDING_CHALLENGES {
                 let Some(oldest) = map
                     .iter()
@@ -179,6 +206,7 @@ impl PasskeyBackend for InMemoryPasskeyBackend {
             }
         }
         map.insert(challenge.challenge.clone(), challenge.clone());
+        Ok(())
     }
     fn take_challenge(
         &self,
@@ -216,19 +244,23 @@ impl PasskeyStore {
     /// Mint a fresh challenge — called by `/api/auth/passkey/register/begin`
     /// and `/api/auth/passkey/login/begin`. Returns the base64url
     /// challenge bytes for the frontend to pass to the authenticator.
-    pub fn mint_challenge(&self, user_id: String, kind: ChallengeKind) -> String {
+    pub fn mint_challenge(&self, user_id: String, kind: ChallengeKind) -> Result<String, String> {
         use rand::RngCore;
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let challenge = base64_url(bytes);
-        let expires_at = now_secs() + 5 * 60;
-        self.backend.put_challenge(&PasskeyChallenge {
-            challenge: challenge.clone(),
-            user_id,
-            kind,
-            expires_at,
-        });
-        challenge
+        let now = now_secs();
+        let expires_at = now + 5 * 60;
+        self.backend.put_challenge(
+            &PasskeyChallenge {
+                challenge: challenge.clone(),
+                user_id,
+                kind,
+                expires_at,
+            },
+            now,
+        )?;
+        Ok(challenge)
     }
 
     /// Take + validate a stored challenge. Returns the matching record
@@ -238,8 +270,8 @@ impl PasskeyStore {
         self.backend.take_challenge(challenge, kind, now_secs())
     }
 
-    pub fn store_passkey(&self, passkey: Passkey) {
-        self.backend.put(&passkey);
+    pub fn store_passkey(&self, passkey: Passkey) -> Result<(), String> {
+        self.backend.put(&passkey)
     }
 
     pub fn get_passkey(&self, id: &str) -> Option<Passkey> {
@@ -258,8 +290,8 @@ impl PasskeyStore {
         self.backend.delete_for_user(user_id)
     }
 
-    pub fn record_use(&self, id: &str, new_count: u32) {
-        self.backend.update_counter(id, new_count, now_secs());
+    pub fn record_use(&self, id: &str, new_count: u32) -> Result<bool, String> {
+        self.backend.update_counter(id, new_count, now_secs())
     }
 }
 
@@ -306,6 +338,8 @@ pub enum WebauthnError {
     /// couldn't be parsed (truncated AAGUID / credId length / COSE
     /// public key).
     AttestedCredentialDataMalformed,
+    /// Persistent backend failed while updating the passkey counter.
+    StorageError,
 }
 
 impl std::fmt::Display for WebauthnError {
@@ -326,6 +360,7 @@ impl std::fmt::Display for WebauthnError {
                 "attestation format unsupported (pylon accepts only `none`)"
             }
             Self::AttestedCredentialDataMalformed => "attested credential data malformed",
+            Self::StorageError => "temporary storage error",
         })
     }
 }
@@ -446,7 +481,11 @@ pub fn verify_assertion(
         _ => return Err(WebauthnError::UnsupportedAlg),
     }
 
-    store.record_use(&stored.id, counter);
+    match store.record_use(&stored.id, counter) {
+        Ok(true) => {}
+        Ok(false) => return Err(WebauthnError::CounterRegression),
+        Err(_) => return Err(WebauthnError::StorageError),
+    }
     let mut updated = stored;
     updated.sign_count = counter;
     Ok(updated)
@@ -698,7 +737,7 @@ fn parse_cbor_map(bytes: &[u8]) -> Option<HashMap<CborKey, CborVal>> {
 }
 
 /// Most challenges held at once (about 1.5 MB). See `mint_challenge`.
-const MAX_PENDING_CHALLENGES: usize = 10_000;
+pub const MAX_PENDING_CHALLENGES: usize = 10_000;
 
 /// Largest attestation object `verify_registration` parses.
 const MAX_ATTESTATION_OBJECT_BYTES: usize = 16 * 1024;
@@ -858,7 +897,9 @@ mod tests {
     #[test]
     fn challenge_round_trip() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         let taken = store
             .take_challenge(&challenge, ChallengeKind::Registration)
             .unwrap();
@@ -872,7 +913,9 @@ mod tests {
     #[test]
     fn challenge_kind_mismatch_rejected() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         // Posting an Assertion challenge against a Registration
         // record would let an attacker substitute one for the other.
         assert!(store
@@ -892,10 +935,13 @@ mod tests {
             created_at: 100,
             last_used_at: None,
         };
-        store.store_passkey(p.clone());
+        store.store_passkey(p.clone()).unwrap();
         assert_eq!(store.get_passkey("cred1").unwrap(), p);
         assert_eq!(store.list_for_user("u-1").len(), 1);
-        store.record_use("cred1", 5);
+        assert!(store.record_use("cred1", 5).unwrap());
+        // Lower or equal counter is refused once sign_count > 0.
+        assert!(!store.record_use("cred1", 5).unwrap());
+        assert!(!store.record_use("cred1", 4).unwrap());
         let after = store.get_passkey("cred1").unwrap();
         assert_eq!(after.sign_count, 5);
         assert!(after.last_used_at.is_some());
@@ -1034,7 +1080,9 @@ mod tests {
     #[test]
     fn registration_round_trips_es256_passkey() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         let auth_data = make_es256_auth_data("app.example.com", b"my-credential-id", 0x01 | 0x40);
         let att = make_attestation_object(&auth_data);
         let client_data =
@@ -1063,7 +1111,9 @@ mod tests {
     #[test]
     fn registration_rejects_origin_mismatch() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         let auth_data = make_es256_auth_data("app.example.com", b"cid", 0x01 | 0x40);
         let att = make_attestation_object(&auth_data);
         // clientDataJSON says we're on a phishing site.
@@ -1082,7 +1132,9 @@ mod tests {
     #[test]
     fn registration_rejects_wrong_rp_id_hash() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         // authData was generated for `other.example.com`.
         let auth_data = make_es256_auth_data("other.example.com", b"cid", 0x01 | 0x40);
         let att = make_attestation_object(&auth_data);
@@ -1102,7 +1154,9 @@ mod tests {
     #[test]
     fn registration_rejects_missing_user_present_flag() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         // Flags = 0x40 (AT) only — no user-present bit.
         let auth_data = make_es256_auth_data("app.example.com", b"cid", 0x40);
         let att = make_attestation_object(&auth_data);
@@ -1122,7 +1176,9 @@ mod tests {
     #[test]
     fn registration_rejects_missing_attested_credential_data_flag() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         // Only UP flag, no AT flag — authenticator says there's
         // user-presence but no attested credential data attached.
         let auth_data = make_es256_auth_data("app.example.com", b"cid", 0x01);
@@ -1143,7 +1199,9 @@ mod tests {
     #[test]
     fn registration_rejects_non_none_attestation_fmt() {
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         let auth_data = make_es256_auth_data("app.example.com", b"cid", 0x01 | 0x40);
         // Hand-roll an attestationObject with fmt="packed" (would
         // require a real attestation chain to verify; we refuse).
@@ -1178,15 +1236,17 @@ mod tests {
     fn delete_for_user_removes_only_that_users_keys() {
         let store = PasskeyStore::new();
         for (id, user_id) in [("c1", "u-1"), ("c2", "u-1"), ("c3", "u-2")] {
-            store.store_passkey(Passkey {
-                id: id.into(),
-                user_id: user_id.into(),
-                public_key: vec![1, 2, 3],
-                sign_count: 0,
-                name: id.into(),
-                created_at: 100,
-                last_used_at: None,
-            });
+            store
+                .store_passkey(Passkey {
+                    id: id.into(),
+                    user_id: user_id.into(),
+                    public_key: vec![1, 2, 3],
+                    sign_count: 0,
+                    name: id.into(),
+                    created_at: 100,
+                    last_used_at: None,
+                })
+                .unwrap();
         }
         assert_eq!(store.delete_for_user("u-1"), 2);
         assert!(store.list_for_user("u-1").is_empty());
@@ -1199,8 +1259,8 @@ mod tests {
         use std::sync::Arc;
         struct SharedBackend(Arc<InMemoryPasskeyBackend>);
         impl PasskeyBackend for SharedBackend {
-            fn put(&self, p: &Passkey) {
-                self.0.put(p);
+            fn put(&self, p: &Passkey) -> Result<(), String> {
+                self.0.put(p)
             }
             fn get(&self, id: &str) -> Option<Passkey> {
                 self.0.get(id)
@@ -1214,11 +1274,20 @@ mod tests {
             fn delete_for_user(&self, user_id: &str) -> usize {
                 self.0.delete_for_user(user_id)
             }
-            fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
-                self.0.update_counter(id, sign_count, last_used);
+            fn update_counter(
+                &self,
+                id: &str,
+                sign_count: u32,
+                last_used: u64,
+            ) -> Result<bool, String> {
+                self.0.update_counter(id, sign_count, last_used)
             }
-            fn put_challenge(&self, challenge: &PasskeyChallenge) {
-                self.0.put_challenge(challenge);
+            fn put_challenge(
+                &self,
+                challenge: &PasskeyChallenge,
+                now_unix_secs: u64,
+            ) -> Result<(), String> {
+                self.0.put_challenge(challenge, now_unix_secs)
             }
             fn take_challenge(
                 &self,
@@ -1232,11 +1301,15 @@ mod tests {
         let backend = Arc::new(InMemoryPasskeyBackend::default());
         let store = PasskeyStore::with_backend(Box::new(SharedBackend(backend.clone())));
         for _ in 0..MAX_PENDING_CHALLENGES + 500 {
-            store.mint_challenge(String::new(), ChallengeKind::Assertion);
+            store
+                .mint_challenge(String::new(), ChallengeKind::Assertion)
+                .unwrap();
         }
         assert!(backend.challenges.lock().unwrap().len() <= MAX_PENDING_CHALLENGES);
         // The newest still works.
-        let last = store.mint_challenge("u".into(), ChallengeKind::Assertion);
+        let last = store
+            .mint_challenge("u".into(), ChallengeKind::Assertion)
+            .unwrap();
         assert!(store
             .take_challenge(&last, ChallengeKind::Assertion)
             .is_some());
@@ -1311,7 +1384,9 @@ mod tests {
         // Same challenge used twice — second attempt must fail
         // because mint_challenge → take_challenge is single-use.
         let store = PasskeyStore::new();
-        let challenge = store.mint_challenge("u-1".into(), ChallengeKind::Registration);
+        let challenge = store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .unwrap();
         let auth_data = make_es256_auth_data("app.example.com", b"cid", 0x01 | 0x40);
         let att = make_attestation_object(&auth_data);
         let client_data =
@@ -1342,15 +1417,17 @@ mod tests {
     #[test]
     fn assertion_user_mismatch_rejected() {
         let store = PasskeyStore::new();
-        store.store_passkey(Passkey {
-            id: "cred1".into(),
-            user_id: "alice".into(),
-            public_key: vec![],
-            sign_count: 0,
-            name: "key".into(),
-            created_at: 1,
-            last_used_at: None,
-        });
+        store
+            .store_passkey(Passkey {
+                id: "cred1".into(),
+                user_id: "alice".into(),
+                public_key: vec![],
+                sign_count: 0,
+                name: "key".into(),
+                created_at: 1,
+                last_used_at: None,
+            })
+            .unwrap();
         let input = AssertionInput {
             credential_id: "cred1",
             authenticator_data: &[0u8; 37],
@@ -1360,5 +1437,66 @@ mod tests {
         };
         let err = verify_assertion(&store, &input, "https://app", "app", Some("bob")).unwrap_err();
         assert_eq!(err, WebauthnError::UnknownCredential);
+    }
+
+    #[test]
+    fn failing_backend_propagates_passkey_and_challenge_errors() {
+        struct FailingPasskeyBackend;
+        impl PasskeyBackend for FailingPasskeyBackend {
+            fn put(&self, _passkey: &Passkey) -> Result<(), String> {
+                Err("write failed".into())
+            }
+            fn get(&self, _id: &str) -> Option<Passkey> {
+                None
+            }
+            fn list_for_user(&self, _user_id: &str) -> Vec<Passkey> {
+                Vec::new()
+            }
+            fn delete(&self, _id: &str) -> bool {
+                false
+            }
+            fn delete_for_user(&self, _user_id: &str) -> usize {
+                0
+            }
+            fn update_counter(
+                &self,
+                _id: &str,
+                _sign_count: u32,
+                _last_used: u64,
+            ) -> Result<bool, String> {
+                Err("counter write failed".into())
+            }
+            fn put_challenge(
+                &self,
+                _challenge: &PasskeyChallenge,
+                _now_unix_secs: u64,
+            ) -> Result<(), String> {
+                Err("challenge write failed".into())
+            }
+            fn take_challenge(
+                &self,
+                _challenge: &str,
+                _kind: ChallengeKind,
+                _now_unix_secs: u64,
+            ) -> Option<PasskeyChallenge> {
+                None
+            }
+        }
+        let store = PasskeyStore::with_backend(Box::new(FailingPasskeyBackend));
+        assert!(store
+            .mint_challenge("u-1".into(), ChallengeKind::Registration)
+            .is_err());
+        assert!(store
+            .store_passkey(Passkey {
+                id: "c1".into(),
+                user_id: "u-1".into(),
+                public_key: vec![],
+                sign_count: 0,
+                name: "k".into(),
+                created_at: 1,
+                last_used_at: None,
+            })
+            .is_err());
+        assert!(store.record_use("c1", 2).is_err());
     }
 }

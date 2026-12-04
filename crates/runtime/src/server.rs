@@ -12838,23 +12838,28 @@ mod auth_store_persistence_tests {
 
         let (challenge, phone_code, siwe_nonce) = {
             let stores = build_sqlite_auth_stores(path_str, 3600).expect("open sqlite auth stores");
-            stores.passkeys.store_passkey(Passkey {
-                id: "cred-restart".into(),
-                user_id: "user-1".into(),
-                public_key: vec![0xa5, 0x01, 0x02, 0x03, 0x26],
-                sign_count: 1,
-                name: "Key".into(),
-                created_at: 1_700_000_000,
-                last_used_at: None,
-            });
-            stores.passkeys.record_use("cred-restart", 4);
+            stores
+                .passkeys
+                .store_passkey(Passkey {
+                    id: "cred-restart".into(),
+                    user_id: "user-1".into(),
+                    public_key: vec![0xa5, 0x01, 0x02, 0x03, 0x26],
+                    sign_count: 1,
+                    name: "Key".into(),
+                    created_at: 1_700_000_000,
+                    last_used_at: None,
+                })
+                .unwrap();
+            assert!(stores.passkeys.record_use("cred-restart", 4).unwrap());
             let challenge = stores
                 .passkeys
-                .mint_challenge("user-1".into(), ChallengeKind::Assertion);
+                .mint_challenge("user-1".into(), ChallengeKind::Assertion)
+                .unwrap();
             let phone_code = stores.phone_codes.try_create("+15551234567").unwrap();
             let siwe_nonce = stores
                 .siwe
-                .issue("0x1111222233334444555566667777888899990000");
+                .issue("0x1111222233334444555566667777888899990000")
+                .unwrap();
             (challenge, phone_code, siwe_nonce)
         };
 

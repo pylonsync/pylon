@@ -8,11 +8,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use pylon_auth::webauthn::{ChallengeKind, Passkey, PasskeyBackend, PasskeyChallenge};
+use pylon_auth::webauthn::{
+    ChallengeKind, Passkey, PasskeyBackend, PasskeyChallenge, MAX_PENDING_CHALLENGES,
+};
 use rusqlite::Connection;
-
-const PASSKEYS_TABLE: &str = "_pylon_passkeys";
-const CHALLENGES_TABLE: &str = "_pylon_passkey_challenges";
 
 fn kind_to_str(kind: ChallengeKind) -> &'static str {
     match kind {
@@ -35,6 +34,7 @@ fn str_to_kind(s: &str) -> Option<ChallengeKind> {
 
 pub struct SqlitePasskeyBackend {
     conn: Arc<Mutex<Connection>>,
+    max_pending_challenges: usize,
 }
 
 impl SqlitePasskeyBackend {
@@ -52,9 +52,15 @@ impl SqlitePasskeyBackend {
         Self::from_connection(conn)
     }
 
+    #[cfg(test)]
+    fn with_max_pending_challenges(mut self, max: usize) -> Self {
+        self.max_pending_challenges = max.max(1);
+        self
+    }
+
     fn from_connection(conn: Connection) -> Result<Self, String> {
-        conn.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {PASSKEYS_TABLE} (
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _pylon_passkeys (
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 public_key BLOB NOT NULL,
@@ -63,18 +69,19 @@ impl SqlitePasskeyBackend {
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER
             );
-            CREATE INDEX IF NOT EXISTS {PASSKEYS_TABLE}_user_idx ON {PASSKEYS_TABLE}(user_id);
-            CREATE TABLE IF NOT EXISTS {CHALLENGES_TABLE} (
+            CREATE INDEX IF NOT EXISTS _pylon_passkeys_user_idx ON _pylon_passkeys(user_id);
+            CREATE TABLE IF NOT EXISTS _pylon_passkey_challenges (
                 challenge TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS {CHALLENGES_TABLE}_exp_idx ON {CHALLENGES_TABLE}(expires_at);"
-        ))
+            CREATE INDEX IF NOT EXISTS _pylon_passkey_challenges_exp_idx ON _pylon_passkey_challenges(expires_at);",
+        )
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            max_pending_challenges: MAX_PENDING_CHALLENGES,
         })
     }
 }
@@ -92,17 +99,14 @@ fn sqlite_row_to_passkey(row: &rusqlite::Row<'_>) -> rusqlite::Result<Passkey> {
 }
 
 impl PasskeyBackend for SqlitePasskeyBackend {
-    fn put(&self, passkey: &Passkey) {
-        let guard = match self.conn.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on put");
-                return;
-            }
-        };
-        if let Err(e) = guard.execute(
-            &format!(
-                "INSERT INTO {PASSKEYS_TABLE}
+    fn put(&self, passkey: &Passkey) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on put");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
+        guard
+            .execute(
+                "INSERT INTO _pylon_passkeys
                    (id, user_id, public_key, sign_count, name, created_at, last_used_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
@@ -111,30 +115,30 @@ impl PasskeyBackend for SqlitePasskeyBackend {
                    sign_count = excluded.sign_count,
                    name = excluded.name,
                    created_at = excluded.created_at,
-                   last_used_at = excluded.last_used_at"
-            ),
-            rusqlite::params![
-                passkey.id,
-                passkey.user_id,
-                passkey.public_key,
-                passkey.sign_count as i64,
-                passkey.name,
-                passkey.created_at as i64,
-                passkey.last_used_at.map(|v| v as i64),
-            ],
-        ) {
-            tracing::error!(error = %e, "[passkey] SQLite put failed");
-        }
+                   last_used_at = excluded.last_used_at",
+                rusqlite::params![
+                    passkey.id,
+                    passkey.user_id,
+                    passkey.public_key,
+                    passkey.sign_count as i64,
+                    passkey.name,
+                    passkey.created_at as i64,
+                    passkey.last_used_at.map(|v| v as i64),
+                ],
+            )
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite put failed");
+                format!("sqlite put failed: {e}")
+            })?;
+        Ok(())
     }
 
     fn get(&self, id: &str) -> Option<Passkey> {
         let guard = self.conn.lock().ok()?;
         guard
             .query_row(
-                &format!(
-                    "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
-                     FROM {PASSKEYS_TABLE} WHERE id = ?1"
-                ),
+                "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
+                 FROM _pylon_passkeys WHERE id = ?1",
                 rusqlite::params![id],
                 sqlite_row_to_passkey,
             )
@@ -145,10 +149,10 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         let Ok(guard) = self.conn.lock() else {
             return Vec::new();
         };
-        let mut stmt = match guard.prepare(&format!(
+        let mut stmt = match guard.prepare(
             "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
-             FROM {PASSKEYS_TABLE} WHERE user_id = ?1 ORDER BY created_at ASC"
-        )) {
+             FROM _pylon_passkeys WHERE user_id = ?1 ORDER BY created_at ASC",
+        ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -165,7 +169,7 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         };
         guard
             .execute(
-                &format!("DELETE FROM {PASSKEYS_TABLE} WHERE id = ?1"),
+                "DELETE FROM _pylon_passkeys WHERE id = ?1",
                 rusqlite::params![id],
             )
             .map(|n| n > 0)
@@ -178,51 +182,101 @@ impl PasskeyBackend for SqlitePasskeyBackend {
         };
         guard
             .execute(
-                &format!("DELETE FROM {PASSKEYS_TABLE} WHERE user_id = ?1"),
+                "DELETE FROM _pylon_passkeys WHERE user_id = ?1",
                 rusqlite::params![user_id],
             )
             .unwrap_or(0)
     }
 
-    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
-        if let Ok(guard) = self.conn.lock() {
-            if let Err(e) = guard.execute(
-                &format!(
-                    "UPDATE {PASSKEYS_TABLE} SET sign_count = ?2, last_used_at = ?3 WHERE id = ?1"
-                ),
+    fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) -> Result<bool, String> {
+        let guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on update_counter");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
+        // Conditional update prevents a concurrent lower-counter assertion from
+        // overwriting a higher stored sign_count while keeping counter-zero
+        // authenticators (Touch ID, Face ID) working.
+        let affected = guard
+            .execute(
+                "UPDATE _pylon_passkeys
+                 SET sign_count = ?2, last_used_at = ?3
+                 WHERE id = ?1 AND (sign_count = 0 OR sign_count < ?2)",
                 rusqlite::params![id, sign_count as i64, last_used as i64],
-            ) {
+            )
+            .map_err(|e| {
                 tracing::error!(error = %e, "[passkey] SQLite update_counter failed");
-            }
-        }
+                format!("sqlite update_counter failed: {e}")
+            })?;
+        Ok(affected > 0)
     }
 
-    fn put_challenge(&self, challenge: &PasskeyChallenge) {
-        let guard = match self.conn.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on put_challenge");
-                return;
-            }
-        };
-        if let Err(e) = guard.execute(
-            &format!(
-                "INSERT INTO {CHALLENGES_TABLE} (challenge, user_id, kind, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(challenge) DO UPDATE SET
-                   user_id = excluded.user_id,
-                   kind = excluded.kind,
-                   expires_at = excluded.expires_at"
-            ),
+    fn put_challenge(
+        &self,
+        challenge: &PasskeyChallenge,
+        now_unix_secs: u64,
+    ) -> Result<(), String> {
+        let mut guard = self.conn.lock().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite mutex poisoned on put_challenge");
+            format!("sqlite mutex poisoned: {e}")
+        })?;
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| {
+                tracing::error!(error = %e, "[passkey] SQLite begin tx failed on put_challenge");
+                format!("sqlite tx begin failed: {e}")
+            })?;
+        // Always prune expired challenges on mint so abandoned ceremonies don't
+        // accumulate even if no finish request arrives.
+        tx.execute(
+            "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= ?1",
+            rusqlite::params![now_unix_secs as i64],
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite expired challenge sweep failed");
+            format!("sqlite challenge sweep failed: {e}")
+        })?;
+        let live_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM _pylon_passkey_challenges", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("sqlite challenge count failed: {e}"))?;
+        let cap = self.max_pending_challenges as i64;
+        if live_count >= cap {
+            let to_evict = live_count - cap + 1;
+            tx.execute(
+                "DELETE FROM _pylon_passkey_challenges
+                 WHERE challenge IN (
+                   SELECT challenge FROM _pylon_passkey_challenges
+                   ORDER BY expires_at ASC
+                   LIMIT ?1
+                 )",
+                rusqlite::params![to_evict],
+            )
+            .map_err(|e| format!("sqlite challenge evict failed: {e}"))?;
+        }
+        tx.execute(
+            "INSERT INTO _pylon_passkey_challenges (challenge, user_id, kind, expires_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(challenge) DO UPDATE SET
+               user_id = excluded.user_id,
+               kind = excluded.kind,
+               expires_at = excluded.expires_at",
             rusqlite::params![
                 challenge.challenge,
                 challenge.user_id,
                 kind_to_str(challenge.kind),
                 challenge.expires_at as i64,
             ],
-        ) {
+        )
+        .map_err(|e| {
             tracing::error!(error = %e, "[passkey] SQLite put_challenge failed");
-        }
+            format!("sqlite put_challenge failed: {e}")
+        })?;
+        tx.commit().map_err(|e| {
+            tracing::error!(error = %e, "[passkey] SQLite put_challenge commit failed");
+            format!("sqlite put_challenge commit failed: {e}")
+        })?;
+        Ok(())
     }
 
     fn take_challenge(
@@ -237,20 +291,20 @@ impl PasskeyBackend for SqlitePasskeyBackend {
             .ok()?;
         let row: Option<(String, String, String, i64)> = tx
             .query_row(
-                &format!(
-                    "DELETE FROM {CHALLENGES_TABLE} WHERE challenge = ?1
-                     RETURNING challenge, user_id, kind, expires_at"
-                ),
+                "DELETE FROM _pylon_passkey_challenges WHERE challenge = ?1
+                 RETURNING challenge, user_id, kind, expires_at",
                 rusqlite::params![challenge],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
         // Sweep expired challenges so abandoned ceremonies don't accumulate.
         let _ = tx.execute(
-            &format!("DELETE FROM {CHALLENGES_TABLE} WHERE expires_at <= ?1"),
+            "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= ?1",
             rusqlite::params![now_unix_secs as i64],
         );
-        let _ = tx.commit();
+        // Only hand back the challenge after the delete commits so a rollback
+        // cannot leave the row reusable.
+        tx.commit().ok()?;
         let (challenge, user_id, kind_str, expires_at) = row?;
         let stored_kind = str_to_kind(&kind_str)?;
         if (expires_at as u64) <= now_unix_secs || stored_kind != kind {
@@ -277,13 +331,14 @@ mod pg {
 
     pub struct PostgresPasskeyBackend {
         conn: std::sync::Arc<PgPool>,
+        max_pending_challenges: usize,
     }
 
     impl PostgresPasskeyBackend {
         pub fn with_pool(conn: std::sync::Arc<PgPool>) -> Result<Self, String> {
             conn.with_client(|c| {
-                c.batch_execute(&format!(
-                    "CREATE TABLE IF NOT EXISTS {PASSKEYS_TABLE} (
+                c.batch_execute(
+                    "CREATE TABLE IF NOT EXISTS _pylon_passkeys (
                         id TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
                         public_key BYTEA NOT NULL,
@@ -292,18 +347,21 @@ mod pg {
                         created_at BIGINT NOT NULL,
                         last_used_at BIGINT
                     );
-                    CREATE INDEX IF NOT EXISTS {PASSKEYS_TABLE}_user_idx ON {PASSKEYS_TABLE}(user_id);
-                    CREATE TABLE IF NOT EXISTS {CHALLENGES_TABLE} (
+                    CREATE INDEX IF NOT EXISTS _pylon_passkeys_user_idx ON _pylon_passkeys(user_id);
+                    CREATE TABLE IF NOT EXISTS _pylon_passkey_challenges (
                         challenge TEXT PRIMARY KEY,
                         user_id TEXT NOT NULL,
                         kind TEXT NOT NULL,
                         expires_at BIGINT NOT NULL
                     );
-                    CREATE INDEX IF NOT EXISTS {CHALLENGES_TABLE}_exp_idx ON {CHALLENGES_TABLE}(expires_at);"
-                ))
+                    CREATE INDEX IF NOT EXISTS _pylon_passkey_challenges_exp_idx ON _pylon_passkey_challenges(expires_at);",
+                )
             })
             .map_err(|e| format!("PG init schema: {e}"))?;
-            Ok(Self { conn })
+            Ok(Self {
+                conn,
+                max_pending_challenges: MAX_PENDING_CHALLENGES,
+            })
         }
     }
 
@@ -320,11 +378,11 @@ mod pg {
     }
 
     impl PasskeyBackend for PostgresPasskeyBackend {
-        fn put(&self, passkey: &Passkey) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "INSERT INTO {PASSKEYS_TABLE}
+        fn put(&self, passkey: &Passkey) -> Result<(), String> {
+            self.conn
+                .with_client(|c| {
+                    c.execute(
+                        "INSERT INTO _pylon_passkeys
                            (id, user_id, public_key, sign_count, name, created_at, last_used_at)
                          VALUES ($1, $2, $3, $4, $5, $6, $7)
                          ON CONFLICT (id) DO UPDATE SET
@@ -333,30 +391,30 @@ mod pg {
                            sign_count = EXCLUDED.sign_count,
                            name = EXCLUDED.name,
                            created_at = EXCLUDED.created_at,
-                           last_used_at = EXCLUDED.last_used_at"
-                    ),
-                    &[
-                        &passkey.id,
-                        &passkey.user_id,
-                        &passkey.public_key,
-                        &(passkey.sign_count as i64),
-                        &passkey.name,
-                        &(passkey.created_at as i64),
-                        &passkey.last_used_at.map(|v| v as i64),
-                    ],
-                )
-            }) {
-                tracing::error!(error = %e, "[passkey] PG put failed");
-            }
+                           last_used_at = EXCLUDED.last_used_at",
+                        &[
+                            &passkey.id,
+                            &passkey.user_id,
+                            &passkey.public_key,
+                            &(passkey.sign_count as i64),
+                            &passkey.name,
+                            &(passkey.created_at as i64),
+                            &passkey.last_used_at.map(|v| v as i64),
+                        ],
+                    )
+                })
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG put failed");
+                    format!("pg put failed: {e}")
+                })?;
+            Ok(())
         }
 
         fn get(&self, id: &str) -> Option<Passkey> {
             match self.conn.with_client(|c| {
                 c.query_opt(
-                    &format!(
-                        "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
-                         FROM {PASSKEYS_TABLE} WHERE id = $1"
-                    ),
+                    "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
+                     FROM _pylon_passkeys WHERE id = $1",
                     &[&id],
                 )
             }) {
@@ -371,10 +429,8 @@ mod pg {
         fn list_for_user(&self, user_id: &str) -> Vec<Passkey> {
             match self.conn.with_client(|c| {
                 c.query(
-                    &format!(
-                        "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
-                         FROM {PASSKEYS_TABLE} WHERE user_id = $1 ORDER BY created_at ASC"
-                    ),
+                    "SELECT id, user_id, public_key, sign_count, name, created_at, last_used_at
+                     FROM _pylon_passkeys WHERE user_id = $1 ORDER BY created_at ASC",
                     &[&user_id],
                 )
             }) {
@@ -387,12 +443,10 @@ mod pg {
         }
 
         fn delete(&self, id: &str) -> bool {
-            match self.conn.with_client(|c| {
-                c.execute(
-                    &format!("DELETE FROM {PASSKEYS_TABLE} WHERE id = $1"),
-                    &[&id],
-                )
-            }) {
+            match self
+                .conn
+                .with_client(|c| c.execute("DELETE FROM _pylon_passkeys WHERE id = $1", &[&id]))
+            {
                 Ok(n) => n > 0,
                 Err(e) => {
                     tracing::warn!("[passkey] PG delete failed: {e}");
@@ -404,7 +458,7 @@ mod pg {
         fn delete_for_user(&self, user_id: &str) -> usize {
             match self.conn.with_client(|c| {
                 c.execute(
-                    &format!("DELETE FROM {PASSKEYS_TABLE} WHERE user_id = $1"),
+                    "DELETE FROM _pylon_passkeys WHERE user_id = $1",
                     &[&user_id],
                 )
             }) {
@@ -416,41 +470,79 @@ mod pg {
             }
         }
 
-        fn update_counter(&self, id: &str, sign_count: u32, last_used: u64) {
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "UPDATE {PASSKEYS_TABLE} SET sign_count = $2, last_used_at = $3 WHERE id = $1"
-                    ),
-                    &[&id, &(sign_count as i64), &(last_used as i64)],
-                )
-            }) {
-                tracing::error!(error = %e, "[passkey] PG update_counter failed");
-            }
+        fn update_counter(
+            &self,
+            id: &str,
+            sign_count: u32,
+            last_used: u64,
+        ) -> Result<bool, String> {
+            let affected = self
+                .conn
+                .with_client(|c| {
+                    c.execute(
+                        "UPDATE _pylon_passkeys
+                         SET sign_count = $2, last_used_at = $3
+                         WHERE id = $1 AND (sign_count = 0 OR sign_count < $2)",
+                        &[&id, &(sign_count as i64), &(last_used as i64)],
+                    )
+                })
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG update_counter failed");
+                    format!("pg update_counter failed: {e}")
+                })?;
+            Ok(affected > 0)
         }
 
-        fn put_challenge(&self, challenge: &PasskeyChallenge) {
+        fn put_challenge(
+            &self,
+            challenge: &PasskeyChallenge,
+            now_unix_secs: u64,
+        ) -> Result<(), String> {
             let kind = kind_to_str(challenge.kind);
-            if let Err(e) = self.conn.with_client(|c| {
-                c.execute(
-                    &format!(
-                        "INSERT INTO {CHALLENGES_TABLE} (challenge, user_id, kind, expires_at)
+            let cap = self.max_pending_challenges as i64;
+            self.conn
+                .with_client(|c| {
+                    let mut tx = c.transaction()?;
+                    tx.execute(
+                        "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= $1",
+                        &[&(now_unix_secs as i64)],
+                    )?;
+                    let live_count: i64 = tx
+                        .query_one("SELECT COUNT(*) FROM _pylon_passkey_challenges", &[])?
+                        .get(0);
+                    if live_count >= cap {
+                        let to_evict = live_count - cap + 1;
+                        tx.execute(
+                            "DELETE FROM _pylon_passkey_challenges
+                             WHERE challenge IN (
+                               SELECT challenge FROM _pylon_passkey_challenges
+                               ORDER BY expires_at ASC
+                               LIMIT $1
+                             )",
+                            &[&to_evict],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO _pylon_passkey_challenges (challenge, user_id, kind, expires_at)
                          VALUES ($1, $2, $3, $4)
                          ON CONFLICT (challenge) DO UPDATE SET
                            user_id = EXCLUDED.user_id,
                            kind = EXCLUDED.kind,
-                           expires_at = EXCLUDED.expires_at"
-                    ),
-                    &[
-                        &challenge.challenge,
-                        &challenge.user_id,
-                        &kind,
-                        &(challenge.expires_at as i64),
-                    ],
-                )
-            }) {
-                tracing::error!(error = %e, "[passkey] PG put_challenge failed");
-            }
+                           expires_at = EXCLUDED.expires_at",
+                        &[
+                            &challenge.challenge,
+                            &challenge.user_id,
+                            &kind,
+                            &(challenge.expires_at as i64),
+                        ],
+                    )?;
+                    tx.commit()
+                })
+                .map_err(|e| {
+                    tracing::error!(error = %e, "[passkey] PG put_challenge failed");
+                    format!("pg put_challenge failed: {e}")
+                })?;
+            Ok(())
         }
 
         fn take_challenge(
@@ -464,10 +556,8 @@ mod pg {
                 .conn
                 .with_client(|c| {
                     c.query_opt(
-                        &format!(
-                            "DELETE FROM {CHALLENGES_TABLE} WHERE challenge = $1
-                             RETURNING challenge, user_id, kind, expires_at"
-                        ),
+                        "DELETE FROM _pylon_passkey_challenges WHERE challenge = $1
+                         RETURNING challenge, user_id, kind, expires_at",
                         &[&challenge],
                     )
                 })
@@ -475,7 +565,7 @@ mod pg {
                 .flatten();
             let _ = self.conn.with_client(|c| {
                 c.execute(
-                    &format!("DELETE FROM {CHALLENGES_TABLE} WHERE expires_at <= $1"),
+                    "DELETE FROM _pylon_passkey_challenges WHERE expires_at <= $1",
                     &[&(now_unix_secs as i64)],
                 )
             });
@@ -519,17 +609,35 @@ mod tests {
         let p1 = sample_passkey("cred-1", "u-1");
         let p2 = sample_passkey("cred-2", "u-1");
         let p3 = sample_passkey("cred-3", "u-2");
-        b.put(&p1);
-        b.put(&p2);
-        b.put(&p3);
+        b.put(&p1).unwrap();
+        b.put(&p2).unwrap();
+        b.put(&p3).unwrap();
 
         assert_eq!(b.get("cred-1"), Some(p1.clone()));
         assert_eq!(b.list_for_user("u-1").len(), 2);
 
-        b.update_counter("cred-1", 42, 1_700_000_500);
+        assert!(b.update_counter("cred-1", 42, 1_700_000_500).unwrap());
         let updated = b.get("cred-1").unwrap();
         assert_eq!(updated.sign_count, 42);
         assert_eq!(updated.last_used_at, Some(1_700_000_500));
+
+        // Lower or equal counter must NOT overwrite a higher stored counter.
+        assert!(!b.update_counter("cred-1", 42, 1_700_000_600).unwrap());
+        assert!(!b.update_counter("cred-1", 10, 1_700_000_700).unwrap());
+        let still = b.get("cred-1").unwrap();
+        assert_eq!(still.sign_count, 42);
+        assert_eq!(still.last_used_at, Some(1_700_000_500));
+
+        // Counter-zero authenticators stay updatable with 0.
+        let mut zero = sample_passkey("cred-zero", "u-1");
+        zero.sign_count = 0;
+        b.put(&zero).unwrap();
+        assert!(b.update_counter("cred-zero", 0, 1_700_000_800).unwrap());
+        assert_eq!(
+            b.get("cred-zero").unwrap().last_used_at,
+            Some(1_700_000_800)
+        );
+        assert!(b.delete("cred-zero"));
 
         assert!(b.delete("cred-2"));
         assert!(!b.delete("cred-2"));
@@ -549,7 +657,7 @@ mod tests {
             kind: ChallengeKind::Registration,
             expires_at: 2_000,
         };
-        b.put_challenge(&c1);
+        b.put_challenge(&c1, 1_500).unwrap();
         assert_eq!(
             b.take_challenge("chal-1", ChallengeKind::Registration, 1_500),
             Some(c1.clone())
@@ -567,7 +675,7 @@ mod tests {
             kind: ChallengeKind::Registration,
             expires_at: 2_000,
         };
-        b.put_challenge(&c2);
+        b.put_challenge(&c2, 1_500).unwrap();
         assert_eq!(
             b.take_challenge("chal-2", ChallengeKind::Assertion, 1_500),
             None
@@ -584,11 +692,80 @@ mod tests {
             kind: ChallengeKind::Assertion,
             expires_at: 1_000,
         };
-        b.put_challenge(&c3);
+        b.put_challenge(&c3, 900).unwrap();
         assert_eq!(
             b.take_challenge("chal-expired", ChallengeKind::Assertion, 1_000),
             None
         );
+    }
+
+    #[test]
+    fn sqlite_put_challenge_sweeps_expired_and_bounds_live_rows() {
+        let b = SqlitePasskeyBackend::in_memory()
+            .unwrap()
+            .with_max_pending_challenges(3);
+        let challenge_count = || -> i64 {
+            b.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM _pylon_passkey_challenges", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+
+        // Insert expired challenges and confirm a subsequent put_challenge
+        // purges them without needing take_challenge to run.
+        for i in 0..3 {
+            b.put_challenge(
+                &PasskeyChallenge {
+                    challenge: format!("exp-{i}"),
+                    user_id: "u".into(),
+                    kind: ChallengeKind::Assertion,
+                    expires_at: 1_000 + i,
+                },
+                900,
+            )
+            .unwrap();
+        }
+        assert_eq!(challenge_count(), 3);
+
+        // At t=1_500 all three are expired; inserting one live row leaves only 1 row.
+        b.put_challenge(
+            &PasskeyChallenge {
+                challenge: "live-1".into(),
+                user_id: "u".into(),
+                kind: ChallengeKind::Assertion,
+                expires_at: 2_001,
+            },
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(challenge_count(), 1);
+
+        // Exceeding the live cap evicts the oldest-expiring rows first.
+        for i in 2..=5 {
+            b.put_challenge(
+                &PasskeyChallenge {
+                    challenge: format!("live-{i}"),
+                    user_id: "u".into(),
+                    kind: ChallengeKind::Assertion,
+                    expires_at: 2_000 + i,
+                },
+                1_500,
+            )
+            .unwrap();
+        }
+        assert_eq!(challenge_count(), 3);
+        assert!(b
+            .take_challenge("live-1", ChallengeKind::Assertion, 1_500)
+            .is_none());
+        assert!(b
+            .take_challenge("live-2", ChallengeKind::Assertion, 1_500)
+            .is_none());
+        assert!(b
+            .take_challenge("live-5", ChallengeKind::Assertion, 1_500)
+            .is_some());
     }
 
     #[test]
@@ -601,9 +778,11 @@ mod tests {
             let store =
                 PasskeyStore::with_backend(Box::new(SqlitePasskeyBackend::open(path_str).unwrap()));
             let p = sample_passkey("cred-persist", "u-persist");
-            store.store_passkey(p);
-            store.record_use("cred-persist", 9);
-            store.mint_challenge("u-persist".into(), ChallengeKind::Assertion)
+            store.store_passkey(p).unwrap();
+            assert!(store.record_use("cred-persist", 9).unwrap());
+            store
+                .mint_challenge("u-persist".into(), ChallengeKind::Assertion)
+                .unwrap()
         };
 
         // Re-open from the same file as a fresh server process would.

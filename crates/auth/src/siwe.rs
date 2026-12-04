@@ -84,7 +84,7 @@ impl std::fmt::Display for SiweError {
 
 /// Pluggable storage for per-address SIWE nonces.
 pub trait SiweNonceBackend: Send + Sync {
-    fn put(&self, address_lower: &str, nonce: &str, expires_at: u64);
+    fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String>;
     fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
     fn take(&self, address_lower: &str, now_unix_secs: u64) -> Option<String>;
     fn prune_expired(&self, cutoff_unix_secs: u64);
@@ -103,11 +103,12 @@ impl Default for InMemorySiweNonceBackend {
 }
 
 impl SiweNonceBackend for InMemorySiweNonceBackend {
-    fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) {
+    fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String> {
         self.nonces
             .lock()
-            .unwrap()
+            .map_err(|e| format!("mutex poisoned: {e}"))?
             .insert(address_lower.to_string(), (nonce.to_string(), expires_at));
+        Ok(())
     }
 
     fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
@@ -179,8 +180,9 @@ impl NonceStore {
 
     /// Mint + stash a nonce for `address`. Overwrites any existing
     /// nonce for that address (reissue is fine — only one in-flight
-    /// challenge per address).
-    pub fn issue(&self, address: &str) -> String {
+    /// challenge per address). Returns an error if the backing store
+    /// fails to persist the nonce.
+    pub fn issue(&self, address: &str) -> Result<String, String> {
         use rand::RngCore;
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut bytes);
@@ -189,8 +191,8 @@ impl NonceStore {
         let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let key = address.to_ascii_lowercase();
         let expires_at = now_secs() + 5 * 60;
-        self.backend.put(&key, &nonce, expires_at);
-        nonce
+        self.backend.put(&key, &nonce, expires_at)?;
+        Ok(nonce)
     }
 
     /// Consume the stored nonce for `address` (single-use). Returns
@@ -604,7 +606,7 @@ mod tests {
     #[test]
     fn nonce_round_trip() {
         let store = NonceStore::new();
-        let n = store.issue("0xABC");
+        let n = store.issue("0xABC").unwrap();
         assert_eq!(store.take("0xabc").as_deref(), Some(n.as_str()));
         // Single-use.
         assert!(store.take("0xabc").is_none());
@@ -693,7 +695,9 @@ mod tests {
     #[test]
     fn validate_rejects_domain_mismatch() {
         let store = NonceStore::new();
-        store.issue("0x1111222233334444555566667777888899990000");
+        store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap();
         let m = SiweMessage {
             domain: "evil.com".into(),
             address: "0x1111222233334444555566667777888899990000".into(),
@@ -715,7 +719,9 @@ mod tests {
     #[test]
     fn validate_rejects_nonce_mismatch() {
         let store = NonceStore::new();
-        store.issue("0x1111222233334444555566667777888899990000");
+        store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap();
         let m = SiweMessage {
             domain: "good.com".into(),
             address: "0x1111222233334444555566667777888899990000".into(),
@@ -741,7 +747,9 @@ mod tests {
     #[test]
     fn validate_message_does_not_consume_on_failure() {
         let store = NonceStore::new();
-        let real_nonce = store.issue("0x1111222233334444555566667777888899990000");
+        let real_nonce = store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap();
         let m = SiweMessage {
             domain: "good.com".into(),
             address: "0x1111222233334444555566667777888899990000".into(),
@@ -767,8 +775,8 @@ mod tests {
     struct SharedBackend(Arc<InMemorySiweNonceBackend>);
 
     impl SiweNonceBackend for SharedBackend {
-        fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) {
-            self.0.put(address_lower, nonce, expires_at);
+        fn put(&self, address_lower: &str, nonce: &str, expires_at: u64) -> Result<(), String> {
+            self.0.put(address_lower, nonce, expires_at)
         }
         fn peek(&self, address_lower: &str, now_unix_secs: u64) -> Option<String> {
             self.0.peek(address_lower, now_unix_secs)
@@ -866,7 +874,7 @@ mod tests {
 
         // 2. Build + issue a SIWE message for that address.
         let store = NonceStore::new();
-        let nonce = store.issue(&address);
+        let nonce = store.issue(&address).unwrap();
         let m = SiweMessage {
             domain: "example.com".into(),
             address: address.clone(),
@@ -920,5 +928,27 @@ mod tests {
                    Issued At: 2026-01-01T00:00:00Z";
         let m = parse_message(raw).expect("parse");
         assert_eq!(m.statement.as_deref(), Some("line one\nline two"));
+    }
+
+    #[test]
+    fn issue_propagates_backend_put_error() {
+        struct FailingSiweBackend;
+        impl SiweNonceBackend for FailingSiweBackend {
+            fn put(&self, _addr: &str, _nonce: &str, _exp: u64) -> Result<(), String> {
+                Err("db down".into())
+            }
+            fn peek(&self, _addr: &str, _now: u64) -> Option<String> {
+                None
+            }
+            fn take(&self, _addr: &str, _now: u64) -> Option<String> {
+                None
+            }
+            fn prune_expired(&self, _cutoff: u64) {}
+        }
+        let store = NonceStore::with_backend(Box::new(FailingSiweBackend));
+        let err = store
+            .issue("0x1111222233334444555566667777888899990000")
+            .unwrap_err();
+        assert!(err.contains("db down"));
     }
 }
