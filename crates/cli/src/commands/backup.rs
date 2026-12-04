@@ -19,7 +19,8 @@
 //! pylon restore ./backups/2026-04-19
 //! ```
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -135,7 +136,7 @@ pub fn run_restore(args: &[String], json_mode: bool) -> ExitCode {
         eprintln!("  {}", paths.uploads.display());
         eprintln!();
         eprint!("Continue? [y/N] ");
-        use std::io::{self, BufRead, Write};
+        use std::io::BufRead;
         let _ = io::stderr().flush();
         let mut line = String::new();
         let _ = io::stdin().lock().read_line(&mut line);
@@ -179,7 +180,19 @@ pub fn run_restore(args: &[String], json_mode: bool) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, String> {
-    fs::create_dir_all(target).map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
+    if target.exists() {
+        let mut entries = fs::read_dir(target)
+            .map_err(|e| format!("Cannot read backup target {}: {e}", target.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "Backup target {} is not empty; choose a new or empty directory",
+                target.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(target)
+            .map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
+    }
 
     write_file_atomically(&target.join(VERSION_FILE), pylon_kernel::VERSION.as_bytes())
         .map_err(|e| format!("Cannot write VERSION: {e}"))?;
@@ -204,7 +217,7 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
         summary.manifest = true;
     }
 
-    if paths.uploads.exists() {
+    if fs::symlink_metadata(&paths.uploads).is_ok() {
         let uploads_target = target.join(UPLOADS_DIR);
         let mut count = 0u64;
         stage_and_swap_tree(&paths.uploads, &uploads_target, &mut count)
@@ -213,6 +226,39 @@ fn backup_to_dir(paths: &BackupPaths, target: &Path) -> Result<BackupSummary, St
     }
 
     Ok(summary)
+}
+
+struct StagedDb<'a> {
+    label: &'a str,
+    staged: PathBuf,
+    target: &'a Path,
+}
+
+struct PublishedDb {
+    target: PathBuf,
+    prev_main: Option<PathBuf>,
+    prev_sidecars: Vec<(PathBuf, PathBuf)>,
+}
+
+impl PublishedDb {
+    fn rollback(self) {
+        let _ = fs::remove_file(&self.target);
+        if let Some(prev) = self.prev_main {
+            let _ = fs::rename(&prev, &self.target);
+        }
+        for (orig, prev) in self.prev_sidecars {
+            let _ = fs::rename(&prev, &orig);
+        }
+    }
+
+    fn cleanup_prev(self) {
+        if let Some(prev) = self.prev_main {
+            let _ = fs::remove_file(prev);
+        }
+        for (_, prev) in self.prev_sidecars {
+            let _ = fs::remove_file(prev);
+        }
+    }
 }
 
 fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary, String> {
@@ -227,46 +273,73 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
 
     // Stage and integrity-check every SQLite database BEFORE mutating any live
     // file so a corrupt or truncated backup never clobbers the live deployment.
-    let staged_db = if db_src.exists() {
-        Some(stage_verified_sqlite_restore(&db_src, &paths.db)?)
-    } else {
-        None
-    };
+    let mut staged_dbs: Vec<StagedDb<'_>> = Vec::new();
+    let has_db = db_src.exists();
+    if has_db {
+        let staged = stage_verified_sqlite_restore(&db_src, &paths.db)?;
+        staged_dbs.push(StagedDb {
+            label: "db",
+            staged,
+            target: &paths.db,
+        });
+    }
 
-    let staged_session_db = if paths.session_db != paths.db && session_db_src.exists() {
+    let has_session_db = paths.session_db != paths.db && session_db_src.exists();
+    if has_session_db {
         match stage_verified_sqlite_restore(&session_db_src, &paths.session_db) {
-            Ok(staged) => Some(staged),
+            Ok(staged) => staged_dbs.push(StagedDb {
+                label: "session db",
+                staged,
+                target: &paths.session_db,
+            }),
             Err(e) => {
-                if let Some(p) = staged_db {
-                    let _ = fs::remove_file(p);
+                for s in staged_dbs {
+                    let _ = fs::remove_file(s.staged);
                 }
                 return Err(e);
             }
         }
-    } else {
-        None
-    };
+    }
 
-    let mut summary = BackupSummary::default();
-
-    if let Some(staged) = staged_db {
-        commit_staged_sqlite(&staged, &paths.db).map_err(|e| {
-            let _ = fs::remove_file(&staged);
-            if let Some(ref s) = staged_session_db {
-                let _ = fs::remove_file(s);
+    // Preserve destination ownership and permissions on every staged database
+    // before mutating any live file so a permission mismatch fails cleanly.
+    for entry in &staged_dbs {
+        if let Err(e) = preserve_target_access(&entry.staged, entry.target) {
+            let err = format!("Cannot preserve {} access: {e}", entry.label);
+            for s in &staged_dbs {
+                let _ = fs::remove_file(&s.staged);
             }
-            format!("Cannot restore db: {e}")
-        })?;
-        summary.db = true;
+            return Err(err);
+        }
     }
 
-    if let Some(staged) = staged_session_db {
-        commit_staged_sqlite(&staged, &paths.session_db).map_err(|e| {
-            let _ = fs::remove_file(&staged);
-            format!("Cannot restore session db: {e}")
-        })?;
-        summary.session_db = true;
+    // Publish all databases in this restore as one rollback-safe generation.
+    let mut published: Vec<PublishedDb> = Vec::with_capacity(staged_dbs.len());
+    let mut remaining = staged_dbs.into_iter();
+    while let Some(entry) = remaining.next() {
+        match publish_staged_sqlite(&entry.staged, entry.target) {
+            Ok(pub_db) => published.push(pub_db),
+            Err(e) => {
+                let _ = fs::remove_file(&entry.staged);
+                for rest in remaining {
+                    let _ = fs::remove_file(rest.staged);
+                }
+                while let Some(prev) = published.pop() {
+                    prev.rollback();
+                }
+                return Err(format!("Cannot restore {}: {e}", entry.label));
+            }
+        }
     }
+    for pub_db in published {
+        pub_db.cleanup_prev();
+    }
+
+    let mut summary = BackupSummary {
+        db: has_db,
+        session_db: has_session_db,
+        ..Default::default()
+    };
 
     if manifest_src.exists() {
         copy_file_atomically(&manifest_src, &paths.manifest)
@@ -274,7 +347,7 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
         summary.manifest = true;
     }
 
-    if uploads_src.exists() {
+    if fs::symlink_metadata(&uploads_src).is_ok() {
         let mut restored_files = 0u64;
         stage_and_swap_tree(&uploads_src, &paths.uploads, &mut restored_files)
             .map_err(|e| format!("Cannot restore uploads: {e}"))?;
@@ -290,7 +363,10 @@ fn restore_from_dir(paths: &BackupPaths, source: &Path) -> Result<BackupSummary,
 fn snapshot_sqlite_db(src: &Path, dst: &Path) -> Result<(), String> {
     ensure_parent_dir(dst)?;
     let tmp = sibling_temp_path(dst, "tmp");
-    let _ = fs::remove_file(&tmp);
+    // Exclusively pre-create the empty snapshot file with owner-only
+    // permissions (0600 on Unix) and leave it in place for SQLite's
+    // `VACUUM INTO` so session tokens and row data are never world-readable.
+    create_private_empty_file(&tmp).map_err(|e| format!("create private snapshot file: {e}"))?;
 
     // Try read-write first so SQLite can attach/recover a WAL without failing
     // on missing -shm; fall back to read-only for read-only media.
@@ -304,12 +380,16 @@ fn snapshot_sqlite_db(src: &Path, dst: &Path) -> Result<(), String> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
     })
-    .map_err(|e| format!("open source db: {e}"))?;
+    .map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("open source db: {e}")
+    })?;
     let _ = conn.busy_timeout(Duration::from_secs(30));
 
-    let tmp_str = tmp
-        .to_str()
-        .ok_or_else(|| "backup destination path is not valid UTF-8".to_string())?;
+    let tmp_str = tmp.to_str().ok_or_else(|| {
+        let _ = fs::remove_file(&tmp);
+        "backup destination path is not valid UTF-8".to_string()
+    })?;
     if let Err(e) = conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_str]) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("VACUUM INTO failed: {e}"));
@@ -326,10 +406,11 @@ fn snapshot_sqlite_db(src: &Path, dst: &Path) -> Result<(), String> {
         format!("fsync snapshot: {e}")
     })?;
 
-    commit_staged_sqlite(&tmp, dst).map_err(|e| {
+    let pub_db = publish_staged_sqlite(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename snapshot into place: {e}")
     })?;
+    pub_db.cleanup_prev();
     Ok(())
 }
 
@@ -340,10 +421,11 @@ fn snapshot_sqlite_db(src: &Path, dst: &Path) -> Result<(), String> {
 fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<PathBuf, String> {
     ensure_parent_dir(target_db)?;
     let staged = sibling_temp_path(target_db, "restore-tmp");
-    let _ = fs::remove_file(&staged);
 
     let bundle_wal = sidecar_path(bundle_db, "-wal");
     if bundle_wal.exists() {
+        create_private_empty_file(&staged)
+            .map_err(|e| format!("create private staged file: {e}"))?;
         // Legacy bundle with WAL sidecar: copy into a temporary staging dir so
         // SQLite can checkpoint/recover the WAL without writing to the bundle.
         let stage_dir = sibling_temp_path(target_db, "restore-wal-stage");
@@ -352,11 +434,11 @@ fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<P
             .map_err(|e| format!("Cannot create WAL staging dir: {e}"))?;
         let stage_in = stage_dir.join(DB_FILE);
         let copy_res = (|| -> Result<(), String> {
-            fs::copy(bundle_db, &stage_in).map_err(|e| format!("stage db: {e}"))?;
+            copy_bytes_writable(bundle_db, &stage_in).map_err(|e| format!("stage db: {e}"))?;
             for ext in ["-wal", "-shm"] {
                 let s = sidecar_path(bundle_db, ext);
                 if s.exists() {
-                    fs::copy(&s, sidecar_path(&stage_in, ext))
+                    copy_bytes_writable(&s, &sidecar_path(&stage_in, ext))
                         .map_err(|e| format!("stage {ext}: {e}"))?;
                 }
             }
@@ -380,11 +462,30 @@ fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<P
                 bundle_db.display()
             ));
         }
-    } else {
-        fs::copy(bundle_db, &staged).map_err(|e| {
+        sync_file(&staged).map_err(|e| {
             let _ = fs::remove_file(&staged);
-            format!("Cannot stage {}: {e}", bundle_db.display())
+            format!("fsync staged restore: {e}")
         })?;
+    } else {
+        // Reject zero-byte standalone databases: SQLite treats a 0-byte file as
+        // an empty DB and returns `ok` from `PRAGMA integrity_check`.
+        let meta = fs::metadata(bundle_db)
+            .map_err(|e| format!("Cannot stat {}: {e}", bundle_db.display()))?;
+        if meta.len() == 0 {
+            return Err(format!(
+                "Refusing to restore corrupt database {}: file is empty (0 bytes)",
+                bundle_db.display()
+            ));
+        }
+        let mut src_file = fs::File::open(bundle_db)
+            .map_err(|e| format!("Cannot open {}: {e}", bundle_db.display()))?;
+        let mut dst_file = create_private_writable_file(&staged)
+            .map_err(|e| format!("Cannot stage {}: {e}", bundle_db.display()))?;
+        if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
+            drop(dst_file);
+            let _ = fs::remove_file(&staged);
+            return Err(format!("Cannot stage {}: {e}", bundle_db.display()));
+        }
     }
 
     if let Err(e) = verify_sqlite_integrity(&staged) {
@@ -395,24 +496,95 @@ fn stage_verified_sqlite_restore(bundle_db: &Path, target_db: &Path) -> Result<P
         ));
     }
 
-    sync_file(&staged).map_err(|e| {
-        let _ = fs::remove_file(&staged);
-        format!("fsync staged restore: {e}")
-    })?;
-
     Ok(staged)
 }
 
-fn commit_staged_sqlite(staged: &Path, target: &Path) -> Result<(), String> {
-    fs::rename(staged, target).map_err(|e| e.to_string())?;
-    // Remove stale WAL/SHM sidecars so SQLite never replays old WAL frames
-    // onto the freshly replaced main database file.
+/// Move any existing WAL/SHM sidecars and the original DB aside before
+/// renaming `staged` into `target`. Fails and restores moved sidecars if any
+/// sidecar cannot be moved (so SQLite can never replay a stale WAL over the
+/// restored database).
+fn publish_staged_sqlite(staged: &Path, target: &Path) -> Result<PublishedDb, String> {
+    let mut prev_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
     for ext in ["-wal", "-shm"] {
         let sidecar = sidecar_path(target, ext);
-        if sidecar.exists() {
-            let _ = fs::remove_file(&sidecar);
+        let prev = sibling_temp_path(&sidecar, "restore-prev");
+        match fs::rename(&sidecar, &prev) {
+            Ok(()) => prev_sidecars.push((sidecar, prev)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                for (orig, moved) in prev_sidecars {
+                    let _ = fs::rename(&moved, &orig);
+                }
+                return Err(format!(
+                    "cannot move stale sidecar {}: {e}",
+                    sidecar.display()
+                ));
+            }
         }
     }
+
+    let prev_main = {
+        let prev = sibling_temp_path(target, "restore-prev");
+        match fs::rename(target, &prev) {
+            Ok(()) => Some(prev),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                for (orig, moved) in prev_sidecars {
+                    let _ = fs::rename(&moved, &orig);
+                }
+                return Err(format!(
+                    "cannot move existing database {}: {e}",
+                    target.display()
+                ));
+            }
+        }
+    };
+
+    if let Err(e) = fs::rename(staged, target) {
+        if let Some(prev) = prev_main {
+            let _ = fs::rename(&prev, target);
+        }
+        for (orig, moved) in prev_sidecars {
+            let _ = fs::rename(&moved, &orig);
+        }
+        return Err(e.to_string());
+    }
+
+    Ok(PublishedDb {
+        target: target.to_path_buf(),
+        prev_main,
+        prev_sidecars,
+    })
+}
+
+/// Apply the existing destination's permissions (and on Unix, owner/group) to
+/// `staged` before publishing it over `target`.
+fn preserve_target_access(staged: &Path, target: &Path) -> Result<(), String> {
+    let target_meta = match fs::metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("stat {}: {e}", target.display())),
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let staged_meta = fs::metadata(staged)
+            .map_err(|e| format!("stat staged file {}: {e}", staged.display()))?;
+        let target_uid = target_meta.uid();
+        let target_gid = target_meta.gid();
+        if staged_meta.uid() != target_uid || staged_meta.gid() != target_gid {
+            std::os::unix::fs::chown(staged, Some(target_uid), Some(target_gid)).map_err(|e| {
+                format!(
+                    "cannot preserve owner ({target_uid}:{target_gid}) of {}: {e}",
+                    target.display()
+                )
+            })?;
+        }
+    }
+
+    fs::set_permissions(staged, target_meta.permissions())
+        .map_err(|e| format!("cannot preserve permissions of {}: {e}", target.display()))?;
     Ok(())
 }
 
@@ -441,12 +613,40 @@ fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Matches `pylon start`'s SQLite path resolution: a non-Postgres
+/// `DATABASE_URL` without a URL scheme wins over `PYLON_DB_PATH`, falling back
+/// to `pylon.db`.
 fn resolve_db_path() -> String {
-    std::env::var("PYLON_DB_PATH").unwrap_or_else(|_| "pylon.db".to_string())
+    let database_url = std::env::var("DATABASE_URL").ok();
+    let pylon_db_path = std::env::var("PYLON_DB_PATH").ok();
+    resolve_db_path_from(database_url.as_deref(), pylon_db_path.as_deref())
+}
+
+fn resolve_db_path_from(database_url: Option<&str>, pylon_db_path: Option<&str>) -> String {
+    if let Some(url) = database_url.map(str::trim).filter(|u| !u.is_empty()) {
+        if !url.starts_with("postgres://")
+            && !url.starts_with("postgresql://")
+            && !url.contains("://")
+        {
+            return url.to_string();
+        }
+    }
+    if let Some(path) = pylon_db_path.map(str::trim).filter(|p| !p.is_empty()) {
+        return path.to_string();
+    }
+    "pylon.db".to_string()
 }
 
 fn resolve_session_db_path(db_path: &str) -> String {
-    std::env::var("PYLON_SESSION_DB").unwrap_or_else(|_| format!("{db_path}.sessions.db"))
+    let override_path = std::env::var("PYLON_SESSION_DB").ok();
+    resolve_session_db_path_from(db_path, override_path.as_deref())
+}
+
+fn resolve_session_db_path_from(db_path: &str, override_path: Option<&str>) -> String {
+    if let Some(path) = override_path.map(str::trim).filter(|p| !p.is_empty()) {
+        return path.to_string();
+    }
+    format!("{db_path}.sessions.db")
 }
 
 fn resolve_manifest_path() -> String {
@@ -490,22 +690,53 @@ fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     }
 }
 
-fn sync_file(path: &Path) -> std::io::Result<()> {
-    fs::File::open(path)?.sync_all()
+/// Open with read+write access so `FlushFileBuffers` succeeds on Windows
+/// (where a read-only handle returns `ERROR_ACCESS_DENIED`).
+fn sync_file(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
-fn write_file_atomically(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn create_private_writable_file(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn create_private_empty_file(path: &Path) -> io::Result<()> {
+    let _file = create_private_writable_file(path)?;
+    Ok(())
+}
+
+fn copy_bytes_writable(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut src_file = fs::File::open(src)?;
+    let mut dst_file = create_private_writable_file(dst)?;
+    io::copy(&mut src_file, &mut dst_file)?;
+    Ok(())
+}
+
+fn write_file_atomically(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
     let tmp = sibling_temp_path(dst, "tmp");
-    if let Err(e) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = sync_file(&tmp) {
+    let res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -516,18 +747,26 @@ fn write_file_atomically(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
     let tmp = sibling_temp_path(dst, "tmp");
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = sync_file(&tmp) {
+    let res = (|| -> io::Result<()> {
+        let mut src_file = fs::File::open(src)?;
+        let src_perms = src_file.metadata()?.permissions();
+        let mut tmp_file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        io::copy(&mut src_file, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        // Apply inherited permissions AFTER syncing so read-only source files
+        // never fail FlushFileBuffers on Windows.
+        let _ = fs::set_permissions(&tmp, src_perms);
+        Ok(())
+    })();
+    if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -540,7 +779,20 @@ fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Copy `src` into a sibling staging directory first, then swap into `dst` so
 /// a failed copy never deletes the existing destination tree.
-fn stage_and_swap_tree(src: &Path, dst: &Path, counter: &mut u64) -> std::io::Result<()> {
+fn stage_and_swap_tree(src: &Path, dst: &Path, counter: &mut u64) -> io::Result<()> {
+    let src_meta = fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink directory: {}", src.display()),
+        ));
+    }
+    if !src_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected directory: {}", src.display()),
+        ));
+    }
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -594,25 +846,39 @@ fn copy_tree(src: &Path, dst: &Path, counter: &mut u64) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn unique_tmp_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn unique_tmp_dir(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("pylon_backup_test_{name}_"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "pylon_backup_test_{name}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    }
+
+    #[test]
+    fn resolve_db_path_matches_start_precedence() {
+        assert_eq!(
+            resolve_db_path_from(Some("/srv/pylon/app.db"), Some("/other/pylon.db")),
+            "/srv/pylon/app.db"
+        );
+        assert_eq!(
+            resolve_session_db_path_from("/srv/pylon/app.db", None),
+            "/srv/pylon/app.db.sessions.db"
+        );
+        assert_eq!(
+            resolve_session_db_path_from("/srv/pylon/app.db", Some("/custom/sessions.db")),
+            "/custom/sessions.db"
+        );
+        assert_eq!(
+            resolve_db_path_from(Some("postgres://user:pass@host/db"), Some("/data/app.db")),
+            "/data/app.db"
+        );
+        assert_eq!(resolve_db_path_from(None, None), "pylon.db");
     }
 
     #[test]
     fn copy_tree_roundtrip() {
         let tmp = unique_tmp_dir("copy_tree");
-        let src = tmp.join("src");
-        let dst = tmp.join("dst");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("a.txt"), "hello").unwrap();
         fs::write(src.join("sub/b.txt"), "world").unwrap();
@@ -622,15 +888,13 @@ mod tests {
         assert_eq!(counter, 2);
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "hello");
         assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "world");
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn backup_and_restore_live_wal_db_and_sessions_db_roundtrip() {
         let root = unique_tmp_dir("wal_roundtrip");
-        let live_dir = root.join("live");
-        let bundle_dir = root.join("bundle");
+        let live_dir = root.path().join("live");
+        let bundle_dir = root.path().join("bundle");
         fs::create_dir_all(live_dir.join("uploads/nested")).unwrap();
 
         let paths = BackupPaths {
@@ -677,6 +941,30 @@ mod tests {
         assert!(!sidecar_path(&bundle_dir.join(DB_FILE), "-wal").exists());
         assert!(!sidecar_path(&bundle_dir.join(SESSION_DB_FILE), "-wal").exists());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_mode = fs::metadata(bundle_dir.join(DB_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let sess_mode = fs::metadata(bundle_dir.join(SESSION_DB_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(db_mode, 0o600);
+            assert_eq!(sess_mode, 0o600);
+        }
+
+        // Reusing a non-empty backup target is rejected without mutating it.
+        let reuse_err = backup_to_dir(&paths, &bundle_dir).unwrap_err();
+        assert!(
+            reuse_err.contains("not empty"),
+            "unexpected err: {reuse_err}"
+        );
+
         // Drop live writers, mutate live state, then restore and verify.
         drop(writer);
         drop(session_writer);
@@ -713,15 +1001,13 @@ mod tests {
             fs::read_to_string(paths.uploads.join("nested/photo.txt")).unwrap(),
             "img-bytes"
         );
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn restore_refuses_corrupt_backup_without_clobbering_live_db() {
+    fn restore_refuses_corrupt_and_zero_byte_backup_without_clobbering_live_db() {
         let root = unique_tmp_dir("corrupt_refusal");
-        let live_dir = root.join("live");
-        let bundle_dir = root.join("bundle");
+        let live_dir = root.path().join("live");
+        let bundle_dir = root.path().join("bundle");
         fs::create_dir_all(&live_dir).unwrap();
         fs::create_dir_all(&bundle_dir).unwrap();
 
@@ -742,7 +1028,7 @@ mod tests {
         }
         fs::write(&paths.manifest, "live-manifest").unwrap();
 
-        // Corrupt backup DB + updated manifest.
+        // 1. Corrupt backup DB + updated manifest.
         fs::write(bundle_dir.join(DB_FILE), b"not a valid sqlite database").unwrap();
         fs::write(bundle_dir.join(MANIFEST_FILE), "corrupt-bundle-manifest").unwrap();
 
@@ -750,6 +1036,14 @@ mod tests {
         assert!(
             err.contains("Refusing to restore corrupt database"),
             "unexpected error: {err}"
+        );
+
+        // 2. Zero-byte truncated standalone DB must also be rejected.
+        fs::write(bundle_dir.join(DB_FILE), b"").unwrap();
+        let zero_err = restore_from_dir(&paths, &bundle_dir).unwrap_err();
+        assert!(
+            zero_err.contains("empty (0 bytes)"),
+            "unexpected zero-byte error: {zero_err}"
         );
 
         // Neither the live DB nor the live manifest may have been touched.
@@ -762,15 +1056,41 @@ mod tests {
             fs::read_to_string(&paths.manifest).unwrap(),
             "live-manifest"
         );
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_uploads_symlink_at_bundle_root() {
+        let root = unique_tmp_dir("symlink_uploads");
+        let live_dir = root.path().join("live");
+        let bundle_dir = root.path().join("bundle");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "do-not-copy").unwrap();
+        std::os::unix::fs::symlink(&outside, bundle_dir.join(UPLOADS_DIR)).unwrap();
+
+        let paths = BackupPaths {
+            db: live_dir.join("pylon.db"),
+            session_db: live_dir.join("pylon.db.sessions.db"),
+            manifest: live_dir.join("pylon.manifest.json"),
+            uploads: live_dir.join("uploads"),
+        };
+
+        let err = restore_from_dir(&paths, &bundle_dir).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+        assert!(!paths.uploads.exists());
     }
 
     #[test]
     fn restore_recovers_legacy_bundle_with_wal_sidecar_without_mutating_bundle() {
         let root = unique_tmp_dir("legacy_wal");
-        let live_dir = root.join("live");
-        let bundle_dir = root.join("bundle");
+        let live_dir = root.path().join("live");
+        let bundle_dir = root.path().join("bundle");
         fs::create_dir_all(&live_dir).unwrap();
         fs::create_dir_all(&bundle_dir).unwrap();
 
@@ -787,13 +1107,13 @@ mod tests {
             .unwrap();
             // Copy raw files to a second bundle dir while WAL is active to
             // simulate a pre-fix backup bundle.
-            fs::create_dir_all(root.join("legacy_bundle")).unwrap();
+            fs::create_dir_all(root.path().join("legacy_bundle")).unwrap();
             for ext in ["", "-wal", "-shm"] {
                 let s = sidecar_path(&legacy_db, ext);
                 if s.exists() {
                     fs::copy(
                         &s,
-                        sidecar_path(&root.join("legacy_bundle").join(DB_FILE), ext),
+                        sidecar_path(&root.path().join("legacy_bundle").join(DB_FILE), ext),
                     )
                     .unwrap();
                 }
@@ -807,7 +1127,7 @@ mod tests {
             uploads: live_dir.join("uploads"),
         };
 
-        let restored = restore_from_dir(&paths, &root.join("legacy_bundle")).unwrap();
+        let restored = restore_from_dir(&paths, &root.path().join("legacy_bundle")).unwrap();
         assert!(restored.db);
 
         let check = Connection::open(&paths.db).unwrap();
@@ -815,7 +1135,5 @@ mod tests {
             .query_row("SELECT v FROM legacy", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, "wal-only-row");
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
