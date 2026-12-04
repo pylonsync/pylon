@@ -68,8 +68,9 @@ fn resolve_migration_target(
             return Ok(MigrationTarget::Postgres(url.to_string()));
         }
         if url.contains("://") {
+            let scheme = url.split("://").next().unwrap_or("unknown");
             return Err(format!(
-                "Unsupported DATABASE_URL scheme for migrations: {url} (expected postgres://, postgresql://, or a SQLite file path)"
+                "Unsupported DATABASE_URL scheme \"{scheme}://\" for migrations (expected postgres://, postgresql://, or a SQLite file path)"
             ));
         }
         return Ok(MigrationTarget::Sqlite(PathBuf::from(url)));
@@ -147,18 +148,33 @@ fn run_create(positional: &[&str], json_mode: bool) -> ExitCode {
     }
 
     let migrations_dir = Path::new(MIGRATIONS_DIR);
+    let next_num = match next_migration_number(migrations_dir) {
+        Ok(n) => n,
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
+        }
+    };
     if let Err(e) = std::fs::create_dir_all(migrations_dir) {
         output::print_error(&format!("failed to create migrations directory: {e}"));
         return ExitCode::Error;
     }
 
-    let next_num = next_migration_number(migrations_dir);
     let filename = format!("{:04}_{}.sql", next_num, name);
     let content = "-- UP\n\n-- DOWN\n";
     let filepath = migrations_dir.join(&filename);
 
-    if let Err(e) = std::fs::write(&filepath, content) {
-        output::print_error(&format!("failed to write migration file: {e}"));
+    use std::io::Write;
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&filepath)
+        .and_then(|mut f| f.write_all(content.as_bytes()));
+    if let Err(e) = write_res {
+        output::print_error(&format!(
+            "failed to create migration file {}: {e}",
+            filepath.display()
+        ));
         return ExitCode::Error;
     }
 
@@ -183,14 +199,18 @@ fn run_list(json_mode: bool) -> ExitCode {
     let migrations_dir = Path::new(MIGRATIONS_DIR);
 
     let migrations = match read_migrations(migrations_dir) {
-        Ok(m) => m,
-        Err(msg) => {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             if json_mode {
                 output::print_json(&serde_json::json!({ "migrations": [] }));
             } else {
-                eprintln!("{msg}");
+                eprintln!("No migrations directory found ({MIGRATIONS_DIR}/).");
             }
             return ExitCode::Ok;
+        }
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
         }
     };
 
@@ -256,8 +276,8 @@ fn run_status(json_mode: bool) -> ExitCode {
     let migrations_dir = Path::new(MIGRATIONS_DIR);
 
     let migrations = match read_migrations(migrations_dir) {
-        Ok(m) => m,
-        Err(msg) => {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             if json_mode {
                 output::print_json(&serde_json::json!({
                     "total": 0,
@@ -265,9 +285,13 @@ fn run_status(json_mode: bool) -> ExitCode {
                     "pending": 0,
                 }));
             } else {
-                eprintln!("{msg}");
+                eprintln!("No migrations directory found ({MIGRATIONS_DIR}/).");
             }
             return ExitCode::Ok;
+        }
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
         }
     };
 
@@ -317,14 +341,18 @@ fn run_status(json_mode: bool) -> ExitCode {
 fn run_up(skip_confirm: bool, json_mode: bool) -> ExitCode {
     let migrations_dir = Path::new(MIGRATIONS_DIR);
     let migrations = match read_migrations(migrations_dir) {
-        Ok(m) => m,
-        Err(msg) => {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             if json_mode {
                 output::print_json(&serde_json::json!({"applied": 0, "up_to_date": true}));
             } else {
-                eprintln!("{msg}");
+                eprintln!("No migrations directory found ({MIGRATIONS_DIR}/).");
             }
             return ExitCode::Ok;
+        }
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
         }
     };
 
@@ -344,8 +372,9 @@ fn run_up(skip_confirm: bool, json_mode: bool) -> ExitCode {
         }
     };
 
-    // Load all files up front and verify checksums of already-applied files
-    // before mutating the database.
+    // Load all files up front, verify checksums of already-applied files, and
+    // reject files containing top-level transaction-control statements before
+    // mutating the database.
     let mut pending_files: Vec<(MigrationInfo, String, String)> = Vec::new();
     for info in migrations {
         let path = migrations_dir.join(&info.filename);
@@ -357,7 +386,7 @@ fn run_up(skip_confirm: bool, json_mode: bool) -> ExitCode {
             }
         };
         let up_sql = extract_up_sql(&raw);
-        let checksum = sql_checksum(&up_sql);
+        let checksum = sql_checksum(&raw);
         if let Some(recorded) = applied_map.get(&info.filename) {
             if recorded != &checksum {
                 output::print_error(&format!(
@@ -367,6 +396,13 @@ fn run_up(skip_confirm: bool, json_mode: bool) -> ExitCode {
                 return ExitCode::Error;
             }
             continue;
+        }
+        if let Some(kw) = contains_top_level_tx_control(&up_sql) {
+            output::print_error(&format!(
+                "Migration {} contains top-level transaction control statement ({kw}); remove it because `pylon migrate up` manages the transaction boundary",
+                info.filename
+            ));
+            return ExitCode::Error;
         }
         pending_files.push((info, up_sql, checksum));
     }
@@ -436,12 +472,18 @@ struct MigrationInfo {
     filename: String,
 }
 
-/// Next sequential migration number (`max_existing + 1`), so deleting an older
-/// file never causes a filename collision with the highest existing number.
-fn next_migration_number(dir: &Path) -> u32 {
-    read_migrations(dir)
-        .map(|list| list.iter().map(|m| m.number).max().unwrap_or(0) + 1)
-        .unwrap_or(1)
+/// Next sequential migration number (`max_existing + 1`), propagating
+/// discovery errors (such as duplicate numbers) and rejecting `u32::MAX`
+/// overflow so `migrate create` can never collide with an existing file.
+fn next_migration_number(dir: &Path) -> Result<u32, String> {
+    let list = match read_migrations(dir)? {
+        Some(m) => m,
+        None => return Ok(1),
+    };
+    let max_num = list.iter().map(|m| m.number).max().unwrap_or(0);
+    max_num
+        .checked_add(1)
+        .ok_or_else(|| "Migration numbering exhausted (reached u32::MAX)".to_string())
 }
 
 /// Count existing `.sql` migration files in the given directory.
@@ -474,11 +516,13 @@ fn read_migration_files(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Parse migration filenames into structured info sorted by migration number.
-fn read_migrations(dir: &Path) -> Result<Vec<MigrationInfo>, String> {
-    if !dir.exists() {
-        return Err(format!(
-            "No migrations directory found ({MIGRATIONS_DIR}/)."
-        ));
+/// Returns `Ok(None)` only when the directory does not exist; any unreadable
+/// directory or duplicate migration number returns `Err`.
+fn read_migrations(dir: &Path) -> Result<Option<Vec<MigrationInfo>>, String> {
+    match std::fs::metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot inspect {}: {e}", dir.display())),
     }
 
     let files = read_migration_files(dir)?;
@@ -498,7 +542,7 @@ fn read_migrations(dir: &Path) -> Result<Vec<MigrationInfo>, String> {
     }
 
     migrations.sort_by_key(|m| (m.number, m.filename.clone()));
-    Ok(migrations)
+    Ok(Some(migrations))
 }
 
 /// Parse a filename like `0001_add_users.sql` into a `MigrationInfo`.
@@ -515,29 +559,148 @@ fn parse_migration_filename(filename: &str) -> Option<MigrationInfo> {
     })
 }
 
-/// Extract the `-- UP` section from a migration `.sql` file. Stops at a line
-/// starting with `-- DOWN` (case-insensitive). If no `-- UP` marker is present,
-/// returns everything before `-- DOWN` (or the whole file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlLexState {
+    Normal,
+    SingleQuote,
+    DoubleQuote,
+    BlockComment(usize),
+    DollarQuote(String),
+}
+
+/// Match a PostgreSQL dollar-quote delimiter starting at `s[0] == '$'`:
+/// `$$` or `$tag$` where `tag` contains ASCII alphanumeric / `_`.
+fn match_dollar_tag(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'$') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            return Some(&s[..=i]);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advance `state` across a single line (without trailing newline) so section
+/// marker detection ignores `-- UP` / `-- DOWN` appearing inside SQL strings,
+/// block comments, or PostgreSQL dollar-quoted literals.
+fn advance_sql_line_state(line: &str, state: &mut SqlLexState) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match state {
+            SqlLexState::Normal => {
+                if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    return;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    *state = SqlLexState::BlockComment(1);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    *state = SqlLexState::SingleQuote;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    *state = SqlLexState::DoubleQuote;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'$' {
+                    if let Some(tag) = match_dollar_tag(&line[i..]) {
+                        let len = tag.len();
+                        *state = SqlLexState::DollarQuote(tag.to_string());
+                        i += len;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            SqlLexState::SingleQuote => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    *state = SqlLexState::Normal;
+                }
+                i += 1;
+            }
+            SqlLexState::DoubleQuote => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    *state = SqlLexState::Normal;
+                }
+                i += 1;
+            }
+            SqlLexState::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    *depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        *state = SqlLexState::Normal;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            SqlLexState::DollarQuote(tag) => {
+                if line[i..].starts_with(tag.as_str()) {
+                    let len = tag.len();
+                    *state = SqlLexState::Normal;
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Extract the `-- UP` section from a migration `.sql` file. Recognizes
+/// `-- UP` / `-- DOWN` markers only at top-level (outside SQL string literals,
+/// block comments, and dollar-quoted strings). If no `-- UP` marker is present,
+/// returns everything before a top-level `-- DOWN` (or the whole file).
 fn extract_up_sql(raw: &str) -> String {
     let mut in_up = false;
     let mut saw_up_marker = false;
     let mut up_lines: Vec<&str> = Vec::new();
     let mut fallback_lines: Vec<&str> = Vec::new();
+    let mut lex_state = SqlLexState::Normal;
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper == "-- UP" || upper.starts_with("-- UP ") {
-            in_up = true;
-            saw_up_marker = true;
-            continue;
-        }
-        if upper == "-- DOWN" || upper.starts_with("-- DOWN ") {
-            if saw_up_marker {
-                break;
+        if lex_state == SqlLexState::Normal {
+            let trimmed = line.trim();
+            let upper = trimmed.to_ascii_uppercase();
+            if upper == "-- UP" || upper.starts_with("-- UP ") {
+                in_up = true;
+                saw_up_marker = true;
+                continue;
             }
-            return fallback_lines.join("\n").trim().to_string();
+            if upper == "-- DOWN" || upper.starts_with("-- DOWN ") {
+                if saw_up_marker {
+                    break;
+                }
+                return fallback_lines.join("\n").trim().to_string();
+            }
         }
+        advance_sql_line_state(line, &mut lex_state);
         if in_up {
             up_lines.push(line);
         } else {
@@ -550,6 +713,140 @@ fn extract_up_sql(raw: &str) -> String {
     } else {
         fallback_lines.join("\n").trim().to_string()
     }
+}
+
+/// Detect top-level transaction-control statements (`BEGIN`, `COMMIT`,
+/// `ROLLBACK`, `END`, `START TRANSACTION`) outside comments and string/dollar
+/// literals so a migration file cannot escape the runner's outer transaction.
+fn contains_top_level_tx_control(sql: &str) -> Option<&'static str> {
+    let bytes = sql.as_bytes();
+    let mut state = SqlLexState::Normal;
+    let mut i = 0;
+    let mut first_word: Option<String> = None;
+    let mut second_word: Option<String> = None;
+
+    let check_stmt = |w1: &Option<String>, w2: &Option<String>| -> Option<&'static str> {
+        let first = w1.as_deref()?;
+        match first {
+            "BEGIN" => Some("BEGIN"),
+            "COMMIT" => Some("COMMIT"),
+            "END" => Some("END"),
+            "ROLLBACK" => {
+                if w2.as_deref() == Some("TO") {
+                    None
+                } else {
+                    Some("ROLLBACK")
+                }
+            }
+            "START" if w2.as_deref() == Some("TRANSACTION") => Some("START TRANSACTION"),
+            _ => None,
+        }
+    };
+
+    while i < bytes.len() {
+        match &mut state {
+            SqlLexState::Normal => {
+                if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = SqlLexState::BlockComment(1);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    state = SqlLexState::SingleQuote;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = SqlLexState::DoubleQuote;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'$' {
+                    if let Some(tag) = match_dollar_tag(&sql[i..]) {
+                        let len = tag.len();
+                        state = SqlLexState::DollarQuote(tag.to_string());
+                        i += len;
+                        continue;
+                    }
+                }
+                if bytes[i] == b';' {
+                    if let Some(kw) = check_stmt(&first_word, &second_word) {
+                        return Some(kw);
+                    }
+                    first_word = None;
+                    second_word = None;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let word = sql[start..i].to_ascii_uppercase();
+                    if first_word.is_none() {
+                        first_word = Some(word);
+                    } else if second_word.is_none() {
+                        second_word = Some(word);
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            SqlLexState::SingleQuote => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    state = SqlLexState::Normal;
+                }
+                i += 1;
+            }
+            SqlLexState::DoubleQuote => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    state = SqlLexState::Normal;
+                }
+                i += 1;
+            }
+            SqlLexState::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    *depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        state = SqlLexState::Normal;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            SqlLexState::DollarQuote(tag) => {
+                if sql[i..].starts_with(tag.as_str()) {
+                    let len = tag.len();
+                    state = SqlLexState::Normal;
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    check_stmt(&first_word, &second_word)
 }
 
 fn sql_checksum(sql: &str) -> String {
@@ -978,9 +1275,38 @@ fn apply_sql_migrations_sqlite(
     ensure_sql_migrations_table_sqlite(conn)?;
     let mut applied = Vec::with_capacity(pending.len());
     for (info, up_sql, checksum) in pending {
+        if let Some(kw) = contains_top_level_tx_control(up_sql) {
+            return Err(format!(
+                "SQL migration {} contains top-level transaction control statement ({kw}); remove it because the runner manages the transaction",
+                info.filename
+            ));
+        }
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to begin transaction for {}: {e}", info.filename))?;
+        let existing: Option<String> = match tx.query_row(
+            &format!("SELECT checksum FROM {SQL_MIGRATIONS_TABLE} WHERE filename = ?1"),
+            rusqlite::params![info.filename],
+            |row| row.get(0),
+        ) {
+            Ok(c) => Some(c),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to check applied state for {}: {e}",
+                    info.filename
+                ));
+            }
+        };
+        if let Some(recorded) = existing {
+            if &recorded != checksum {
+                return Err(format!(
+                    "Checksum mismatch for already-applied migration {} (expected {recorded}, found {checksum})",
+                    info.filename
+                ));
+            }
+            continue;
+        }
         if !up_sql.is_empty() {
             tx.execute_batch(up_sql).map_err(|e| {
                 format!(
@@ -1014,40 +1340,63 @@ fn apply_sql_migrations_pg(
 ) -> Result<Vec<String>, String> {
     let mut applied = Vec::with_capacity(pending.len());
     for (info, up_sql, checksum) in pending {
+        if let Some(kw) = contains_top_level_tx_control(up_sql) {
+            return Err(format!(
+                "SQL migration {} contains top-level transaction control statement ({kw}); remove it because the runner manages the transaction",
+                info.filename
+            ));
+        }
         let filename = info.filename.clone();
         let applied_at = chrono_now_iso();
-        pool.with_client_once(|client| {
-            let mut tx = client.transaction()?;
-            tx.query_one(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&PG_MIGRATION_LOCK_KEY],
-            )?;
-            tx.batch_execute(&format!(
-                "CREATE TABLE IF NOT EXISTS {SQL_MIGRATIONS_TABLE} (
+        let outcome = pool.with_client_once(|client| {
+                let mut tx = client.transaction()?;
+                tx.query_one(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    &[&PG_MIGRATION_LOCK_KEY],
+                )?;
+                tx.batch_execute(&format!(
+                    "CREATE TABLE IF NOT EXISTS {SQL_MIGRATIONS_TABLE} (
                     filename TEXT PRIMARY KEY,
                     checksum TEXT NOT NULL,
                     applied_at TEXT NOT NULL
                 )"
-            ))?;
-            if !up_sql.is_empty() {
-                tx.batch_execute(up_sql)?;
+                ))?;
+                if let Some(row) = tx.query_opt(
+                    &format!("SELECT checksum FROM {SQL_MIGRATIONS_TABLE} WHERE filename = $1"),
+                    &[&filename],
+                )? {
+                    let recorded: String = row.get(0);
+                    if &recorded != checksum {
+                        return Ok(Err(format!(
+                            "Checksum mismatch for already-applied migration {} (expected {recorded}, found {checksum})",
+                            filename
+                        )));
+                    }
+                    return Ok(Ok(false));
+                }
+                if !up_sql.is_empty() {
+                    tx.batch_execute(up_sql)?;
+                }
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {SQL_MIGRATIONS_TABLE} (filename, checksum, applied_at) VALUES ($1, $2, $3)"
+                    ),
+                    &[&filename, checksum, &applied_at],
+                )?;
+                tx.commit()?;
+                Ok(Ok(true))
+            });
+        match outcome {
+            Ok(Ok(true)) => applied.push(info.filename.clone()),
+            Ok(Ok(false)) => {}
+            Ok(Err(drift)) => return Err(drift),
+            Err(e) => {
+                return Err(format!(
+                    "Postgres SQL migration {} failed (transaction rolled back): {e}",
+                    info.filename
+                ));
             }
-            tx.execute(
-                &format!(
-                    "INSERT INTO {SQL_MIGRATIONS_TABLE} (filename, checksum, applied_at) VALUES ($1, $2, $3)"
-                ),
-                &[&filename, checksum, &applied_at],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .map_err(|e| {
-            format!(
-                "Postgres SQL migration {} failed (transaction rolled back): {e}",
-                info.filename
-            )
-        })?;
-        applied.push(info.filename.clone());
+        }
     }
     Ok(applied)
 }
@@ -1091,14 +1440,15 @@ fn load_manifests(
 }
 
 fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool, String> {
-    let exists: Option<String> = conn
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            rusqlite::params![table],
-            |row| row.get(0),
-        )
-        .ok();
-    Ok(exists.is_some())
+    match conn.query_row(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(e) => Err(format!("Failed to inspect SQLite schema for {table}: {e}")),
+    }
 }
 
 fn load_applied_manifest_sqlite(
@@ -1140,8 +1490,10 @@ fn load_applied_manifest_pg(
         let has_id: bool = client
             .query_one(
                 "SELECT EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_name = $1 AND column_name = 'id'
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass($1)
+                      AND attname = 'id'
+                      AND NOT attisdropped
                 )",
                 &[&MIGRATIONS_TABLE],
             )?
@@ -1300,7 +1652,14 @@ mod tests {
             resolve_migration_target(empty.path(), None, None).unwrap(),
             MigrationTarget::Sqlite(PathBuf::from(".pylon/dev.db"))
         );
-        assert!(resolve_migration_target(empty.path(), Some("mysql://u:p@h/db"), None).is_err());
+        let bad_err =
+            resolve_migration_target(empty.path(), Some("mysql://secret_user:pw@h/db"), None)
+                .unwrap_err();
+        assert!(bad_err.contains("mysql://"), "{bad_err}");
+        assert!(
+            !bad_err.contains("secret_user") && !bad_err.contains("pw"),
+            "unsupported URL error must redact credentials: {bad_err}"
+        );
 
         let legacy = tempfile::tempdir().unwrap();
         std::fs::write(legacy.path().join("pylon.db"), b"").unwrap();
@@ -1401,6 +1760,38 @@ mod tests {
         let applied = apply_sql_migrations_sqlite(&mut conn, &pending).unwrap();
         assert_eq!(applied, vec!["0001_create_notes.sql"]);
 
+        // Re-running the same pending slice under the write lock skips
+        // already-applied migrations idempotently when the checksum matches.
+        let skipped = apply_sql_migrations_sqlite(&mut conn, &pending).unwrap();
+        assert!(skipped.is_empty());
+
+        // Re-running with a different checksum under the write lock fails closed.
+        let tampered = vec![(
+            MigrationInfo {
+                number: 1,
+                name: "create_notes".into(),
+                filename: "0001_create_notes.sql".into(),
+            },
+            up1.clone(),
+            sql_checksum("different"),
+        )];
+        let drift_err = apply_sql_migrations_sqlite(&mut conn, &tampered).unwrap_err();
+        assert!(drift_err.contains("Checksum mismatch"), "{drift_err}");
+
+        // Top-level COMMIT inside a migration file is rejected before execution.
+        let tx_escape = vec![(
+            MigrationInfo {
+                number: 2,
+                name: "escape".into(),
+                filename: "0002_escape.sql".into(),
+            },
+            "CREATE TABLE sneaky (id TEXT); COMMIT;".into(),
+            sql_checksum("escape"),
+        )];
+        let tx_err = apply_sql_migrations_sqlite(&mut conn, &tx_escape).unwrap_err();
+        assert!(tx_err.contains("COMMIT"), "{tx_err}");
+        assert!(!sqlite_table_exists(&conn, "sneaky").unwrap());
+
         let recorded = load_applied_sql_migrations_sqlite(&conn).unwrap();
         assert_eq!(
             recorded.get("0001_create_notes.sql").map(String::as_str),
@@ -1458,7 +1849,7 @@ mod tests {
     fn count_migrations_empty_dir() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(count_migrations(dir.path()), 0);
-        assert_eq!(next_migration_number(dir.path()), 1);
+        assert_eq!(next_migration_number(dir.path()).unwrap(), 1);
     }
 
     #[test]
@@ -1469,7 +1860,46 @@ mod tests {
         std::fs::write(dir.path().join("readme.txt"), "ignore me").unwrap();
         assert_eq!(count_migrations(dir.path()), 2);
         // Uses max(number) + 1 so non-contiguous numbers never collide.
-        assert_eq!(next_migration_number(dir.path()), 5);
+        assert_eq!(next_migration_number(dir.path()).unwrap(), 5);
+
+        // Duplicate migration numbers must fail closed rather than resetting to 1.
+        std::fs::write(dir.path().join("0004_duplicate.sql"), "-- UP\n-- DOWN\n").unwrap();
+        assert!(next_migration_number(dir.path()).is_err());
+
+        // u32::MAX overflow must return a clear error.
+        let max_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            max_dir.path().join("4294967295_last.sql"),
+            "-- UP\n-- DOWN\n",
+        )
+        .unwrap();
+        assert!(next_migration_number(max_dir.path()).is_err());
+    }
+
+    #[test]
+    fn extract_up_sql_and_tx_control_ignore_string_and_dollar_literals() {
+        let raw = "-- UP\nINSERT INTO docs(body) VALUES ($doc$\n-- DOWN\nCOMMIT;\n$doc$);\n-- DOWN\nDELETE FROM docs;\n";
+        let up = extract_up_sql(raw);
+        assert!(up.contains("$doc$\n-- DOWN\nCOMMIT;\n$doc$"), "{up}");
+        assert!(!up.contains("DELETE FROM docs"), "{up}");
+        assert_eq!(contains_top_level_tx_control(&up), None);
+
+        assert_eq!(
+            contains_top_level_tx_control("CREATE TABLE a(x INT); COMMIT;"),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            contains_top_level_tx_control("/* COMMIT; */ INSERT INTO t VALUES ('BEGIN;');"),
+            None
+        );
+        assert_eq!(
+            contains_top_level_tx_control("SAVEPOINT s1; ROLLBACK TO s1;"),
+            None
+        );
+        assert_eq!(
+            contains_top_level_tx_control("START TRANSACTION;"),
+            Some("START TRANSACTION")
+        );
     }
 
     #[test]
@@ -1489,7 +1919,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("0001_init.sql"), "-- UP\n-- DOWN\n").unwrap();
 
-        let next = next_migration_number(dir.path());
+        let next = next_migration_number(dir.path()).unwrap();
         assert_eq!(next, 2);
 
         let filename = format!("{:04}_add_posts.sql", next);
