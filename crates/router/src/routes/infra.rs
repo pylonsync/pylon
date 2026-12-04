@@ -5,7 +5,7 @@
 //! expose any of this to end users wrap it in a server function with
 //! the right policy.
 
-use crate::{json_error, json_error_safe, require_admin, RouterContext};
+use crate::{json_error, json_error_safe, require_global_admin, RouterContext};
 use pylon_http::HttpMethod;
 
 pub(crate) fn handle(
@@ -17,7 +17,7 @@ pub(crate) fn handle(
 ) -> Option<(u16, String)> {
     // ---- Cache ----
     if url == "/api/cache" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(ctx.cache.handle_command(body));
@@ -26,13 +26,13 @@ pub(crate) fn handle(
     if let Some(cache_key) = url.strip_prefix("/api/cache/") {
         let cache_key = cache_key.split('?').next().unwrap_or(cache_key);
         if method == HttpMethod::Get && !cache_key.is_empty() {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             return Some(ctx.cache.handle_get(cache_key));
         }
         if method == HttpMethod::Delete && !cache_key.is_empty() {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             return Some(ctx.cache.handle_delete(cache_key));
@@ -41,14 +41,14 @@ pub(crate) fn handle(
 
     // ---- Pub/Sub ----
     if url == "/api/pubsub/publish" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(ctx.pubsub.handle_publish(body));
     }
 
     if url == "/api/pubsub/channels" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         return Some(ctx.pubsub.handle_channels());
@@ -57,7 +57,7 @@ pub(crate) fn handle(
     if let Some(channel_name) = url.strip_prefix("/api/pubsub/history/") {
         let channel_name = channel_name.split('?').next().unwrap_or(channel_name);
         if method == HttpMethod::Get && !channel_name.is_empty() {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             return Some(ctx.pubsub.handle_history(channel_name, url));
@@ -66,7 +66,7 @@ pub(crate) fn handle(
 
     // ---- Jobs ----
     if url == "/api/jobs" && method == HttpMethod::Post {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let data: serde_json::Value = match serde_json::from_str(body) {
@@ -114,7 +114,7 @@ pub(crate) fn handle(
     }
 
     if url == "/api/jobs/stats" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let stats = ctx.jobs.stats();
@@ -125,7 +125,7 @@ pub(crate) fn handle(
     }
 
     if url == "/api/jobs/dead" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let dead = ctx.jobs.dead_letters();
@@ -139,7 +139,7 @@ pub(crate) fn handle(
         let rest = rest.split('?').next().unwrap_or(rest);
         if let Some(job_id) = rest.strip_suffix("/retry") {
             if method == HttpMethod::Post && !job_id.is_empty() {
-                if let Some(err) = require_admin(ctx) {
+                if let Some(err) = require_global_admin(ctx) {
                     return Some(err);
                 }
                 if ctx.jobs.retry_dead(job_id) {
@@ -159,7 +159,7 @@ pub(crate) fn handle(
     if url.starts_with("/api/jobs") && method == HttpMethod::Get {
         let path = url.split('?').next().unwrap_or(url);
         if path == "/api/jobs" {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             let status_filter = url
@@ -189,7 +189,7 @@ pub(crate) fn handle(
         .and_then(|rest| rest.strip_suffix("/cancel"))
     {
         if method == HttpMethod::Post && !job_id.is_empty() && !job_id.contains('/') {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             return Some(match ctx.jobs.cancel(job_id) {
@@ -213,7 +213,7 @@ pub(crate) fn handle(
         let job_id = job_id.split('?').next().unwrap_or(job_id);
         if method == HttpMethod::Get && !job_id.is_empty() && job_id != "stats" && job_id != "dead"
         {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             if let Some(job) = ctx.jobs.get_job(job_id) {
@@ -231,7 +231,7 @@ pub(crate) fn handle(
 
     // ---- Scheduler ----
     if url == "/api/scheduler" && method == HttpMethod::Get {
-        if let Some(err) = require_admin(ctx) {
+        if let Some(err) = require_global_admin(ctx) {
             return Some(err);
         }
         let tasks = ctx.scheduler.list_tasks();
@@ -244,7 +244,7 @@ pub(crate) fn handle(
     if let Some(task_name) = url.strip_prefix("/api/scheduler/trigger/") {
         let task_name = task_name.split('?').next().unwrap_or(task_name);
         if method == HttpMethod::Post && !task_name.is_empty() {
-            if let Some(err) = require_admin(ctx) {
+            if let Some(err) = require_global_admin(ctx) {
                 return Some(err);
             }
             if ctx.scheduler.trigger(task_name) {

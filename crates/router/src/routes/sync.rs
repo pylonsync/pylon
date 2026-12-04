@@ -1213,7 +1213,7 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         // surface already gates this (entities.rs); the push surface must too.
         // 404 (not 403) so we don't confirm the table exists. Done BEFORE the
         // op-id claim so a rejected op leaves no in-flight claim behind.
-        if change.entity.starts_with('_') && !ctx.auth_ctx.is_admin {
+        if change.entity.starts_with('_') && !ctx.auth_ctx.is_unscoped_admin() {
             errors.push(format!(
                 "{} {}/{}: Entity not found",
                 change_kind_label(&change.kind),

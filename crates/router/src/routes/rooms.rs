@@ -40,7 +40,7 @@ pub(crate) fn handle(
             return Some(denied.response());
         }
         let body_user = data.get("user_id").and_then(|v| v.as_str());
-        let user_id = if ctx.auth_ctx.is_admin {
+        let user_id = if ctx.auth_ctx.is_unscoped_admin() {
             body_user.or(ctx.auth_ctx.user_id.as_deref())
         } else {
             ctx.auth_ctx.user_id.as_deref()
@@ -97,7 +97,7 @@ pub(crate) fn handle(
             None => return Some((400, json_error("MISSING_ROOM", "room is required"))),
         };
         let body_user = data.get("user_id").and_then(|v| v.as_str());
-        let user_id = if ctx.auth_ctx.is_admin {
+        let user_id = if ctx.auth_ctx.is_unscoped_admin() {
             body_user.or(ctx.auth_ctx.user_id.as_deref())
         } else {
             ctx.auth_ctx.user_id.as_deref()
@@ -151,7 +151,7 @@ pub(crate) fn handle(
             None => return Some((400, json_error("MISSING_ROOM", "room is required"))),
         };
         let body_user = data.get("user_id").and_then(|v| v.as_str());
-        let user_id = if ctx.auth_ctx.is_admin {
+        let user_id = if ctx.auth_ctx.is_unscoped_admin() {
             body_user.or(ctx.auth_ctx.user_id.as_deref())
         } else {
             ctx.auth_ctx.user_id.as_deref()
@@ -208,7 +208,7 @@ pub(crate) fn handle(
             None => return Some((400, json_error("MISSING_ROOM", "room is required"))),
         };
         let body_user = data.get("user_id").and_then(|v| v.as_str());
-        let user_id = if ctx.auth_ctx.is_admin {
+        let user_id = if ctx.auth_ctx.is_unscoped_admin() {
             body_user.or(ctx.auth_ctx.user_id.as_deref())
         } else {
             ctx.auth_ctx.user_id.as_deref()
@@ -275,7 +275,7 @@ pub(crate) fn handle(
             None => return Some((400, json_error("MISSING_TOPIC", "topic is required"))),
         };
         let body_sender = data.get("user_id").and_then(|v| v.as_str());
-        let sender = if ctx.auth_ctx.is_admin {
+        let sender = if ctx.auth_ctx.is_unscoped_admin() {
             body_sender.or(ctx.auth_ctx.user_id.as_deref())
         } else {
             ctx.auth_ctx.user_id.as_deref()
@@ -301,7 +301,7 @@ pub(crate) fn handle(
                 ));
             }
         };
-        if !ctx.auth_ctx.is_admin && !ctx.rooms.is_in_room(room, sender_id) {
+        if !ctx.auth_ctx.is_unscoped_admin() && !ctx.rooms.is_in_room(room, sender_id) {
             // Mirror set_presence's response shape (`not_in_room`) so
             // clients can branch on one consistent gating reason
             // across presence + broadcast. Do not call into the runtime

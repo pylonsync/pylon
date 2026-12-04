@@ -10487,4 +10487,139 @@ mod privileged_user_write_tests {
             assert_eq!(apply_err.code, "READONLY_FIELD");
         });
     }
+
+    #[test]
+    fn tenant_scoped_admin_denied_cross_tenant_operator_routes() {
+        let mut tenant_admin = AuthContext::user("org_admin_1".into()).with_tenant("org-a".into());
+        tenant_admin.is_admin = true;
+        assert!(!tenant_admin.is_unscoped_admin());
+
+        let global_admin = AuthContext::admin();
+        assert!(global_admin.is_unscoped_admin());
+
+        // Cross-tenant operator routes must reject tenant-scoped admins with 403.
+        let operator_routes: &[(HttpMethod, &str, &str)] = &[
+            (
+                HttpMethod::Post,
+                "/api/auth/session",
+                r#"{"user_id":"victim"}"#,
+            ),
+            (
+                HttpMethod::Post,
+                "/api/auth/upgrade",
+                r#"{"user_id":"victim"}"#,
+            ),
+            (HttpMethod::Get, "/api/admin/ops/jobs", ""),
+            (HttpMethod::Get, "/api/admin/ops/workflows", ""),
+            (HttpMethod::Get, "/api/admin/ops/scheduler", ""),
+            (HttpMethod::Get, "/api/admin/ops/search_indexes", ""),
+            (HttpMethod::Get, "/api/cache/k", ""),
+            (HttpMethod::Post, "/api/cache", r#"{"cmd":"GET","key":"k"}"#),
+            (HttpMethod::Delete, "/api/cache/k", ""),
+            (HttpMethod::Get, "/api/pubsub/channels", ""),
+            (
+                HttpMethod::Post,
+                "/api/pubsub/publish",
+                r#"{"channel":"c","data":{}}"#,
+            ),
+            (HttpMethod::Get, "/api/pubsub/history/c", ""),
+            (HttpMethod::Get, "/api/jobs", ""),
+            (HttpMethod::Get, "/api/jobs/stats", ""),
+            (HttpMethod::Get, "/api/jobs/dead", ""),
+            (HttpMethod::Post, "/api/jobs", r#"{"name":"send"}"#),
+            (HttpMethod::Get, "/api/scheduler", ""),
+            (HttpMethod::Post, "/api/scheduler/trigger/daily", ""),
+            (HttpMethod::Get, "/api/workflows", ""),
+            (HttpMethod::Get, "/api/workflows/definitions", ""),
+            (HttpMethod::Post, "/api/workflows/start", r#"{"name":"wf"}"#),
+            (HttpMethod::Get, "/api/shards", ""),
+            (HttpMethod::Get, "/api/shards/room-1", ""),
+            (HttpMethod::Post, "/api/shards/room-1/stop", ""),
+            (HttpMethod::Get, "/api/fn", ""),
+            (HttpMethod::Get, "/api/fn/traces", ""),
+        ];
+
+        with_ctx(false, &tenant_admin, |ctx| {
+            for (method, path, body) in operator_routes {
+                let (status, resp, _) = route(ctx, *method, path, body, None);
+                assert_eq!(
+                    status, 403,
+                    "tenant-scoped admin must get 403 on {method:?} {path}, got {status}: {resp}"
+                );
+            }
+
+            // /api/sync/push must reject internal `_`-prefixed entities for tenant-scoped admins.
+            let push_body = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-1",
+                    "entity": "_Connection",
+                    "row_id": "c-1",
+                    "kind": "insert",
+                    "data": {"id": "c-1"}
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(ctx, HttpMethod::Post, "/api/sync/push", &push_body, None);
+            assert_eq!(status, 200, "sync push envelope: {resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["results"][0]["status"], "error");
+            assert_eq!(parsed["results"][0]["error"]["code"], "NOT_FOUND");
+
+            // CRDT push to internal `_`-prefixed entity must reject tenant-scoped admins.
+            let deps = routes::crdt::CrdtApplyDeps {
+                store: ctx.store,
+                policy_engine: ctx.policy_engine,
+                change_log: ctx.change_log,
+                notifier: ctx.notifier,
+                plugin_hooks: ctx.plugin_hooks,
+            };
+            let err = routes::crdt::apply_crdt_update(
+                &deps,
+                &tenant_admin,
+                "_Connection",
+                "c-1",
+                &[0u8],
+                true,
+            )
+            .expect_err("tenant-scoped admin cannot push CRDT to _Connection");
+            assert_eq!(err.status, 404);
+
+            // Rooms: tenant-scoped admin cannot spoof another user_id or bypass membership on broadcast.
+            let (status, resp, _) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/rooms/broadcast",
+                r#"{"room":"lobby","user_id":"victim","topic":"chat","data":{"text":"hi"}}"#,
+                None,
+            );
+            assert_eq!(status, 200, "{resp}");
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["broadcasted"], false);
+            assert_eq!(parsed["reason"], "not_in_room");
+        });
+
+        // Unscoped global admin still accesses operator routes.
+        with_ctx(false, &global_admin, |ctx| {
+            for (method, path, body) in [
+                (
+                    HttpMethod::Post,
+                    "/api/auth/session",
+                    r#"{"user_id":"u-1"}"#,
+                ),
+                (HttpMethod::Get, "/api/admin/ops/jobs", ""),
+                (HttpMethod::Get, "/api/jobs/stats", ""),
+                (HttpMethod::Get, "/api/scheduler", ""),
+                (HttpMethod::Get, "/api/workflows/definitions", ""),
+                (HttpMethod::Get, "/api/shards", ""),
+                (HttpMethod::Get, "/api/fn", ""),
+            ] {
+                let (status, resp, _) = route(ctx, method, path, body, None);
+                assert!(
+                    status == 200 || status == 201,
+                    "global admin must succeed on {method:?} {path}, got {status}: {resp}"
+                );
+            }
+        });
+    }
 }
