@@ -4724,6 +4724,54 @@ impl Runtime {
         })
     }
 
+    /// Return whether at least one row matches `filter`, without decoding or
+    /// decrypting row columns.
+    pub fn exists_matching(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(pg) = self.pg_backend() {
+            self.refuse_search_while_index_builds(entity, filter)?;
+            return pylon_http::DataStore::exists_matching(&pg.store, entity, filter)
+                .map_err(data_err_to_runtime);
+        }
+        let conn = self.lock_read_conn()?;
+        self.exists_matching_with_conn(&conn, entity, filter)
+    }
+
+    /// [`Runtime::exists_matching`] on a given SQLite connection, so an
+    /// existence probe inside a transaction sees that transaction's writes.
+    pub(crate) fn exists_matching_with_conn(
+        &self,
+        conn: &Connection,
+        entity: &str,
+        filter: &serde_json::Value,
+    ) -> Result<bool, RuntimeError> {
+        self.refuse_search_while_index_builds(entity, filter)?;
+        let definition = self.require_entity(entity)?;
+        let mut limited = match filter.as_object() {
+            Some(obj) => obj.clone(),
+            None => serde_json::Map::new(),
+        };
+        limited
+            .entry("$limit".to_string())
+            .or_insert_with(|| serde_json::json!(1));
+        let limited = serde_json::Value::Object(limited);
+        let (sql, values) = build_filtered_query_sql(entity, definition, &limited)?;
+        let exists_sql = rewrite_sqlite_select_star_to_one(entity, &sql);
+        let params: Vec<&dyn rusqlite::types::ToSql> =
+            values.iter().map(|value| value.as_ref()).collect();
+        let found: i64 = conn
+            .prepare_cached(&format!("SELECT EXISTS({exists_sql})"))
+            .and_then(|mut statement| statement.query_row(params.as_slice(), |row| row.get(0)))
+            .map_err(|error| RuntimeError {
+                code: "QUERY_FAILED".into(),
+                message: format!("Filtered exists check failed: {error}"),
+            })?;
+        Ok(found != 0)
+    }
+
     /// Count every row that matches `filter`. See
     /// [`pylon_http::DataStore::count_matching`].
     pub fn count_matching(
@@ -6680,6 +6728,20 @@ fn build_filtered_query_sql(
     filter: &serde_json::Value,
 ) -> Result<(String, Vec<Box<dyn rusqlite::types::ToSql>>), RuntimeError> {
     build_filtered_sql(entity, ent, filter, false)
+}
+
+/// Rewrite the leading `SELECT "entity".* FROM ` projection produced by
+/// `build_filtered_query_sql` into `SELECT 1 FROM ` so an `EXISTS(...)` probe
+/// avoids reading row columns and can use covering index-only scans.
+fn rewrite_sqlite_select_star_to_one(entity: &str, sql: &str) -> String {
+    let qualified_prefix = format!("SELECT {}.* FROM ", quote_ident(entity));
+    if let Some(rest) = sql.strip_prefix(&qualified_prefix) {
+        format!("SELECT 1 FROM {rest}")
+    } else if let Some(rest) = sql.strip_prefix("SELECT * FROM ") {
+        format!("SELECT 1 FROM {rest}")
+    } else {
+        sql.to_string()
+    }
 }
 
 /// The statement for a filter. With `count`, it is `SELECT COUNT(*)` over
@@ -11245,5 +11307,114 @@ mod write_preprocessing_tests {
             .prepare_write_payload("Record", &bad_vec, true)
             .unwrap_err();
         assert_eq!(err.code, "VECTOR_INVALID");
+    }
+}
+
+#[cfg(test)]
+mod exists_matching_tests {
+    use super::*;
+    use pylon_kernel::ManifestField;
+
+    #[test]
+    fn exists_matching_returns_true_and_false_without_decrypting() {
+        let mk_field = |name: &str, server_only: bool, encrypted: bool| ManifestField {
+            name: name.into(),
+            field_type: "string".into(),
+            optional: false,
+            unique: false,
+            crdt: None,
+            server_only,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted,
+            sync_omit: false,
+            max_length: None,
+        };
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "exists-test".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "OrgSecret".into(),
+                fields: vec![
+                    mk_field("orgId", false, false),
+                    mk_field("secret", true, true),
+                ],
+                indexes: vec![pylon_kernel::ManifestIndex {
+                    name: "idx_org_secret_org_id".into(),
+                    fields: vec!["orgId".into()],
+                    unique: false,
+                    where_clause: None,
+                }],
+                relations: vec![],
+                search: None,
+                crdt: false,
+                sync: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rt = Runtime::in_memory(manifest).unwrap();
+        rt.encryption_key = Some(
+            encryption::EncryptionKey::from_raw(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .unwrap(),
+        );
+
+        let id = rt
+            .insert(
+                "OrgSecret",
+                &serde_json::json!({"orgId": "org_1", "secret": "s3cr3t"}),
+            )
+            .unwrap();
+
+        // Rewrite helper turns the entity-qualified SELECT * into SELECT 1.
+        let ent = rt.require_entity("OrgSecret").unwrap();
+        let (raw_sql, _) = build_filtered_query_sql(
+            "OrgSecret",
+            ent,
+            &serde_json::json!({"orgId": "org_1", "$limit": 1}),
+        )
+        .unwrap();
+        let rewritten = rewrite_sqlite_select_star_to_one("OrgSecret", &raw_sql);
+        assert!(
+            rewritten.starts_with("SELECT 1 FROM \"OrgSecret\""),
+            "unexpected rewritten SQL: {rewritten}"
+        );
+        assert!(!rewritten.contains(".*"));
+
+        assert!(rt
+            .exists_matching("OrgSecret", &serde_json::json!({"orgId": "org_1"}))
+            .unwrap());
+        assert!(!rt
+            .exists_matching("OrgSecret", &serde_json::json!({"orgId": "org_missing"}))
+            .unwrap());
+
+        // Corrupt the stored encrypted column with an undecryptable ciphertext
+        // and rotate to a mismatched key so any read/decrypt attempt would fail.
+        {
+            let conn = rt.lock_conn_pub().unwrap();
+            conn.execute(
+                "UPDATE \"OrgSecret\" SET \"secret\" = 'enc:v2:corrupt:not-valid-aead' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        rt.encryption_key = Some(
+            encryption::EncryptionKey::from_raw(
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            )
+            .unwrap(),
+        );
+
+        // exists_matching must still succeed without reading or decrypting `secret`.
+        assert!(rt
+            .exists_matching("OrgSecret", &serde_json::json!({"orgId": "org_1"}))
+            .unwrap());
+        assert!(!rt
+            .exists_matching("OrgSecret", &serde_json::json!({"orgId": "org_missing"}))
+            .unwrap());
     }
 }

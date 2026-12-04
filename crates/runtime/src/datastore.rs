@@ -474,7 +474,7 @@ impl Runtime {
 /// resolve to a real row-existence check instead of failing closed.
 ///
 /// Translation strategy: every condition becomes a `field == value`
-/// clause in a `DataStore::query_filtered` call, with a `$limit: 1`
+/// clause in a `DataStore::exists_matching` call, with a `$limit: 1`
 /// to bound the lookup. Path resolution is currently top-level only
 /// (`["userId"]`), nested paths get dot-joined and handed to the
 /// store as-is — Postgres mode supports JSON-path indexing, SQLite
@@ -507,18 +507,14 @@ impl pylon_policy::PolicyDataResolver for DataStoreResolver {
             filter.insert(path.join("."), value.clone());
         }
         filter.insert("$limit".to_string(), serde_json::json!(1));
-        match self
-            .store
-            .query_filtered(entity, &serde_json::Value::Object(filter))
-        {
-            Ok(rows) => !rows.is_empty(),
-            // Any error (unknown entity, bad column, DB hiccup) →
-            // fail closed. The policy framework treats false as
-            // Denied; callers that wanted permissive behavior need
-            // to fix the policy expression instead of relying on a
-            // misconfiguration accidentally allowing access.
-            Err(_) => false,
-        }
+        // Any error (unknown entity, bad column, DB hiccup) →
+        // fail closed. The policy framework treats false as
+        // Denied; callers that wanted permissive behavior need
+        // to fix the policy expression instead of relying on a
+        // misconfiguration accidentally allowing access.
+        self.store
+            .exists_matching(entity, &serde_json::Value::Object(filter))
+            .unwrap_or(false)
     }
 }
 
@@ -655,6 +651,10 @@ impl DataStore for Runtime {
 
     fn count_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<u64, DataError> {
         Runtime::count_matching(self, entity, filter).map_err(into_data_error)
+    }
+
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        Runtime::exists_matching(self, entity, filter).map_err(into_data_error)
     }
 
     fn query_filtered(
@@ -3937,6 +3937,12 @@ impl<'a> DataStore for TxStore<'a> {
             .map_err(into_data_error)
     }
 
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        self.runtime
+            .exists_matching_with_conn(self.conn, entity, filter)
+            .map_err(into_data_error)
+    }
+
     fn query_graph(&self, query: &serde_json::Value) -> Result<serde_json::Value, DataError> {
         self.runtime
             .query_graph_with_conn(self.conn, query)
@@ -4175,6 +4181,10 @@ impl<'a> DataStore for HookEnforcingDataStore<'a> {
 
     fn count_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<u64, DataError> {
         self.inner.count_matching(entity, filter)
+    }
+
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        self.inner.exists_matching(entity, filter)
     }
 
     fn set_op_admin(&self, admin: bool) {
@@ -4753,6 +4763,13 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         self.inner.count_matching(entity, filter)
     }
 
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        self.runtime
+            .refuse_search_while_index_builds(entity, filter)
+            .map_err(into_data_error)?;
+        self.inner.exists_matching(entity, filter)
+    }
+
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
         let data = self.prepare_for_write(entity, data, true)?;
         let (id, row) = self.inner.insert_returning(entity, &data)?;
@@ -5115,6 +5132,10 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
 
     fn count_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<u64, DataError> {
         self.inner.count_matching(entity, filter)
+    }
+
+    fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
+        self.inner.exists_matching(entity, filter)
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
@@ -11454,5 +11475,194 @@ mod mutation_read_boundary_tests {
         assert!(updates[0].1["ssn"].as_str().unwrap().starts_with("enc:v2:"));
         assert_eq!(updates[1].1["createdAt"], "2026-05-01T00:00:00.000Z");
         assert!(updates[1].1["ssn"].as_str().unwrap().starts_with("enc:v2:"));
+    }
+}
+
+#[cfg(test)]
+mod resolver_exists_tests {
+    use super::*;
+    use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
+    use pylon_policy::PolicyDataResolver;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct SpyExistsStore {
+        inner: Arc<dyn DataStore>,
+        exists_calls: Arc<AtomicUsize>,
+    }
+
+    impl DataStore for SpyExistsStore {
+        fn manifest(&self) -> &AppManifest {
+            self.inner.manifest()
+        }
+
+        fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+            self.inner.insert(entity, data)
+        }
+
+        fn get_by_id(
+            &self,
+            entity: &str,
+            id: &str,
+        ) -> Result<Option<serde_json::Value>, DataError> {
+            self.inner.get_by_id(entity, id)
+        }
+
+        fn list(&self, entity: &str) -> Result<Vec<serde_json::Value>, DataError> {
+            self.inner.list(entity)
+        }
+
+        fn list_after(
+            &self,
+            entity: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            self.inner.list_after(entity, after, limit)
+        }
+
+        fn update(
+            &self,
+            entity: &str,
+            id: &str,
+            data: &serde_json::Value,
+        ) -> Result<bool, DataError> {
+            self.inner.update(entity, id, data)
+        }
+
+        fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
+            self.inner.delete(entity, id)
+        }
+
+        fn lookup(
+            &self,
+            entity: &str,
+            field: &str,
+            value: &str,
+        ) -> Result<Option<serde_json::Value>, DataError> {
+            self.inner.lookup(entity, field, value)
+        }
+
+        fn link(
+            &self,
+            entity: &str,
+            id: &str,
+            relation: &str,
+            target_id: &str,
+        ) -> Result<bool, DataError> {
+            self.inner.link(entity, id, relation, target_id)
+        }
+
+        fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
+            self.inner.unlink(entity, id, relation)
+        }
+
+        fn exists_matching(
+            &self,
+            entity: &str,
+            filter: &serde_json::Value,
+        ) -> Result<bool, DataError> {
+            self.exists_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.exists_matching(entity, filter)
+        }
+
+        fn query_filtered(
+            &self,
+            _entity: &str,
+            _filter: &serde_json::Value,
+        ) -> Result<Vec<serde_json::Value>, DataError> {
+            panic!("DataStoreResolver::entity_exists must use exists_matching, not query_filtered");
+        }
+
+        fn query_graph(&self, query: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+            self.inner.query_graph(query)
+        }
+
+        fn transact(
+            &self,
+            ops: &[serde_json::Value],
+        ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+            self.inner.transact(ops)
+        }
+    }
+
+    #[test]
+    fn datastore_resolver_uses_exists_matching() {
+        let field = |name: &str| ManifestField {
+            name: name.into(),
+            field_type: "string".into(),
+            optional: false,
+            unique: false,
+            crdt: None,
+            server_only: false,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+        };
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "resolver-exists".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "OrgMember".into(),
+                fields: vec![field("orgId"), field("userId")],
+                indexes: vec![],
+                relations: vec![],
+                crdt: false,
+                sync: true,
+                search: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
+        rt.insert(
+            "OrgMember",
+            &serde_json::json!({"orgId": "org_1", "userId": "user_1"}),
+        )
+        .unwrap();
+
+        let exists_calls = Arc::new(AtomicUsize::new(0));
+        let spy = Arc::new(SpyExistsStore {
+            inner: rt,
+            exists_calls: exists_calls.clone(),
+        });
+        let resolver = DataStoreResolver::new(spy);
+
+        // Matching row -> true via exists_matching.
+        assert!(resolver.entity_exists(
+            "OrgMember",
+            &[
+                (vec!["orgId".into()], serde_json::json!("org_1")),
+                (vec!["userId".into()], serde_json::json!("user_1")),
+            ],
+        ));
+        // Non-matching row -> false via exists_matching.
+        assert!(!resolver.entity_exists(
+            "OrgMember",
+            &[
+                (vec!["orgId".into()], serde_json::json!("org_1")),
+                (vec!["userId".into()], serde_json::json!("user_2")),
+            ],
+        ));
+        // Unknown entity -> fails closed (false).
+        assert!(!resolver.entity_exists(
+            "DoesNotExist",
+            &[(vec!["orgId".into()], serde_json::json!("org_1"))],
+        ));
+        assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
+
+        // Null condition value -> fails closed immediately without hitting store.
+        assert!(!resolver.entity_exists(
+            "OrgMember",
+            &[
+                (vec!["orgId".into()], serde_json::json!("org_1")),
+                (vec!["userId".into()], serde_json::Value::Null),
+            ],
+        ));
+        assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
     }
 }
