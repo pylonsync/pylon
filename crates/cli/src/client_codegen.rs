@@ -62,7 +62,8 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     }
 
     // Entity field interfaces (omit `serverOnly` fields that the server strips
-    // on every client read/sync response).
+    // on every client read/sync response). Also emit `<Entity>InsertInput`
+    // where fields with a manifest default are optional.
     for entity in &manifest.entities {
         out.push_str(&format!("export interface {} {{\n", entity.name));
         out.push_str("  id: string;\n");
@@ -72,6 +73,22 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             }
             let ts = field_ts_type(field);
             let optional = if field.optional { "?" } else { "" };
+            out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
+        }
+        out.push_str("}\n\n");
+
+        out.push_str(&format!("export interface {}InsertInput {{\n", entity.name));
+        out.push_str("  id?: string;\n");
+        for field in &entity.fields {
+            if field.server_only {
+                continue;
+            }
+            let ts = field_ts_type(field);
+            let optional = if field.optional || field.default.is_some() {
+                "?"
+            } else {
+                ""
+            };
             out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
         }
         out.push_str("}\n\n");
@@ -208,7 +225,15 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("}\n\n");
 
     // Typed CRUD input helpers
-    out.push_str("export type InsertInput<K extends EntityName> = Omit<Entities[K], \"id\"> & { id?: string };\n");
+    out.push_str("export interface InsertInputs {\n");
+    for entity in &manifest.entities {
+        out.push_str(&format!(
+            "  {name}: {name}InsertInput;\n",
+            name = entity.name
+        ));
+    }
+    out.push_str("}\n\n");
+    out.push_str("export type InsertInput<K extends EntityName> = InsertInputs[K];\n");
     out.push_str(
         "export type UpdateInput<K extends EntityName> = Partial<Omit<Entities[K], \"id\">>;\n\n",
     );
@@ -362,6 +387,8 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("}\n\n");
 
     // Actions/functions map: { name: { input, output } }.
+    // `/api/fn/:name` returns the handler's return value (not `ActionResult`);
+    // until manifest entries carry output schemas, type output as `unknown`.
     out.push_str("export interface Functions {\n");
     for action in &manifest.actions {
         let input_type = if action.input.is_empty() {
@@ -370,7 +397,7 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             format!("{}Input", capitalize(&action.name))
         };
         out.push_str(&format!(
-            "  {name}: {{ input: {input}; output: ActionResult }};\n",
+            "  {name}: {{ input: {input}; output: unknown }};\n",
             name = action.name,
             input = input_type
         ));
@@ -625,7 +652,7 @@ mod tests {
         assert!(ts.contains("  User: User;"));
         assert!(ts.contains("  Todo: Todo;"));
         assert!(ts.contains("export interface Functions {"));
-        assert!(ts.contains("createTodo: { input: CreateTodoInput; output: ActionResult }"));
+        assert!(ts.contains("createTodo: { input: CreateTodoInput; output: unknown }"));
         assert!(ts.contains("export interface Queries {"));
         assert!(ts.contains("export interface AppSchema {"));
         assert!(ts.contains("entities: Entities;"));
@@ -641,7 +668,7 @@ mod tests {
         // Any hypothetical empty-input action would get Record<string, never>.
         // Just verify the format is consistent.
         assert!(ts.contains("input: "));
-        assert!(ts.contains("output: ActionResult"));
+        assert!(ts.contains("output: unknown"));
     }
 
     #[test]
@@ -676,7 +703,7 @@ mod tests {
             crdt: None,
             server_only: false,
             readonly: false,
-            default: None,
+            default: Some(serde_json::json!("open")),
             enum_values: Some(vec!["open".into(), "in_progress".into(), "done".into()]),
             encrypted: false,
             sync_omit: false,
@@ -699,7 +726,10 @@ mod tests {
 
         let ts = generate_client_ts(&manifest);
         assert!(ts.contains("  status: \"open\" | \"in_progress\" | \"done\";"));
+        assert!(ts.contains("export interface TodoInsertInput {"));
+        assert!(ts.contains("  status?: \"open\" | \"in_progress\" | \"done\";"));
         assert!(!ts.contains("stripeCustomerId"));
+        assert!(ts.contains("export type InsertInput<K extends EntityName> = InsertInputs[K];"));
         assert!(ts.contains("list<K extends EntityName>(entity: K): Promise<Entities[K][]>;"));
         assert!(ts.contains(
             "get<K extends EntityName>(entity: K, id: string): Promise<Entities[K] | null>;"
