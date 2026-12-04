@@ -1876,14 +1876,15 @@ mod tests {
     #[test]
     fn tarball_rejects_a_forced_private_file() {
         let dir = tempfile::tempdir().unwrap();
-        for name in [
-            ".env.production",
-            "oidc-signing-key.pem",
-            "sessions.db.oidc-key.pem",
-            "local-private-file",
+        let wasm = b"\0asm\x01\x00\x00\x00".as_slice();
+        for (name, contents) in [
+            (".env.production", wasm),
+            ("oidc-signing-key.pem", wasm),
+            ("sessions.db.oidc-key.pem", wasm),
+            ("local-private-file", b"fixture".as_slice()),
         ] {
             let path = dir.path().join(name);
-            std::fs::write(&path, "fixture").unwrap();
+            std::fs::write(&path, contents).unwrap();
             let result = build_tarball(dir.path(), &[path.canonicalize().unwrap()]);
             assert!(result.is_err(), "accepted {name}");
         }

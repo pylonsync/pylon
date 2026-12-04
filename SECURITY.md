@@ -132,7 +132,15 @@ For existing apps, add `oidc-signing-key.pem` and `*.oidc-key.pem` to
 `.gitignore`. Exclude any custom key path too. Ignore local environment
 files such as `.env.production`. Keep only empty examples in Git.
 
-Use the updated CLI for cloud uploads. Git ignore rules only protect
-untracked files. If a previous commit or deployment archive contained a
-private key, rotate it and update relying parties. Revoke other exposed
+Use the updated CLI for cloud uploads. For each private key or environment
+file that Git already tracks, remove it from the index. Replace the example
+path with the tracked path.
+
+```sh
+git rm --cached -- apps/api/.env.production
+```
+
+Commit the staged removal with the ignore rules. The file stays on disk.
+Earlier commits and deployment archives retain their copies. Rotate any
+exposed private key and update relying parties. Revoke other exposed
 credentials and restrict access to affected archives and build artifacts.
