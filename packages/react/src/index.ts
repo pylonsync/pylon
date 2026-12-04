@@ -226,7 +226,7 @@ export { db, init, getSync, setSessionToken } from "./db";
 
 // Typed client (consumes generated AppSchema)
 export { createTypedDb } from "./typed";
-export type { TypedDb, AgentDBSchema } from "./typed";
+export type { TypedDb, TypedEntityMutation, AgentDBSchema } from "./typed";
 
 // Re-export sync engine for direct use.
 export {

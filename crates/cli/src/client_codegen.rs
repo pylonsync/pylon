@@ -20,6 +20,20 @@ fn ts_type(field_type: &str) -> &str {
     }
 }
 
+/// Map a manifest field (including enum literal unions) to a TS type.
+fn field_ts_type(field: &pylon_kernel::ManifestField) -> String {
+    if let Some(values) = &field.enum_values {
+        if !values.is_empty() {
+            let literals: Vec<String> = values
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\"")))
+                .collect();
+            return literals.join(" | ");
+        }
+    }
+    ts_type(&field.field_type).to_string()
+}
+
 /// Generate a TypeScript client bindings file from a manifest.
 pub fn generate_client_ts(manifest: &AppManifest) -> String {
     let mut out = String::new();
@@ -42,14 +56,21 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             "export const ENTITIES: EntityName[] = [{}];\n\n",
             names.join(", ")
         ));
+    } else {
+        out.push_str("export type EntityName = never;\n\n");
+        out.push_str("export const ENTITIES: EntityName[] = [];\n\n");
     }
 
-    // Entity field interfaces
+    // Entity field interfaces (omit `serverOnly` fields that the server strips
+    // on every client read/sync response).
     for entity in &manifest.entities {
         out.push_str(&format!("export interface {} {{\n", entity.name));
         out.push_str("  id: string;\n");
         for field in &entity.fields {
-            let ts = ts_type(&field.field_type);
+            if field.server_only {
+                continue;
+            }
+            let ts = field_ts_type(field);
             let optional = if field.optional { "?" } else { "" };
             out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
         }
@@ -82,7 +103,7 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
                 capitalize(&query.name)
             ));
             for field in &query.input {
-                let ts = ts_type(&field.field_type);
+                let ts = field_ts_type(field);
                 let optional = if field.optional { "?" } else { "" };
                 out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
             }
@@ -106,6 +127,9 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             "export const ACTIONS: ActionName[] = [{}];\n\n",
             names.join(", ")
         ));
+    } else {
+        out.push_str("export type ActionName = never;\n\n");
+        out.push_str("export const ACTIONS: ActionName[] = [];\n\n");
     }
 
     // Action input interfaces
@@ -116,7 +140,7 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
                 capitalize(&action.name)
             ));
             for field in &action.input {
-                let ts = ts_type(&field.field_type);
+                let ts = field_ts_type(field);
                 let optional = if field.optional { "?" } else { "" };
                 out.push_str(&format!("  {}{}: {};\n", field.name, optional, ts));
             }
@@ -183,20 +207,46 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("  listRooms(): Promise<Array<{ name: string; members: number }>>;\n");
     out.push_str("}\n\n");
 
+    // Typed CRUD input helpers. Inline entity insert shapes inside
+    // `InsertInputs` so they can never collide with top-level `<Action>Input`
+    // or `<Query>Input` interface names (e.g. entity `Task` + action
+    // `taskInsert`). Keep `serverOnly` fields allowed on insert (the public
+    // insert route accepts them on non-User entities) while keeping them off
+    // client response interfaces above.
+    out.push_str("export interface InsertInputs {\n");
+    for entity in &manifest.entities {
+        out.push_str(&format!("  {}: {{\n", entity.name));
+        out.push_str("    id?: string;\n");
+        for field in &entity.fields {
+            let ts = field_ts_type(field);
+            let optional = if field.optional || field.default.is_some() {
+                "?"
+            } else {
+                ""
+            };
+            out.push_str(&format!("    {}{}: {};\n", field.name, optional, ts));
+        }
+        out.push_str("  };\n");
+    }
+    out.push_str("}\n\n");
+    out.push_str("export type InsertInput<K extends EntityName> = InsertInputs[K];\n");
+    out.push_str(
+        "export type UpdateInput<K extends EntityName> = Partial<Omit<Entities[K], \"id\">>;\n\n",
+    );
+
     // CRUD client
     out.push_str("export interface AgentDBClient {\n");
-    out.push_str("  list(entity: EntityName): Promise<Record<string, unknown>[]>;\n");
+    out.push_str("  list<K extends EntityName>(entity: K): Promise<Entities[K][]>;\n");
     out.push_str(
-        "  get(entity: EntityName, id: string): Promise<Record<string, unknown> | null>;\n",
+        "  get<K extends EntityName>(entity: K, id: string): Promise<Entities[K] | null>;\n",
     );
-    out.push_str(
-        "  insert(entity: EntityName, data: Record<string, unknown>): Promise<{ id: string }>;\n",
-    );
-    out.push_str("  update(entity: EntityName, id: string, data: Record<string, unknown>): Promise<{ updated: boolean }>;\n");
+    out.push_str("  insert<K extends EntityName>(entity: K, data: InsertInput<K>): Promise<{ id: string }>;\n");
+    out.push_str("  update<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>): Promise<{ updated: boolean }>;\n");
     out.push_str("  remove(entity: EntityName, id: string): Promise<{ deleted: boolean }>;\n");
     out.push_str(
         "  action(name: ActionName, input: Record<string, unknown>): Promise<ActionResult>;\n",
     );
+    out.push_str("  fn<K extends keyof Functions>(name: K, args: Functions[K][\"input\"]): Promise<Functions[K][\"output\"]>;\n");
     out.push_str("  actions: Actions;\n");
     out.push_str("  rooms: RoomClient;\n");
     out.push_str("}\n\n");
@@ -266,12 +316,13 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("  };\n\n");
 
     out.push_str("  return {\n");
-    out.push_str("    list: (entity) => req(\"GET\", `/api/entities/${entity}`) as Promise<Record<string, unknown>[]>,\n");
-    out.push_str("    get: (entity, id) => req(\"GET\", `/api/entities/${entity}/${id}`).then(r => r as Record<string, unknown>).catch(() => null),\n");
-    out.push_str("    insert: (entity, data) => req(\"POST\", `/api/entities/${entity}`, data) as Promise<{ id: string }>,\n");
-    out.push_str("    update: (entity, id, data) => req(\"PATCH\", `/api/entities/${entity}/${id}`, data) as Promise<{ updated: boolean }>,\n");
-    out.push_str("    remove: (entity, id) => req(\"DELETE\", `/api/entities/${entity}/${id}`) as Promise<{ deleted: boolean }>,\n");
-    out.push_str("    action: (name, input) => req(\"POST\", `/api/actions/${name}`, input) as Promise<ActionResult>,\n");
+    out.push_str("    list: (<K extends EntityName>(entity: K) => req(\"GET\", `/api/entities/${entity}`) as Promise<Entities[K][]>),\n");
+    out.push_str("    get: (<K extends EntityName>(entity: K, id: string) => req(\"GET\", `/api/entities/${entity}/${encodeURIComponent(id)}`).then(r => r as Entities[K]).catch(() => null)),\n");
+    out.push_str("    insert: (<K extends EntityName>(entity: K, data: InsertInput<K>) => req(\"POST\", `/api/entities/${entity}`, data) as Promise<{ id: string }>),\n");
+    out.push_str("    update: (<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>) => req(\"PATCH\", `/api/entities/${entity}/${encodeURIComponent(id)}`, data) as Promise<{ updated: boolean }>),\n");
+    out.push_str("    remove: (entity, id) => req(\"DELETE\", `/api/entities/${entity}/${encodeURIComponent(id)}`) as Promise<{ deleted: boolean }>,\n");
+    out.push_str("    action: (name, input) => req(\"POST\", `/api/actions/${encodeURIComponent(name)}`, input) as Promise<ActionResult>,\n");
+    out.push_str("    fn: (<K extends keyof Functions>(name: K, args: Functions[K][\"input\"]) => req(\"POST\", `/api/fn/${encodeURIComponent(String(name))}`, args) as Promise<Functions[K][\"output\"]>),\n");
     out.push_str("    actions,\n");
     out.push_str("    rooms: _createRoomClient(baseUrl, token),\n");
     out.push_str("  };\n");
@@ -304,12 +355,12 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     );
 
     out.push_str("/** Pre-fetch data as a promise for React 19 use() hook. */\n");
-    out.push_str("export function prefetch(client: AgentDBClient, entity: EntityName): Promise<Record<string, unknown>[]> {\n");
+    out.push_str("export function prefetch<K extends EntityName>(client: AgentDBClient, entity: K): Promise<Entities[K][]> {\n");
     out.push_str("  return client.list(entity);\n");
     out.push_str("}\n\n");
 
     out.push_str("/** Pre-fetch a single row for React 19 use() hook. */\n");
-    out.push_str("export function prefetchOne(client: AgentDBClient, entity: EntityName, id: string): Promise<Record<string, unknown> | null> {\n");
+    out.push_str("export function prefetchOne<K extends EntityName>(client: AgentDBClient, entity: K, id: string): Promise<Entities[K] | null> {\n");
     out.push_str("  return client.get(entity, id);\n");
     out.push_str("}\n\n");
 
@@ -332,6 +383,8 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
     out.push_str("}\n\n");
 
     // Actions/functions map: { name: { input, output } }.
+    // `/api/fn/:name` returns the handler's return value (not `ActionResult`);
+    // until manifest entries carry output schemas, type output as `unknown`.
     out.push_str("export interface Functions {\n");
     for action in &manifest.actions {
         let input_type = if action.input.is_empty() {
@@ -340,7 +393,7 @@ pub fn generate_client_ts(manifest: &AppManifest) -> String {
             format!("{}Input", capitalize(&action.name))
         };
         out.push_str(&format!(
-            "  {name}: {{ input: {input}; output: ActionResult }};\n",
+            "  {name}: {{ input: {input}; output: unknown }};\n",
             name = action.name,
             input = input_type
         ));
@@ -595,7 +648,7 @@ mod tests {
         assert!(ts.contains("  User: User;"));
         assert!(ts.contains("  Todo: Todo;"));
         assert!(ts.contains("export interface Functions {"));
-        assert!(ts.contains("createTodo: { input: CreateTodoInput; output: ActionResult }"));
+        assert!(ts.contains("createTodo: { input: CreateTodoInput; output: unknown }"));
         assert!(ts.contains("export interface Queries {"));
         assert!(ts.contains("export interface AppSchema {"));
         assert!(ts.contains("entities: Entities;"));
@@ -611,7 +664,7 @@ mod tests {
         // Any hypothetical empty-input action would get Record<string, never>.
         // Just verify the format is consistent.
         assert!(ts.contains("input: "));
-        assert!(ts.contains("output: ActionResult"));
+        assert!(ts.contains("output: unknown"));
     }
 
     #[test]
@@ -633,5 +686,82 @@ mod tests {
         assert_eq!(ts_type("id(User)"), "string");
         assert_eq!(ts_type("json"), "unknown");
         assert_eq!(ts_type("nonsense"), "unknown");
+    }
+
+    #[test]
+    fn generates_enum_unions_omits_server_only_and_types_crud_generics() {
+        let mut manifest = todo_manifest();
+        manifest.entities[1].fields.push(ManifestField {
+            name: "status".into(),
+            field_type: "string".into(),
+            optional: false,
+            unique: false,
+            crdt: None,
+            server_only: false,
+            readonly: false,
+            default: Some(serde_json::json!("open")),
+            enum_values: Some(vec!["open".into(), "in_progress".into(), "done".into()]),
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+        });
+        manifest.entities[0].fields.push(ManifestField {
+            name: "stripeCustomerId".into(),
+            field_type: "string".into(),
+            optional: true,
+            unique: false,
+            crdt: None,
+            server_only: true,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted: false,
+            sync_omit: false,
+            max_length: None,
+        });
+
+        manifest.actions.push(ManifestAction {
+            name: "todoInsert".into(),
+            input: vec![ManifestField {
+                name: "status".into(),
+                field_type: "string".into(),
+                optional: false,
+                unique: false,
+                crdt: None,
+                server_only: false,
+                readonly: false,
+                default: None,
+                enum_values: None,
+                encrypted: false,
+                sync_omit: false,
+                max_length: None,
+            }],
+            ..Default::default()
+        });
+
+        let ts = generate_client_ts(&manifest);
+        assert!(ts.contains("  status: \"open\" | \"in_progress\" | \"done\";"));
+        assert!(ts.contains("    status?: \"open\" | \"in_progress\" | \"done\";"));
+        // Action `todoInsert` generates `TodoInsertInput` with zero collision
+        // against entity `Todo`'s inline insert shape inside `InsertInputs`.
+        assert_eq!(ts.matches("export interface TodoInsertInput {").count(), 1);
+        // `serverOnly` field is omitted from client response `interface User`,
+        // while remaining accepted in `InsertInputs["User"]`.
+        let user_iface = ts
+            .split("export interface User {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(!user_iface.contains("stripeCustomerId"));
+        assert!(ts.contains("    stripeCustomerId?: string;"));
+        assert!(ts.contains("export type InsertInput<K extends EntityName> = InsertInputs[K];"));
+        assert!(ts.contains("list<K extends EntityName>(entity: K): Promise<Entities[K][]>;"));
+        assert!(ts.contains(
+            "get<K extends EntityName>(entity: K, id: string): Promise<Entities[K] | null>;"
+        ));
+        assert!(ts.contains("fn<K extends keyof Functions>(name: K, args: Functions[K][\"input\"]): Promise<Functions[K][\"output\"]>;"));
+        assert!(ts.contains("export function prefetch<K extends EntityName>(client: AgentDBClient, entity: K): Promise<Entities[K][]>"));
     }
 }
