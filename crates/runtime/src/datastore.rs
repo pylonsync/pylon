@@ -649,6 +649,16 @@ impl DataStore for Runtime {
         Runtime::count_filtered(self, entity, filter).map_err(into_data_error)
     }
 
+    fn count_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<usize, DataError> {
+        Runtime::count_filtered_with_row_filter(self, entity, filter, row_filter)
+            .map_err(into_data_error)
+    }
+
     fn count_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<u64, DataError> {
         Runtime::count_matching(self, entity, filter).map_err(into_data_error)
     }
@@ -663,6 +673,16 @@ impl DataStore for Runtime {
         filter: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, DataError> {
         Runtime::query_filtered(self, entity, filter).map_err(into_data_error)
+    }
+
+    fn query_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        Runtime::query_filtered_with_row_filter(self, entity, filter, row_filter)
+            .map_err(into_data_error)
     }
 
     fn query_graph(&self, query: &serde_json::Value) -> Result<serde_json::Value, DataError> {

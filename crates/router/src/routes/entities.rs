@@ -169,7 +169,7 @@ pub(crate) fn handle(
                 // Codex P1: same underscore-prefix gate as below —
                 // framework-managed entities are admin-only on the
                 // entity REST surface.
-                if entity_name.starts_with('_') && !ctx.auth_ctx.is_admin {
+                if entity_name.starts_with('_') && !ctx.auth_ctx.is_unscoped_admin() {
                     return Some((404, json_error("NOT_FOUND", "Entity not found")));
                 }
                 // Scan-aware pre-check: hard-deny policies (`"false"`
@@ -572,7 +572,7 @@ pub(crate) fn handle(
         // REST surface still mounts them, so a SELECT cursor
         // enumerates every user's connection metadata. Gate the
         // surface to admin-only at the route edge.
-        if entity_name.starts_with('_') && !ctx.auth_ctx.is_admin {
+        if entity_name.starts_with('_') && !ctx.auth_ctx.is_unscoped_admin() {
             return Some((404, json_error("NOT_FOUND", "Entity not found")));
         }
 

@@ -243,7 +243,22 @@ pub(crate) fn handle(
             {
                 return Some(error);
             }
-            return Some(match ctx.store.query_filtered(entity, &filter) {
+            let read_filter = ctx
+                .policy_engine
+                .effective_read_filter(entity, ctx.auth_ctx, false);
+            if matches!(
+                read_filter,
+                Some(pylon_kernel::row_filter::RowFilter::Nothing)
+            ) {
+                return Some((200, "[]".into()));
+            }
+            let query_res = match &read_filter {
+                Some(rf) => ctx
+                    .store
+                    .query_filtered_with_row_filter(entity, &filter, rf),
+                None => ctx.store.query_filtered(entity, &filter),
+            };
+            return Some(match query_res {
                 Ok(rows) => {
                     let _exists_memo = pylon_policy::ExistsMemo::scope();
                     let manifest = ctx.store.manifest();

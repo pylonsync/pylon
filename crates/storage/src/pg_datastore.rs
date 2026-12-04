@@ -753,6 +753,66 @@ impl DataStore for PostgresDataStore {
             .map_err(Self::map_err)
     }
 
+    fn count_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<usize, DataError> {
+        let ent = self
+            .manifest
+            .entities
+            .iter()
+            .find(|e| e.name == entity)
+            .ok_or_else(|| DataError {
+                code: "ENTITY_NOT_FOUND".into(),
+                message: format!("Unknown entity: \"{entity}\""),
+            })?;
+        let columns: Vec<String> = ent.fields.iter().map(|f| f.name.clone()).collect();
+
+        let mut conn = self.checkout()?;
+        let mut tables = Vec::new();
+        crate::pg_row_filter::tables(entity, row_filter, &mut tables);
+        let mut fresh = false;
+        loop {
+            let types = self.column_types(conn.client_mut(), &tables, fresh)?;
+            let mut exact = true;
+            let (inner_sql, params) = LivePostgresAdapter::build_filtered_sql_with_extra(
+                entity,
+                filter,
+                &columns,
+                false,
+                true,
+                |first_param, params| {
+                    let rendered = crate::pg_row_filter::render(
+                        entity,
+                        row_filter,
+                        &types,
+                        first_param,
+                        params,
+                    );
+                    exact = rendered.exact;
+                    Some(rendered.sql)
+                },
+            )
+            .map_err(Self::map_err)?;
+            if !exact && !fresh {
+                fresh = true;
+                continue;
+            }
+            let bound: Vec<&(dyn postgres::types::ToSql + Sync)> = params
+                .iter()
+                .map(|p| p as &(dyn postgres::types::ToSql + Sync))
+                .collect();
+            let count_sql = format!("SELECT COUNT(*) FROM ({inner_sql}) AS pylon_count");
+            match conn.client_mut().query_one(count_sql.as_str(), &bound) {
+                Ok(row) => return Ok(row.get::<_, i64>(0).max(0) as usize),
+                Err(_) if !fresh => fresh = true,
+                Err(e) => return Err(pg_tx_store::pg_err_to_data(e)),
+            }
+        }
+    }
+
     fn count_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<u64, DataError> {
         let ent = self
             .manifest
@@ -806,6 +866,65 @@ impl DataStore for PostgresDataStore {
         let mut conn = self.checkout()?;
         conn.query_filtered(entity, filter, &columns)
             .map_err(Self::map_err)
+    }
+
+    fn query_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        let ent = self
+            .manifest
+            .entities
+            .iter()
+            .find(|e| e.name == entity)
+            .ok_or_else(|| DataError {
+                code: "ENTITY_NOT_FOUND".into(),
+                message: format!("Unknown entity: \"{entity}\""),
+            })?;
+        let columns: Vec<String> = ent.fields.iter().map(|f| f.name.clone()).collect();
+
+        let mut conn = self.checkout()?;
+        let mut tables = Vec::new();
+        crate::pg_row_filter::tables(entity, row_filter, &mut tables);
+        let mut fresh = false;
+        loop {
+            let types = self.column_types(conn.client_mut(), &tables, fresh)?;
+            let mut exact = true;
+            let (sql, params) = LivePostgresAdapter::build_filtered_sql_with_extra(
+                entity,
+                filter,
+                &columns,
+                false,
+                true,
+                |first_param, params| {
+                    let rendered = crate::pg_row_filter::render(
+                        entity,
+                        row_filter,
+                        &types,
+                        first_param,
+                        params,
+                    );
+                    exact = rendered.exact;
+                    Some(rendered.sql)
+                },
+            )
+            .map_err(Self::map_err)?;
+            if !exact && !fresh {
+                fresh = true;
+                continue;
+            }
+            let bound: Vec<&(dyn postgres::types::ToSql + Sync)> = params
+                .iter()
+                .map(|p| p as &(dyn postgres::types::ToSql + Sync))
+                .collect();
+            match conn.client_mut().query(sql.as_str(), &bound) {
+                Ok(rows) => return Ok(rows.iter().map(crate::postgres::row_to_json_pub).collect()),
+                Err(_) if !fresh => fresh = true,
+                Err(e) => return Err(pg_tx_store::pg_err_to_data(e)),
+            }
+        }
     }
 
     fn query_graph(&self, query: &serde_json::Value) -> Result<serde_json::Value, DataError> {
