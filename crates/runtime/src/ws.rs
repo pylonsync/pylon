@@ -686,7 +686,7 @@ impl Shard {
                 {
                     tombstoned += 1;
                     synth
-                } else if policy.sync_scope_is_dynamic(&event.entity)
+                } else if (policy.sync_scope_is_dynamic(&event.entity) || event.prev_data.is_none())
                     && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
                 {
                     if let Some(id_only) = id_only_delete_json {
@@ -1625,8 +1625,9 @@ impl WsHub {
                 None
             };
         let id_only_delete_arc: Option<Arc<str>> =
-            if matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
-                && self.policy.sync_scope_is_dynamic(&event.entity)
+            if (matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
+                && self.policy.sync_scope_is_dynamic(&event.entity))
+                || (matches!(event.kind, ChangeKind::Update) && event.prev_data.is_none())
             {
                 let id_only = ChangeEvent {
                     seq: event.seq,
@@ -5170,6 +5171,32 @@ mod tests {
         match rx.try_recv() {
             Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
             other => panic!("expected ID-only delete tombstone on dynamic update, got {other:?}"),
+        }
+
+        // 6. Update without a pre-row snapshot (`prev_data: None`, e.g. link/unlink)
+        //    leaving a static syncScope still delivers the ID-only delete tombstone
+        //    to read-authorized subscribers so stale cached rows are evicted.
+        let update_no_prev = ChangeEvent {
+            seq: 6,
+            entity: "Task".into(),
+            row_id: "t-4".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-4", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        shard.broadcast_change(
+            &update_no_prev,
+            &payload,
+            None,
+            Some(&id_only_delete),
+            &policy,
+        );
+        match rx.try_recv() {
+            Ok(OutboundMessage::Text(msg)) => assert_eq!(msg.as_ref(), id_only_delete.as_ref()),
+            other => panic!(
+                "expected ID-only delete tombstone on update without prev_data, got {other:?}"
+            ),
         }
     }
 }

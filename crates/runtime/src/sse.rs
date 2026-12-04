@@ -314,7 +314,7 @@ impl SseShard {
                     synth_delete_sse.filter(|_| row_visible(event.prev_data.as_ref()))
                 {
                     synth
-                } else if policy.sync_scope_is_dynamic(&event.entity)
+                } else if (policy.sync_scope_is_dynamic(&event.entity) || event.prev_data.is_none())
                     && read_allowed(event.prev_data.as_ref().or(event.data.as_ref()))
                 {
                     if let Some(id_only) = id_only_delete_sse {
@@ -604,8 +604,9 @@ impl SseHub {
                 None
             };
         let id_only_delete_sse: Option<Arc<str>> =
-            if matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
-                && self.policy.sync_scope_is_dynamic(&event.entity)
+            if (matches!(event.kind, ChangeKind::Update | ChangeKind::Delete)
+                && self.policy.sync_scope_is_dynamic(&event.entity))
+                || (matches!(event.kind, ChangeKind::Update) && event.prev_data.is_none())
             {
                 let id_only = ChangeEvent {
                     seq: event.seq,
@@ -1482,6 +1483,28 @@ mod tests {
                 Some(&synth_delete),
                 Some(&id_only_delete),
                 &dynamic_policy
+            )
+            .is_empty());
+        read_frame(&mut reader, &id_only_delete);
+
+        // 5. Update without `prev_data` leaving a static syncScope still
+        //    delivers the ID-only delete tombstone to read-authorized clients.
+        let update_no_prev = ChangeEvent {
+            seq: 5,
+            entity: "Task".into(),
+            row_id: "t-4".into(),
+            kind: ChangeKind::Update,
+            data: Some(serde_json::json!({"id": "t-4", "archived": true})),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        assert!(shard
+            .broadcast_change(
+                &update_no_prev,
+                &frame,
+                None,
+                Some(&id_only_delete),
+                &policy
             )
             .is_empty());
         read_frame(&mut reader, &id_only_delete);
