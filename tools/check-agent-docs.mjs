@@ -45,6 +45,9 @@ const AGENT_DOCS = tracked(
 ).filter((f) => !/^docs\/ops\/(SECURITY_|security-daily\/)/.test(f));
 
 // ── 1. One source for the root rules ──────────────────────────────────────
+for (const f of ["AGENTS.md", "CLAUDE.md"]) {
+  if (!existsSync(join(ROOT, f))) fail(f, "is missing; the root rules live in AGENTS.md and CLAUDE.md imports them");
+}
 if (existsSync(join(ROOT, "CLAUDE.md"))) {
   const lines = read("CLAUDE.md")
     .split("\n")
@@ -62,10 +65,14 @@ const BYPASS_ALLOWED = new Set([
   // Skips the Have I Been Pwned password lookup, which needs the network.
   // The password policy itself still runs. Used by tests.
   "PYLON_DISABLE_HIBP",
+  // Lets unauthenticated clients open the dedicated SSE port in production.
+  // Existing deploys may set it; removing it is a breaking change to decide
+  // on its own.
+  "PYLON_SSE_PORT_ACKNOWLEDGE_UNAUTH",
 ]);
 const BYPASS =
-  /\bPYLON_[A-Z0-9_]*(INSECURE|NO_VERIFY|SKIP_VERIF|DISABLE_VERIF|SKIP_AUTH|NO_AUTH|ALLOW_UNSIGNED|UNSAFE|DANGEROUS)[A-Z0-9_]*\b/g;
-const CODE = tracked("crates", "packages", "apps", "docker", "Dockerfile").filter(
+  /\bPYLON_[A-Z0-9_]*(INSECURE|NO_VERIFY|SKIP_VERIF|DISABLE_VERIF|SKIP_AUTH|NO_AUTH|UNAUTH|ALLOW_UNSIGNED|UNSAFE|DANGEROUS)[A-Z0-9_]*\b/g;
+const CODE = tracked("crates", "packages", "apps", "builder", "docker", "Dockerfile").filter(
   (f) => /\.(rs|ts|tsx|js|mjs|sh|toml|ya?ml|json|swift|cs)$|Dockerfile$/.test(f) && !f.includes("/node_modules/"),
 );
 for (const f of CODE) {
@@ -97,10 +104,26 @@ const APP_PATH = /^apps\/[\w.@()[\]/-]*$/;
 function describesApp(doc) {
   return doc.startsWith("skills/") || doc.startsWith(`${TEMPLATES}/`);
 }
-let codeText = null;
-function codeMentions(name) {
-  if (codeText === null) codeText = CODE.map(read).join("\n");
-  return codeText.includes(name);
+// Env var names that appear in code outside comments. A name that only a
+// comment mentions is not read by anything.
+let codeEnvNames = null;
+// Line-based on purpose: a block-comment regex would also match `/*` inside
+// strings such as globs and swallow the code after it.
+function stripComments(src) {
+  return src
+    .replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
+    .replace(/^\s*(#|\*|\/\*).*$/gm, "");
+}
+function codeReads(name) {
+  if (codeEnvNames === null) {
+    codeEnvNames = new Set();
+    for (const f of CODE) {
+      for (const m of stripComments(read(f)).matchAll(/\bPYLON_[A-Z0-9_]*[A-Z0-9]\b/g)) {
+        codeEnvNames.add(m[0]);
+      }
+    }
+  }
+  return codeEnvNames.has(name);
 }
 for (const doc of AGENT_DOCS) {
   const text = read(doc);
@@ -115,18 +138,19 @@ for (const doc of AGENT_DOCS) {
     }
   }
   for (const m of new Set(text.match(/\bPYLON_[A-Z0-9_]*[A-Z0-9]\b/g) ?? [])) {
-    if (!codeMentions(m)) fail(doc, `names \`${m}\`, which no code reads`);
+    if (!codeReads(m)) fail(doc, `names \`${m}\`, which no code reads`);
   }
 }
 
 // ── 5. Patterns `pylon verify` rejects ────────────────────────────────────
-// crates/cli/src/commands/verify.rs rejects awaiting serverData reads with
-// Promise.all in a page; a doc that teaches it sends agents into that error.
+// `find_use_promise_all` in crates/cli/src/commands/verify.rs rejects any
+// `use(Promise.all(` in a page; a doc that shows it sends agents into that
+// error. Same match: `use(` not preceded by an identifier character or `.`.
 for (const doc of AGENT_DOCS) {
   const text = read(doc);
-  for (const m of text.matchAll(/use\(\s*Promise\.all\(\s*\[[^\]]*serverData/g)) {
-    const line = text.slice(0, m.index).split("\n").length;
-    fail(`${doc}:${line}`, "teaches `use(Promise.all([serverData...]))`, which `pylon verify` rejects");
+  for (const m of text.matchAll(/(^|[^\w$.])use\(\s*Promise\.all\(/g)) {
+    const line = text.slice(0, m.index + m[1].length).split("\n").length;
+    fail(`${doc}:${line}`, "shows `use(Promise.all(...))`, which `pylon verify` rejects");
   }
 }
 
