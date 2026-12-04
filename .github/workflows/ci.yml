@@ -356,8 +356,6 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: Image dependency manifests match their sources
-        run: bash tools/check-image-locks.sh
       - run: node --test scripts/npm-postflight.test.mjs
       - run: bun run check
       - name: Function authorization and image security regressions
@@ -521,6 +519,18 @@ jobs:
           python3 -m unittest discover -s tools -p 'test_*.py'
           python3 tools/scan-lockfiles.py --scanner ./osv-scanner > osv.json || [ $? -eq 1 ]
           python3 tools/osv-gate.py < osv.json
+
+  # docker/*/package.json must match their sources (the monorepo bun.lock and
+  # examples/_shared). A change on either side can break the match, so this
+  # runs on image changes and on TS changes.
+  image-locks:
+    name: image dependency manifests
+    needs: changes
+    if: needs.changes.outputs.images == 'true' || needs.changes.outputs.ts == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: bash tools/check-image-locks.sh
 
   # The runtime image's Debian, Bun and npm layer (the Dockerfile's
   # runtime-base stage) and the builder image, scanned with Trivy. Fails on a
@@ -789,6 +799,7 @@ jobs:
       - wasm-shard-smoke
       - shard-cluster-smoke
       - audit
+      - image-locks
       - image-scan
       - swift
       - csharp
