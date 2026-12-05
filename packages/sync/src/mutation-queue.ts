@@ -27,6 +27,12 @@ export class MutationRejectedError extends Error {
   readonly entity: string;
   readonly rowId: string;
   readonly kind: "insert" | "update" | "delete";
+  /** Authoritative server sequence on a `CONFLICT` rejection, when provided. */
+  readonly serverSeq?: number;
+  /** Authoritative projected server row on a `CONFLICT` rejection, when visible. */
+  readonly serverRow?: Row | null;
+  /** `true` when history could not be verified and a replica resync is required. */
+  readonly resyncRequired?: boolean;
 
   constructor(
     message: string,
@@ -36,6 +42,9 @@ export class MutationRejectedError extends Error {
       entity: string;
       rowId: string;
       kind: "insert" | "update" | "delete";
+      serverSeq?: number;
+      serverRow?: Row | null;
+      resyncRequired?: boolean;
     },
   ) {
     super(message);
@@ -45,6 +54,9 @@ export class MutationRejectedError extends Error {
     this.entity = opts.entity;
     this.rowId = opts.rowId;
     this.kind = opts.kind;
+    if (opts.serverSeq !== undefined) this.serverSeq = opts.serverSeq;
+    if (opts.serverRow !== undefined) this.serverRow = opts.serverRow;
+    if (opts.resyncRequired !== undefined) this.resyncRequired = opts.resyncRequired;
   }
 }
 
@@ -55,6 +67,16 @@ export interface PendingMutation {
   error?: string;
   /** Server error code for a failed mutation, when the server sent one. */
   errorCode?: string;
+  /** Authoritative server sequence on a `CONFLICT` rejection, when provided. */
+  serverSeq?: number;
+  /** Authoritative projected server row on a `CONFLICT` rejection, when visible. */
+  serverRow?: Row | null;
+  /** `true` when `CONFLICT` indicates history unavailable / resync needed. */
+  resyncRequired?: boolean;
+  /** `true` when `change.base_seq` was stamped automatically by `conflictDetection`
+   *  (as opposed to an explicit per-call `opts.baseSeq`), so a predecessor op
+   *  for the same row can advance it across consecutive push requests. */
+  autoBaseSeq?: boolean;
   /** When the write was made, in ms since the epoch. Missing on writes
    *  queued by an older client; those sort first. */
   createdAt?: number;
@@ -93,6 +115,12 @@ export interface OutboxItem {
   /** The server's error code (`POLICY_DENIED`, `VALIDATION_FAILED`, ...),
    *  for a failed write. */
   errorCode?: string;
+  /** Authoritative server sequence on a `CONFLICT` failure, when provided. */
+  serverSeq?: number;
+  /** Authoritative server row on a `CONFLICT` failure, when visible to the current owner. */
+  serverRow?: Row | null;
+  /** `true` when `CONFLICT` requires a replica resync before retrying. */
+  resyncRequired?: boolean;
 }
 
 /** Writes not yet on the server, and writes the server rejected. */
@@ -101,7 +129,10 @@ export interface Outbox {
   failed: OutboxItem[];
 }
 
-export function toOutboxItem(m: PendingMutation): OutboxItem {
+export function toOutboxItem(
+  m: PendingMutation,
+  currentOwner?: string | null,
+): OutboxItem {
   const item: OutboxItem = {
     id: m.id,
     entity: m.change.entity,
@@ -113,6 +144,20 @@ export function toOutboxItem(m: PendingMutation): OutboxItem {
   if (m.status === "failed") {
     if (m.error !== undefined) item.error = m.error;
     if (m.errorCode !== undefined) item.errorCode = m.errorCode;
+    if (m.serverSeq !== undefined) item.serverSeq = m.serverSeq;
+    if (m.resyncRequired !== undefined) item.resyncRequired = m.resyncRequired;
+    // SECURITY (CWE-200): only expose a conflict's authoritative `serverRow`
+    // snapshot to the account that owned the failed write. If the user switches
+    // accounts while failed entries remain in the queue, another account must
+    // never read the prior account's row snapshot via `outbox()`.
+    if (
+      m.serverRow !== undefined &&
+      m.owner !== undefined &&
+      currentOwner !== undefined &&
+      m.owner === currentOwner
+    ) {
+      item.serverRow = m.serverRow;
+    }
   }
   return item;
 }
@@ -217,6 +262,7 @@ export class MutationQueue {
     owner?: string | null,
     ownerPending?: boolean,
     createdAt?: number,
+    autoBaseSeq?: boolean,
   ): string {
     const id =
       typeof change.op_id === "string" && change.op_id.length > 0
@@ -233,6 +279,7 @@ export class MutationQueue {
     };
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
+    if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.set(id, entry);
     this.flush([entry]);
     this.changed();
@@ -264,13 +311,31 @@ export class MutationQueue {
    * The server forgets a rejected op id (it never applied it), so the new
    * id cannot be applied alongside the old one.
    */
-  retry(id: string, data: Row | undefined, prevRow: Row | null | undefined): string {
+  retry(
+    id: string,
+    data: Row | undefined,
+    prevRow: Row | null | undefined,
+    baseSeq?: number | null,
+    baseEpoch?: string | null,
+    autoBaseSeq?: boolean,
+  ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
       throw new Error(`no failed write with id ${id}`);
     }
     const newId = newOpId();
     const change: ClientChange = { ...m.change, op_id: newId };
+    if (baseSeq === null) {
+      delete change.base_seq;
+      delete change.base_epoch;
+    } else if (baseSeq !== undefined) {
+      change.base_seq = baseSeq;
+      if (baseEpoch === null) {
+        delete change.base_epoch;
+      } else if (baseEpoch !== undefined) {
+        change.base_epoch = baseEpoch;
+      }
+    }
     if (data !== undefined && m.change.kind !== "delete") {
       change.data = { ...(m.change.data ?? {}), ...data };
       if (m.change.kind === "insert") change.data.id = m.change.row_id;
@@ -283,11 +348,49 @@ export class MutationQueue {
       createdAt: m.createdAt,
     };
     if (m.owner !== undefined) entry.owner = m.owner;
+    if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.delete(id);
     this.queue.set(newId, entry);
     this.flush([entry], [id]);
     this.changed();
     return newId;
+  }
+
+  /**
+   * Advance automatically-stamped `base_seq` watermarks on still-pending
+   * same-row edits when a predecessor op (or composed chain of dependent ops)
+   * for the same `(entity, row_id)` just committed in an earlier push request.
+   * Explicit per-call `baseSeq` ops (`!autoBaseSeq`) are never modified.
+   */
+  advanceAutoBaseSeq(
+    entity: string,
+    rowId: string,
+    predecessorOrigBases: number | ReadonlySet<number> | undefined,
+    appliedSeq: number,
+    predecessorWasInsert: boolean,
+    skipOpIds?: ReadonlySet<string>,
+  ): void {
+    const updated: PendingMutation[] = [];
+    for (const m of this.queue.values()) {
+      if (m.status !== "pending" || !m.autoBaseSeq) continue;
+      if (skipOpIds && skipOpIds.has(m.id)) continue;
+      if (m.change.entity !== entity || m.change.row_id !== rowId) continue;
+      if (m.change.kind === "insert") continue;
+      const curBase = m.change.base_seq;
+      if (curBase === undefined || appliedSeq <= curBase) continue;
+      const matchesPredecessor =
+        predecessorWasInsert ||
+        (typeof predecessorOrigBases === "number"
+          ? curBase === predecessorOrigBases
+          : predecessorOrigBases !== undefined && predecessorOrigBases.has(curBase));
+      if (!matchesPredecessor) continue;
+      m.change = { ...m.change, base_seq: appliedSeq };
+      updated.push(m);
+    }
+    if (updated.length > 0) {
+      this.flush(updated);
+      this.changed();
+    }
   }
 
   /** Drop a failed write after the user has seen it. Returns false when
@@ -377,12 +480,20 @@ export class MutationQueue {
     for (const id of ids) this.resolveWaiters(id);
   }
 
-  markFailed(id: string, error: string, errorCode?: string): void {
+  markFailed(
+    id: string,
+    error: string,
+    errorCode?: string,
+    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
+  ): void {
     const m = this.queue.get(id);
     if (m) {
       m.status = "failed";
       m.error = error;
       if (errorCode) m.errorCode = errorCode;
+      if (meta?.serverSeq !== undefined) m.serverSeq = meta.serverSeq;
+      if (meta?.serverRow !== undefined) m.serverRow = meta.serverRow;
+      if (meta?.resyncRequired !== undefined) m.resyncRequired = meta.resyncRequired;
     }
     if (m) {
       this.flush([m]);
@@ -399,6 +510,9 @@ export class MutationQueue {
           entity: "",
           rowId: "",
           kind: "insert",
+          serverSeq: meta?.serverSeq,
+          serverRow: meta?.serverRow,
+          resyncRequired: meta?.resyncRequired,
         });
     for (const w of waiters) w.reject(err);
   }
@@ -540,5 +654,8 @@ function rejectionFor(m: PendingMutation): MutationRejectedError {
     entity: m.change.entity,
     rowId: m.change.row_id,
     kind: m.change.kind,
+    serverSeq: m.serverSeq,
+    serverRow: m.serverRow,
+    resyncRequired: m.resyncRequired,
   });
 }

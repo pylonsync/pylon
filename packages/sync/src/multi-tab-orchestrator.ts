@@ -61,6 +61,7 @@ export interface MultiTabOrchestratorHooks {
   onAppliedReceived(
     changes: ChangeEvent[],
     targetCursor: SyncCursor | undefined,
+    logEpoch?: string | null,
   ): void;
   /** Inbound reconcile batch from the current leader. */
   onReconciledReceived(
@@ -84,7 +85,14 @@ export interface MultiTabOrchestratorHooks {
   onMutationsAcked(opIds: string[]): void;
   /** Leader → follower: op_ids that failed server-side validation. */
   onMutationsFailed(
-    ops: { opId: string; error: string; code?: string }[],
+    ops: {
+      opId: string;
+      error: string;
+      code?: string;
+      serverSeq?: number;
+      serverRow?: Record<string, unknown> | null;
+      resyncRequired?: boolean;
+    }[],
   ): void;
   /** Leader → followers: the leader completed a pull (see
    *  `SyncEngine.isSynced`). */
@@ -265,8 +273,17 @@ export class MultiTabOrchestrator {
     this.broker?.broadcastApp(payload);
   }
 
-  broadcastApplied(changes: ChangeEvent[], targetCursor?: SyncCursor): void {
-    this.broadcastRaw({ type: "applied", changes, targetCursor });
+  broadcastApplied(
+    changes: ChangeEvent[],
+    targetCursor?: SyncCursor,
+    logEpoch?: string | null,
+  ): void {
+    this.broadcastRaw({
+      type: "applied",
+      changes,
+      targetCursor,
+      ...(logEpoch !== undefined ? { logEpoch } : {}),
+    });
   }
 
   broadcastReconciled(
@@ -305,7 +322,14 @@ export class MultiTabOrchestrator {
 
   /** Leader → followers: per-op failures with error strings. */
   broadcastMutationsFailed(
-    ops: { opId: string; error: string; code?: string }[],
+    ops: {
+      opId: string;
+      error: string;
+      code?: string;
+      serverSeq?: number;
+      serverRow?: Record<string, unknown> | null;
+      resyncRequired?: boolean;
+    }[],
   ): void {
     this.broadcastRaw({ type: "mutations-failed", ops });
   }
@@ -341,8 +365,12 @@ export class MultiTabOrchestrator {
       case "applied": {
         const changes = msg.changes as ChangeEvent[] | undefined;
         const targetCursor = msg.targetCursor as SyncCursor | undefined;
-        if (Array.isArray(changes) || targetCursor) {
-          this.hooks.onAppliedReceived(changes ?? [], targetCursor);
+        const logEpoch =
+          msg.logEpoch === null || typeof msg.logEpoch === "string"
+            ? msg.logEpoch
+            : undefined;
+        if (Array.isArray(changes) || targetCursor || logEpoch !== undefined) {
+          this.hooks.onAppliedReceived(changes ?? [], targetCursor, logEpoch);
         }
         break;
       }
@@ -389,7 +417,14 @@ export class MultiTabOrchestrator {
       }
       case "mutations-failed": {
         const ops = msg.ops as
-          | { opId: string; error: string; code?: string }[]
+          | {
+              opId: string;
+              error: string;
+              code?: string;
+              serverSeq?: number;
+              serverRow?: Record<string, unknown> | null;
+              resyncRequired?: boolean;
+            }[]
           | undefined;
         if (Array.isArray(ops)) this.hooks.onMutationsFailed(ops);
         break;

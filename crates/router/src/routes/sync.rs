@@ -328,6 +328,28 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
             ),
         );
     }
+    // Validate `log_epoch` on snapshot continuations: if a non-persistent
+    // server restarted between pages, continuing with the old `snapshot_seq`
+    // and pairing it with the new `log_epoch` would silently skip rows or
+    // issue an invalid watermark. Fail closed with 410 so the client starts a
+    // fresh snapshot from page 1.
+    if let Some(token_epoch) = snapshot_after_parsed
+        .as_ref()
+        .and_then(|v| v.get("ep").and_then(|s| s.as_str()))
+    {
+        if ctx.change_log.log_epoch() != Some(token_epoch) {
+            return (
+                410,
+                serde_json::json!({
+                    "error": {
+                        "code": "RESYNC_REQUIRED",
+                        "message": "Snapshot continuation epoch expired; restart snapshot pull from since=0"
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
     let snapshot_after: Option<(String, Option<String>)> =
         snapshot_after_parsed.as_ref().and_then(|v| {
             let entity = v.get("e").and_then(|s| s.as_str())?.to_string();
@@ -770,6 +792,9 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         if let Some(b) = b {
             payload["b"] = serde_json::json!(b);
         }
+        if let Some(ep) = ctx.change_log.log_epoch() {
+            payload["ep"] = serde_json::json!(ep);
+        }
         let payload = payload.to_string();
         url_encode(&payload)
     });
@@ -794,6 +819,7 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
                 .map(|e| e.name.as_str())
                 .collect()
         }),
+        log_epoch: ctx.change_log.log_epoch(),
     };
     (
         200,
@@ -810,6 +836,8 @@ struct SnapshotPullResponse<'a> {
     snapshot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_entities: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_epoch: Option<&'a str>,
 }
 
 /// Whether the client handles a snapshot in answer to a delta pull
@@ -941,6 +969,32 @@ fn resync_required_body(since: u64, oldest_seq: u64) -> String {
 /// Catching-up client (since>0): replay the change-log tail since the
 /// caller's cursor, with the read-policy fence applied to each event.
 fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String) {
+    // If the client supplies its known `log_epoch` (`?since=N&epoch=...`),
+    // verify it matches the live log lifetime before serving a delta. A
+    // restarted server whose new sequence numbers happened to grow past
+    // `since` would otherwise honor the numeric cursor and silently skip
+    // new-lifetime rows.
+    if let Some(client_epoch) = url
+        .split('?')
+        .nth(1)
+        .and_then(|qs| qs.split('&').find_map(|kv| kv.strip_prefix("epoch=")))
+        .map(url_decode)
+        .filter(|s| !s.is_empty())
+    {
+        if ctx.change_log.log_epoch() != Some(client_epoch.as_str()) {
+            return (
+                410,
+                serde_json::json!({
+                    "error": {
+                        "code": "RESYNC_REQUIRED",
+                        "message": "Change-log epoch mismatch; client must re-sync from since=0"
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+
     // Far-behind cutover. Replaying a delta costs one event per CHANGE
     // since the cursor; a snapshot costs one event per CURRENT visible
     // row, with every intermediate update coalesced and deleted rows
@@ -1067,6 +1121,7 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
             last_seq: cursor_seq,
         },
         has_more,
+        log_epoch: ctx.change_log.log_epoch().map(str::to_string),
     };
     (
         200,
@@ -1196,10 +1251,22 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     // diverges from truth as retention evicts old events.
     let mut max_seq: u64 = 0;
     // Per-op result envelope: { op_id, row_id, entity, kind, status,
-    // seq?, error? }. Clients map each entry back to its op_id (or
-    // array index when op_id is absent) to know exactly which
+    // seq?, error?, server_seq?, server_row? }. Clients map each entry back to
+    // its op_id (or array index when op_id is absent) to know exactly which
     // mutations applied, were deduplicated, or failed.
     let mut op_results: Vec<serde_json::Value> = Vec::with_capacity(push_req.changes.len());
+    // Tracks per-`(entity, row_id)` exact batch-owned seqs AND per-exact-base
+    // verified watermarks (`base_seq -> seq`) from earlier ops in THIS batch.
+    // Because each verified span is keyed by its EXACT `base_seq`, a guarded op
+    // with `base_seq = 12` can never extend an older `base_seq = 10` across an
+    // external edit at seq 12, and unguarded ops never add a verified span.
+    let mut batch_history: std::collections::HashMap<(String, String), BatchRowHistory> =
+        std::collections::HashMap::new();
+    // Rows where an earlier op in this batch hit transient `SYNC_LOG_UNAVAILABLE`:
+    // defer later ops on the same row in this batch so edit B never commits
+    // ahead of a transiently blocked edit A.
+    let mut transiently_blocked_rows: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
     let manifest = ctx.store.manifest();
 
@@ -1293,6 +1360,23 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                 }
             }
         }
+        if transiently_blocked_rows.contains(&(change.entity.clone(), change.row_id.clone())) {
+            let kind_label = change_kind_label(&change.kind);
+            let message = "Earlier change for this row is temporarily blocked while sync history is unavailable; retry shortly";
+            errors.push(format!(
+                "{kind_label} {}/{}: {message}",
+                change.entity, change.row_id
+            ));
+            op_results.push(serde_json::json!({
+                "op_id": change.op_id,
+                "entity": change.entity,
+                "row_id": change.row_id,
+                "kind": kind_label,
+                "status": "error",
+                "error": { "code": "SYNC_LOG_UNAVAILABLE", "message": message },
+            }));
+            continue;
+        }
         // Tristate op-id state machine:
         //   Proceed       → run the write; on failure forget
         //   InFlight      → concurrent writer mid-flight; respond
@@ -1321,6 +1405,31 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     if seq > max_seq {
                         max_seq = seq;
                     }
+                    // Only exclude the replayed op's own emitted seq (`seq > 0`)
+                    // when the replay matches the original completed operation's
+                    // identity. Never credit a prior batch's `verified_for_base`
+                    // span from a replay: a partial replay of a batch that
+                    // originally excluded an earlier unguarded edit must still
+                    // rescan from the submitted `base_seq` against current-batch
+                    // exclusions only (an exact retry of the full original batch
+                    // still excludes all of its own replayed seqs cleanly).
+                    if seq > 0
+                        && ctx.change_log.replayed_op_matches(
+                            op_id,
+                            &change.entity,
+                            &change.row_id,
+                            &change.kind,
+                            change.base_seq,
+                        )
+                    {
+                        record_batch_row_history(
+                            &mut batch_history,
+                            &change.entity,
+                            &change.row_id,
+                            None,
+                            seq,
+                        );
+                    }
                     op_results.push(serde_json::json!({
                         "op_id": op_id,
                         "entity": change.entity,
@@ -1333,27 +1442,90 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                 }
             }
         }
-        // Map the wire change kind onto a typed MutationOp so the
-        // shared pipeline runs identical policy + plugin + reread +
-        // broadcast logic as the entity REST handlers and
-        // /api/link/unlink. Returns the assigned seq (Some on apply,
-        // None when the reread missed and no event was appended).
-        let mctx = MutationCtx::from_router(ctx);
+        // RAII guard: if anything below panics or exits early without
+        // explicitly completing/forgetting the claimed op_id, `Drop` releases
+        // the `Pending` slot so retries are never wedged on `InFlight`.
+        let mut op_claim_guard = OpClaimGuard::new(ctx.change_log, change.op_id.as_deref());
+
+        // Serialize Update/Delete on `(entity, row_id)` across concurrent push
+        // and REST handlers so a `base_seq` conflict check and the subsequent
+        // mutation execute atomically with respect to other writes on this row.
+        let _row_guard = if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+            Some(ctx.change_log.lock_row_push(&change.entity, &change.row_id))
+        } else {
+            None
+        };
+
         let op_id_opt = change.op_id.clone();
         let kind_label = change_kind_label(&change.kind);
-        // Wrap the mutation pipeline so a panic inside it (a plugin/policy/
-        // store `.unwrap()`) can't unwind past the complete/forget bookkeeping
-        // below and leave this op_id stuck `Pending` forever — every client
-        // retry would then wedge on `InFlight` until 10k other ops evict it.
-        // A caught panic becomes a retryable 500 and the `Err` branch frees the
-        // op_id. `AssertUnwindSafe` is sound here: on panic we read no mutation
-        // state (the store mutation runs in a transaction that rolls back) — we
-        // only free the op_id and return a fixed error.
-        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_push_op(&mctx, change)
+
+        // Wrap BOTH optimistic-concurrency conflict processing and the mutation
+        // pipeline inside `catch_unwind` so a panic in any store/policy/hook
+        // call becomes a retryable 500 error entry and `op_claim_guard` frees
+        // the op_id cleanly.
+        enum StepOutcome {
+            Applied(crate::mutate::MutationOutcome),
+            Error(MutationError),
+            ConflictEntry(serde_json::Value),
+        }
+
+        let step = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+                if let Some(base_seq) = change.base_seq {
+                    if !ctx.change_log.supports_conflict_history() {
+                        return StepOutcome::Error(MutationError::Hook {
+                            status: 501,
+                            code: "CONFLICT_DETECTION_UNSUPPORTED".into(),
+                            message: "Optimistic concurrency (base_seq) is not supported on ephemeral backends without a persistent change log".into(),
+                        });
+                    }
+                    let empty_own = std::collections::HashSet::new();
+                    let (effective_base, own_seqs) =
+                        match batch_history.get(&(change.entity.clone(), change.row_id.clone())) {
+                            Some(hist) => (
+                                hist.verified_for_base
+                                    .get(&base_seq)
+                                    .copied()
+                                    .unwrap_or(base_seq),
+                                &hist.own_seqs,
+                            ),
+                            None => (base_seq, &empty_own),
+                        };
+                    let conflict_check = ctx.change_log.check_row_conflict_excluding(
+                        &change.entity,
+                        &change.row_id,
+                        effective_base,
+                        change.base_epoch.as_deref(),
+                        own_seqs,
+                    );
+                    if !matches!(conflict_check, pylon_sync::RowConflictCheck::Clean) {
+                        match evaluate_push_conflict(
+                            ctx,
+                            manifest,
+                            change,
+                            op_id_opt.as_deref(),
+                            kind_label,
+                            base_seq,
+                            conflict_check,
+                        ) {
+                            PushConflictDisposition::Conflict(entry) => {
+                                return StepOutcome::ConflictEntry(entry);
+                            }
+                            PushConflictDisposition::Error(err) => {
+                                return StepOutcome::Error(err);
+                            }
+                        }
+                    }
+                }
+            }
+            let mctx = MutationCtx::from_router(ctx);
+            match run_push_op(&mctx, change) {
+                Ok(out) => StepOutcome::Applied(out),
+                Err(err) => StepOutcome::Error(err),
+            }
         })) {
-            Ok(o) => o,
-            Err(_panic) => Err(MutationError::Hook {
+            Ok(s) => s,
+            Err(_panic) => StepOutcome::Error(MutationError::Hook {
                 status: 500,
                 code: "INTERNAL_ERROR".into(),
                 message: "internal error processing change".into(),
@@ -1384,12 +1556,44 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             e
         };
 
-        match outcome {
-            Ok(out) => {
+        match step {
+            StepOutcome::ConflictEntry(conflict_entry) => {
+                let msg = conflict_entry
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("conflict");
+                errors.push(format!(
+                    "{} {}/{}: {}",
+                    kind_label, change.entity, change.row_id, msg
+                ));
+                op_results.push(conflict_entry);
+                // Dropping `op_claim_guard` forgets the pending op_id.
+            }
+            StepOutcome::Applied(out) => {
                 if out.seq > max_seq {
                     max_seq = out.seq;
                 }
                 applied += 1;
+                if out.seq > 0 {
+                    // Only Update/Delete actually ran the `base_seq` conflict
+                    // check; Inserts still record `out.seq` in `own_seqs` so a
+                    // subsequent update in the same batch excludes the batch's
+                    // own insert event, without crediting an unchecked base span.
+                    let verified_base =
+                        if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+                            change.base_seq
+                        } else {
+                            None
+                        };
+                    record_batch_row_history(
+                        &mut batch_history,
+                        &change.entity,
+                        &out.row_id,
+                        verified_base,
+                        out.seq,
+                    );
+                }
                 op_results.push(result_envelope(
                     "applied",
                     Some(&out.row_id),
@@ -1397,20 +1601,29 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     None,
                 ));
                 if let Some(ref op_id) = op_id_opt {
-                    ctx.change_log.complete_op_id(op_id, out.seq);
+                    ctx.change_log.complete_op_id_for_change(
+                        op_id,
+                        out.seq,
+                        &change.entity,
+                        &out.row_id,
+                        change.kind.clone(),
+                        change.base_seq,
+                    );
+                    op_claim_guard.disarm();
                 }
             }
-            Err(err) => {
+            StepOutcome::Error(err) => {
                 let (_status, code, message) = crate::mutate::error_response(&err);
+                if code == "SYNC_LOG_UNAVAILABLE" {
+                    transiently_blocked_rows.insert((change.entity.clone(), change.row_id.clone()));
+                }
                 let display = format!(
                     "{} {}/{}: {}",
                     kind_label, change.entity, change.row_id, message
                 );
                 errors.push(display);
                 op_results.push(result_envelope("error", None, None, Some((code, message))));
-                if let Some(ref op_id) = op_id_opt {
-                    ctx.change_log.forget_op_id(op_id);
-                }
+                // Dropping `op_claim_guard` forgets the pending op_id.
             }
         }
     }
@@ -1445,6 +1658,211 @@ fn change_kind_label(kind: &ChangeKind) -> &'static str {
         ChangeKind::Update => "update",
         ChangeKind::Delete => "delete",
     }
+}
+
+struct OpClaimGuard<'a> {
+    log: &'a pylon_sync::ChangeLog,
+    op_id: Option<&'a str>,
+}
+
+impl<'a> OpClaimGuard<'a> {
+    fn new(log: &'a pylon_sync::ChangeLog, op_id: Option<&'a str>) -> Self {
+        Self { log, op_id }
+    }
+
+    fn disarm(&mut self) {
+        self.op_id = None;
+    }
+}
+
+impl Drop for OpClaimGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(op_id) = self.op_id {
+            self.log.forget_op_id(op_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct BatchRowHistory {
+    /// Exact seqs applied or exact-replayed for this row in THIS batch.
+    own_seqs: std::collections::HashSet<u64>,
+    /// For each exact `base_seq` already verified in this batch, the highest
+    /// `seq` proven clean from that exact `base_seq`.
+    verified_for_base: std::collections::HashMap<u64, u64>,
+}
+
+fn record_batch_row_history(
+    batch_history: &mut std::collections::HashMap<(String, String), BatchRowHistory>,
+    entity: &str,
+    row_id: &str,
+    base_seq: Option<u64>,
+    seq: u64,
+) {
+    let entry = batch_history
+        .entry((entity.to_string(), row_id.to_string()))
+        .or_default();
+    entry.own_seqs.insert(seq);
+    if let Some(b) = base_seq {
+        entry
+            .verified_for_base
+            .entry(b)
+            .and_modify(|s| {
+                if seq > *s {
+                    *s = seq;
+                }
+            })
+            .or_insert(seq);
+    }
+}
+
+enum PushConflictDisposition {
+    Conflict(serde_json::Value),
+    Error(MutationError),
+}
+
+/// Evaluate a non-`Clean` conflict check without ever falling through to
+/// `run_push_op` (which would risk committing a stale write if a transient
+/// read or time-based policy changed between checks).
+///
+/// - `StoreUnavailable` -> retryable `SYNC_LOG_UNAVAILABLE` error (no resync).
+/// - `PolicyResult::Denied` -> returns `PolicyDenied` (or `NotFound` for a
+///   missing row on `Update`) directly without re-entering the mutation path.
+/// - `Modified` / `HistoryUnavailable` (authorized) -> returns `CONFLICT` with
+///   `server_seq`, optional `resync_required: true`, and policy-checked,
+///   replication-projected `server_row` when visible.
+fn evaluate_push_conflict(
+    ctx: &RouterContext,
+    manifest: &pylon_kernel::AppManifest,
+    change: &pylon_sync::ClientChange,
+    op_id: Option<&str>,
+    kind_label: &str,
+    base_seq: u64,
+    check: pylon_sync::RowConflictCheck,
+) -> PushConflictDisposition {
+    if matches!(change.kind, ChangeKind::Update) && change.data.is_none() {
+        return PushConflictDisposition::Error(MutationError::Store {
+            code: "INVALID_INPUT".into(),
+            message: "update requires data".into(),
+        });
+    }
+
+    let (server_seq, message, is_modified, resync_required) = match check {
+        pylon_sync::RowConflictCheck::Clean => unreachable!("called only on non-Clean check"),
+        pylon_sync::RowConflictCheck::StoreUnavailable => {
+            return PushConflictDisposition::Error(MutationError::Store {
+                code: "SYNC_LOG_UNAVAILABLE".into(),
+                message: "Change log temporarily unavailable; retry shortly".into(),
+            });
+        }
+        pylon_sync::RowConflictCheck::Modified { server_seq } => (
+            server_seq,
+            format!(
+                "Row {}/{} was modified at seq {} (base_seq {})",
+                change.entity, change.row_id, server_seq, base_seq
+            ),
+            true,
+            false,
+        ),
+        pylon_sync::RowConflictCheck::HistoryUnavailable { server_seq } => (
+            server_seq,
+            format!(
+                "Conflict check history unavailable for {}/{} at base_seq {} (server_seq {}); resync and retry",
+                change.entity, change.row_id, base_seq, server_seq
+            ),
+            false,
+            true,
+        ),
+    };
+
+    let current_row = match ctx.store.get_by_id(&change.entity, &change.row_id) {
+        Ok(row) => row,
+        Err(e) => {
+            return PushConflictDisposition::Error(MutationError::Store {
+                code: e.code,
+                message: e.message,
+            });
+        }
+    };
+
+    // Authorize against the authoritative row (or the pre-delete snapshot for
+    // this exact `(entity, row_id, server_seq)` when deleted) before disclosing
+    // `CONFLICT` or `server_seq`. Unauthorized callers receive the direct
+    // `POLICY_DENIED` / `NOT_FOUND` error without re-entering `run_push_op`.
+    let auth_target = match &current_row {
+        Some(row) => Some(row.clone()),
+        None if is_modified => {
+            ctx.change_log
+                .event_data_at_seq(&change.entity, &change.row_id, server_seq)
+        }
+        None => None,
+    };
+    let write_policy = match change.kind {
+        ChangeKind::Update => ctx.policy_engine.check_entity_update(
+            &change.entity,
+            ctx.auth_ctx,
+            auth_target.as_ref(),
+            change.data.as_ref(),
+        ),
+        ChangeKind::Delete => ctx.policy_engine.check_entity_delete(
+            &change.entity,
+            ctx.auth_ctx,
+            auth_target.as_ref(),
+        ),
+        ChangeKind::Insert => unreachable!("insert never enters conflict evaluation"),
+    };
+    if let pylon_policy::PolicyResult::Denied {
+        policy_name,
+        reason,
+    } = write_policy
+    {
+        if current_row.is_none() && matches!(change.kind, ChangeKind::Update) {
+            return PushConflictDisposition::Error(MutationError::NotFound);
+        }
+        return PushConflictDisposition::Error(MutationError::PolicyDenied {
+            policy: policy_name,
+            reason,
+        });
+    }
+
+    let mut entry = serde_json::json!({
+        "op_id": op_id,
+        "entity": change.entity,
+        "row_id": change.row_id,
+        "kind": kind_label,
+        "status": "error",
+        "server_seq": server_seq,
+        "error": { "code": "CONFLICT", "message": message },
+    });
+    if resync_required {
+        entry["resync_required"] = serde_json::Value::Bool(true);
+    }
+
+    // Include `server_row` ONLY when the row currently exists and passes BOTH
+    // read policy and syncScope, projected with replication field stripping
+    // (`serverOnly` / `sync: false` fields removed).
+    if let Some(row) = current_row {
+        let readable = matches!(
+            ctx.policy_engine
+                .check_entity_read(&change.entity, ctx.auth_ctx, Some(&row)),
+            pylon_policy::PolicyResult::Allowed
+        ) && matches!(
+            ctx.policy_engine
+                .check_sync_scope(&change.entity, ctx.auth_ctx, Some(&row)),
+            pylon_policy::PolicyResult::Allowed
+        );
+        if readable {
+            let projected = crate::project_row_for_replication(
+                manifest,
+                &manifest.auth.user,
+                &change.entity,
+                row,
+            );
+            entry["server_row"] = projected;
+        }
+    }
+
+    PushConflictDisposition::Conflict(entry)
 }
 
 fn run_push_op(
@@ -1556,6 +1974,7 @@ mod page_tests {
             snapshot_after: Some("next-token".into()),
             snapshot: true,
             snapshot_entities: None,
+            log_epoch: None,
         };
         let mid_val: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&mid_page).unwrap()).unwrap();
@@ -1580,6 +1999,7 @@ mod page_tests {
             snapshot_after: None,
             snapshot: true,
             snapshot_entities: Some(vec!["Property", "Unit"]),
+            log_epoch: None,
         };
         let final_val: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&final_page).unwrap()).unwrap();
