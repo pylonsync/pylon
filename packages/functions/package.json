@@ -38,6 +38,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "bun test",
+    "build:review": "bun src/review/build.ts",
     "prepack": "bun run build"
   },
   "keywords": [
