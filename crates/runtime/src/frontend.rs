@@ -1790,8 +1790,8 @@ pub fn try_handle(
             // A stale/missing entry falls through to a live render, which
             // rewrites the entry; CloudFlare absorbs the tail via the
             // stale-while-revalidate emitted on the live response.
-            // Disabled in dev: the namespace has no artifact id ("dev-<hash>")
-            // id, so a cached page would be served stale after an edit +
+            // Disabled in dev: the namespace has no artifact id ("dev-<hash>"),
+            // so a cached page would be served stale after an edit +
             // restart (the dev boot id changes but the cache key doesn't) —
             // a confusing "my change didn't show up" footgun. Dev always
             // renders live.
