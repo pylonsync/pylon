@@ -358,14 +358,14 @@ export class MutationQueue {
 
   /**
    * Advance automatically-stamped `base_seq` watermarks on still-pending
-   * same-row edits when a predecessor op for the same `(entity, row_id)` just
-   * committed in an earlier push request. Explicit per-call `baseSeq` ops
-   * (`!autoBaseSeq`) are never modified.
+   * same-row edits when a predecessor op (or composed chain of dependent ops)
+   * for the same `(entity, row_id)` just committed in an earlier push request.
+   * Explicit per-call `baseSeq` ops (`!autoBaseSeq`) are never modified.
    */
   advanceAutoBaseSeq(
     entity: string,
     rowId: string,
-    predecessorOrigBase: number | undefined,
+    predecessorOrigBases: number | ReadonlySet<number> | undefined,
     appliedSeq: number,
     predecessorWasInsert: boolean,
   ): void {
@@ -378,7 +378,9 @@ export class MutationQueue {
       if (curBase === undefined || appliedSeq <= curBase) continue;
       const matchesPredecessor =
         predecessorWasInsert ||
-        (predecessorOrigBase !== undefined && curBase === predecessorOrigBase);
+        (typeof predecessorOrigBases === "number"
+          ? curBase === predecessorOrigBases
+          : predecessorOrigBases !== undefined && predecessorOrigBases.has(curBase));
       if (!matchesPredecessor) continue;
       m.change = { ...m.change, base_seq: appliedSeq };
       updated.push(m);

@@ -371,6 +371,10 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
 
   test("delayed conflict snapshot at seq 12 does not overwrite a live row already at seq 13", async () => {
     let resolvePush!: (r: Response) => void;
+    let markPushStarted!: () => void;
+    const pushStarted = new Promise<void>((resolve) => {
+      markPushStarted = resolve;
+    });
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
@@ -415,6 +419,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
                 cursor: { last_seq: 12 },
               }),
             );
+          markPushStarted();
         });
       }
       return jsonResponse({});
@@ -432,7 +437,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     await engine.pull();
 
     const pendingUpdate = engine.update("Note", "n1", { title: "local-edit" });
-    await flushMicrotasks();
+    await pushStarted;
 
     // While the push is in flight, a live WS event at seq 13 lands!
     engine.store.applyChange({
@@ -526,6 +531,10 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
   test("consecutive auto-based edits to the same row advance base_seq across sequential push requests", async () => {
     const sentBatches: ClientChange[][] = [];
     let releaseFirstPush!: () => void;
+    let markFirstPushStarted!: () => void;
+    const firstPushStarted = new Promise<void>((resolve) => {
+      markFirstPushStarted = resolve;
+    });
     let pushCount = 0;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -551,45 +560,41 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
         pushCount++;
         const payload = JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] };
         sentBatches.push(payload.changes);
-        const c = payload.changes[0]!;
         if (pushCount === 1) {
           return new Promise<Response>((resolve) => {
             releaseFirstPush = () =>
               resolve(
                 jsonResponse({
-                  applied: 1,
+                  applied: payload.changes.length,
                   deduped: 0,
                   errors: [],
-                  results: [
-                    {
-                      op_id: c.op_id,
-                      entity: c.entity,
-                      row_id: c.row_id,
-                      kind: c.kind,
-                      status: "applied",
-                      seq: 11,
-                    },
-                  ],
-                  cursor: { last_seq: 11 },
+                  results: payload.changes.map((c, idx) => ({
+                    op_id: c.op_id,
+                    entity: c.entity,
+                    row_id: c.row_id,
+                    kind: c.kind,
+                    status: "applied",
+                    seq: 11 + idx,
+                  })),
+                  cursor: { last_seq: 10 + payload.changes.length },
                 }),
               );
+            markFirstPushStarted();
           });
         }
         return jsonResponse({
-          applied: 1,
+          applied: payload.changes.length,
           deduped: 0,
           errors: [],
-          results: [
-            {
-              op_id: c.op_id,
-              entity: c.entity,
-              row_id: c.row_id,
-              kind: c.kind,
-              status: "applied",
-              seq: 12,
-            },
-          ],
-          cursor: { last_seq: 12 },
+          results: payload.changes.map((c, idx) => ({
+            op_id: c.op_id,
+            entity: c.entity,
+            row_id: c.row_id,
+            kind: c.kind,
+            status: "applied",
+            seq: 20 + idx,
+          })),
+          cursor: { last_seq: 19 + payload.changes.length },
         });
       }
       return jsonResponse({});
@@ -606,19 +611,23 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     await engine.start();
     await engine.pull();
 
-    // First edit goes in flight with base_seq=10.
+    // Two edits queued synchronously go in one push batch at base_seq=10 → seq 11 & 12.
     const p1 = engine.update("Note", "n1", { title: "edit-1" });
-    await flushMicrotasks();
-    // Second edit queued while first push is in flight ALSO captures base_seq=10.
     const p2 = engine.update("Note", "n1", { title: "edit-2" });
+    await firstPushStarted;
+    // Third edit (auto) + fourth edit (explicit baseSeq=10) queued while push 1 is in flight.
+    const p3 = engine.update("Note", "n1", { title: "edit-3" });
+    const p4 = engine.update("Note", "n1", { title: "edit-4-explicit" }, { baseSeq: 10 });
 
     releaseFirstPush();
-    await Promise.all([p1, p2]);
+    await Promise.all([p1, p2, p3, p4]);
 
     expect(sentBatches).toHaveLength(2);
-    expect(sentBatches[0]![0]!.base_seq).toBe(10);
-    // Second push automatically advanced its base_seq to 11 (first push's applied seq)!
-    expect(sentBatches[1]![0]!.base_seq).toBe(11);
+    expect(sentBatches[0]!.map((c) => c.base_seq)).toEqual([10, 10]);
+    // Composed acknowledgement chain advances auto-based edit-3 from 10 → 12
+    // while leaving explicit baseSeq edit-4 untouched at 10!
+    expect(sentBatches[1]![0]!.base_seq).toBe(12);
+    expect(sentBatches[1]![1]!.base_seq).toBe(10);
   });
 
   test("resync_required conflict with lower server_seq resets replica and retries cleanly against new log lifetime", async () => {
@@ -736,5 +745,255 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     await engine.retryWrite(rej!.opId, { title: "after-restart-resolved" });
     expect(sentBatches[1]![0]!.base_seq).toBe(5);
     expect(sentBatches[1]![0]!.base_epoch).toBe("ep_new");
+  });
+
+  test("SYNC_LOG_UNAVAILABLE keeps optimistic edit pending instead of rolling back", async () => {
+    let pushCall = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          changes: [
+            {
+              seq: 10,
+              entity: "Note",
+              row_id: "n1",
+              kind: "insert",
+              data: { id: "n1", title: "v1" },
+              timestamp: "2026-01-01T00:00:00Z",
+            },
+          ],
+          cursor: { last_seq: 10 },
+          has_more: false,
+          log_epoch: "ep_1",
+        });
+      }
+      if (url.includes("/api/sync/push")) {
+        pushCall++;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] };
+        const c = payload.changes[0]!;
+        if (pushCall === 1) {
+          return jsonResponse({
+            applied: 0,
+            deduped: 0,
+            errors: ["sync history unavailable"],
+            results: [
+              {
+                op_id: c.op_id,
+                entity: c.entity,
+                row_id: c.row_id,
+                kind: c.kind,
+                status: "error",
+                error: {
+                  code: "SYNC_LOG_UNAVAILABLE",
+                  message: "transient history store outage",
+                },
+              },
+            ],
+            cursor: { last_seq: 10 },
+          });
+        }
+        return jsonResponse({
+          applied: 1,
+          deduped: 0,
+          errors: [],
+          results: [
+            {
+              op_id: c.op_id,
+              entity: c.entity,
+              row_id: c.row_id,
+              kind: c.kind,
+              status: "applied",
+              seq: 11,
+            },
+          ],
+          cursor: { last_seq: 11 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid",
+      transport: "poll",
+      pollInterval: 60_000,
+      persist: false,
+      multiTab: false,
+      conflictDetection: true,
+    });
+    await engine.start();
+    await engine.pull();
+
+    // First push hits transient SYNC_LOG_UNAVAILABLE → settles as queued, does NOT fail or roll back.
+    await engine.update("Note", "n1", { title: "survives-outage" });
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "survives-outage" });
+    expect(engine.outbox().pending).toHaveLength(1);
+    expect(engine.outbox().failed).toHaveLength(0);
+
+    // Explicit push once history store recovers commits the pending edit cleanly.
+    await engine.push();
+    expect(engine.outbox().pending).toHaveLength(0);
+    expect(engine.outbox().failed).toHaveLength(0);
+    expect(pushCall).toBe(2);
+  });
+
+  test("ordinary conflict retry defaults to conflict serverSeq (not a newer live cursor) and preserves seq 0 on lifetime reset", async () => {
+    const sentBatches: ClientChange[][] = [];
+    let pushCall = 0;
+    let conflictHappened = false;
+    let emptyRestart = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) {
+        if (emptyRestart) {
+          return jsonResponse({
+            changes: [],
+            cursor: { last_seq: 0 },
+            has_more: false,
+            snapshot: true,
+            snapshot_entities: ["Note"],
+            log_epoch: "ep_zero",
+          });
+        }
+        if (!conflictHappened) {
+          return jsonResponse({
+            changes: [
+              {
+                seq: 10,
+                entity: "Note",
+                row_id: "n1",
+                kind: "insert",
+                data: { id: "n1", title: "v1" },
+                timestamp: "2026-01-01T00:00:00Z",
+              },
+            ],
+            cursor: { last_seq: 10 },
+            has_more: false,
+            log_epoch: "ep_1",
+          });
+        }
+        // Catch-up pull advances cursor to 13 while user is resolving the seq-12 conflict!
+        return jsonResponse({
+          changes: [
+            {
+              seq: 13,
+              entity: "Note",
+              row_id: "n1",
+              kind: "update",
+              data: { id: "n1", title: "v3-live" },
+              timestamp: "2026-01-01T00:00:10Z",
+            },
+          ],
+          cursor: { last_seq: 13 },
+          has_more: false,
+          log_epoch: "ep_1",
+        });
+      }
+      if (url.includes("/api/sync/push")) {
+        pushCall++;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] };
+        sentBatches.push(payload.changes);
+        const c = payload.changes[0]!;
+        if (pushCall === 1) {
+          conflictHappened = true;
+          return jsonResponse({
+            applied: 0,
+            deduped: 0,
+            errors: ["conflict"],
+            results: [
+              {
+                op_id: c.op_id,
+                entity: c.entity,
+                row_id: c.row_id,
+                kind: c.kind,
+                status: "error",
+                server_seq: 12,
+                server_row: { id: "n1", title: "v2-conflict" },
+                error: { code: "CONFLICT", message: "modified at 12" },
+              },
+            ],
+            cursor: { last_seq: 12 },
+          });
+        }
+        if (pushCall === 2) {
+          // Retry sent base_seq=12; now trigger a lifetime reset to seq 0!
+          emptyRestart = true;
+          return jsonResponse({
+            applied: 0,
+            deduped: 0,
+            errors: ["resync"],
+            results: [
+              {
+                op_id: c.op_id,
+                entity: c.entity,
+                row_id: c.row_id,
+                kind: c.kind,
+                status: "error",
+                server_seq: 0,
+                resync_required: true,
+                error: { code: "CONFLICT", message: "epoch changed" },
+              },
+            ],
+            cursor: { last_seq: 0 },
+          });
+        }
+        return jsonResponse({
+          applied: 1,
+          deduped: 0,
+          errors: [],
+          results: [
+            {
+              op_id: c.op_id,
+              entity: c.entity,
+              row_id: c.row_id,
+              kind: c.kind,
+              status: "applied",
+              seq: 1,
+            },
+          ],
+          cursor: { last_seq: 1 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid",
+      transport: "poll",
+      pollInterval: 60_000,
+      persist: false,
+      multiTab: false,
+      conflictDetection: true,
+    });
+    await engine.start();
+    await engine.pull();
+
+    let rej1: MutationRejectedError | null = null;
+    try {
+      await engine.update("Note", "n1", { title: "local-1" });
+    } catch (err) {
+      rej1 = err as MutationRejectedError;
+    }
+    expect(rej1?.code).toBe("CONFLICT");
+    // Wait for catch-up pull that advances cursor to 13.
+    await engine.pull();
+
+    // Default retry MUST use conflict serverSeq=12 (the version resolved against), NOT live cursor 13!
+    let rej2: MutationRejectedError | null = null;
+    try {
+      await engine.retryWrite(rej1!.opId, { title: "merged-from-12" });
+    } catch (err) {
+      rej2 = err as MutationRejectedError;
+    }
+    expect(sentBatches[1]![0]!.base_seq).toBe(12);
+    expect(rej2?.resyncRequired).toBe(true);
+
+    // Retrying after a lifetime reset to seq 0 MUST keep guarded base_seq=0 + base_epoch="ep_zero"!
+    await engine.retryWrite(rej2!.opId, { title: "after-zero-reset" });
+    expect(sentBatches[2]![0]!.base_seq).toBe(0);
+    expect(sentBatches[2]![0]!.base_epoch).toBe("ep_zero");
   });
 });

@@ -969,6 +969,32 @@ fn resync_required_body(since: u64, oldest_seq: u64) -> String {
 /// Catching-up client (since>0): replay the change-log tail since the
 /// caller's cursor, with the read-policy fence applied to each event.
 fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String) {
+    // If the client supplies its known `log_epoch` (`?since=N&epoch=...`),
+    // verify it matches the live log lifetime before serving a delta. A
+    // restarted server whose new sequence numbers happened to grow past
+    // `since` would otherwise honor the numeric cursor and silently skip
+    // new-lifetime rows.
+    if let Some(client_epoch) = url
+        .split('?')
+        .nth(1)
+        .and_then(|qs| qs.split('&').find_map(|kv| kv.strip_prefix("epoch=")))
+        .map(url_decode)
+        .filter(|s| !s.is_empty())
+    {
+        if ctx.change_log.log_epoch() != Some(client_epoch.as_str()) {
+            return (
+                410,
+                serde_json::json!({
+                    "error": {
+                        "code": "RESYNC_REQUIRED",
+                        "message": "Change-log epoch mismatch; client must re-sync from since=0"
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+
     // Far-behind cutover. Replaying a delta costs one event per CHANGE
     // since the cursor; a snapshot costs one event per CURRENT visible
     // row, with every intermediate update coalesced and deleted rows
@@ -1358,21 +1384,31 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                         max_seq = seq;
                     }
                     // Only advance same-batch conflict history when the replay
-                    // matches the original completed operation's identity — a
-                    // client reusing an `op_id` with a different entity, row,
-                    // kind, or base_seq must not let a later op skip history.
-                    if ctx.change_log.replayed_op_matches(
-                        op_id,
-                        &change.entity,
-                        &change.row_id,
-                        &change.kind,
-                        change.base_seq,
-                    ) {
+                    // emitted a real event (`seq > 0`) and matches the original
+                    // completed operation's identity — a client reusing an
+                    // `op_id` with a different entity, row, kind, or base_seq
+                    // must not let a later op skip history, and inserts (which
+                    // never check `base_seq`) must not credit a verified span.
+                    if seq > 0
+                        && ctx.change_log.replayed_op_matches(
+                            op_id,
+                            &change.entity,
+                            &change.row_id,
+                            &change.kind,
+                            change.base_seq,
+                        )
+                    {
+                        let verified_base =
+                            if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+                                change.base_seq
+                            } else {
+                                None
+                            };
                         record_batch_row_history(
                             &mut batch_history,
                             &change.entity,
                             &change.row_id,
-                            change.base_seq,
+                            verified_base,
                             seq,
                         );
                     }
@@ -1515,11 +1551,21 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                 }
                 applied += 1;
                 if out.seq > 0 {
+                    // Only Update/Delete actually ran the `base_seq` conflict
+                    // check; Inserts still record `out.seq` in `own_seqs` so a
+                    // subsequent update in the same batch excludes the batch's
+                    // own insert event, without crediting an unchecked base span.
+                    let verified_base =
+                        if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
+                            change.base_seq
+                        } else {
+                            None
+                        };
                     record_batch_row_history(
                         &mut batch_history,
                         &change.entity,
                         &out.row_id,
-                        change.base_seq,
+                        verified_base,
                         out.seq,
                     );
                 }

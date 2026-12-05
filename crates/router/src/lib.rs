@@ -11445,37 +11445,80 @@ mod privileged_user_write_tests {
             assert_eq!(mv["results"][1]["status"], "error", "{resp}");
             assert_eq!(mv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
 
-            // 2. Create unrelated Note/n2 AFTER the last edit to n1 so its seq
-            //    is strictly greater than every edit to n1; reusing s2 with
-            //    row_id="n1" MUST NOT skip n1's earlier external edit!
-            let seed_n2 = serde_json::json!({
+            // 2. Mismatched replay identity on the SAME row MUST NOT credit a
+            //    verified span: insert Note/n3 at A, externally update n3 at E,
+            //    apply a guarded update at base_seq=E (commits at S with op_id),
+            //    then in one batch replay that op_id with base_seq=A followed by
+            //    a stale guarded update with base_seq=A. Without replay identity
+            //    matching, the replay would credit A→S and hide E!
+            let seed_n3 = serde_json::json!({
                 "changes": [{
-                    "op_id": "s_after_n1",
+                    "op_id": "n3-ins",
                     "entity": "Note",
-                    "row_id": "n2_late",
+                    "row_id": "n3",
                     "kind": "insert",
-                    "data": { "id": "n2_late", "name": "late" }
+                    "data": { "id": "n3", "name": "v1" }
                 }]
             })
             .to_string();
-            let (_, _, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n2, None);
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n3, None);
+            let seq_a = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let ext_n3 = serde_json::json!({
+                "changes": [{
+                    "op_id": "n3-ext",
+                    "entity": "Note",
+                    "row_id": "n3",
+                    "kind": "update",
+                    "data": { "name": "v2-external" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &ext_n3, None);
+            let seq_e = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(seq_e > seq_a);
+
+            let legit_n3 = serde_json::json!({
+                "changes": [{
+                    "op_id": "n3-legit-guarded",
+                    "entity": "Note",
+                    "row_id": "n3",
+                    "kind": "update",
+                    "data": { "name": "v3-legit" },
+                    "base_seq": seq_e
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &legit_n3, None);
+            let seq_s = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(seq_s > seq_e);
 
             let spoofed_replay = serde_json::json!({
                 "changes": [
                     {
-                        "op_id": "s_after_n1",
+                        "op_id": "n3-legit-guarded",
                         "entity": "Note",
-                        "row_id": "n1",
-                        "kind": "insert",
-                        "data": { "id": "n1", "name": "spoof" }
+                        "row_id": "n3",
+                        "kind": "update",
+                        "data": { "name": "v3-legit" },
+                        "base_seq": seq_a
                     },
                     {
-                        "op_id": "grd-2",
+                        "op_id": "n3-stale-after-spoof",
                         "entity": "Note",
-                        "row_id": "n1",
+                        "row_id": "n3",
                         "kind": "update",
                         "data": { "name": "stale-after-spoof" },
-                        "base_seq": seq1
+                        "base_seq": seq_a
                     }
                 ]
             })
@@ -11489,7 +11532,87 @@ mod privileged_user_write_tests {
             );
             let rv: serde_json::Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(rv["results"][0]["status"], "replayed", "{resp}");
+            assert_eq!(rv["results"][1]["status"], "error", "{resp}");
             assert_eq!(rv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2b. An insert carrying a stale `base_seq` (after delete) MUST NOT
+            //     credit a verified span for a subsequent guarded update on that row.
+            let seed_n4 = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "n4-ins-1",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "insert",
+                        "data": { "id": "n4", "name": "first" }
+                    },
+                    {
+                        "op_id": "n4-ext-upd",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "update",
+                        "data": { "name": "edited" }
+                    },
+                    {
+                        "op_id": "n4-del",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "delete"
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n4, None);
+            let n4_base = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let insert_then_stale_update = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "n4-recreate",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "insert",
+                        "data": { "id": "n4", "name": "recreated" },
+                        "base_seq": n4_base
+                    },
+                    {
+                        "op_id": "n4-stale-upd",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "update",
+                        "data": { "name": "after-recreate" },
+                        "base_seq": n4_base
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &insert_then_stale_update,
+                None,
+            );
+            let iv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(iv["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(iv["results"][1]["status"], "error", "{resp}");
+            assert_eq!(iv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2c. Delta pull with a mismatched `epoch=` query param MUST return
+            //     410 RESYNC_REQUIRED instead of honoring a stale numeric cursor.
+            let (delta_status, delta_body, _) = route(
+                &ctx,
+                HttpMethod::Get,
+                &format!("/api/sync/pull?since={seq1}&epoch=ep_stale_lifetime"),
+                "",
+                None,
+            );
+            assert_eq!(delta_status, 410, "{delta_body}");
+            let dv: serde_json::Value = serde_json::from_str(&delta_body).unwrap();
+            assert_eq!(dv["error"]["code"], "RESYNC_REQUIRED", "{delta_body}");
 
             // 3. Mismatched base_epoch returns CONFLICT with resync_required: true.
             let bad_epoch = serde_json::json!({

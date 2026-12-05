@@ -193,7 +193,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> WResult<Response> {
     let oauth_state = pylon_auth::OAuthStateStore::new();
     let session_handoff = pylon_auth::session_handoff::SessionHandoffStore::new();
     let policy_engine = pylon_policy::PolicyEngine::from_manifest(&manifest);
-    let change_log = pylon_sync::ChangeLog::new();
+    // Workers builds an ephemeral per-request ChangeLog with no backing store:
+    // omit `log_epoch` so successive requests (guarded pushes, multi-page
+    // snapshot continuations) do not fail on a freshly generated per-request epoch.
+    let change_log = pylon_sync::ChangeLog::new().with_log_epoch(None);
     let auth_ctx = session_store.resolve(auth_token.as_deref());
     let noop = NoopAll::new(&manifest);
     // EmailSender: HTTP-POST transport. When PYLON_EMAIL_WEBHOOK_URL

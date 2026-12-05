@@ -619,6 +619,15 @@ impl ChangeLog {
         self
     }
 
+    /// Override (or clear) the log lifetime epoch. Stateless per-request
+    /// runtimes such as Cloudflare Workers without a backing change-log store
+    /// pass `None` so every request does not mint a distinct random epoch that
+    /// would reject subsequent guarded pushes and multi-page snapshot pulls.
+    pub fn with_log_epoch(mut self, epoch: Option<String>) -> Self {
+        self.log_epoch = epoch;
+        self
+    }
+
     /// Keep an update's `prev_data` only when `filter(entity, pre, post)`
     /// is true. Its readers are the visibility-flip Delete (the policy
     /// engine's `update_can_change_visibility`) and the hubs' dependency
