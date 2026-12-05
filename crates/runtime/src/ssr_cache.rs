@@ -9,9 +9,10 @@
 //! the tail at the edge.
 //!
 //! Keyed by `<build>/SHA-256(route_path, pathname, allowlisted search params)`.
-//! The build dir is `PYLON_ARTIFACT_ID` (cloud) or `"dev"` — a new deploy is a
-//! new namespace, so a deploy can NEVER serve a prior deploy's HTML, and stale
-//! namespaces are wiped at boot.
+//! The build dir is `PYLON_ARTIFACT_ID` (cloud) or `"dev"`, plus a hash of the
+//! runtime version and the platform's page injections — a new deploy, runtime
+//! or injection setting is a new namespace, so none can serve HTML rendered
+//! before it, and stale namespaces are wiped at boot.
 //!
 //! SAFETY: only the host writes here, and only when the render emitted the
 //! Stage-1 anonymity proof AND the request carried no resolving session cookie
@@ -25,13 +26,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Per-deploy namespace. The artifact id on cloud; `"dev"` otherwise (a dev
-/// restart keeps the same namespace, which is fine — entries TTL out).
+/// Per-deploy namespace: the artifact id on cloud (`"dev"` otherwise), then
+/// a short hash of what else goes into every page's HTML without being part
+/// of the app: the runtime version and the platform's `</body>` injections
+/// (`PYLON_CLOUD_BADGE`, `PYLON_CLOUD_REVIEW`, see `buildCloudBodyChunk`).
+/// A runtime swap or a change to one of those settings keeps the artifact id,
+/// so without the hash the cache would keep serving pages rendered before it.
+/// A dev restart with the same settings keeps the namespace; entries TTL out.
 fn build_namespace() -> String {
-    std::env::var("PYLON_ARTIFACT_ID")
+    let build = std::env::var("PYLON_ARTIFACT_ID")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "dev".to_string())
+        .unwrap_or_else(|| "dev".to_string());
+    let mut h = Sha256::new();
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    for key in ["PYLON_CLOUD_BADGE", "PYLON_CLOUD_REVIEW"] {
+        h.update([0]);
+        h.update(std::env::var(key).unwrap_or_default().as_bytes());
+    }
+    let digest = format!("{:x}", h.finalize());
+    format!("{build}-{}", &digest[..12])
 }
 
 /// Root holding all build namespaces: `.pylon/.cache/ssr` under cwd (cwd is the
@@ -894,18 +908,36 @@ mod tests {
         put("/p", "/p", &[], 200, &headers, b"A", 60);
         assert!(get("/p", "/p", &[]).is_some());
 
+        let ns_a = build_namespace();
+        assert!(ns_a.starts_with("build-A-"));
+
         // A "new deploy" — bump the namespace, then wipe. The old build's dir
         // is removed; the current build's lookups simply miss (cold), and a
         // stray namespace from a third build is also dropped.
         std::fs::create_dir_all(dir.join("build-OLD")).unwrap();
         std::env::set_var("PYLON_ARTIFACT_ID", "build-B");
         wipe_stale_namespaces();
-        assert!(!dir.join("build-A").exists(), "prior build dir wiped");
+        assert!(!dir.join(&ns_a).exists(), "prior build dir wiped");
         assert!(!dir.join("build-OLD").exists(), "stray build dir wiped");
         // build-B is the current namespace; it's preserved (even if empty).
         put("/p", "/p", &[], 200, &headers, b"B", 60);
         assert_eq!(get("/p", "/p", &[]).unwrap().body, b"B");
-        assert!(dir.join("build-B").exists(), "current build dir kept");
+        let ns_b = build_namespace();
+        assert!(dir.join(&ns_b).exists(), "current build dir kept");
+
+        // Same artifact, review notes turned on: a new namespace, so pages
+        // rendered without the review loader are not served again.
+        std::env::set_var(
+            "PYLON_CLOUD_REVIEW",
+            "https://board.example/api/fn/submitReviewNotes",
+        );
+        let ns_review = build_namespace();
+        assert_ne!(ns_review, ns_b);
+        wipe_stale_namespaces();
+        assert!(!dir.join(&ns_b).exists(), "pages without the loader wiped");
+        assert!(get("/p", "/p", &[]).is_none(), "the page renders again");
+        std::env::remove_var("PYLON_CLOUD_REVIEW");
+        assert_eq!(build_namespace(), ns_b, "same settings, same namespace");
 
         std::env::remove_var("PYLON_SSR_CACHE_ROOT");
         std::env::remove_var("PYLON_ARTIFACT_ID");
