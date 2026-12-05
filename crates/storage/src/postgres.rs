@@ -1047,6 +1047,26 @@ pub mod live {
     /// public OS trust store wouldn't have the cert. `sslrootcert=system`
     /// (or absent) still uses the OS trust store via rustls-native-certs.
     pub fn connect_pg(url: &str) -> Result<postgres::Client, String> {
+        connect_pg_inner(url, None)
+    }
+
+    /// Like [`connect_pg`], additionally enabling TCP keepalives so a silently
+    /// blackholed connection (e.g. a long-lived `LISTEN` socket or stalled
+    /// heartbeat) fails within a bounded deadline instead of waiting on the OS
+    /// default keepalive timer.
+    pub fn connect_pg_with_keepalives(
+        url: &str,
+        idle: std::time::Duration,
+        interval: std::time::Duration,
+        retries: u32,
+    ) -> Result<postgres::Client, String> {
+        connect_pg_inner(url, Some((idle, interval, retries)))
+    }
+
+    fn connect_pg_inner(
+        url: &str,
+        keepalives: Option<(std::time::Duration, std::time::Duration, u32)>,
+    ) -> Result<postgres::Client, String> {
         let (cleaned, ssl) = parse_pg_url_ssl(url);
         let mut config: postgres::Config = cleaned
             .parse()
@@ -1056,6 +1076,13 @@ pub mod live {
         // booting server sits there without listening or logging.
         if config.get_connect_timeout().is_none() {
             config.connect_timeout(connect_timeout_from_env());
+        }
+        if let Some((idle, interval, retries)) = keepalives {
+            config
+                .keepalives(true)
+                .keepalives_idle(idle)
+                .keepalives_interval(interval)
+                .keepalives_retries(retries);
         }
         if ssl.use_tls {
             let mut roots = rustls::RootCertStore::empty();
