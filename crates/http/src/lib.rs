@@ -326,6 +326,18 @@ pub trait DataStore: Send + Sync {
         self.query_filtered(entity, filter).map(|rows| rows.len())
     }
 
+    /// [`DataStore::count_filtered`], pushing down an additional `RowFilter`
+    /// predicate (e.g. compiled from `allowRead` / `syncScope` policies) into
+    /// the storage query's `WHERE` clause.
+    fn count_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        _row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<usize, DataError> {
+        self.count_filtered(entity, filter)
+    }
+
     /// Return whether at least one row matches `filter`, without decoding or
     /// decrypting row columns.
     fn exists_matching(&self, entity: &str, filter: &serde_json::Value) -> Result<bool, DataError> {
@@ -343,6 +355,22 @@ pub trait DataStore: Send + Sync {
         entity: &str,
         filter: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, DataError>;
+
+    /// [`DataStore::query_filtered`], pushing down an additional `RowFilter`
+    /// predicate into the storage query's `WHERE` clause before `ORDER BY` /
+    /// `LIMIT` / `OFFSET` so multi-tenant pagination never returns empty pages
+    /// or scans other tenants' rows.
+    ///
+    /// Backends that do not override this fall back to [`DataStore::query_filtered`];
+    /// callers still run per-row policy checks in Rust as defense-in-depth.
+    fn query_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        _row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        self.query_filtered(entity, filter)
+    }
 
     fn query_graph(&self, query: &serde_json::Value) -> Result<serde_json::Value, DataError>;
 

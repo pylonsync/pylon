@@ -464,9 +464,9 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         // Read only the rows the caller's scope can keep (the store runs
         // the scope in its query where it can); the checks below still
         // decide each row.
-        let scope_filter = ctx
-            .policy_engine
-            .sync_scope_filter(&entity.name, ctx.auth_ctx);
+        let scope_filter =
+            ctx.policy_engine
+                .effective_read_filter(&entity.name, ctx.auth_ctx, true);
         if let Some(cap) = entity.sync_limit {
             // Paged rather than one `list_last(cap)` fetch: the cap counts
             // VISIBLE rows, and visibility is decided per row by the read

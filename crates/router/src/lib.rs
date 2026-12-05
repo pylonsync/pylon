@@ -1978,6 +1978,38 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
         }
     }
 
+    // Push down `allowRead` predicates (e.g. `auth.tenantId == data.orgId`,
+    // `auth.userId == data.userId`, `exists(...)`) into SQL BEFORE `ORDER BY` /
+    // `LIMIT` / `OFFSET` so multi-tenant pagination never returns empty pages
+    // or scans other tenants' rows. Per-row `row_visible()` still runs below as
+    // defense-in-depth for any unpushable sub-predicates.
+    let read_filter = ctx
+        .policy_engine
+        .effective_read_filter(entity, ctx.auth_ctx, false);
+
+    if matches!(
+        read_filter,
+        Some(pylon_kernel::row_filter::RowFilter::Nothing)
+    ) {
+        let mut response = if paginated {
+            let p = page.unwrap_or(1);
+            let pp = per_page.unwrap_or(25);
+            serde_json::json!({
+                "total": Some(0usize),
+                "page": p,
+                "per_page": pp,
+            })
+        } else {
+            serde_json::json!({
+                "count": 0usize,
+                "offset": offset,
+                "limit": limit,
+            })
+        };
+        response["data"] = serde_json::Value::Array(Vec::new());
+        return (200, response.to_string());
+    }
+
     // ---- Total count (paginated mode only) ---------------------------
     let total = if paginated {
         let mut count_filter = filter.clone();
@@ -1993,8 +2025,11 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
         ) {
             store.count_filtered(entity, &count_filter).ok()
         } else {
-            store
-                .query_filtered(entity, &count_filter)
+            let rows_res = match &read_filter {
+                Some(rf) => store.query_filtered_with_row_filter(entity, &count_filter, rf),
+                None => store.query_filtered(entity, &count_filter),
+            };
+            rows_res
                 .ok()
                 .map(|rows| rows.iter().filter(|row| row_visible(row)).count())
         }
@@ -2012,7 +2047,11 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
     let filter = serde_json::Value::Object(filter);
 
     // ---- Execute -----------------------------------------------------
-    let rows_result = store.query_filtered(entity, &filter);
+    let run_query = |f: &serde_json::Value| match &read_filter {
+        Some(rf) => store.query_filtered_with_row_filter(entity, f, rf),
+        None => store.query_filtered(entity, f),
+    };
+    let rows_result = run_query(&filter);
     let rows = match rows_result {
         Ok(r) => r,
         Err(e) => {
@@ -2023,7 +2062,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
                 if let Some(obj) = retry.as_object_mut() {
                     obj.remove("$search");
                 }
-                match store.query_filtered(entity, &retry) {
+                match run_query(&retry) {
                     Ok(r) => r,
                     Err(e) => return (400, json_error(&e.code, &e.message)),
                 }
@@ -10566,6 +10605,19 @@ mod privileged_user_write_tests {
             assert_eq!(parsed["results"][0]["status"], "error");
             assert_eq!(parsed["results"][0]["error"]["code"], "NOT_FOUND");
 
+            // Entity REST & cursor endpoints for `_`-prefixed framework entities
+            // must also reject tenant-scoped admins.
+            for path in [
+                "/api/entities/_Connection",
+                "/api/entities/_Connection/cursor",
+            ] {
+                let (status, resp, _) = route(ctx, HttpMethod::Get, path, "", None);
+                assert_eq!(
+                    status, 404,
+                    "tenant-scoped admin must get 404 on {path}, got {status}: {resp}"
+                );
+            }
+
             // CRDT push to internal `_`-prefixed entity must reject tenant-scoped admins.
             let deps = routes::crdt::CrdtApplyDeps {
                 store: ctx.store,
@@ -10621,5 +10673,259 @@ mod privileged_user_write_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn allow_read_pushdown_reaches_list_query_and_sync_pull() {
+        use pylon_kernel::row_filter::{CompareAs, CompareOp, RowFilter};
+        use std::sync::Mutex;
+
+        struct SpyRowFilterStore {
+            manifest: AppManifest,
+            rows: Vec<serde_json::Value>,
+            query_row_filters: Mutex<Vec<RowFilter>>,
+            list_after_row_filters: Mutex<Vec<RowFilter>>,
+        }
+
+        impl DataStore for SpyRowFilterStore {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
+                unimplemented!()
+            }
+            fn get_by_id(&self, _: &str, _: &str) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn list(&self, _: &str) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self.rows.clone())
+            }
+            fn list_after(
+                &self,
+                _: &str,
+                after: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| after.is_none_or(|a| r["id"].as_str().unwrap_or("") > a))
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn list_after_filtered(
+                &self,
+                _: &str,
+                after: Option<&str>,
+                limit: usize,
+                filter: &RowFilter,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                self.list_after_row_filters
+                    .lock()
+                    .unwrap()
+                    .push(filter.clone());
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| match filter {
+                        RowFilter::Compare {
+                            column,
+                            op: CompareOp::Eq,
+                            value,
+                            ..
+                        } => r.get(column) == Some(value),
+                        _ => true,
+                    })
+                    .filter(|r| after.is_none_or(|a| r["id"].as_str().unwrap_or("") > a))
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn update(&self, _: &str, _: &str, _: &serde_json::Value) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn lookup(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn query_filtered(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self.rows.clone())
+            }
+            fn query_filtered_with_row_filter(
+                &self,
+                _: &str,
+                filter: &serde_json::Value,
+                row_filter: &RowFilter,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                self.query_row_filters
+                    .lock()
+                    .unwrap()
+                    .push(row_filter.clone());
+                let limit = filter.get("$limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                let offset = filter.get("$offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| match row_filter {
+                        RowFilter::Compare {
+                            column,
+                            op: CompareOp::Eq,
+                            value,
+                            ..
+                        } => r.get(column) == Some(value),
+                        _ => true,
+                    })
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn query_graph(&self, _: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+                Ok(serde_json::json!([]))
+            }
+            fn aggregate(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, DataError> {
+                Ok(serde_json::json!({}))
+            }
+            fn transact(
+                &self,
+                _: &[serde_json::Value],
+            ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+                Ok((true, vec![]))
+            }
+        }
+
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "pushdown-router".into(),
+            version: "0.1.0".into(),
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                fields: vec![pylon_kernel::ManifestField {
+                    name: "orgId".into(),
+                    field_type: "string".into(),
+                    optional: false,
+                    unique: false,
+                    crdt: None,
+                    server_only: false,
+                    readonly: false,
+                    default: None,
+                    enum_values: None,
+                    encrypted: false,
+                    sync_omit: false,
+                    max_length: None,
+                }],
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                action: None,
+                allow: String::new(),
+                allow_read: Some("auth.tenantId == data.orgId".into()),
+                allow_write: None,
+                allow_insert: None,
+                allow_update: None,
+                allow_delete: None,
+            }],
+            ..Default::default()
+        };
+
+        let store = SpyRowFilterStore {
+            manifest: manifest.clone(),
+            rows: vec![
+                serde_json::json!({"id": "01", "orgId": "org_other"}),
+                serde_json::json!({"id": "02", "orgId": "org_other"}),
+                serde_json::json!({"id": "03", "orgId": "org_me"}),
+                serde_json::json!({"id": "04", "orgId": "org_me"}),
+            ],
+            query_row_filters: Mutex::new(Vec::new()),
+            list_after_row_filters: Mutex::new(Vec::new()),
+        };
+
+        let policy_engine = PolicyEngine::from_manifest(&manifest);
+        let auth_ctx = AuthContext::user("u1".into()).with_tenant("org_me".into());
+        let expected_rf = RowFilter::Compare {
+            column: "orgId".into(),
+            op: CompareOp::Eq,
+            value: serde_json::json!("org_me"),
+            compare_as: CompareAs::Text,
+        };
+
+        with_ctx(false, &auth_ctx, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy_engine,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            // 1. GET /api/entities/Task?page=1&per_page=1 pushes RowFilter before pagination.
+            let (status, body, _) = route(
+                &ctx,
+                HttpMethod::Get,
+                "/api/entities/Task?page=1&per_page=1",
+                "",
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["total"], 2);
+            assert_eq!(parsed["data"].as_array().unwrap().len(), 1);
+            assert_eq!(parsed["data"][0]["id"], "03");
+
+            // 2. POST /api/query/Task pushes RowFilter before $limit.
+            let (status, body, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/query/Task",
+                r#"{"$limit":1}"#,
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "03");
+
+            // 3. GET /api/sync/pull snapshot pushes allowRead RowFilter into list_after_filtered.
+            let (status, body, _) =
+                route(&ctx, HttpMethod::Get, "/api/sync/pull?since=0", "", None);
+            assert_eq!(status, 200, "{body}");
+            let pull: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let changes = pull["changes"].as_array().unwrap();
+            assert_eq!(changes.len(), 2);
+            assert!(changes.iter().all(|c| c["data"]["orgId"] == "org_me"));
+        });
+
+        let query_rfs = store.query_row_filters.lock().unwrap();
+        assert!(
+            query_rfs.len() >= 3,
+            "expected pushed query filters: {query_rfs:?}"
+        );
+        assert!(query_rfs.iter().all(|rf| rf == &expected_rf));
+
+        let sync_rfs = store.list_after_row_filters.lock().unwrap();
+        assert!(!sync_rfs.is_empty(), "expected pushed sync pull filter");
+        assert!(sync_rfs.iter().all(|rf| rf == &expected_rf));
     }
 }
