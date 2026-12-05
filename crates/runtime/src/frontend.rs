@@ -32,6 +32,7 @@ use tiny_http::{Header, Method, Request, Response};
 
 mod dev_git;
 mod offline;
+mod review;
 
 /// Build progress / outcome surfaced to the SPA handler so non-API
 /// GETs can render a useful holding page while `bun install + bun
@@ -1481,6 +1482,17 @@ pub fn try_handle(
             }
             return Err(request);
         }
+        // Review notes (`PYLON_CLOUD_REVIEW`): same-origin proxies to the
+        // review target. Handled before the non-GET early return below; 404
+        // (fall through) when review notes are off. See `frontend/review.rs`.
+        if path_only == review::NOTES_PATH || path_only == review::SHOTS_PATH {
+            if let Some(target) = review::target() {
+                let path = path_only.to_string();
+                review::serve_proxy(request, &path, &target);
+                return Ok(());
+            }
+            return Err(request);
+        }
     }
 
     // route.ts form/method handlers (#276): a non-GET request that matches a
@@ -1583,6 +1595,16 @@ pub fn try_handle(
             offline::serve_service_worker(request, outdir.as_deref(), cors_origin);
         }
         return Ok(());
+    }
+
+    // The review-notes loader and toolbar, only while review notes are on.
+    if path_only == review::LOADER_PATH || path_only == review::TOOLBAR_PATH {
+        if review::target().is_some() {
+            let query = url.split_once('?').map(|(_, q)| q);
+            review::serve_asset(request, path_only, query);
+            return Ok(());
+        }
+        return Err(request);
     }
 
     // Optimized image endpoint. `<Image>` renders an `<img>` whose
