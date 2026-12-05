@@ -68,6 +68,7 @@ pub mod openapi;
 pub mod org_sso_backend;
 pub mod passkey_backend;
 pub mod pg_boot_guard;
+pub mod pg_bus;
 pub mod pg_job_store;
 pub mod pg_loro_store;
 pub mod pg_workflow_store;
