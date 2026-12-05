@@ -10772,26 +10772,81 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
                 std::process::exit(1);
             }
         }
+    } else if url == "postgres"
+        || url == "pg"
+        || url.starts_with("postgres://")
+        || url.starts_with("postgresql://")
+    {
+        let pg_url =
+            match resolve_pg_cluster_bus_url(&url, std::env::var("DATABASE_URL").ok().as_deref()) {
+                Ok(u) => u,
+                Err(e) => {
+                    tracing::error!("[cluster] {e}. Refusing to boot.");
+                    std::process::exit(1);
+                }
+            };
+        match crate::pg_bus::PgBus::connect(&pg_url, namespace.as_deref()) {
+            Ok(bus) => Arc::new(bus),
+            Err(e) => {
+                tracing::error!(
+                    "[cluster] PYLON_CLUSTER_BUS (postgres {}) failed to connect: {e}. \
+                     Refusing to boot — multi-machine deploys MUST have a working bus, \
+                     and falling back to NoopBus would silently break cross-machine sync. \
+                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine.",
+                    crate::pg_bus::redact_url_credentials(&pg_url)
+                );
+                std::process::exit(1);
+            }
+        }
     } else if url.starts_with("redis://") || url.starts_with("rediss://") {
         match pylon_cluster::RedisBus::connect(&url, namespace.as_deref()) {
             Ok(bus) => Arc::new(bus),
             Err(e) => {
                 tracing::error!(
-                    "[cluster] PYLON_CLUSTER_BUS=\"{url}\" failed to connect: {e}. \
+                    "[cluster] PYLON_CLUSTER_BUS=\"{}\" failed to connect: {e}. \
                      Refusing to boot — multi-machine deploys MUST have a working bus, \
                      and falling back to NoopBus would silently break cross-machine sync. \
-                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine."
+                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine.",
+                    crate::pg_bus::redact_url_credentials(&url)
                 );
                 std::process::exit(1);
             }
         }
     } else {
         tracing::error!(
-            "[cluster] PYLON_CLUSTER_BUS=\"{url}\" — use relay, redis://, or rediss://. \
-             Refusing to boot."
+            "[cluster] PYLON_CLUSTER_BUS=\"{}\" — use postgres, postgres://, postgresql://, relay, redis://, or rediss://. \
+             Refusing to boot.",
+            crate::pg_bus::redact_url_credentials(&url)
         );
         std::process::exit(1);
     }
+}
+
+/// Resolve `PYLON_CLUSTER_BUS` when configured for Postgres `LISTEN`/`NOTIFY`.
+/// Accepts `"postgres"` / `"pg"` (reusing `DATABASE_URL`) or a direct
+/// `postgres://` / `postgresql://` connection URL.
+fn resolve_pg_cluster_bus_url(bus_env: &str, database_url: Option<&str>) -> Result<String, String> {
+    if bus_env == "postgres" || bus_env == "pg" {
+        let Some(db_url) = database_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "PYLON_CLUSTER_BUS=\"{bus_env}\" requires DATABASE_URL to be set to a postgres:// or postgresql:// URL"
+            ));
+        };
+        if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
+            return Ok(db_url.to_string());
+        }
+        return Err(format!(
+            "PYLON_CLUSTER_BUS=\"{bus_env}\" requires a Postgres DATABASE_URL, got \"{}\"",
+            crate::pg_bus::redact_url_credentials(db_url)
+        ));
+    }
+    if bus_env.starts_with("postgres://") || bus_env.starts_with("postgresql://") {
+        return Ok(bus_env.to_string());
+    }
+    Err(format!(
+        "unsupported Postgres cluster bus value \"{}\"",
+        crate::pg_bus::redact_url_credentials(bus_env)
+    ))
 }
 
 /// Verify a request carries one of: PYLON_ADMIN_TOKEN bearer,
@@ -10837,6 +10892,31 @@ mod dev_admin_gate_tests {
         assert!(!dev_admin_endpoints_open(true, Some("admintok"), None));
         assert!(!dev_admin_endpoints_open(true, None, Some("metricstok")));
         assert!(!dev_admin_endpoints_open(true, Some("a"), Some("m")));
+    }
+
+    #[test]
+    fn resolve_pg_cluster_bus_url_handles_shorthand_direct_and_errors() {
+        use super::resolve_pg_cluster_bus_url;
+
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres", Some("postgres://u:p@db/app")).unwrap(),
+            "postgres://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("pg", Some("postgresql://u:p@db/app")).unwrap(),
+            "postgresql://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres://u:p@other/bus", None).unwrap(),
+            "postgres://u:p@other/bus"
+        );
+        assert!(resolve_pg_cluster_bus_url("postgres", None).is_err());
+        let err =
+            resolve_pg_cluster_bus_url("postgres", Some("sqlite://secret@local.db")).unwrap_err();
+        assert!(
+            !err.contains("secret"),
+            "error must redact credentials: {err}"
+        );
     }
 }
 
