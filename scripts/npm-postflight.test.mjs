@@ -33,7 +33,9 @@ test('checks packages concurrently and retries missing tarballs', async t => {
 
 test('rejects a successful response for the wrong version', async t => {
   const base = await registry(t, (_req, res) => res.end(JSON.stringify({ name: 'a', version: '0.9.0', dist: { tarball: 'unused' } })));
-  await assert.rejects(waitForPackages([{ name: 'a', version: '1.0.0' }], { ...options, registry: base }), /does not match/);
+  // A 200 ms deadline can expire before the first response on a slow runner,
+  // and then the error names the timeout instead of the mismatch.
+  await assert.rejects(waitForPackages([{ name: 'a', version: '1.0.0' }], { ...options, registry: base, timeoutMs: 2000 }), /does not match/);
 });
 
 test('reports all missing packages after the common deadline', async t => {
