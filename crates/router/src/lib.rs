@@ -2003,6 +2003,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
             serde_json::json!({
                 "count": 0usize,
                 "offset": offset,
+                "limit": limit,
             })
         };
         response["data"] = serde_json::Value::Array(Vec::new());
