@@ -26,32 +26,35 @@
 //!   any role connected to the same database, so raw row/session payloads are
 //!   never placed on `pg_notify`. `_pylon_cluster_outbox` revokes `PUBLIC`
 //!   privileges so only authorized bus roles can insert or read payloads.
-//! - **Integrity & Replay Protection (CWE-345)**: Subscribers never dispatch
-//!   raw `NOTIFY` JSON; every pointer is resolved against `_pylon_cluster_outbox`
-//!   matching `(id, channel, namespace)` inside the 10-minute retention window.
-//!   Pre-`LISTEN` commit-visible rows are recorded in a boot-visibility set so
-//!   rows committed before subscription cannot be replayed, while in-flight
-//!   transactions that reserved an earlier ID and commit after `LISTEN` are
-//!   still delivered. Post-boot duplicate pointers are rejected by a
-//!   TTL/capacity-bounded seen set without advancing a numeric floor that
-//!   could drop out-of-order first deliveries.
-//! - **Ordering & Idempotency**: Both small and large (> 8 KB) envelopes travel
-//!   through the same ordered outbox queue so sequence order is strictly
-//!   preserved. Each publish allocates a random 128-bit `publish_id` once
-//!   (`ON CONFLICT (publish_id) DO NOTHING`), preventing duplicate peer delivery
-//!   when a connection drops after commit before the client reads the reply.
-//! - **Cleanup**: Expired outbox rows are pruned on boot and on an independent
-//!   periodic timer tick in the subscriber task.
-//!
-//! ## Connections & Cancellable Timeouts
-//!
-//! All bus connections run asynchronously on a dedicated single-thread Tokio
-//! runtime (`pylon-pg-bus`) via `tokio-postgres`:
-//! - Connect, TLS/auth, session timeouts, bootstrap DDL, and `LISTEN` are all
-//!   bounded by `tokio::time::timeout(CONNECT_SETUP_TIMEOUT, ...)` raced with
-//!   shutdown cancellation. When a deadline expires or `PgBus` is dropped, the
-//!   connection driver task is aborted immediately and its socket is closed —
-//!   zero leaked threads or sockets.
+//! - **Integrity & Replay Protection (CWE-345 / CWE-294)**: Subscribers never
+//!   dispatch raw `NOTIFY` JSON; every pointer is resolved against
+//!   `_pylon_cluster_outbox` matching `(id, channel, namespace)` inside the
+//!   2-minute retention window (`OUTBOX_TTL`). At boot, `LISTEN` is activated
+//!   FIRST, then commit-visible rows are snapshotted, and any notifications
+//!   already delivered during `LISTEN → snapshot` are excluded from the
+//!   pre-subscription cutoff — closing the replay gap without dropping
+//!   in-flight lower-ID commits. Delivered IDs are retained for the full
+//!   `SEEN_RETENTION` window (strictly exceeding `OUTBOX_TTL`) and expired only
+//!   by time (never prematurely by count), eliminating capture-replay while
+//!   never rejecting out-of-order first deliveries.
+//! - **Ordering, Backpressure & Callback Isolation**:
+//!   - Both small and large (> 8 KB) envelopes travel through the same ordered
+//!     outbox queue so sequence order is strictly preserved.
+//!   - The `tokio-postgres` connection driver uses non-blocking `try_send` so
+//!     burst notifications never block SQL query replies; on buffer overflow
+//!     (either in the driver queue or before startup handlers attach), the
+//!     subscriber recovers all unread rows directly from `_pylon_cluster_outbox`
+//!     in `ORDER BY id ASC` without dropping pointers.
+//!   - Subscriber callbacks execute on a dedicated non-Tokio OS thread
+//!     (`pylon-pg-bus-dispatch`) in FIFO order, so sync database calls inside
+//!     handlers (e.g. `session-changed` → `lift_admin`) never panic by nesting a
+//!     sync runtime inside Tokio.
+//! - **Cancellable Setup & Off-Runtime TLS Loading**:
+//!   - TLS roots/PEM files are loaded ONCE off the bus runtime under a bounded
+//!     deadline and reused in memory across all reconnects.
+//!   - Connect, auth, session timeouts, bootstrap DDL, `LISTEN`, and pending
+//!     outbox drains all honor `shutdown_notify` and drop the connection driver
+//!     immediately on timeout or shutdown.
 
 use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
@@ -68,7 +71,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
-use tokio_postgres::{AsyncMessage, Client, NoTls};
+use tokio_postgres::{AsyncMessage, Client, Config, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, warn};
 
 /// Default Postgres `LISTEN`/`NOTIFY` channel name.
@@ -94,17 +98,16 @@ const PUBLISH_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded buffer for `try_publish` (at-most-once traffic).
 const BEST_EFFORT_QUEUE_CAP: usize = 256;
 
-/// Cap on pending outbox pointers retained across subscriber reconnects.
+/// Cap on in-memory notification pointers buffered before spilling over to
+/// durable outbox catch-up recovery (`ORDER BY id ASC`).
 const MAX_PENDING_OUTBOX: usize = 512;
 
-/// Bounded capacity of seen outbox/publish IDs tracked for replay/duplicate defense.
-const SEEN_OUTBOX_CAP: usize = 65_536;
-
 /// Retention window for `_pylon_cluster_outbox` rows (matched in SQL).
-const OUTBOX_TTL: Duration = Duration::from_secs(600);
+const OUTBOX_TTL: Duration = Duration::from_secs(120);
 
-/// Extra buffer beyond `OUTBOX_TTL` before time-expiring seen IDs in memory.
-const SEEN_RETENTION: Duration = Duration::from_secs(660);
+/// Seen-ID retention strictly exceeds `OUTBOX_TTL` so no delivered row can be
+/// evicted from replay protection while still eligible in the SQL window.
+const SEEN_RETENTION: Duration = Duration::from_secs(180);
 
 /// TCP keepalive settings on established bus connections (dead peer detected
 /// in `10s + 3 * 2s = 16s` max instead of the OS default 2-hour timer).
@@ -123,11 +126,11 @@ const SUBSCRIBER_HEARTBEAT: Duration = Duration::from_secs(2);
 
 /// Time-based cleanup cadence for expired `_pylon_cluster_outbox` rows
 /// (also triggered once at boot, independent of per-process publish count).
-const OUTBOX_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+const OUTBOX_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Maximum age of `_pylon_cluster_outbox` rows before cleanup.
+/// Maximum age of `_pylon_cluster_outbox` rows before cleanup (matches `OUTBOX_TTL`).
 const OUTBOX_TTL_SQL: &str =
-    "DELETE FROM _pylon_cluster_outbox WHERE created_at < NOW() - INTERVAL '10 minutes'";
+    "DELETE FROM _pylon_cluster_outbox WHERE created_at < NOW() - INTERVAL '2 minutes'";
 
 /// Transaction-serialized bootstrap DDL for `_pylon_cluster_outbox`.
 ///
@@ -160,6 +163,54 @@ EXCEPTION WHEN insufficient_privilege THEN
     NULL;
 END $$;
 "#;
+
+/// Pre-parsed connection config + optional rustls connector loaded ONCE off the
+/// bus runtime so reconnects never block on filesystem PEM or OS cert reads.
+#[derive(Clone)]
+struct PgConnectTemplate {
+    config: Config,
+    tls: Option<MakeRustlsConnect>,
+    redacted_target: String,
+}
+
+impl PgConnectTemplate {
+    /// Load and parse the Postgres URL + TLS trust store on a bounded helper
+    /// thread off the Tokio runtime so a stalled `sslrootcert` mount cannot
+    /// block startup indefinitely or freeze bus tasks.
+    fn load_bounded(url: &str) -> Result<Self, String> {
+        let url_owned = url.to_string();
+        let redacted_target = redact_url_credentials(url);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("pylon-pg-tls-init".into())
+            .spawn(move || {
+                let res = pg_connect_config_with_keepalives(
+                    &url_owned,
+                    PG_KEEPALIVE_IDLE,
+                    PG_KEEPALIVE_INTERVAL,
+                    PG_KEEPALIVE_RETRIES,
+                );
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("spawn pg TLS config loader: {e}"))?;
+
+        let (config, tls) = match rx.recv_timeout(CONNECT_SETUP_TIMEOUT) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(format!(
+                    "pg_bus TLS/config load timed out after {}s",
+                    CONNECT_SETUP_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        Ok(Self {
+            config,
+            tls,
+            redacted_target,
+        })
+    }
+}
 
 /// Compact opaque `NOTIFY` pointer emitted for every published envelope.
 /// Carries no row or session payload.
@@ -291,11 +342,13 @@ impl Drop for ActiveClient {
     }
 }
 
-/// Active subscriber connection with an ordered notification channel fed
-/// directly by the connection driver task.
+/// Active subscriber connection with a non-blocking notification channel and
+/// overflow recovery signal fed by the connection driver task.
 struct ActiveSubscriber {
     client: Client,
     notif_rx: tokio_mpsc::Receiver<String>,
+    overflowed: Arc<AtomicBool>,
+    overflow_notify: Arc<Notify>,
     driver: JoinHandle<()>,
 }
 
@@ -306,22 +359,18 @@ impl Drop for ActiveSubscriber {
 }
 
 /// Connect to Postgres and configure session timeouts inside a cancellable
-/// `tokio::time::timeout` raced against `shutdown_notify`. On timeout or
-/// shutdown the future is dropped and the underlying socket is closed cleanly.
+/// `tokio::time::timeout` raced against `shutdown_notify`. Uses the pre-loaded
+/// [`PgConnectTemplate`] so no blocking disk/TLS setup occurs on the bus thread.
 async fn connect_bus_client(
-    url: &str,
+    template: &PgConnectTemplate,
     shutdown: &AtomicBool,
     shutdown_notify: &Notify,
 ) -> Result<ActiveClient, String> {
     if shutdown.load(Ordering::Acquire) {
         return Err("pg_bus shutting down".into());
     }
-    let (config, tls_opt) = pg_connect_config_with_keepalives(
-        url,
-        PG_KEEPALIVE_IDLE,
-        PG_KEEPALIVE_INTERVAL,
-        PG_KEEPALIVE_RETRIES,
-    )?;
+    let config = template.config.clone();
+    let tls_opt = template.tls.clone();
 
     let connect_fut = async move {
         let active = if let Some(tls) = tls_opt {
@@ -368,87 +417,109 @@ async fn connect_bus_client(
     }
 }
 
-/// Connect a subscriber client, optionally capture commit-visible pre-LISTEN
-/// outbox row IDs, and execute `LISTEN` — all under one cancellable deadline.
+fn spawn_subscriber_driver<S, T>(
+    mut connection: tokio_postgres::Connection<S, T>,
+    ch_filter: String,
+    notif_tx: tokio_mpsc::Sender<String>,
+    overflowed: Arc<AtomicBool>,
+    overflow_notify: Arc<Notify>,
+) -> JoinHandle<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(msg) = poll_fn(|cx| connection.poll_message(cx)).await {
+            match msg {
+                Ok(AsyncMessage::Notification(n)) => {
+                    if n.channel() != ch_filter {
+                        continue;
+                    }
+                    // CRITICAL: Never `.await` on `notif_tx.send(...)` here!
+                    // Suspending the connection driver stalls SQL query replies
+                    // on the same connection. Use non-blocking `try_send`, and
+                    // on `Full` signal durable outbox catch-up recovery instead.
+                    match notif_tx.try_send(n.payload().to_string()) {
+                        Ok(()) => {}
+                        Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                            overflowed.store(true, Ordering::Release);
+                            overflow_notify.notify_one();
+                        }
+                        Err(tokio_mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!("[pg-bus] subscriber connection driver ended: {e}");
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Connect a subscriber client, execute `LISTEN`, and (on boot) capture the
+/// exact pre-activation commit-visibility set without a replay gap:
+/// 1. Execute `LISTEN` FIRST so every commit after activation emits a `NOTIFY`.
+/// 2. Query commit-visible rows within `OUTBOX_TTL`.
+/// 3. Drain any `NOTIFY` pointers received between step 1 and step 2 — those
+///    committed AFTER `LISTEN` activated, so exclude them from `boot_visible_ids`
+///    and return them as initial live pointers!
 async fn connect_subscriber_client(
-    url: &str,
+    template: &PgConnectTemplate,
     channel: &str,
     namespace: &str,
     capture_boot_visible: bool,
     shutdown: &AtomicBool,
     shutdown_notify: &Notify,
-) -> Result<(ActiveSubscriber, Vec<i64>), String> {
+) -> Result<(ActiveSubscriber, Vec<i64>, Vec<String>), String> {
     if shutdown.load(Ordering::Acquire) {
         return Err("pg_bus shutting down".into());
     }
-    let (config, tls_opt) = pg_connect_config_with_keepalives(
-        url,
-        PG_KEEPALIVE_IDLE,
-        PG_KEEPALIVE_INTERVAL,
-        PG_KEEPALIVE_RETRIES,
-    )?;
+    let config = template.config.clone();
+    let tls_opt = template.tls.clone();
     let channel_owned = channel.to_string();
     let ns_owned = namespace.to_string();
 
     let setup_fut = async move {
         let (notif_tx, notif_rx) = tokio_mpsc::channel::<String>(MAX_PENDING_OUTBOX);
-        let ch_filter = channel_owned.clone();
-        let active = if let Some(tls) = tls_opt {
-            let (client, mut connection) = config
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let overflow_notify = Arc::new(Notify::new());
+        let active_client;
+        let driver = if let Some(tls) = tls_opt {
+            let (client, connection) = config
                 .connect(tls)
                 .await
                 .map_err(|e| format!("PG subscriber connect (TLS): {e}"))?;
-            let driver = tokio::spawn(async move {
-                while let Some(msg) = poll_fn(|cx| connection.poll_message(cx)).await {
-                    match msg {
-                        Ok(AsyncMessage::Notification(n)) => {
-                            if n.channel() == ch_filter
-                                && notif_tx.send(n.payload().to_string()).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            debug!("[pg-bus] subscriber connection driver ended: {e}");
-                            break;
-                        }
-                    }
-                }
-            });
-            ActiveSubscriber {
-                client,
-                notif_rx,
-                driver,
-            }
+            active_client = client;
+            spawn_subscriber_driver(
+                connection,
+                channel_owned.clone(),
+                notif_tx,
+                Arc::clone(&overflowed),
+                Arc::clone(&overflow_notify),
+            )
         } else {
-            let (client, mut connection) = config
+            let (client, connection) = config
                 .connect(NoTls)
                 .await
                 .map_err(|e| format!("PG subscriber connect: {e}"))?;
-            let driver = tokio::spawn(async move {
-                while let Some(msg) = poll_fn(|cx| connection.poll_message(cx)).await {
-                    match msg {
-                        Ok(AsyncMessage::Notification(n)) => {
-                            if n.channel() == ch_filter
-                                && notif_tx.send(n.payload().to_string()).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            debug!("[pg-bus] subscriber connection driver ended: {e}");
-                            break;
-                        }
-                    }
-                }
-            });
-            ActiveSubscriber {
-                client,
-                notif_rx,
-                driver,
-            }
+            active_client = client;
+            spawn_subscriber_driver(
+                connection,
+                channel_owned.clone(),
+                notif_tx,
+                Arc::clone(&overflowed),
+                Arc::clone(&overflow_notify),
+            )
+        };
+
+        let mut active = ActiveSubscriber {
+            client: active_client,
+            notif_rx,
+            overflowed,
+            overflow_notify,
+            driver,
         };
 
         active
@@ -457,31 +528,42 @@ async fn connect_subscriber_client(
             .await
             .map_err(|e| format!("configure pg_bus subscriber session timeouts: {e}"))?;
 
-        // Snapshot commit-visible outbox IDs within the active retention window
-        // BEFORE `LISTEN`: rows already committed at this boundary cannot be
-        // replayed later, whereas concurrent in-flight transactions (even those
-        // that reserved a lower sequence ID) are NOT visible to this query and
-        // will be delivered normally once they commit after `LISTEN`.
+        // Step 1: Activate `LISTEN` FIRST so any commit from this moment onward
+        // emits a notification on this session.
+        listen_channel(&active.client, &channel_owned).await?;
+
+        // Step 2 & 3: Snapshot commit-visible rows within the retention window,
+        // then remove any IDs whose `NOTIFY` arrived after `LISTEN` activated.
         let mut boot_visible_ids = Vec::new();
+        let mut initial_notifs = Vec::new();
         if capture_boot_visible {
             let rows = active
                 .client
                 .query(
                     "SELECT id FROM _pylon_cluster_outbox \
                      WHERE channel = $1 AND namespace = $2 \
-                       AND created_at >= NOW() - INTERVAL '10 minutes'",
+                       AND created_at >= NOW() - INTERVAL '2 minutes'",
                     &[&channel_owned, &ns_owned],
                 )
                 .await
-                .map_err(|e| format!("snapshot pre-LISTEN outbox visibility: {e}"))?;
+                .map_err(|e| format!("snapshot post-LISTEN outbox visibility: {e}"))?;
+            let mut arrived_ids: HashSet<i64> = HashSet::new();
+            while let Ok(raw) = active.notif_rx.try_recv() {
+                if let Ok(ptr) = decode_notification(&raw) {
+                    arrived_ids.insert(ptr.outbox_id);
+                }
+                initial_notifs.push(raw);
+            }
             boot_visible_ids.reserve(rows.len());
             for row in rows {
-                boot_visible_ids.push(row.get::<_, i64>(0));
+                let id: i64 = row.get(0);
+                if !arrived_ids.contains(&id) {
+                    boot_visible_ids.push(id);
+                }
             }
         }
 
-        listen_channel(&active.client, &channel_owned).await?;
-        Ok((active, boot_visible_ids))
+        Ok((active, boot_visible_ids, initial_notifs))
     };
 
     tokio::select! {
@@ -567,35 +649,32 @@ async fn publish_on_client(
         .map_err(|_| "pg_bus publish query timed out".to_string())?
 }
 
-/// TTL + capacity-bounded replay & duplicate defense for subscriber outbox IDs.
+/// Time-bounded replay & duplicate defense tied strictly to SQL eligibility.
 ///
-/// Never maintains a numeric ID floor:
-/// - `boot_visible_ids`: exact set of rows already commit-visible before
-///   `LISTEN` (expired automatically after `SEEN_RETENTION` once the SQL
-///   10-minute TTL rejects them). Concurrent transactions that reserved an
-///   earlier ID and commit after `LISTEN` are NOT in this set and are delivered.
-/// - `seen_ids` / `seen_publish_ids`: delivered IDs retained for `SEEN_RETENTION`
-///   (and capped at `SEEN_OUTBOX_CAP`), rejecting duplicate/replayed pointers
-///   without ever rejecting a first delivery of an out-of-order lower ID.
-struct BoundedOutboxSeen {
+/// Entries are expired ONLY once older than `SEEN_RETENTION` (strictly longer
+/// than Postgres's 2-minute `OUTBOX_TTL` query window), so:
+/// - No delivered row can EVER be replayed while still eligible in SQL (CWE-294).
+/// - No numeric ID floor exists, so out-of-order lower-ID first deliveries
+///   ALWAYS succeed.
+/// - `boot_visible_ids` blocks replay of rows already committed before `LISTEN`,
+///   and clears automatically once past `SEEN_RETENTION`.
+struct OutboxSeenTracker {
     boot_visible_ids: HashSet<i64>,
     boot_at: Instant,
     seen_ids: HashSet<i64>,
     id_order: VecDeque<(i64, Instant)>,
     seen_publish_ids: HashSet<String>,
     publish_order: VecDeque<(String, Instant)>,
-    cap: usize,
     retention: Duration,
 }
 
-impl BoundedOutboxSeen {
-    fn new(boot_visible_ids: impl IntoIterator<Item = i64>, cap: usize) -> Self {
-        Self::with_retention(boot_visible_ids, cap, SEEN_RETENTION)
+impl OutboxSeenTracker {
+    fn new(boot_visible_ids: impl IntoIterator<Item = i64>) -> Self {
+        Self::with_retention(boot_visible_ids, SEEN_RETENTION)
     }
 
     fn with_retention(
         boot_visible_ids: impl IntoIterator<Item = i64>,
-        cap: usize,
         retention: Duration,
     ) -> Self {
         Self {
@@ -605,7 +684,6 @@ impl BoundedOutboxSeen {
             id_order: VecDeque::new(),
             seen_publish_ids: HashSet::new(),
             publish_order: VecDeque::new(),
-            cap: cap.max(1),
             retention,
         }
     }
@@ -614,7 +692,7 @@ impl BoundedOutboxSeen {
         if !self.boot_visible_ids.is_empty()
             && now.saturating_duration_since(self.boot_at) >= self.retention
         {
-            // All pre-boot rows are now older than the SQL 10-minute TTL window.
+            // All pre-boot rows are now older than the SQL 2-minute TTL window.
             self.boot_visible_ids.clear();
         }
         while let Some((_, ts)) = self.id_order.front() {
@@ -653,21 +731,11 @@ impl BoundedOutboxSeen {
             return false;
         }
         self.id_order.push_back((outbox_id, now));
-        while self.id_order.len() > self.cap {
-            if let Some((evicted, _)) = self.id_order.pop_front() {
-                self.seen_ids.remove(&evicted);
-            }
-        }
         if let Some(pid) = publish_id.filter(|s| !s.is_empty()) {
             if !self.seen_publish_ids.insert(pid.to_string()) {
                 return false;
             }
             self.publish_order.push_back((pid.to_string(), now));
-            while self.publish_order.len() > self.cap {
-                if let Some((evicted, _)) = self.publish_order.pop_front() {
-                    self.seen_publish_ids.remove(&evicted);
-                }
-            }
         }
         true
     }
@@ -685,11 +753,6 @@ fn is_transient_lookup_error(err: &tokio_postgres::Error) -> bool {
         return true;
     };
     let code = db_err.code().code();
-    // Class 08: connection exception
-    // Class 40: transaction rollback (serialization/deadlock)
-    // Class 53: insufficient resources
-    // Class 57: operator intervention (admin shutdown, query_canceled / statement_timeout)
-    // 55P03: lock_not_available
     code.starts_with("08")
         || code.starts_with("40")
         || code.starts_with("53")
@@ -710,27 +773,56 @@ pub struct PgBus {
     publish_tx: Mutex<Option<tokio_mpsc::Sender<PublishReq>>>,
     best_effort_tx: Mutex<Option<tokio_mpsc::Sender<(String, Envelope)>>>,
     handlers: Arc<Mutex<Vec<SubscriberHandler>>>,
-    has_handlers: Arc<AtomicBool>,
-    handler_ready: Arc<Notify>,
+    deferred_drain: bool,
+    drain_ready: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 }
 
 impl PgBus {
     /// Connect to Postgres and start the background publish & `LISTEN` tasks.
+    /// The subscriber drain gate opens as soon as the first handler is
+    /// registered via [`ClusterBus::subscribe`].
     ///
     /// Requires a **session-affine** Postgres endpoint (direct Postgres or
     /// session-mode pooler — not a transaction-mode pooler). Boot-time
     /// failures (including cancellable setup timeouts) return `Err` so the
     /// caller fails fast instead of silently degrading to single-machine mode.
     pub fn connect(url: &str, namespace: Option<&str>) -> Result<Self, String> {
+        Self::connect_with_mode(url, namespace, false)
+    }
+
+    /// Connect to Postgres with a deferred startup drain gate: incoming peer
+    /// pointers are buffered (with durable outbox overflow catch-up) until the
+    /// caller invokes [`PgBus::start_draining`] after ALL startup subscribers
+    /// (e.g. both shard host and datastore fanout) have registered.
+    pub fn connect_deferred(url: &str, namespace: Option<&str>) -> Result<Self, String> {
+        Self::connect_with_mode(url, namespace, true)
+    }
+
+    /// Release any startup notifications buffered while handlers were wiring up.
+    pub fn start_draining(&self) {
+        self.drain_ready.store(true, Ordering::Release);
+        self.drain_notify.notify_waiters();
+    }
+
+    fn connect_with_mode(
+        url: &str,
+        namespace: Option<&str>,
+        deferred_drain: bool,
+    ) -> Result<Self, String> {
         let channel = derive_channel(namespace);
         let ns_exact = normalized_namespace(namespace);
         let instance_id = random_hex_id();
 
+        // Load Postgres config + TLS trust anchors ONCE off the bus runtime
+        // under a bounded deadline; reconnects reuse this in-memory template.
+        let template = PgConnectTemplate::load_bounded(url)?;
+
         let handlers: Arc<Mutex<Vec<SubscriberHandler>>> = Arc::new(Mutex::new(Vec::new()));
-        let has_handlers = Arc::new(AtomicBool::new(false));
-        let handler_ready = Arc::new(Notify::new());
+        let drain_ready = Arc::new(AtomicBool::new(false));
+        let drain_notify = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
 
@@ -738,14 +830,34 @@ impl PgBus {
         let (be_tx, be_rx) = tokio_mpsc::channel::<(String, Envelope)>(BEST_EFFORT_QUEUE_CAP);
         let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
+        // Dedicated non-Tokio OS thread for subscriber callback execution so
+        // synchronous Postgres calls inside handlers (e.g. `session-changed` ->
+        // `lift_admin`) never panic inside a Tokio worker context while
+        // preserving strict FIFO envelope delivery order.
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<Envelope>();
         {
-            let url_owned = url.to_string();
+            let handlers_ref = Arc::clone(&handlers);
+            let shutdown_ref = Arc::clone(&shutdown);
+            thread::Builder::new()
+                .name("pylon-pg-bus-dispatch".into())
+                .spawn(move || {
+                    while let Ok(env) = dispatch_rx.recv() {
+                        if shutdown_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        dispatch_envelope(&handlers_ref, env);
+                    }
+                })
+                .map_err(|e| format!("spawn pylon-pg-bus-dispatch: {e}"))?;
+        }
+
+        {
+            let template_owned = template.clone();
             let channel_owned = channel.clone();
             let ns_owned = ns_exact.clone();
             let instance_owned = instance_id.clone();
-            let handlers_ref = Arc::clone(&handlers);
-            let has_handlers_ref = Arc::clone(&has_handlers);
-            let handler_ready_ref = Arc::clone(&handler_ready);
+            let drain_ready_ref = Arc::clone(&drain_ready);
+            let drain_notify_ref = Arc::clone(&drain_notify);
             let shutdown_ref = Arc::clone(&shutdown);
             let shutdown_notify_ref = Arc::clone(&shutdown_notify);
 
@@ -763,10 +875,8 @@ impl PgBus {
                         }
                     };
                     rt.block_on(async move {
-                        // Boot verification: publisher connect + DDL + initial
-                        // prune + subscriber connect + pre-LISTEN snapshot + LISTEN.
                         let pub_active = match connect_bus_client(
-                            &url_owned,
+                            &template_owned,
                             &shutdown_ref,
                             &shutdown_notify_ref,
                         )
@@ -791,29 +901,28 @@ impl PgBus {
                             debug!("[pg-bus] initial outbox prune timed out: {e}");
                         }
 
-                        let (sub_active, boot_visible_ids) = match connect_subscriber_client(
-                            &url_owned,
-                            &channel_owned,
-                            &ns_owned,
-                            true,
-                            &shutdown_ref,
-                            &shutdown_notify_ref,
-                        )
-                        .await
-                        {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let _ = boot_tx.send(Err(e));
-                                return;
-                            }
-                        };
+                        let (sub_active, boot_visible_ids, initial_notifs) =
+                            match connect_subscriber_client(
+                                &template_owned,
+                                &channel_owned,
+                                &ns_owned,
+                                true,
+                                &shutdown_ref,
+                                &shutdown_notify_ref,
+                            )
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let _ = boot_tx.send(Err(e));
+                                    return;
+                                }
+                            };
 
                         let _ = boot_tx.send(Ok(()));
 
-                        // Drive publisher, subscriber, and lazy best-effort
-                        // tasks concurrently until shutdown.
                         let pub_task = tokio::spawn(publish_loop(
-                            url_owned.clone(),
+                            template_owned.clone(),
                             channel_owned.clone(),
                             ns_owned.clone(),
                             Some(pub_active),
@@ -822,20 +931,21 @@ impl PgBus {
                             Arc::clone(&shutdown_notify_ref),
                         ));
                         let sub_task = tokio::spawn(subscriber_loop(
-                            url_owned.clone(),
+                            template_owned.clone(),
                             channel_owned.clone(),
                             ns_owned.clone(),
                             instance_owned,
                             Some(sub_active),
                             boot_visible_ids,
-                            handlers_ref,
-                            has_handlers_ref,
-                            handler_ready_ref,
+                            initial_notifs,
+                            dispatch_tx,
+                            drain_ready_ref,
+                            drain_notify_ref,
                             Arc::clone(&shutdown_ref),
                             Arc::clone(&shutdown_notify_ref),
                         ));
                         let be_task = tokio::spawn(best_effort_loop(
-                            url_owned,
+                            template_owned,
                             channel_owned,
                             ns_owned,
                             be_rx,
@@ -868,7 +978,7 @@ impl PgBus {
         info!(
             channel = %channel,
             instance_id = %instance_id,
-            target = %redact_url_credentials(url),
+            target = %template.redacted_target,
             ttl_secs = OUTBOX_TTL.as_secs(),
             "[pg-bus] Postgres LISTEN/NOTIFY cluster bus connected"
         );
@@ -879,8 +989,9 @@ impl PgBus {
             publish_tx: Mutex::new(Some(pub_tx)),
             best_effort_tx: Mutex::new(Some(be_tx)),
             handlers,
-            has_handlers,
-            handler_ready,
+            deferred_drain,
+            drain_ready,
+            drain_notify,
             shutdown,
             shutdown_notify,
         })
@@ -964,8 +1075,10 @@ impl ClusterBus for PgBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(handler);
-        self.has_handlers.store(true, Ordering::Release);
-        self.handler_ready.notify_waiters();
+        if !self.deferred_drain {
+            self.drain_ready.store(true, Ordering::Release);
+            self.drain_notify.notify_waiters();
+        }
     }
 
     fn instance_id(&self) -> &str {
@@ -974,7 +1087,7 @@ impl ClusterBus for PgBus {
 }
 
 async fn publish_loop(
-    url: String,
+    template: PgConnectTemplate,
     channel: String,
     namespace: String,
     mut active: Option<ActiveClient>,
@@ -1013,7 +1126,7 @@ async fn publish_loop(
             }
         }
         if !published && !shutdown.load(Ordering::Acquire) {
-            match connect_bus_client(&url, &shutdown, &shutdown_notify).await {
+            match connect_bus_client(&template, &shutdown, &shutdown_notify).await {
                 Ok(mut fresh) => {
                     if let Err(e) = ensure_outbox_table(&fresh.client).await {
                         warn!("[pg-bus] reconnect outbox check failed: {e}");
@@ -1037,7 +1150,7 @@ async fn publish_loop(
                 }
                 Err(e) => {
                     warn!(
-                        target = %redact_url_credentials(&url),
+                        target = %template.redacted_target,
                         error = %e,
                         "[pg-bus] publish reconnect failed; dropping envelope"
                     );
@@ -1062,11 +1175,15 @@ fn dispatch_envelope(handlers: &Arc<Mutex<Vec<SubscriberHandler>>>, env: Envelop
 
 /// Enqueue inbound `NOTIFY` outbox pointers in exact arrival order while
 /// skipping self-originated, malformed, pre-boot, or already-seen pointers.
+/// When the in-memory queue reaches `MAX_PENDING_OUTBOX`, sets `need_outbox_scan`
+/// so durable catch-up recovery replays all unread rows in `ORDER BY id ASC`
+/// before processing later events (never silently dropping unread rows).
 fn enqueue_notifications(
     raw_batch: Vec<String>,
     instance_id: &str,
-    seen: &BoundedOutboxSeen,
+    seen: &OutboxSeenTracker,
     pending_outbox: &mut VecDeque<OutboxPointer>,
+    need_outbox_scan: &mut bool,
 ) {
     for raw in raw_batch {
         match decode_notification(&raw) {
@@ -1077,9 +1194,10 @@ fn enqueue_notifications(
                     continue;
                 }
                 if pending_outbox.len() >= MAX_PENDING_OUTBOX {
-                    pending_outbox.pop_front();
+                    *need_outbox_scan = true;
+                } else {
+                    pending_outbox.push_back(ptr);
                 }
-                pending_outbox.push_back(ptr);
             }
             Err(e) => {
                 warn!(error = %e, "[pg-bus] skipping malformed or non-pointer notification payload");
@@ -1088,24 +1206,113 @@ fn enqueue_notifications(
     }
 }
 
+/// Recover all unread peer rows from `_pylon_cluster_outbox` in ascending ID
+/// order after an in-memory notification queue overflow.
+async fn recover_outbox_scan(
+    client: &Client,
+    channel: &str,
+    namespace: &str,
+    instance_id: &str,
+    seen: &mut OutboxSeenTracker,
+    dispatch_tx: &std::sync::mpsc::Sender<Envelope>,
+    shutdown: &AtomicBool,
+    shutdown_notify: &Notify,
+) -> Result<(), bool> {
+    if shutdown.load(Ordering::Acquire) {
+        return Err(false);
+    }
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&channel, &namespace];
+    let query_fut = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        client.query(
+            "SELECT id, publish_id, instance_id, payload \
+             FROM _pylon_cluster_outbox \
+             WHERE channel = $1 AND namespace = $2 \
+               AND created_at >= NOW() - INTERVAL '2 minutes' \
+             ORDER BY id ASC",
+            &params,
+        ),
+    );
+    let rows = tokio::select! {
+        biased;
+        _ = shutdown_notify.notified() => return Err(false),
+        res = query_fut => match res {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(e)) => {
+                if is_transient_lookup_error(&e) {
+                    warn!(error = %e, "[pg-bus] transient outbox overflow scan error; reconnecting");
+                    return Err(true);
+                }
+                error!(error = %e, "[pg-bus] permanent outbox overflow scan error");
+                return Ok(());
+            }
+            Err(_) => {
+                warn!("[pg-bus] outbox overflow scan timed out; reconnecting");
+                return Err(true);
+            }
+        },
+    };
+    for row in rows {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(false);
+        }
+        let id: i64 = row.get(0);
+        let publish_id: Option<String> = row.get(1);
+        let row_instance_id: String = row.get(2);
+        let payload: String = row.get(3);
+        if row_instance_id == instance_id || !seen.should_fetch(id) {
+            continue;
+        }
+        match serde_json::from_str::<Envelope>(&payload) {
+            Ok(env) if env.instance_id == row_instance_id => {
+                if seen.record_delivered(id, publish_id.as_deref()) {
+                    let _ = dispatch_tx.send(env);
+                }
+            }
+            Ok(_) => {
+                warn!(
+                    outbox_id = id,
+                    "[pg-bus] outbox envelope instance_id mismatch; skipping"
+                );
+            }
+            Err(e) => {
+                warn!(outbox_id = id, error = %e, "[pg-bus] malformed outbox envelope JSON");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn subscriber_loop(
-    url: String,
+    template: PgConnectTemplate,
     channel: String,
     namespace: String,
     instance_id: String,
     mut active: Option<ActiveSubscriber>,
     boot_visible_ids: Vec<i64>,
-    handlers: Arc<Mutex<Vec<SubscriberHandler>>>,
-    has_handlers: Arc<AtomicBool>,
-    handler_ready: Arc<Notify>,
+    initial_notifs: Vec<String>,
+    dispatch_tx: std::sync::mpsc::Sender<Envelope>,
+    drain_ready: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
     let mut backoff = Duration::from_millis(200);
     let max_backoff = Duration::from_secs(5);
     let mut pending_outbox: VecDeque<OutboxPointer> = VecDeque::new();
-    let mut seen = BoundedOutboxSeen::new(boot_visible_ids, SEEN_OUTBOX_CAP);
+    let mut seen = OutboxSeenTracker::new(boot_visible_ids);
+    let mut need_outbox_scan = false;
+
+    if !initial_notifs.is_empty() {
+        enqueue_notifications(
+            initial_notifs,
+            &instance_id,
+            &seen,
+            &mut pending_outbox,
+            &mut need_outbox_scan,
+        );
+    }
 
     let mut prune_ticker = tokio::time::interval(OUTBOX_PRUNE_INTERVAL);
     prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1119,7 +1326,7 @@ async fn subscriber_loop(
         let sub = match active.as_mut() {
             Some(s) => s,
             None => match connect_subscriber_client(
-                &url,
+                &template,
                 &channel,
                 &namespace,
                 false,
@@ -1128,9 +1335,12 @@ async fn subscriber_loop(
             )
             .await
             {
-                Ok((s, _)) => {
+                Ok((s, _, _)) => {
                     info!(channel = %channel, "[pg-bus] subscriber reconnected");
                     backoff = Duration::from_millis(200);
+                    // After a reconnect, scan durable outbox so no events sent
+                    // during the brief disconnect window are skipped.
+                    need_outbox_scan = true;
                     active = Some(s);
                     active.as_mut().unwrap()
                 }
@@ -1140,7 +1350,7 @@ async fn subscriber_loop(
                     }
                     warn!(
                         channel = %channel,
-                        target = %redact_url_credentials(&url),
+                        target = %template.redacted_target,
                         error = %e,
                         retry_ms = backoff.as_millis() as u64,
                         "[pg-bus] subscriber reconnect failed"
@@ -1156,27 +1366,78 @@ async fn subscriber_loop(
             },
         };
 
-        // Drain pending outbox pointers in strict FIFO arrival order ONLY once
-        // at least one subscriber handler has been registered (so boot-time
-        // peer events are not consumed and discarded before wiring completes).
-        if has_handlers.load(Ordering::Acquire) {
+        if sub.overflowed.swap(false, Ordering::AcqRel) {
+            need_outbox_scan = true;
+        }
+
+        // Drain pending outbox pointers ONLY once all startup subscribers are
+        // ready (`drain_ready`). Check shutdown before every lookup AND race
+        // every in-flight lookup against `shutdown_notify`.
+        if drain_ready.load(Ordering::Acquire) {
+            if need_outbox_scan {
+                match recover_outbox_scan(
+                    &sub.client,
+                    &channel,
+                    &namespace,
+                    &instance_id,
+                    &mut seen,
+                    &dispatch_tx,
+                    &shutdown,
+                    &shutdown_notify,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        need_outbox_scan = false;
+                        // Any pending pointers already covered by the durable
+                        // scan will be skipped cheaply by `seen.should_fetch`.
+                    }
+                    Err(true) => {
+                        active = None;
+                        continue;
+                    }
+                    Err(false) => {
+                        active = None;
+                        break;
+                    }
+                }
+            }
+
             let mut outbox_err = false;
+            let mut stopped = false;
             while let Some(ptr) = pending_outbox.front().cloned() {
+                if shutdown.load(Ordering::Acquire) {
+                    stopped = true;
+                    break;
+                }
                 if !seen.should_fetch(ptr.outbox_id) {
                     pending_outbox.pop_front();
                     continue;
                 }
-                let lookup = tokio::time::timeout(
+                let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+                    [&ptr.outbox_id, &channel, &namespace];
+                let lookup_fut = tokio::time::timeout(
                     QUERY_TIMEOUT,
                     sub.client.query_opt(
                         "SELECT publish_id, instance_id, payload \
                          FROM _pylon_cluster_outbox \
                          WHERE id = $1 AND channel = $2 AND namespace = $3 \
-                           AND created_at >= NOW() - INTERVAL '10 minutes'",
-                        &[&ptr.outbox_id, &channel, &namespace],
+                           AND created_at >= NOW() - INTERVAL '2 minutes'",
+                        &params,
                     ),
-                )
-                .await;
+                );
+                let lookup = tokio::select! {
+                    biased;
+                    _ = shutdown_notify.notified() => {
+                        stopped = true;
+                        break;
+                    }
+                    res = lookup_fut => res,
+                };
+                if shutdown.load(Ordering::Acquire) {
+                    stopped = true;
+                    break;
+                }
                 match lookup {
                     Ok(Ok(Some(row))) => {
                         pending_outbox.pop_front();
@@ -1196,7 +1457,7 @@ async fn subscriber_loop(
                                     continue;
                                 }
                                 if seen.record_delivered(ptr.outbox_id, publish_id.as_deref()) {
-                                    dispatch_envelope(&handlers, env);
+                                    let _ = dispatch_tx.send(env);
                                 }
                             }
                             Err(e) => {
@@ -1243,24 +1504,50 @@ async fn subscriber_loop(
                     }
                 }
             }
+            if stopped {
+                active = None;
+                break;
+            }
             if outbox_err {
                 active = None;
                 continue;
             }
         }
 
+        let overflow_notify = Arc::clone(&sub.overflow_notify);
+        let waiting_for_handlers = (!pending_outbox.is_empty() || need_outbox_scan)
+            && !drain_ready.load(Ordering::Acquire);
+
         tokio::select! {
             biased;
-            _ = shutdown_notify.notified() => break,
-            _ = handler_ready.notified(), if !pending_outbox.is_empty() && !has_handlers.load(Ordering::Acquire) => {
-                // First handler attached while pointers were buffered — loop to drain immediately.
+            _ = shutdown_notify.notified() => {
+                active = None;
+                break;
+            }
+            _ = drain_notify.notified(), if waiting_for_handlers => {
+                // Startup handlers finished attaching — loop to drain immediately.
+            }
+            _ = overflow_notify.notified() => {
+                if sub.overflowed.swap(false, Ordering::AcqRel) {
+                    need_outbox_scan = true;
+                }
             }
             _ = prune_ticker.tick() => {
-                if let Err(e) = tokio::time::timeout(
+                let prune_fut = tokio::time::timeout(
                     QUERY_TIMEOUT,
                     sub.client.execute(OUTBOX_TTL_SQL, &[]),
-                ).await {
-                    debug!("[pg-bus] periodic outbox prune timed out: {e}");
+                );
+                tokio::select! {
+                    biased;
+                    _ = shutdown_notify.notified() => {
+                        active = None;
+                        break;
+                    }
+                    res = prune_fut => {
+                        if let Err(e) = res {
+                            debug!("[pg-bus] periodic outbox prune timed out: {e}");
+                        }
+                    }
                 }
                 seen.prune_expired(Instant::now());
             }
@@ -1274,7 +1561,13 @@ async fn subscriber_loop(
                                 Err(_) => break,
                             }
                         }
-                        enqueue_notifications(batch, &instance_id, &seen, &mut pending_outbox);
+                        enqueue_notifications(
+                            batch,
+                            &instance_id,
+                            &seen,
+                            &mut pending_outbox,
+                            &mut need_outbox_scan,
+                        );
                     }
                     None => {
                         warn!(channel = %channel, "[pg-bus] subscriber connection closed; reconnecting");
@@ -1283,11 +1576,18 @@ async fn subscriber_loop(
                 }
             }
             _ = heartbeat_ticker.tick() => {
-                let hb = tokio::time::timeout(
+                let hb_fut = tokio::time::timeout(
                     QUERY_TIMEOUT,
                     sub.client.simple_query("SELECT 1"),
-                )
-                .await;
+                );
+                let hb = tokio::select! {
+                    biased;
+                    _ = shutdown_notify.notified() => {
+                        active = None;
+                        break;
+                    }
+                    res = hb_fut => res,
+                };
                 match hb {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
@@ -1302,10 +1602,11 @@ async fn subscriber_loop(
             }
         }
     }
+    drop(active);
 }
 
 async fn best_effort_loop(
-    url: String,
+    template: PgConnectTemplate,
     channel: String,
     namespace: String,
     mut rx: tokio_mpsc::Receiver<(String, Envelope)>,
@@ -1327,7 +1628,7 @@ async fn best_effort_loop(
         };
 
         if active.is_none() {
-            match connect_bus_client(&url, &shutdown, &shutdown_notify).await {
+            match connect_bus_client(&template, &shutdown, &shutdown_notify).await {
                 Ok(c) => {
                     let _ = ensure_outbox_table(&c.client).await;
                     active = Some(c);
@@ -1457,11 +1758,12 @@ mod tests {
     }
 
     #[test]
-    fn seen_tracker_blocks_boot_visible_and_duplicates_without_dropping_out_of_order_commits() {
+    fn seen_tracker_blocks_boot_visible_and_duplicates_for_full_retention_without_numeric_floor() {
         // Boot snapshot observed ID 42 already committed, while ID 41 was still
         // in-flight (NOT in boot_visible_ids).
-        let mut seen = BoundedOutboxSeen::new(vec![42], 3);
+        let mut seen = OutboxSeenTracker::new(vec![42]);
         let mut pending = VecDeque::new();
+        let mut need_scan = false;
 
         let boot_replay = serde_json::to_string(&OutboxPointer {
             outbox_id: 42,
@@ -1489,25 +1791,41 @@ mod tests {
             "self-1",
             &seen,
             &mut pending,
+            &mut need_scan,
         );
+        assert!(!need_scan);
         // 42 blocked (pre-boot), 43 blocked (self), 41 and 44 accepted in exact arrival order!
         let ids: Vec<i64> = pending.iter().map(|p| p.outbox_id).collect();
         assert_eq!(ids, vec![41, 44]);
 
-        // Duplicate outbox_id or duplicate publish_id is rejected.
+        // Duplicate outbox_id or duplicate publish_id is rejected for the full
+        // retention window (no count-based eviction while row is eligible!).
         assert!(seen.record_delivered(44, Some("pub-a")));
         assert!(!seen.should_fetch(44));
         assert!(!seen.record_delivered(44, Some("pub-a")));
         assert!(!seen.record_delivered(45, Some("pub-a")));
 
-        // Even after capacity eviction (cap = 3) removes earlier seen entries,
-        // an unseen lower ID (e.g. long-running tx ID 40 committing late) MUST
+        // An unseen lower ID (e.g. long-running tx ID 40 committing late) MUST
         // STILL be accepted for first delivery (no numeric floor!).
-        assert!(seen.record_delivered(50, Some("pub-b")));
-        assert!(seen.record_delivered(51, Some("pub-c")));
-        assert!(seen.record_delivered(52, Some("pub-d")));
         assert!(seen.should_fetch(40));
         assert!(seen.record_delivered(40, Some("pub-late")));
+
+        // Overflowing the in-memory pending queue triggers durable outbox scan
+        // instead of silently evicting the oldest pointer.
+        let mut overflow_q = VecDeque::new();
+        let mut overflow_flag = false;
+        let batch: Vec<String> = (1000..1000 + MAX_PENDING_OUTBOX as i64 + 5)
+            .map(|id| {
+                serde_json::to_string(&OutboxPointer {
+                    outbox_id: id,
+                    instance_id: "peer-1".into(),
+                })
+                .unwrap()
+            })
+            .collect();
+        enqueue_notifications(batch, "self-1", &seen, &mut overflow_q, &mut overflow_flag);
+        assert!(overflow_flag);
+        assert_eq!(overflow_q.front().unwrap().outbox_id, 1000);
     }
 
     #[test]

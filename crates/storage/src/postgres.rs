@@ -1110,6 +1110,11 @@ pub mod live {
                 .keepalives_retries(retries);
         }
         if ssl.use_tls {
+            // Whenever TLS is enabled (including `sslrootcert=system` without an
+            // explicit `sslmode`), require TLS rather than letting the driver's
+            // default `Prefer` mode silently downgrade to plaintext if a peer
+            // refuses SSL (CWE-319).
+            config.ssl_mode(tokio_postgres::config::SslMode::Require);
             let mut roots = rustls::RootCertStore::empty();
             if let Some(path) = ssl.ca_path.as_deref() {
                 // Explicit CA file — replace native roots with this
@@ -1497,6 +1502,60 @@ pub mod live {
             assert!(ssl.use_tls);
             assert_eq!(ssl.ca_path.as_deref(), Some("/etc/pylon/ca.pem"));
             assert_eq!(cleaned, "postgres://h/db?sslmode=require");
+        }
+
+        #[test]
+        fn sslrootcert_system_without_sslmode_requires_tls_and_fails_on_refusal() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            // Mock Postgres server that declines TLS by replying `'N'` to the
+            // 8-byte SSLRequest packet. If the client wrongly stayed on
+            // `SslMode::Prefer`, it would proceed to send a plaintext Startup
+            // message; under `SslMode::Require`, it must abort immediately.
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().unwrap().port();
+            let saw_plaintext_startup =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = std::sync::Arc::clone(&saw_plaintext_startup);
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut req = [0u8; 8];
+                    if stream.read_exact(&mut req).is_ok() {
+                        // Decline SSL negotiation.
+                        let _ = stream.write_all(b"N");
+                        let _ = stream.flush();
+                        // Any further bytes mean the client fell back to plaintext!
+                        let mut extra = [0u8; 4];
+                        if let Ok(n) = stream.read(&mut extra) {
+                            if n > 0 {
+                                saw_flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let url = format!("postgres://u:p@127.0.0.1:{port}/db?sslrootcert=system");
+            let (cfg, tls) = super::pg_connect_config_with_keepalives(
+                &url,
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(2),
+                3,
+            )
+            .expect("config must parse");
+            assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Require);
+            assert!(tls.is_some());
+
+            let err = super::connect_pg(&url)
+                .err()
+                .expect("peer TLS refusal must fail");
+            let _ = server.join();
+            assert!(
+                !saw_plaintext_startup.load(std::sync::atomic::Ordering::Acquire),
+                "client must not fall back to plaintext after TLS refusal (err={err})"
+            );
         }
     }
 

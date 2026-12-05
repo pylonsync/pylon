@@ -3554,8 +3554,10 @@ fn start_server(
     // reconcile() backstop is the only mechanism that eventually
     // closes the gap (on next reconnect / tab-refocus). Live UX
     // requires the bus.
-    let cluster_bus: Arc<dyn pylon_cluster::ClusterBus> =
-        build_cluster_bus(&runtime.manifest().name);
+    let (cluster_bus, pg_cluster_bus): (
+        Arc<dyn pylon_cluster::ClusterBus>,
+        Option<Arc<crate::pg_bus::PgBus>>,
+    ) = build_cluster_bus(&runtime.manifest().name);
     // Messages between shards on different machines travel on the bus too.
     if let Some(host) = &wasm_shards {
         host.attach_bus(Arc::clone(&cluster_bus));
@@ -3642,6 +3644,11 @@ fn start_server(
         Some(Arc::clone(&reactive_registry)),
         Some(Arc::clone(&policy_engine)),
     );
+    // All startup subscribers (shard host + datastore fanout) are now wired;
+    // release any startup peer notifications buffered by PgBus in FIFO order.
+    if let Some(pg) = &pg_cluster_bus {
+        pg.start_draining();
+    }
     // App-facing email: backs the function runner's ctx.email.send hook,
     // reading PYLON_EMAIL_* only (arbitrary recipient + body → must be the
     // customer's own provider). One identity across the FFI boundary into
@@ -10740,7 +10747,12 @@ fn json_error(code: &str, message: &str) -> String {
 /// you ask for cluster fanout but Redis is unreachable. Better to
 /// surface the misconfiguration loudly than to silently degrade to
 /// single-machine mode where peer machines stay deaf.
-fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> {
+fn build_cluster_bus(
+    manifest_name: &str,
+) -> (
+    Arc<dyn pylon_cluster::ClusterBus>,
+    Option<Arc<crate::pg_bus::PgBus>>,
+) {
     let url = std::env::var("PYLON_CLUSTER_BUS").unwrap_or_default();
     if url.is_empty() {
         let required = std::env::var("PYLON_CLUSTER_REQUIRED")
@@ -10755,7 +10767,7 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
         tracing::info!(
             "[cluster] PYLON_CLUSTER_BUS unset — running with single-machine fanout (NoopBus)"
         );
-        return Arc::new(pylon_cluster::NoopBus::new());
+        return (Arc::new(pylon_cluster::NoopBus::new()), None);
     }
     let namespace = std::env::var("PYLON_CLUSTER_NAMESPACE").ok();
     if url == "relay" || url == "durable-object" {
@@ -10771,7 +10783,7 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
             })
             .unwrap_or_else(|| manifest_name.to_string());
         match pylon_cluster::RelayBus::connect(&relay_url, &relay_secret, &relay_app) {
-            Ok(bus) => Arc::new(bus),
+            Ok(bus) => (Arc::new(bus), None),
             Err(error) => {
                 tracing::error!(
                     "[cluster] durable relay failed to connect: {error}. Refusing to boot."
@@ -10792,8 +10804,12 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
                     std::process::exit(1);
                 }
             };
-        match crate::pg_bus::PgBus::connect(&pg_url, namespace.as_deref()) {
-            Ok(bus) => Arc::new(bus),
+        match crate::pg_bus::PgBus::connect_deferred(&pg_url, namespace.as_deref()) {
+            Ok(bus) => {
+                let pg = Arc::new(bus);
+                let dyn_bus: Arc<dyn pylon_cluster::ClusterBus> = pg.clone();
+                (dyn_bus, Some(pg))
+            }
             Err(e) => {
                 tracing::error!(
                     "[cluster] PYLON_CLUSTER_BUS (postgres {}) failed to connect: {e}. \
@@ -10807,7 +10823,7 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
         }
     } else if url.starts_with("redis://") || url.starts_with("rediss://") {
         match pylon_cluster::RedisBus::connect(&url, namespace.as_deref()) {
-            Ok(bus) => Arc::new(bus),
+            Ok(bus) => (Arc::new(bus), None),
             Err(e) => {
                 tracing::error!(
                     "[cluster] PYLON_CLUSTER_BUS=\"{}\" failed to connect: {e}. \
