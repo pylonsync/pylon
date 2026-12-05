@@ -105,7 +105,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     let serverSeq = 10;
     let conflictTriggered = false;
     const conflicts: SyncConflict[] = [];
-    let rowInsideOnConflict: Record<string, unknown> | null = null;
+    const rowsInsideOnConflict: Array<Record<string, unknown> | null> = [];
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -229,7 +229,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       conflictDetection: true,
       onConflict: (c) => {
         conflicts.push(c);
-        rowInsideOnConflict = engine?.store.get("Note", "n1") ?? null;
+        rowsInsideOnConflict.push(engine?.store.get("Note", "n1") ?? null);
       },
     });
     await engine.start();
@@ -259,7 +259,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
 
     // Assert direct conflict snapshot convergence synchronously inside
     // onConflict — BEFORE the async catch-up pull runs!
-    expect(rowInsideOnConflict).toEqual({ id: "n1", title: "v2-server" });
+    expect(rowsInsideOnConflict).toEqual([{ id: "n1", title: "v2-server" }]);
 
     // Assert conflict itself triggered the catch-up pull BEFORE calling retryWrite.
     await flushMicrotasks();
