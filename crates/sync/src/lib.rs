@@ -1261,9 +1261,23 @@ impl ChangeLog {
         if event.seq > *seq {
             *seq = event.seq;
         }
-        self.held_bytes
-            .fetch_add(event_bytes(&event), std::sync::atomic::Ordering::Relaxed);
-        events.push_back(event);
+        let bytes = event_bytes(&event);
+        // Maintain ascending `seq` order so `pull()`'s binary search
+        // (`partition_point(|e| e.seq <= since)`) never skips a lower-seq peer
+        // event that arrived after a higher-seq event.
+        match events.back() {
+            Some(last) if event.seq < last.seq => {
+                let pos = events.partition_point(|e| e.seq <= event.seq);
+                self.held_bytes
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                events.insert(pos, event);
+            }
+            _ => {
+                self.held_bytes
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                events.push_back(event);
+            }
+        }
         self.evict(&mut events);
     }
 
@@ -2755,7 +2769,8 @@ mod tests {
 
     #[test]
     fn check_row_conflict_detects_gap_after_out_of_order_peer_eviction() {
-        // Capacity-2 ring: seq 12 (t1), seq 13 (t2), seq 11 (t3) -> ring holds [13, 11].
+        // Capacity-2 ring: seq 12 (t1), seq 13 (t2), seq 11 (t3).
+        // Sorted insertion keeps the two newest seqs [12, 13] and evicts seq 11 (t3).
         let log = ChangeLog::with_capacity(2);
         for (seq, row_id) in [(12, "t1"), (13, "t2"), (11, "t3")] {
             log.append_peer(ChangeEvent {
@@ -2768,9 +2783,14 @@ mod tests {
                 timestamp: "2026-01-01T00:00:00Z".into(),
             });
         }
-        // Seq 12 was evicted; must return HistoryUnavailable, NOT Clean.
+        // Seq 12 is still retained in the ring.
         assert_eq!(
             log.check_row_conflict("Task", "t1", 10),
+            RowConflictCheck::Modified { server_seq: 12 }
+        );
+        // Seq 11 (t3) was evicted; must return HistoryUnavailable, NOT Clean.
+        assert_eq!(
+            log.check_row_conflict("Task", "t3", 10),
             RowConflictCheck::HistoryUnavailable { server_seq: 13 }
         );
     }
@@ -2874,15 +2894,54 @@ mod tests {
             prev_data: None,
             timestamp: "2026-01-01T00:00:00Z".into(),
         };
-        let disk = std::sync::Arc::new(StaticDisk(vec![ev(3, "t3"), ev(4, "t4")]));
+        let disk = std::sync::Arc::new(StaticDisk(vec![ev(2, "t2"), ev(4, "t4")]));
         let log = ChangeLog::with_capacity(2).with_store(disk);
-        log.append_peer(ev(3, "t3"));
+        log.append_peer(ev(2, "t2"));
         log.append_peer(ev(4, "t4"));
-        log.append_peer(ev(2, "t2")); // evicts seq 3 from cap-2 ring -> ring holds [4, 2]
+        log.append_peer(ev(3, "t3")); // sorted [2, 3, 4] -> evicts 2 (on disk); ring holds [3, 4]
 
         assert_eq!(
             log.check_row_conflict("Task", "t99", 1),
             RowConflictCheck::Clean
         );
+    }
+
+    #[test]
+    fn pull_returns_out_of_order_peer_events_in_seq_order() {
+        let log = ChangeLog::new();
+        // Higher seq arrives before lower seq (e.g. out-of-order cluster delivery).
+        log.append_peer(ChangeEvent {
+            seq: 10,
+            entity: "Task".into(),
+            row_id: "t10".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "t10"})),
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:02Z".into(),
+        });
+        log.append_peer(ChangeEvent {
+            seq: 9,
+            entity: "Task".into(),
+            row_id: "t9".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "t9"})),
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:01Z".into(),
+        });
+
+        let pulled = log.pull(&SyncCursor { last_seq: 0 }, 10).unwrap();
+        let seqs: Vec<u64> = pulled.changes.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![9, 10]);
+        assert_eq!(pulled.cursor.last_seq, 10);
+
+        // One-event pagination from seq 8 must return seq 9 first, then seq 10.
+        let page1 = log.pull(&SyncCursor { last_seq: 8 }, 1).unwrap();
+        assert_eq!(page1.changes.len(), 1);
+        assert_eq!(page1.changes[0].seq, 9);
+        assert!(page1.has_more);
+        let page2 = log.pull(&page1.cursor, 1).unwrap();
+        assert_eq!(page2.changes.len(), 1);
+        assert_eq!(page2.changes[0].seq, 10);
+        assert!(!page2.has_more);
     }
 }

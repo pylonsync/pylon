@@ -1332,6 +1332,7 @@ pub mod live {
         };
 
         let mut use_tls = false;
+        let mut explicit_disable = false;
         let mut ca_path: Option<String> = None;
         let mut kept: Vec<String> = Vec::new();
         for pair in query.split('&') {
@@ -1345,12 +1346,16 @@ pub mod live {
             match k {
                 "sslmode" => match v.to_ascii_lowercase().as_str() {
                     "disable" | "allow" => {
-                        // Caller said "no TLS" — pass through to the
-                        // postgres crate, which knows `disable`.
+                        // Explicit `sslmode=disable` takes precedence even when
+                        // `sslrootcert` is also present in the URL.
+                        explicit_disable = true;
+                        use_tls = false;
+                        ca_path = None;
                         kept.push("sslmode=disable".to_string());
                     }
                     "prefer" => {
                         // Postgres crate's default; let it through.
+                        explicit_disable = false;
                         kept.push("sslmode=prefer".to_string());
                     }
                     "require" | "verify-ca" | "verify-full" | "" => {
@@ -1358,6 +1363,7 @@ pub mod live {
                         // accepts `require`; verify-* would be
                         // rejected. Normalize to `require` and let
                         // our TLS connector handle cert verification.
+                        explicit_disable = false;
                         use_tls = true;
                         kept.push("sslmode=require".to_string());
                     }
@@ -1365,25 +1371,28 @@ pub mod live {
                         tracing::warn!(
                             "[pg] unknown sslmode='{other}' — defaulting to require + TLS"
                         );
+                        explicit_disable = false;
                         use_tls = true;
                         kept.push("sslmode=require".to_string());
                     }
                 },
                 "sslrootcert" => {
-                    if v.is_empty() || v == "system" {
-                        // Use the OS trust store. Matches libpq when
-                        // `sslrootcert` is unset.
-                    } else {
-                        // Explicit CA file — captured here, loaded
-                        // by connect_pg at connect time. Decoding
-                        // the URL would be over-engineered (the
-                        // path is filesystem-local, not URL-encoded
-                        // in practice). Strip from the cleaned URL
-                        // because the postgres crate would error on
-                        // it.
-                        ca_path = Some(v.to_string());
+                    if !explicit_disable {
+                        if v.is_empty() || v == "system" {
+                            // Use the OS trust store. Matches libpq when
+                            // `sslrootcert` is unset.
+                        } else {
+                            // Explicit CA file — captured here, loaded
+                            // by connect_pg at connect time. Decoding
+                            // the URL would be over-engineered (the
+                            // path is filesystem-local, not URL-encoded
+                            // in practice). Strip from the cleaned URL
+                            // because the postgres crate would error on
+                            // it.
+                            ca_path = Some(v.to_string());
+                        }
+                        use_tls = true;
                     }
-                    use_tls = true;
                 }
                 _ => {
                     // Forward everything else (search_path, application_name,
@@ -1505,57 +1514,118 @@ pub mod live {
         }
 
         #[test]
+        fn explicit_sslmode_disable_takes_precedence_over_sslrootcert() {
+            for url in [
+                "postgres://h/db?sslmode=disable&sslrootcert=system",
+                "postgres://h/db?sslrootcert=system&sslmode=disable",
+                "postgres://h/db?sslmode=disable&sslrootcert=/etc/pylon/ca.pem",
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&sslmode=disable",
+            ] {
+                let (cleaned, ssl) = parse_pg_url_ssl(url);
+                assert!(!ssl.use_tls, "disable must win for {url}");
+                assert!(ssl.ca_path.is_none(), "disable must drop ca_path for {url}");
+                assert_eq!(cleaned, "postgres://h/db?sslmode=disable");
+                let (cfg, tls) = super::pg_connect_config_with_keepalives(
+                    url,
+                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(2),
+                    3,
+                )
+                .expect("config must parse");
+                assert_eq!(
+                    cfg.get_ssl_mode(),
+                    tokio_postgres::config::SslMode::Disable,
+                    "disable mode must survive build_pg_config_and_tls for {url}"
+                );
+                assert!(tls.is_none());
+            }
+        }
+
+        #[test]
         fn sslrootcert_system_without_sslmode_requires_tls_and_fails_on_refusal() {
             use std::io::{Read, Write};
             use std::net::TcpListener;
+            use std::time::{Duration, Instant};
 
-            // Mock Postgres server that declines TLS by replying `'N'` to the
-            // 8-byte SSLRequest packet. If the client wrongly stayed on
-            // `SslMode::Prefer`, it would proceed to send a plaintext Startup
-            // message; under `SslMode::Require`, it must abort immediately.
+            // Postgres v3 SSLRequest packet: length=8, code=80877103 (0x04d2162f).
+            const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+
+            // Mock Postgres server with a bounded accept wait that verifies the
+            // SSLRequest, replies `'N'` (TLS refused), and requires clean EOF
+            // without any plaintext Startup fallback.
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
             let port = listener.local_addr().unwrap().port();
-            let saw_plaintext_startup =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let saw_flag = std::sync::Arc::clone(&saw_plaintext_startup);
-            let server = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut req = [0u8; 8];
-                    if stream.read_exact(&mut req).is_ok() {
-                        // Decline SSL negotiation.
-                        let _ = stream.write_all(b"N");
-                        let _ = stream.flush();
-                        // Any further bytes mean the client fell back to plaintext!
-                        let mut extra = [0u8; 4];
-                        if let Ok(n) = stream.read(&mut extra) {
-                            if n > 0 {
-                                saw_flag.store(true, std::sync::atomic::Ordering::Release);
+            let server = std::thread::spawn(move || -> Result<(), String> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Err("timed out waiting for client dial".into());
                             }
+                            std::thread::sleep(Duration::from_millis(10));
                         }
+                        Err(e) => return Err(format!("accept failed: {e}")),
                     }
+                };
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("set blocking: {e}"))?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|e| format!("set read timeout: {e}"))?;
+                let mut req = [0u8; 8];
+                stream
+                    .read_exact(&mut req)
+                    .map_err(|e| format!("did not receive SSLRequest: {e}"))?;
+                if req != PG_SSL_REQUEST {
+                    return Err(format!("unexpected initial packet: {req:?}"));
+                }
+                stream
+                    .write_all(b"N")
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| format!("failed to send TLS refusal: {e}"))?;
+                let mut extra = [0u8; 4];
+                match stream.read(&mut extra) {
+                    Ok(0) => Ok(()),
+                    Ok(n) => Err(format!(
+                        "client fell back to plaintext after TLS refusal ({n} bytes: {:?})",
+                        &extra[..n]
+                    )),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("unexpected read error after refusal: {e}")),
                 }
             });
 
             let url = format!("postgres://u:p@127.0.0.1:{port}/db?sslrootcert=system");
             let (cfg, tls) = super::pg_connect_config_with_keepalives(
                 &url,
-                std::time::Duration::from_secs(10),
-                std::time::Duration::from_secs(2),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
                 3,
             )
             .expect("config must parse");
             assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Require);
             assert!(tls.is_some());
 
-            let err = super::connect_pg(&url)
+            let _err = super::connect_pg(&url)
                 .err()
                 .expect("peer TLS refusal must fail");
-            let _ = server.join();
-            assert!(
-                !saw_plaintext_startup.load(std::sync::atomic::Ordering::Acquire),
-                "client must not fall back to plaintext after TLS refusal (err={err})"
-            );
+            server
+                .join()
+                .expect("mock server thread panicked")
+                .expect("mock server must observe valid SSLRequest refusal and clean close");
         }
     }
 

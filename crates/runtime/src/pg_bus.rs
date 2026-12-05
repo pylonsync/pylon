@@ -102,6 +102,15 @@ const BEST_EFFORT_QUEUE_CAP: usize = 256;
 /// durable outbox catch-up recovery (`ORDER BY id ASC`).
 const MAX_PENDING_OUTBOX: usize = 512;
 
+/// Bounded capacity of decoded envelopes handed off to `pylon-pg-bus-dispatch`.
+/// When full, subscriber draining pauses via backpressure without blocking the
+/// `tokio-postgres` connection driver or marking envelopes delivered early.
+const DISPATCH_QUEUE_CAP: usize = 256;
+
+/// Bounded page size for durable outbox overflow/reconnect recovery scans so
+/// large backlogs make incremental progress without timing out.
+const OUTBOX_SCAN_PAGE_SIZE: i64 = 128;
+
 /// Retention window for `_pylon_cluster_outbox` rows (matched in SQL).
 const OUTBOX_TTL: Duration = Duration::from_secs(120);
 
@@ -423,6 +432,7 @@ fn spawn_subscriber_driver<S, T>(
     notif_tx: tokio_mpsc::Sender<String>,
     overflowed: Arc<AtomicBool>,
     overflow_notify: Arc<Notify>,
+    boot_arrived_ids: Arc<Mutex<Option<HashSet<i64>>>>,
 ) -> JoinHandle<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -435,11 +445,23 @@ where
                     if n.channel() != ch_filter {
                         continue;
                     }
+                    let payload = n.payload().to_string();
+                    // During the brief boot `LISTEN → snapshot` window, record
+                    // every arrived outbox ID unconditionally (independent of
+                    // the 512-slot `notif_tx` buffer) so a startup burst cannot
+                    // drop a pointer and misclassify a live commit as pre-boot.
+                    if let Ok(mut guard) = boot_arrived_ids.lock() {
+                        if let Some(set) = guard.as_mut() {
+                            if let Ok(ptr) = decode_notification(&payload) {
+                                set.insert(ptr.outbox_id);
+                            }
+                        }
+                    }
                     // CRITICAL: Never `.await` on `notif_tx.send(...)` here!
                     // Suspending the connection driver stalls SQL query replies
                     // on the same connection. Use non-blocking `try_send`, and
                     // on `Full` signal durable outbox catch-up recovery instead.
-                    match notif_tx.try_send(n.payload().to_string()) {
+                    match notif_tx.try_send(payload) {
                         Ok(()) => {}
                         Err(tokio_mpsc::error::TrySendError::Full(_)) => {
                             overflowed.store(true, Ordering::Release);
@@ -462,9 +484,10 @@ where
 /// exact pre-activation commit-visibility set without a replay gap:
 /// 1. Execute `LISTEN` FIRST so every commit after activation emits a `NOTIFY`.
 /// 2. Query commit-visible rows within `OUTBOX_TTL`.
-/// 3. Drain any `NOTIFY` pointers received between step 1 and step 2 — those
-///    committed AFTER `LISTEN` activated, so exclude them from `boot_visible_ids`
-///    and return them as initial live pointers!
+/// 3. Exclude every ID recorded in `boot_arrived_ids` (unconditionally
+///    populated by the driver independent of the 512-slot queue) from
+///    `boot_visible_ids` so startup bursts never misclassify live commits as
+///    pre-subscription rows while genuinely pre-boot rows stay excluded.
 async fn connect_subscriber_client(
     template: &PgConnectTemplate,
     channel: &str,
@@ -485,6 +508,8 @@ async fn connect_subscriber_client(
         let (notif_tx, notif_rx) = tokio_mpsc::channel::<String>(MAX_PENDING_OUTBOX);
         let overflowed = Arc::new(AtomicBool::new(false));
         let overflow_notify = Arc::new(Notify::new());
+        let boot_arrived_ids: Arc<Mutex<Option<HashSet<i64>>>> =
+            Arc::new(Mutex::new(capture_boot_visible.then(HashSet::new)));
         let active_client;
         let driver = if let Some(tls) = tls_opt {
             let (client, connection) = config
@@ -498,6 +523,7 @@ async fn connect_subscriber_client(
                 notif_tx,
                 Arc::clone(&overflowed),
                 Arc::clone(&overflow_notify),
+                Arc::clone(&boot_arrived_ids),
             )
         } else {
             let (client, connection) = config
@@ -511,6 +537,7 @@ async fn connect_subscriber_client(
                 notif_tx,
                 Arc::clone(&overflowed),
                 Arc::clone(&overflow_notify),
+                Arc::clone(&boot_arrived_ids),
             )
         };
 
@@ -533,7 +560,8 @@ async fn connect_subscriber_client(
         listen_channel(&active.client, &channel_owned).await?;
 
         // Step 2 & 3: Snapshot commit-visible rows within the retention window,
-        // then remove any IDs whose `NOTIFY` arrived after `LISTEN` activated.
+        // then remove any IDs that arrived via `NOTIFY` after `LISTEN` activated
+        // (tracked unconditionally in `boot_arrived_ids` even on queue overflow).
         let mut boot_visible_ids = Vec::new();
         let mut initial_notifs = Vec::new();
         if capture_boot_visible {
@@ -547,7 +575,11 @@ async fn connect_subscriber_client(
                 )
                 .await
                 .map_err(|e| format!("snapshot post-LISTEN outbox visibility: {e}"))?;
-            let mut arrived_ids: HashSet<i64> = HashSet::new();
+            let mut arrived_ids = boot_arrived_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
             while let Ok(raw) = active.notif_rx.try_recv() {
                 if let Ok(ptr) = decode_notification(&raw) {
                     arrived_ids.insert(ptr.outbox_id);
@@ -830,18 +862,20 @@ impl PgBus {
         let (be_tx, be_rx) = tokio_mpsc::channel::<(String, Envelope)>(BEST_EFFORT_QUEUE_CAP);
         let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        // Dedicated non-Tokio OS thread for subscriber callback execution so
-        // synchronous Postgres calls inside handlers (e.g. `session-changed` ->
-        // `lift_admin`) never panic inside a Tokio worker context while
-        // preserving strict FIFO envelope delivery order.
-        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<Envelope>();
+        // Dedicated non-Tokio OS thread with a BOUNDED handoff channel for
+        // subscriber callback execution:
+        // - Runs outside Tokio so synchronous Postgres calls inside handlers
+        //   (e.g. `session-changed` -> `lift_admin`) never panic.
+        // - Bounded (`DISPATCH_QUEUE_CAP`) so slow callbacks apply backpressure
+        //   to subscriber draining without blocking the PG connection driver.
+        let (dispatch_tx, mut dispatch_rx) = tokio_mpsc::channel::<Envelope>(DISPATCH_QUEUE_CAP);
         {
             let handlers_ref = Arc::clone(&handlers);
             let shutdown_ref = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name("pylon-pg-bus-dispatch".into())
                 .spawn(move || {
-                    while let Ok(env) = dispatch_rx.recv() {
+                    while let Some(env) = dispatch_rx.blocking_recv() {
                         if shutdown_ref.load(Ordering::Acquire) {
                             break;
                         }
@@ -1206,81 +1240,133 @@ fn enqueue_notifications(
     }
 }
 
-/// Recover all unread peer rows from `_pylon_cluster_outbox` in ascending ID
-/// order after an in-memory notification queue overflow.
-async fn recover_outbox_scan(
+enum ScanPageOutcome {
+    /// Page had fewer than `OUTBOX_SCAN_PAGE_SIZE` rows; full window covered.
+    Complete,
+    /// Page was full; caller should continue scanning from updated `scan_after_id`.
+    MorePages,
+    /// Transient transport/timeout error; reconnect and resume from `scan_after_id`.
+    TransientError,
+    /// Non-transient SQL/permission error; keep recovery pending and retry after
+    /// backoff without blocking ordinary notification delivery.
+    RetryLater,
+    /// Bus shutting down or dispatch channel closed.
+    Shutdown,
+}
+
+/// Reserve a bounded dispatch slot before marking an envelope delivered.
+async fn reserve_dispatch_permit<'a>(
+    dispatch_tx: &'a tokio_mpsc::Sender<Envelope>,
+    shutdown: &AtomicBool,
+    shutdown_notify: &Notify,
+) -> Option<tokio_mpsc::Permit<'a, Envelope>> {
+    if shutdown.load(Ordering::Acquire) {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown_notify.notified() => None,
+        res = dispatch_tx.reserve() => res.ok(),
+    }
+}
+
+/// Recover one bounded page (`OUTBOX_SCAN_PAGE_SIZE`) of unread peer rows from
+/// `_pylon_cluster_outbox` in ascending ID order after an in-memory notification
+/// overflow or reconnect, preserving `scan_after_id` progress across retries.
+#[allow(clippy::too_many_arguments)]
+async fn recover_outbox_scan_page(
     client: &Client,
     channel: &str,
     namespace: &str,
     instance_id: &str,
+    scan_after_id: &mut i64,
     seen: &mut OutboxSeenTracker,
-    dispatch_tx: &std::sync::mpsc::Sender<Envelope>,
+    dispatch_tx: &tokio_mpsc::Sender<Envelope>,
     shutdown: &AtomicBool,
     shutdown_notify: &Notify,
-) -> Result<(), bool> {
+) -> ScanPageOutcome {
     if shutdown.load(Ordering::Acquire) {
-        return Err(false);
+        return ScanPageOutcome::Shutdown;
     }
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&channel, &namespace];
+    let after_id = *scan_after_id;
+    let limit = OUTBOX_SCAN_PAGE_SIZE;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&channel, &namespace, &after_id, &limit];
     let query_fut = tokio::time::timeout(
         QUERY_TIMEOUT,
         client.query(
             "SELECT id, publish_id, instance_id, payload \
              FROM _pylon_cluster_outbox \
              WHERE channel = $1 AND namespace = $2 \
+               AND id > $3 \
                AND created_at >= NOW() - INTERVAL '2 minutes' \
-             ORDER BY id ASC",
+             ORDER BY id ASC \
+             LIMIT $4",
             &params,
         ),
     );
     let rows = tokio::select! {
         biased;
-        _ = shutdown_notify.notified() => return Err(false),
+        _ = shutdown_notify.notified() => return ScanPageOutcome::Shutdown,
         res = query_fut => match res {
             Ok(Ok(rows)) => rows,
             Ok(Err(e)) => {
                 if is_transient_lookup_error(&e) {
-                    warn!(error = %e, "[pg-bus] transient outbox overflow scan error; reconnecting");
-                    return Err(true);
+                    warn!(error = %e, after_id, "[pg-bus] transient outbox recovery page error; reconnecting");
+                    return ScanPageOutcome::TransientError;
                 }
-                error!(error = %e, "[pg-bus] permanent outbox overflow scan error");
-                return Ok(());
+                error!(error = %e, after_id, "[pg-bus] outbox recovery page error; scheduling backed-off retry");
+                return ScanPageOutcome::RetryLater;
             }
             Err(_) => {
-                warn!("[pg-bus] outbox overflow scan timed out; reconnecting");
-                return Err(true);
+                warn!(after_id, "[pg-bus] outbox recovery page timed out; reconnecting");
+                return ScanPageOutcome::TransientError;
             }
         },
     };
+    let page_len = rows.len() as i64;
     for row in rows {
         if shutdown.load(Ordering::Acquire) {
-            return Err(false);
+            return ScanPageOutcome::Shutdown;
         }
         let id: i64 = row.get(0);
         let publish_id: Option<String> = row.get(1);
         let row_instance_id: String = row.get(2);
         let payload: String = row.get(3);
         if row_instance_id == instance_id || !seen.should_fetch(id) {
+            *scan_after_id = id;
             continue;
         }
         match serde_json::from_str::<Envelope>(&payload) {
             Ok(env) if env.instance_id == row_instance_id => {
+                let Some(permit) =
+                    reserve_dispatch_permit(dispatch_tx, shutdown, shutdown_notify).await
+                else {
+                    return ScanPageOutcome::Shutdown;
+                };
                 if seen.record_delivered(id, publish_id.as_deref()) {
-                    let _ = dispatch_tx.send(env);
+                    permit.send(env);
                 }
+                *scan_after_id = id;
             }
             Ok(_) => {
                 warn!(
                     outbox_id = id,
                     "[pg-bus] outbox envelope instance_id mismatch; skipping"
                 );
+                *scan_after_id = id;
             }
             Err(e) => {
                 warn!(outbox_id = id, error = %e, "[pg-bus] malformed outbox envelope JSON");
+                *scan_after_id = id;
             }
         }
     }
-    Ok(())
+    if page_len >= OUTBOX_SCAN_PAGE_SIZE {
+        ScanPageOutcome::MorePages
+    } else {
+        ScanPageOutcome::Complete
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1292,7 +1378,7 @@ async fn subscriber_loop(
     mut active: Option<ActiveSubscriber>,
     boot_visible_ids: Vec<i64>,
     initial_notifs: Vec<String>,
-    dispatch_tx: std::sync::mpsc::Sender<Envelope>,
+    dispatch_tx: tokio_mpsc::Sender<Envelope>,
     drain_ready: Arc<AtomicBool>,
     drain_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
@@ -1303,6 +1389,9 @@ async fn subscriber_loop(
     let mut pending_outbox: VecDeque<OutboxPointer> = VecDeque::new();
     let mut seen = OutboxSeenTracker::new(boot_visible_ids);
     let mut need_outbox_scan = false;
+    let mut scan_after_id: i64 = 0;
+    let mut scan_backoff = Duration::from_secs(1);
+    let mut scan_retry_at: Option<Instant> = None;
 
     if !initial_notifs.is_empty() {
         enqueue_notifications(
@@ -1338,9 +1427,14 @@ async fn subscriber_loop(
                 Ok((s, _, _)) => {
                     info!(channel = %channel, "[pg-bus] subscriber reconnected");
                     backoff = Duration::from_millis(200);
-                    // After a reconnect, scan durable outbox so no events sent
-                    // during the brief disconnect window are skipped.
-                    need_outbox_scan = true;
+                    // After a reconnect, ensure a durable outbox scan covers any
+                    // events missed while disconnected (preserving in-progress
+                    // `scan_after_id` if a scan was already underway).
+                    if !need_outbox_scan {
+                        need_outbox_scan = true;
+                        scan_after_id = 0;
+                    }
+                    scan_retry_at = None;
                     active = Some(s);
                     active.as_mut().unwrap()
                 }
@@ -1367,39 +1461,71 @@ async fn subscriber_loop(
         };
 
         if sub.overflowed.swap(false, Ordering::AcqRel) {
-            need_outbox_scan = true;
+            if !need_outbox_scan {
+                need_outbox_scan = true;
+                scan_after_id = 0;
+            }
+            scan_retry_at = None;
         }
 
-        // Drain pending outbox pointers ONLY once all startup subscribers are
-        // ready (`drain_ready`). Check shutdown before every lookup AND race
-        // every in-flight lookup against `shutdown_notify`.
+        // Drain durable recovery pages and pending outbox pointers ONLY once
+        // all startup subscribers are ready (`drain_ready`).
         if drain_ready.load(Ordering::Acquire) {
-            if need_outbox_scan {
-                match recover_outbox_scan(
-                    &sub.client,
-                    &channel,
-                    &namespace,
-                    &instance_id,
-                    &mut seen,
-                    &dispatch_tx,
-                    &shutdown,
-                    &shutdown_notify,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        need_outbox_scan = false;
-                        // Any pending pointers already covered by the durable
-                        // scan will be skipped cheaply by `seen.should_fetch`.
+            let scan_due =
+                need_outbox_scan && scan_retry_at.is_none_or(|when| Instant::now() >= when);
+            if scan_due {
+                let mut scan_transient_err = false;
+                let mut scan_stopped = false;
+                loop {
+                    match recover_outbox_scan_page(
+                        &sub.client,
+                        &channel,
+                        &namespace,
+                        &instance_id,
+                        &mut scan_after_id,
+                        &mut seen,
+                        &dispatch_tx,
+                        &shutdown,
+                        &shutdown_notify,
+                    )
+                    .await
+                    {
+                        ScanPageOutcome::Complete => {
+                            need_outbox_scan = false;
+                            scan_after_id = 0;
+                            scan_backoff = Duration::from_secs(1);
+                            scan_retry_at = None;
+                            break;
+                        }
+                        ScanPageOutcome::MorePages => {
+                            scan_backoff = Duration::from_secs(1);
+                            continue;
+                        }
+                        ScanPageOutcome::TransientError => {
+                            scan_transient_err = true;
+                            break;
+                        }
+                        ScanPageOutcome::RetryLater => {
+                            // Keep `need_outbox_scan = true` with preserved
+                            // `scan_after_id` and retry with bounded backoff
+                            // without blocking live pointer delivery.
+                            scan_retry_at = Some(Instant::now() + scan_backoff);
+                            scan_backoff = (scan_backoff * 2).min(Duration::from_secs(30));
+                            break;
+                        }
+                        ScanPageOutcome::Shutdown => {
+                            scan_stopped = true;
+                            break;
+                        }
                     }
-                    Err(true) => {
-                        active = None;
-                        continue;
-                    }
-                    Err(false) => {
-                        active = None;
-                        break;
-                    }
+                }
+                if scan_stopped {
+                    active = None;
+                    break;
+                }
+                if scan_transient_err {
+                    active = None;
+                    continue;
                 }
             }
 
@@ -1440,11 +1566,11 @@ async fn subscriber_loop(
                 }
                 match lookup {
                     Ok(Ok(Some(row))) => {
-                        pending_outbox.pop_front();
                         let publish_id: Option<String> = row.get(0);
                         let row_instance_id: String = row.get(1);
                         let payload: String = row.get(2);
                         if row_instance_id == instance_id {
+                            pending_outbox.pop_front();
                             continue;
                         }
                         match serde_json::from_str::<Envelope>(&payload) {
@@ -1454,10 +1580,25 @@ async fn subscriber_loop(
                                         outbox_id = ptr.outbox_id,
                                         "[pg-bus] outbox envelope instance_id mismatch; skipping"
                                     );
+                                    pending_outbox.pop_front();
                                     continue;
                                 }
+                                // Reserve bounded handoff slot BEFORE marking
+                                // delivered or popping `pending_outbox` so slow
+                                // callbacks apply backpressure without data loss.
+                                let Some(permit) = reserve_dispatch_permit(
+                                    &dispatch_tx,
+                                    &shutdown,
+                                    &shutdown_notify,
+                                )
+                                .await
+                                else {
+                                    stopped = true;
+                                    break;
+                                };
+                                pending_outbox.pop_front();
                                 if seen.record_delivered(ptr.outbox_id, publish_id.as_deref()) {
-                                    let _ = dispatch_tx.send(env);
+                                    permit.send(env);
                                 }
                             }
                             Err(e) => {
@@ -1466,6 +1607,7 @@ async fn subscriber_loop(
                                     error = %e,
                                     "[pg-bus] malformed outbox envelope JSON"
                                 );
+                                pending_outbox.pop_front();
                             }
                         }
                     }
@@ -1517,6 +1659,8 @@ async fn subscriber_loop(
         let overflow_notify = Arc::clone(&sub.overflow_notify);
         let waiting_for_handlers = (!pending_outbox.is_empty() || need_outbox_scan)
             && !drain_ready.load(Ordering::Acquire);
+        let scan_retry_sleep = scan_retry_at
+            .map(|when| tokio::time::sleep_until(tokio::time::Instant::from_std(when)));
 
         tokio::select! {
             biased;
@@ -1527,9 +1671,20 @@ async fn subscriber_loop(
             _ = drain_notify.notified(), if waiting_for_handlers => {
                 // Startup handlers finished attaching — loop to drain immediately.
             }
+            _ = async {
+                if let Some(s) = scan_retry_sleep {
+                    s.await;
+                }
+            }, if need_outbox_scan && scan_retry_at.is_some() && drain_ready.load(Ordering::Acquire) => {
+                scan_retry_at = None;
+            }
             _ = overflow_notify.notified() => {
                 if sub.overflowed.swap(false, Ordering::AcqRel) {
-                    need_outbox_scan = true;
+                    if !need_outbox_scan {
+                        need_outbox_scan = true;
+                        scan_after_id = 0;
+                    }
+                    scan_retry_at = None;
                 }
             }
             _ = prune_ticker.tick() => {

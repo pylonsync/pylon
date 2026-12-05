@@ -10804,7 +10804,15 @@ fn build_cluster_bus(
                     std::process::exit(1);
                 }
             };
-        match crate::pg_bus::PgBus::connect_deferred(&pg_url, namespace.as_deref()) {
+        let pg_namespace = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let m = manifest_name.trim();
+                (!m.is_empty()).then_some(m)
+            });
+        match crate::pg_bus::PgBus::connect_deferred(&pg_url, pg_namespace) {
             Ok(bus) => {
                 let pg = Arc::new(bus);
                 let dyn_bus: Arc<dyn pylon_cluster::ClusterBus> = pg.clone();
