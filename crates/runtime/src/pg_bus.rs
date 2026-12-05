@@ -1504,9 +1504,6 @@ async fn subscriber_loop(
                 let mut scan_transient_err = false;
                 let mut scan_stopped = false;
                 loop {
-                    if sub.overflowed.swap(false, Ordering::AcqRel) {
-                        scan_after_id = 0;
-                    }
                     match recover_outbox_scan_page(
                         &sub.client,
                         &channel,
