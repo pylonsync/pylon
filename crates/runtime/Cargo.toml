@@ -39,6 +39,8 @@ wasmtime = { version = "51.0.1", default-features = false, features = ["cranelif
 # without a separate build.
 pylon-cluster = { path = "../cluster", version = "0.22.86", features = ["redis-bus", "relay-bus"] }  # x-release-please-version
 postgres = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
 # The BytesMut buffer postgres' ToSql writes into (the shard directory's values).
 bytes = "1"
 rusqlite = { workspace = true }

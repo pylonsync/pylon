@@ -48,6 +48,7 @@ url = "2"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 tiny_http = "0.12"
 postgres = { version = "0.19", features = ["with-serde_json-1", "with-chrono-0_4"] }
+tokio-postgres = { version = "0.7" }
 # Pure-Rust TLS — no OpenSSL dep, builds cleanly on musl + arm64 cross
 # without an OPENSSL_DIR. native-tls broke the binary release pipeline
 # on those targets because openssl-sys can't auto-detect cross-compiled

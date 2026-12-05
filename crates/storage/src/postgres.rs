@@ -1063,12 +1063,37 @@ pub mod live {
         connect_pg_inner(url, Some((idle, interval, retries)))
     }
 
-    fn connect_pg_inner(
+    /// Build a [`tokio_postgres::Config`] plus optional rustls TLS connector
+    /// using the exact same SSL/CA/timeout parsing as [`connect_pg`], allowing
+    /// async callers (such as `PgBus`) to establish cancellable connections
+    /// under `tokio::time::timeout`.
+    pub fn pg_connect_config_with_keepalives(
+        url: &str,
+        idle: std::time::Duration,
+        interval: std::time::Duration,
+        retries: u32,
+    ) -> Result<
+        (
+            tokio_postgres::Config,
+            Option<tokio_postgres_rustls::MakeRustlsConnect>,
+        ),
+        String,
+    > {
+        build_pg_config_and_tls(url, Some((idle, interval, retries)))
+    }
+
+    fn build_pg_config_and_tls(
         url: &str,
         keepalives: Option<(std::time::Duration, std::time::Duration, u32)>,
-    ) -> Result<postgres::Client, String> {
+    ) -> Result<
+        (
+            tokio_postgres::Config,
+            Option<tokio_postgres_rustls::MakeRustlsConnect>,
+        ),
+        String,
+    > {
         let (cleaned, ssl) = parse_pg_url_ssl(url);
-        let mut config: postgres::Config = cleaned
+        let mut config: tokio_postgres::Config = cleaned
             .parse()
             .map_err(|e| format!("PG connect: {}", error_chain(&e)))?;
         // Without a connect timeout, a database host that drops packets
@@ -1130,6 +1155,19 @@ pub mod live {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+            Ok((config, Some(tls)))
+        } else {
+            Ok((config, None))
+        }
+    }
+
+    fn connect_pg_inner(
+        url: &str,
+        keepalives: Option<(std::time::Duration, std::time::Duration, u32)>,
+    ) -> Result<postgres::Client, String> {
+        let (async_cfg, tls_opt) = build_pg_config_and_tls(url, keepalives)?;
+        let config = postgres::Config::from(async_cfg);
+        if let Some(tls) = tls_opt {
             config
                 .connect(tls)
                 .map_err(|e| format!("PG connect: {}", error_chain(&e)))
