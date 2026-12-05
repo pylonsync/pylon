@@ -377,6 +377,10 @@ export class SyncEngine {
    *  recorded. A later `retryWrite` is unblocked once `recoveryGeneration`
    *  advances past the recorded value and `_synced` is true. */
   private resyncRequiredAtGen = new Map<string, number>();
+  /** Server log epoch active when an ordinary CONFLICT was recorded, so a
+   *  later `retryWrite` does not attach a NEW epoch to a stale `serverSeq`
+   *  from an older lifetime. */
+  private conflictEpochByOp = new Map<string, string | null>();
   /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
@@ -906,6 +910,24 @@ export class SyncEngine {
       }
     }
     this.resyncRequiredAtGen.delete(id);
+    const conflictEpoch = this.conflictEpochByOp.get(id);
+    // If an ordinary conflict was captured under an older log epoch and the
+    // replica has since moved to a different epoch, refuse to pair the old
+    // epoch's `serverSeq` with the new epoch unless the caller passed an
+    // explicit `baseSeq` (or `null` to opt out).
+    if (
+      !needsLifetimeReset &&
+      opts?.baseSeq === undefined &&
+      m.errorCode === "CONFLICT" &&
+      conflictEpoch !== undefined &&
+      conflictEpoch !== this.logEpoch
+    ) {
+      throw reject(
+        "RESYNC_REQUIRED",
+        "The server log epoch changed after this conflict was recorded; re-read the row and pass an explicit baseSeq or dismiss and re-apply.",
+      );
+    }
+    this.conflictEpochByOp.delete(id);
     // Capture rollback snapshot AFTER any resync so a subsequent rejection
     // restores the refreshed row rather than stale pre-resync data.
     const before = this.store.get(entity, rowId);
@@ -971,6 +993,7 @@ export class SyncEngine {
     if (this.uploads.get(id)) return this.uploads.dismiss(id);
     if (!this.mutations.dismiss(id)) return false;
     this.resyncRequiredAtGen.delete(id);
+    this.conflictEpochByOp.delete(id);
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
     return true;
   }
@@ -1504,9 +1527,14 @@ export class SyncEngine {
         // before its rows and cursor have applied). `fromBroadcast: true`
         // suppresses re-broadcast in case a promotion lands mid-apply.
         if (changes.length > 0 || targetCursor || logEpoch !== undefined) {
+          const isZeroSnapshot =
+            this.cursor.last_seq === 0 &&
+            changes.length > 0 &&
+            changes.every((c) => c.seq === 0);
           void this.enqueueApply(changes, targetCursor, {
             fromBroadcast: true,
             logEpoch,
+            isSnapshot: isZeroSnapshot,
           });
         }
       },
@@ -1526,10 +1554,12 @@ export class SyncEngine {
       },
       onSyncedReceived: () => {
         if (this.isMultiTabLeader) return;
-        // Flip after the leader's earlier `applied` batches land here. If a
-        // reset preceded this sync, bump `recoveryGeneration` so retries
-        // blocked on `resyncRequired` unblock once the recovered replica is live.
+        // Capture `replicaEpoch` when `synced` arrives: if a newer `reset`
+        // lands while `applyQueue` is draining, the newer reset owns recovery
+        // and its own `synced` will complete it.
+        const epochAtSync = this.replicaEpoch;
         void this.applyQueue.then(() => {
+          if (this.replicaEpoch !== epochAtSync) return;
           if (this.followerResetPendingSync) {
             this.followerResetPendingSync = false;
             this.recoveryGeneration += 1;
@@ -1949,7 +1979,12 @@ export class SyncEngine {
   private enqueueApply(
     changes: ChangeEvent[],
     targetCursor?: SyncCursor,
-    opts: { fromBroadcast?: boolean; isPull?: boolean; logEpoch?: string | null } = {},
+    opts: {
+      fromBroadcast?: boolean;
+      isPull?: boolean;
+      logEpoch?: string | null;
+      isSnapshot?: boolean;
+    } = {},
   ): Promise<void> {
     // Pull fence: while any pull is in flight, hold live WS frames + tab
     // broadcasts so they can't advance the cursor past rows the pull hasn't
@@ -1976,7 +2011,12 @@ export class SyncEngine {
     // after an idle period starts its batch at once, so batching adds no
     // latency; under load each batch is one store notify and one IDB
     // transaction (rows + cursor).
-    if (!opts.isPull && targetCursor === undefined && opts.logEpoch === undefined) {
+    if (
+      !opts.isPull &&
+      !opts.isSnapshot &&
+      targetCursor === undefined &&
+      opts.logEpoch === undefined
+    ) {
       const fromBroadcast = opts.fromBroadcast === true;
       const open = this.liveBatch;
       if (open && open.fromBroadcast === fromBroadcast && open.epoch === epoch) {
@@ -2051,7 +2091,12 @@ export class SyncEngine {
   private async applyBatch(
     changes: ChangeEvent[],
     targetCursor: SyncCursor | undefined,
-    opts: { fromBroadcast?: boolean; isPull?: boolean; logEpoch?: string | null },
+    opts: {
+      fromBroadcast?: boolean;
+      isPull?: boolean;
+      logEpoch?: string | null;
+      isSnapshot?: boolean;
+    },
     epoch: number,
   ): Promise<void> {
     // Queued before a replica reset: these changes belong to the wiped
@@ -2064,13 +2109,22 @@ export class SyncEngine {
     // frames that used to apply one at a time, so it filters against a
     // running high mark: a frame at or below an earlier frame's seq is
     // dropped exactly as it was when that frame had already advanced the
-    // cursor. A pull page keeps every change above the cursor.
+    // cursor. A pull page keeps every change above the cursor — EXCEPT a
+    // from-zero snapshot page (`isSnapshot && cursor.last_seq === 0`), where
+    // rows existing in the DB after a fresh/restarted seq-0 change log carry
+    // `seq: 0` and MUST be installed into the empty replica.
     const live = targetCursor === undefined && !opts.isPull;
+    const acceptZeroSnapshot = opts.isSnapshot === true && this.cursor.last_seq === 0;
     let high = this.cursor.last_seq;
     const filtered: ChangeEvent[] = [];
     for (const c of changes) {
       if (typeof c.seq !== "number") continue;
-      if (live ? c.seq > high : c.seq > this.cursor.last_seq) {
+      const keep = acceptZeroSnapshot
+        ? c.seq >= this.cursor.last_seq
+        : live
+          ? c.seq > high
+          : c.seq > this.cursor.last_seq;
+      if (keep) {
         filtered.push(c);
         if (c.seq > high) high = c.seq;
       }
@@ -2306,7 +2360,10 @@ export class SyncEngine {
    * Returns `true` only when the from-zero rebuild completed and synced.
    */
   private async resyncReplicaForRecovery(): Promise<boolean> {
-    return this.opQueue.enqueue("reset", async () => {
+    // Use a distinct `opQueue` key from plain `resetReplica()` ("reset") so a
+    // queued plain reset never absorbs/discards the recovery pull callback,
+    // while concurrent recovery callers still coalesce on one rebuild.
+    return this.opQueue.enqueue("resync-recovery", async () => {
       if (!this.isMultiTabLeader) return false;
       this.cancelPendingReconcile();
       this.resetDepth += 1;
@@ -2727,6 +2784,7 @@ export class SyncEngine {
         pendingApply = this.enqueueApply(resp.changes, resp.cursor, {
           isPull: true,
           logEpoch: respLogEpoch,
+          isSnapshot: resp.snapshot === true || startedFromZero,
         });
         if (resp.snapshot && !startedFromZero) replacedRows = true;
         if (resp.snapshot) {
@@ -4327,6 +4385,8 @@ export class SyncEngine {
         wasInsert: boolean;
       }> = [];
       const transientQueuedOpIds: string[] = [];
+      const transientBlockedRows = new Set<string>();
+      const skipAdvanceIds = new Set<string>();
       let maxAppliedSeq = 0;
       let maxConflictSeq = 0;
       let needsReplicaResync = false;
@@ -4338,6 +4398,7 @@ export class SyncEngine {
         }
         for (let i = 0; i < pending.length; i++) {
           const m = pending[i];
+          const rowKey = `${m.change.entity}/${m.change.row_id}`;
           const r =
             (m.change.op_id ? byOpId.get(m.change.op_id) : undefined) ??
             resp.results[i];
@@ -4345,6 +4406,8 @@ export class SyncEngine {
             // No verdict for this op: it stays queued for the next push.
             // Release its caller like a transient failure.
             this.mutations.settleQueued(m.id);
+            skipAdvanceIds.add(m.id);
+            transientBlockedRows.add(rowKey);
             continue;
           }
           // applied: first-time commit at r.seq.
@@ -4357,13 +4420,17 @@ export class SyncEngine {
             this.forwardedOpIds.delete(m.id);
             if (typeof r.seq === "number") {
               if (r.seq > maxAppliedSeq) maxAppliedSeq = r.seq;
-              appliedPredecessors.push({
-                entity: m.change.entity,
-                rowId: m.change.row_id,
-                origBase: m.change.base_seq,
-                appliedSeq: r.seq,
-                wasInsert: m.change.kind === "insert",
-              });
+              // Do not let a later op's acknowledgement advance an earlier
+              // transiently blocked op on the same row.
+              if (!transientBlockedRows.has(rowKey)) {
+                appliedPredecessors.push({
+                  entity: m.change.entity,
+                  rowId: m.change.row_id,
+                  origBase: m.change.base_seq,
+                  appliedSeq: r.seq,
+                  wasInsert: m.change.kind === "insert",
+                });
+              }
             }
           } else if (r.status === "pending") {
             // A concurrent push carrying this op_id is still in
@@ -4372,6 +4439,8 @@ export class SyncEngine {
             // applied here — the in-flight writer might fail and
             // forget the claim, leaving the row un-committed.
             hasInFlightDedupe = true;
+            skipAdvanceIds.add(m.id);
+            transientBlockedRows.add(rowKey);
           } else if (r.status === "error") {
             const msg =
               typeof r.error === "string"
@@ -4384,8 +4453,12 @@ export class SyncEngine {
             if (code === "SYNC_LOG_UNAVAILABLE") {
               // Transient server history-store outage: keep the optimistic edit
               // pending and schedule a backoff retry instead of rolling back.
+              // Also mark this row blocked so no later acknowledgement in this
+              // batch advances this unresolved edit's base_seq.
               this.mutations.settleQueued(m.id);
               transientQueuedOpIds.push(m.id);
+              skipAdvanceIds.add(m.id);
+              transientBlockedRows.add(rowKey);
               continue;
             }
             const serverSeq =
@@ -4473,10 +4546,12 @@ export class SyncEngine {
           }
         } else if (
           existing &&
-          (existing.wasInsert ||
-            existing.origBases.has(pred.origBase) ||
+          (existing.origBases.has(pred.origBase) ||
             existing.appliedSeq === pred.origBase)
         ) {
+          // Only extend an active chain when the next op proves continuity with
+          // the chain's base(s) or exact applied seq — never extend an insert
+          // chain across an intervening external edit at an unrelated seq.
           existing.origBases.add(pred.origBase);
           if (pred.appliedSeq > existing.appliedSeq) {
             existing.appliedSeq = pred.appliedSeq;
@@ -4502,6 +4577,7 @@ export class SyncEngine {
           chain.origBases,
           chain.appliedSeq,
           chain.wasInsert,
+          skipAdvanceIds,
         );
       }
 
@@ -4760,10 +4836,23 @@ export class SyncEngine {
           );
         }
       } else if (m.prevRow !== undefined) {
-        this.store.restoreRow(entity, row_id, m.prevRow);
+        // Guard rollback against overwriting a fresher live update that arrived
+        // while this rejected push was in flight (e.g. a conflict where the
+        // server withheld `server_row` under read policy/sync scope).
+        const curRowSeq = this.store.rowSeq(entity, row_id);
+        const liveAdvanced =
+          curRowSeq !== undefined &&
+          m.change.base_seq !== undefined &&
+          curRowSeq > m.change.base_seq;
+        if (!liveAdvanced) {
+          this.store.restoreRow(entity, row_id, m.prevRow);
+        }
       }
     }
     this.mutations.markFailed(m.id, error, code, meta);
+    if (code === "CONFLICT") {
+      this.conflictEpochByOp.set(m.id, m.change.base_epoch ?? this.logEpoch);
+    }
     if (
       meta?.resyncRequired === true ||
       (meta?.serverSeq !== undefined &&
@@ -4878,9 +4967,7 @@ export class SyncEngine {
     const prev = before ? { ...before } : null;
     this.store.optimisticUpdate(entity, id, data);
     const autoStamped =
-      opts?.baseSeq === undefined &&
-      Boolean(this.config.conflictDetection) &&
-      this.cursor.last_seq > 0;
+      opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
     const baseSeq =
       opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
     const opId = this.mutations.add(
@@ -4915,9 +5002,7 @@ export class SyncEngine {
     const prev = before ? { ...before } : null;
     this.store.optimisticDelete(entity, id);
     const autoStamped =
-      opts?.baseSeq === undefined &&
-      Boolean(this.config.conflictDetection) &&
-      this.cursor.last_seq > 0;
+      opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
     const baseSeq =
       opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
     const opId = this.mutations.add(

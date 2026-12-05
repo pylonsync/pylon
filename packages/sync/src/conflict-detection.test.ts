@@ -850,7 +850,16 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       if (url.includes("/api/sync/pull")) {
         if (emptyRestart) {
           return jsonResponse({
-            changes: [],
+            changes: [
+              {
+                seq: 0,
+                entity: "Note",
+                row_id: "n1",
+                kind: "insert",
+                data: { id: "n1", title: "restarted-at-seq-0" },
+                timestamp: "2026-01-01T00:02:00Z",
+              },
+            ],
             cursor: { last_seq: 0 },
             has_more: false,
             snapshot: true,

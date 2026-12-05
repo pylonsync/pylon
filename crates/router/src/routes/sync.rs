@@ -1262,6 +1262,11 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     // external edit at seq 12, and unguarded ops never add a verified span.
     let mut batch_history: std::collections::HashMap<(String, String), BatchRowHistory> =
         std::collections::HashMap::new();
+    // Rows where an earlier op in this batch hit transient `SYNC_LOG_UNAVAILABLE`:
+    // defer later ops on the same row in this batch so edit B never commits
+    // ahead of a transiently blocked edit A.
+    let mut transiently_blocked_rows: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
     let manifest = ctx.store.manifest();
 
@@ -1355,6 +1360,23 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                 }
             }
         }
+        if transiently_blocked_rows.contains(&(change.entity.clone(), change.row_id.clone())) {
+            let kind_label = change_kind_label(&change.kind);
+            let message = "Earlier change for this row is temporarily blocked while sync history is unavailable; retry shortly";
+            errors.push(format!(
+                "{kind_label} {}/{}: {message}",
+                change.entity, change.row_id
+            ));
+            op_results.push(serde_json::json!({
+                "op_id": change.op_id,
+                "entity": change.entity,
+                "row_id": change.row_id,
+                "kind": kind_label,
+                "status": "error",
+                "error": { "code": "SYNC_LOG_UNAVAILABLE", "message": message },
+            }));
+            continue;
+        }
         // Tristate op-id state machine:
         //   Proceed       → run the write; on failure forget
         //   InFlight      → concurrent writer mid-flight; respond
@@ -1383,12 +1405,14 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     if seq > max_seq {
                         max_seq = seq;
                     }
-                    // Only advance same-batch conflict history when the replay
-                    // emitted a real event (`seq > 0`) and matches the original
-                    // completed operation's identity — a client reusing an
-                    // `op_id` with a different entity, row, kind, or base_seq
-                    // must not let a later op skip history, and inserts (which
-                    // never check `base_seq`) must not credit a verified span.
+                    // Only exclude the replayed op's own emitted seq (`seq > 0`)
+                    // when the replay matches the original completed operation's
+                    // identity. Never credit a prior batch's `verified_for_base`
+                    // span from a replay: a partial replay of a batch that
+                    // originally excluded an earlier unguarded edit must still
+                    // rescan from the submitted `base_seq` against current-batch
+                    // exclusions only (an exact retry of the full original batch
+                    // still excludes all of its own replayed seqs cleanly).
                     if seq > 0
                         && ctx.change_log.replayed_op_matches(
                             op_id,
@@ -1398,17 +1422,11 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                             change.base_seq,
                         )
                     {
-                        let verified_base =
-                            if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
-                                change.base_seq
-                            } else {
-                                None
-                            };
                         record_batch_row_history(
                             &mut batch_history,
                             &change.entity,
                             &change.row_id,
-                            verified_base,
+                            None,
                             seq,
                         );
                     }
@@ -1454,6 +1472,13 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         let step = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
                 if let Some(base_seq) = change.base_seq {
+                    if !ctx.change_log.supports_conflict_history() {
+                        return StepOutcome::Error(MutationError::Hook {
+                            status: 501,
+                            code: "CONFLICT_DETECTION_UNSUPPORTED".into(),
+                            message: "Optimistic concurrency (base_seq) is not supported on ephemeral backends without a persistent change log".into(),
+                        });
+                    }
                     let empty_own = std::collections::HashSet::new();
                     let (effective_base, own_seqs) =
                         match batch_history.get(&(change.entity.clone(), change.row_id.clone())) {
@@ -1589,6 +1614,9 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
             }
             StepOutcome::Error(err) => {
                 let (_status, code, message) = crate::mutate::error_response(&err);
+                if code == "SYNC_LOG_UNAVAILABLE" {
+                    transiently_blocked_rows.insert((change.entity.clone(), change.row_id.clone()));
+                }
                 let display = format!(
                     "{} {}/{}: {}",
                     kind_label, change.entity, change.row_id, message

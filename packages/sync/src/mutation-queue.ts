@@ -368,10 +368,12 @@ export class MutationQueue {
     predecessorOrigBases: number | ReadonlySet<number> | undefined,
     appliedSeq: number,
     predecessorWasInsert: boolean,
+    skipOpIds?: ReadonlySet<string>,
   ): void {
     const updated: PendingMutation[] = [];
     for (const m of this.queue.values()) {
       if (m.status !== "pending" || !m.autoBaseSeq) continue;
+      if (skipOpIds && skipOpIds.has(m.id)) continue;
       if (m.change.entity !== entity || m.change.row_id !== rowId) continue;
       if (m.change.kind === "insert") continue;
       const curBase = m.change.base_seq;

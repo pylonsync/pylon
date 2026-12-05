@@ -11174,10 +11174,27 @@ mod privileged_user_write_tests {
                 "draft-3"
             );
 
-            // Retry scenario: b3 replays while a fourth offline op b4 with the
-            // same base_seq=seq1 follows in the same retried batch.
+            // Full batch retry scenario (connection dropped after commit before
+            // client read reply, then client retries with a 4th queued edit b4):
+            // b1, b2, b3 all replay and exclude their own seqs so b4 applies
+            // cleanly without self-conflicting.
             let retry_batch = serde_json::json!({
                 "changes": [
+                    {
+                        "op_id": "b1",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "insert",
+                        "data": { "id": "n_off", "title": "draft-1" }
+                    },
+                    {
+                        "op_id": "b2",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-2" },
+                        "base_seq": seq1
+                    },
                     {
                         "op_id": "b3",
                         "entity": "Note",
@@ -11202,11 +11219,57 @@ mod privileged_user_write_tests {
             assert_eq!(status, 200, "{resp}");
             let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(v["results"][0]["status"], "replayed", "{resp}");
-            assert_eq!(v["results"][1]["status"], "applied", "{resp}");
+            assert_eq!(v["results"][1]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][2]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][3]["status"], "applied", "{resp}");
             assert_eq!(
                 store.get_by_id("Note", "n_off").unwrap().unwrap()["title"],
                 "draft-4"
             );
+
+            // Ephemeral backend without conflict history (e.g. Workers D1):
+            // guarded writes fail explicitly with CONFLICT_DETECTION_UNSUPPORTED,
+            // while unguarded writes continue to apply normally.
+            let ephemeral_log = pylon_sync::ChangeLog::new().without_conflict_history();
+            let ephemeral_ctx = RouterContext {
+                change_log: &ephemeral_log,
+                ..ctx
+            };
+            let guarded_on_ephemeral = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "eph-guarded",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "blocked" },
+                        "base_seq": 0
+                    },
+                    {
+                        "op_id": "eph-unguarded",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "allowed-lww" }
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) = route(
+                &ephemeral_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &guarded_on_ephemeral,
+                None,
+            );
+            assert_eq!(status, 200, "{resp}");
+            let ev: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(ev["results"][0]["status"], "error", "{resp}");
+            assert_eq!(
+                ev["results"][0]["error"]["code"], "CONFLICT_DETECTION_UNSUPPORTED",
+                "{resp}"
+            );
+            assert_eq!(ev["results"][1]["status"], "applied", "{resp}");
         });
     }
 

@@ -441,6 +441,10 @@ pub struct ChangeLog {
     /// Unique lifetime token for non-persistent in-memory logs (`None` once a
     /// persistent `store` or global `seq_provider` is attached).
     log_epoch: Option<String>,
+    /// Whether this change log tracks cross-request history for optimistic
+    /// concurrency (`base_seq`). False on stateless per-request backends such
+    /// as Cloudflare Workers D1 where a fresh empty log is built per request.
+    conflict_history_supported: bool,
 }
 
 /// A post-commit destination for locally-committed change events.
@@ -608,6 +612,7 @@ impl ChangeLog {
             has_peer_events: std::sync::atomic::AtomicBool::new(false),
             row_push_locks: std::array::from_fn(|_| Mutex::new(())),
             log_epoch: Some(new_log_epoch()),
+            conflict_history_supported: true,
         }
     }
 
@@ -619,13 +624,21 @@ impl ChangeLog {
         self
     }
 
-    /// Override (or clear) the log lifetime epoch. Stateless per-request
-    /// runtimes such as Cloudflare Workers without a backing change-log store
-    /// pass `None` so every request does not mint a distinct random epoch that
-    /// would reject subsequent guarded pushes and multi-page snapshot pulls.
-    pub fn with_log_epoch(mut self, epoch: Option<String>) -> Self {
-        self.log_epoch = epoch;
+    /// Mark this change log as an ephemeral per-request instance that cannot
+    /// verify `base_seq` optimistic concurrency across requests (e.g. Workers
+    /// D1 without a durable change-log store). Clears `log_epoch` and causes
+    /// guarded pushes carrying `base_seq` to fail explicitly instead of
+    /// silently passing as last-write-wins.
+    pub fn without_conflict_history(mut self) -> Self {
+        self.log_epoch = None;
+        self.conflict_history_supported = false;
         self
+    }
+
+    /// Whether this change log can verify `base_seq` preconditions across
+    /// requests.
+    pub fn supports_conflict_history(&self) -> bool {
+        self.conflict_history_supported
     }
 
     /// Keep an update's `prev_data` only when `filter(entity, pre, post)`
