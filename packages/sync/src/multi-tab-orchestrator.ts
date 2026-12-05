@@ -90,6 +90,7 @@ export interface MultiTabOrchestratorHooks {
       code?: string;
       serverSeq?: number;
       serverRow?: Record<string, unknown> | null;
+      resyncRequired?: boolean;
     }[],
   ): void;
   /** Leader → followers: the leader completed a pull (see
@@ -317,6 +318,7 @@ export class MultiTabOrchestrator {
       code?: string;
       serverSeq?: number;
       serverRow?: Record<string, unknown> | null;
+      resyncRequired?: boolean;
     }[],
   ): void {
     this.broadcastRaw({ type: "mutations-failed", ops });
@@ -407,6 +409,7 @@ export class MultiTabOrchestrator {
               code?: string;
               serverSeq?: number;
               serverRow?: Record<string, unknown> | null;
+              resyncRequired?: boolean;
             }[]
           | undefined;
         if (Array.isArray(ops)) this.hooks.onMutationsFailed(ops);

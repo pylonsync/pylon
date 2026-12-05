@@ -2262,7 +2262,9 @@ pub(crate) fn handle_update(
     // Route entry already ran `check_entity_update`. The pipeline runs it
     // again against the row it loads itself, so a concurrent write
     // between the route check and the store update can't slip a row
-    // past the rule.
+    // past the rule. Take the row-push lock so a guarded `/api/sync/push`
+    // checking `base_seq` on the same row cannot race this REST update.
+    let _row_guard = ctx.change_log.lock_row_push(entity, id);
     let mctx = mutate::MutationCtx::from_router(ctx);
     match mutate::apply_mutation(
         &mctx,
@@ -2289,7 +2291,9 @@ pub(crate) fn handle_delete(ctx: &RouterContext, entity: &str, id: &str) -> (u16
     // Route entry already ran `check_entity_delete`. The pipeline runs it
     // again against the row it loads itself (same reason as
     // `handle_update`), then handles the pre-delete snapshot, plugin
-    // hooks, broadcast, and after-hook.
+    // hooks, broadcast, and after-hook. Take the row-push lock so a
+    // guarded `/api/sync/push` cannot race this REST delete.
+    let _row_guard = ctx.change_log.lock_row_push(entity, id);
     let mctx = mutate::MutationCtx::from_router(ctx);
     match mutate::apply_mutation(&mctx, mutate::MutationOp::Delete { entity, row_id: id }) {
         Ok(outcome) => {
@@ -11366,6 +11370,131 @@ mod privileged_user_write_tests {
             assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
             assert_eq!(v["results"][0]["server_seq"], seq3, "{resp}");
             assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+        });
+    }
+
+    #[test]
+    fn sync_push_unguarded_update_and_mismatched_replay_cannot_bypass_conflict_check() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Seed Note/n1 (seq 1) and Note/n2 (seq 2), then another writer edits n1 (seq 3).
+            let seed = serde_json::json!({
+                "changes": [
+                    { "op_id": "s1", "entity": "Note", "row_id": "n1", "kind": "insert", "data": { "id": "n1", "name": "v1" } },
+                    { "op_id": "s2", "entity": "Note", "row_id": "n2", "kind": "insert", "data": { "id": "n2", "name": "v1" } }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed, None);
+            let sv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let seq1 = sv["results"][0]["seq"].as_u64().unwrap();
+
+            let external = serde_json::json!({
+                "changes": [{
+                    "op_id": "ext-1",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "name": "external-v2" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &external, None);
+            let ext_seq = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(ext_seq > seq1);
+
+            // 1. An unguarded update in a batch MUST NOT let a following guarded
+            //    update with stale base_seq=seq1 bypass the external edit!
+            let mixed_batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "ung-1",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "update",
+                        "data": { "name": "unguarded-edit" }
+                    },
+                    {
+                        "op_id": "grd-1",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "update",
+                        "data": { "name": "stale-guarded" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &mixed_batch, None);
+            let mv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(mv["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(mv["results"][1]["status"], "error", "{resp}");
+            assert_eq!(mv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2. Reusing an applied op_id ("s2", which was Insert Note/n2) with
+            //    a different row_id ("n1") MUST NOT advance n1's batch history!
+            let spoofed_replay = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "s2",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "insert",
+                        "data": { "id": "n1", "name": "spoof" }
+                    },
+                    {
+                        "op_id": "grd-2",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "update",
+                        "data": { "name": "stale-after-spoof" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &spoofed_replay,
+                None,
+            );
+            let rv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(rv["results"][0]["status"], "replayed", "{resp}");
+            assert_eq!(rv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 3. Mismatched base_epoch returns CONFLICT with resync_required: true.
+            let bad_epoch = serde_json::json!({
+                "changes": [{
+                    "op_id": "ep-1",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "name": "wrong-epoch" },
+                    "base_seq": ctx.change_log.current_seq(),
+                    "base_epoch": "ep_stale_previous_boot"
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &bad_epoch, None);
+            let ev: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(ev["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(ev["results"][0]["resync_required"], true, "{resp}");
         });
     }
 }

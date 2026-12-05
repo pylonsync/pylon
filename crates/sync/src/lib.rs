@@ -142,6 +142,12 @@ pub struct PullResponse {
     pub cursor: SyncCursor,
     /// Whether there are more changes to pull.
     pub has_more: bool,
+    /// Generation identifier for non-persistent in-memory change logs. Present
+    /// only when sequence numbers reset across restarts; clients echo it back
+    /// as `base_epoch` so stale watermarks from a prior server lifetime are
+    /// rejected even if the new counter catches up to `base_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_epoch: Option<String>,
 }
 
 /// Error returned by [`ChangeLog::pull`].
@@ -192,6 +198,11 @@ pub struct ClientChange {
     /// longer retained). When omitted, legacy last-write-wins applies.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseSeq")]
     pub base_seq: Option<u64>,
+    /// Optional change-log lifetime identifier echoed from `/api/sync/pull`
+    /// (`log_epoch`). Distinguishes watermarks across non-persistent restarts
+    /// whose sequence counter resets to 0.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseEpoch")]
+    pub base_epoch: Option<String>,
 }
 
 /// Outcome of [`ChangeLog::check_row_conflict`].
@@ -422,6 +433,9 @@ pub struct ChangeLog {
     /// Striped locks serializing optimistic-concurrency `base_seq` checks with
     /// the subsequent write on `(entity, row_id)`.
     row_push_locks: [Mutex<()>; 64],
+    /// Unique lifetime token for non-persistent in-memory logs (`None` once a
+    /// persistent `store` or global `seq_provider` is attached).
+    log_epoch: Option<String>,
 }
 
 /// A post-commit destination for locally-committed change events.
@@ -432,11 +446,24 @@ pub trait ChangeLogSink: Send + Sync + std::fmt::Debug {
     fn push(&self, event: &ChangeEvent);
 }
 
+/// Identity of the original mutation that completed an `op_id`. Used on
+/// `OpClaim::Replayed` so a client reusing an `op_id` with a different target
+/// or kind cannot leverage the cached seq to skip conflict history for another
+/// operation in the same batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpFingerprint {
+    entity: String,
+    row_id: String,
+    kind: ChangeKind,
+    base_seq: Option<u64>,
+}
+
 /// Combined idempotency state: HashMap for O(1) lookup + VecDeque for
 /// insertion-order eviction. Both are mutated together; one mutex
 /// covers the pair.
 struct OpTracker {
     state: std::collections::HashMap<String, OpEntry>,
+    fingerprints: std::collections::HashMap<String, OpFingerprint>,
     order: std::collections::VecDeque<String>,
     capacity: usize,
 }
@@ -445,6 +472,7 @@ impl OpTracker {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             state: std::collections::HashMap::with_capacity(1024),
+            fingerprints: std::collections::HashMap::with_capacity(1024),
             order: std::collections::VecDeque::with_capacity(1024),
             capacity,
         }
@@ -460,6 +488,7 @@ impl OpTracker {
                 while self.order.len() > self.capacity {
                     if let Some(evicted) = self.order.pop_front() {
                         self.state.remove(&evicted);
+                        self.fingerprints.remove(&evicted);
                     }
                 }
                 OpClaim::Proceed
@@ -467,7 +496,10 @@ impl OpTracker {
         }
     }
 
-    fn complete(&mut self, op_id: &str, seq: u64) {
+    fn complete(&mut self, op_id: &str, seq: u64, fingerprint: Option<OpFingerprint>) {
+        if let Some(fp) = fingerprint {
+            self.fingerprints.insert(op_id.to_string(), fp);
+        }
         if let Some(entry) = self.state.get_mut(op_id) {
             // Normal path: claim() already inserted this ID into both
             // collections, so completion only updates the map entry.
@@ -484,8 +516,13 @@ impl OpTracker {
         while self.order.len() > self.capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.state.remove(&evicted);
+                self.fingerprints.remove(&evicted);
             }
         }
+    }
+
+    fn matches_fingerprint(&self, op_id: &str, expected: &OpFingerprint) -> bool {
+        self.fingerprints.get(op_id) == Some(expected)
     }
 
     fn forget(&mut self, op_id: &str) {
@@ -493,6 +530,7 @@ impl OpTracker {
             return;
         }
         self.state.remove(op_id);
+        self.fingerprints.remove(op_id);
         if let Some(pos) = self.order.iter().position(|s| s == op_id) {
             self.order.remove(pos);
         }
@@ -564,6 +602,7 @@ impl ChangeLog {
             sinks: Vec::new(),
             has_peer_events: std::sync::atomic::AtomicBool::new(false),
             row_push_locks: std::array::from_fn(|_| Mutex::new(())),
+            log_epoch: Some(new_log_epoch()),
         }
     }
 
@@ -650,6 +689,7 @@ impl ChangeLog {
             }
         }
         self.store = Some(store);
+        self.log_epoch = None;
         self
     }
 
@@ -666,7 +706,14 @@ impl ChangeLog {
     /// crate to whatever the provider's I/O strategy is.
     pub fn with_seq(mut self, provider: SeqProvider) -> Self {
         self.seq_provider = Some(provider);
+        self.log_epoch = None;
         self
+    }
+
+    /// Lifetime token for non-persistent in-memory logs (`None` when backed by
+    /// a persistent store or external monotonic sequence provider).
+    pub fn log_epoch(&self) -> Option<&str> {
+        self.log_epoch.as_deref()
     }
 
     /// Seed the local seq counter — used in cluster mode after the
@@ -713,7 +760,53 @@ impl ChangeLog {
     /// `OpClaim::Replayed { seq }` so the client can advance its
     /// cursor / clear its optimistic ghost with the right seq.
     pub fn complete_op_id(&self, op_id: &str, seq: u64) {
-        self.op_tracker.lock().unwrap().complete(op_id, seq);
+        self.op_tracker.lock().unwrap().complete(op_id, seq, None);
+    }
+
+    /// Like [`ChangeLog::complete_op_id`], additionally binding the completed
+    /// `op_id` to `(entity, row_id, kind, base_seq)` so a replay can be
+    /// verified before advancing same-batch conflict watermarks.
+    pub fn complete_op_id_for_change(
+        &self,
+        op_id: &str,
+        seq: u64,
+        entity: &str,
+        row_id: &str,
+        kind: ChangeKind,
+        base_seq: Option<u64>,
+    ) {
+        self.op_tracker.lock().unwrap().complete(
+            op_id,
+            seq,
+            Some(OpFingerprint {
+                entity: entity.to_string(),
+                row_id: row_id.to_string(),
+                kind,
+                base_seq,
+            }),
+        );
+    }
+
+    /// Returns `true` iff `op_id` was completed via [`Self::complete_op_id_for_change`]
+    /// for the exact same `(entity, row_id, kind, base_seq)`.
+    pub fn replayed_op_matches(
+        &self,
+        op_id: &str,
+        entity: &str,
+        row_id: &str,
+        kind: &ChangeKind,
+        base_seq: Option<u64>,
+    ) -> bool {
+        let expected = OpFingerprint {
+            entity: entity.to_string(),
+            row_id: row_id.to_string(),
+            kind: kind.clone(),
+            base_seq,
+        };
+        self.op_tracker
+            .lock()
+            .unwrap()
+            .matches_fingerprint(op_id, &expected)
     }
 
     /// Roll back a `claim_op_id`. Called by push handlers when the
@@ -747,9 +840,31 @@ impl ChangeLog {
         row_id: &str,
         base_seq: u64,
     ) -> RowConflictCheck {
-        let (current_seq, front_seq, store) = {
+        self.check_row_conflict_with_epoch(entity, row_id, base_seq, None)
+    }
+
+    /// Like [`Self::check_row_conflict`], additionally verifying `base_epoch`
+    /// against this log's lifetime epoch so a watermark from a prior
+    /// non-persistent server restart is rejected even if the new sequence
+    /// counter has caught up to `base_seq`.
+    pub fn check_row_conflict_with_epoch(
+        &self,
+        entity: &str,
+        row_id: &str,
+        base_seq: u64,
+        base_epoch: Option<&str>,
+    ) -> RowConflictCheck {
+        let (current_seq, missing_until, store) = {
             let events = self.events.lock().unwrap();
             let current_seq = *self.seq.lock().unwrap();
+
+            if let Some(client_epoch) = base_epoch {
+                if self.log_epoch.as_deref() != Some(client_epoch) {
+                    return RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    };
+                }
+            }
 
             if base_seq > current_seq {
                 return RowConflictCheck::HistoryUnavailable {
@@ -779,22 +894,46 @@ impl ChangeLog {
                 return RowConflictCheck::Modified { server_seq };
             }
 
-            let oldest = if has_peers {
-                events.iter().map(|e| e.seq).min()
-            } else {
-                events.front().map(|e| e.seq)
-            };
-            match oldest {
-                Some(front_seq) if base_seq.saturating_add(1) >= front_seq => {
-                    return RowConflictCheck::Clean;
+            // Compute the highest sequence `missing_until` in `(base_seq, current_seq]`
+            // NOT covered by a contiguous in-memory suffix reaching `current_seq`.
+            // This ensures out-of-order peer evictions (e.g. ring `[13, 11]` missing 12)
+            // never return `Clean` without verifying the missing range on disk.
+            let mut expected = current_seq;
+            if !has_peers {
+                for e in events.iter().rev() {
+                    if e.seq == expected {
+                        expected = expected.saturating_sub(1);
+                        if expected <= base_seq {
+                            break;
+                        }
+                    } else if e.seq < expected {
+                        break;
+                    }
                 }
-                Some(front_seq) => (current_seq, front_seq, self.store.clone()),
-                None => (
-                    current_seq,
-                    current_seq.saturating_add(1),
-                    self.store.clone(),
-                ),
+            } else {
+                let mut seqs: Vec<u64> = events
+                    .iter()
+                    .map(|e| e.seq)
+                    .filter(|&s| s > base_seq && s <= current_seq)
+                    .collect();
+                seqs.sort_unstable();
+                seqs.dedup();
+                for &s in seqs.iter().rev() {
+                    if s == expected {
+                        expected = expected.saturating_sub(1);
+                        if expected <= base_seq {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
+
+            if expected <= base_seq {
+                return RowConflictCheck::Clean;
+            }
+            (current_seq, expected, self.store.clone())
         };
 
         let Some(store) = store else {
@@ -803,13 +942,13 @@ impl ChangeLog {
             };
         };
 
-        // `base_seq` predates the in-memory ring. Page through the persisted
-        // log from `base_seq` up to `front_seq - 1`, checking contiguity so a
-        // pruned or dropped gap never masks a real modification.
+        // Verify persisted coverage strictly for `(base_seq, missing_until]`
+        // (sequences the in-memory suffix does not cover). Do not require disk
+        // to duplicate sequences already covered by the in-memory ring.
         const PAGE_SIZE: usize = 512;
         let mut cursor = base_seq;
         let mut latest_match: Option<u64> = None;
-        while cursor.saturating_add(1) < front_seq {
+        while cursor < missing_until {
             let Some(page) = store.pull_range(cursor, PAGE_SIZE) else {
                 return match latest_match {
                     Some(server_seq) => RowConflictCheck::Modified { server_seq },
@@ -830,15 +969,15 @@ impl ChangeLog {
             let mut prev_seq: Option<u64> = None;
             let mut contiguous = page.first().map(|e| e.seq) == Some(expected_first);
             for e in &page {
+                if e.seq > missing_until {
+                    break;
+                }
                 if let Some(p) = prev_seq {
                     if e.seq != p.saturating_add(1) {
                         contiguous = false;
                     }
                 }
                 prev_seq = Some(e.seq);
-                if e.seq >= front_seq {
-                    break;
-                }
                 if e.entity == entity && e.row_id == row_id {
                     latest_match = Some(latest_match.map_or(e.seq, |m| m.max(e.seq)));
                 }
@@ -851,8 +990,15 @@ impl ChangeLog {
                     },
                 };
             }
-            let last_seq = page.last().map(|e| e.seq).unwrap_or(cursor);
-            if last_seq <= cursor {
+            let Some(covered_to) = prev_seq else {
+                return match latest_match {
+                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                    None => RowConflictCheck::HistoryUnavailable {
+                        server_seq: current_seq,
+                    },
+                };
+            };
+            if covered_to <= cursor {
                 return match latest_match {
                     Some(server_seq) => RowConflictCheck::Modified { server_seq },
                     None => RowConflictCheck::HistoryUnavailable {
@@ -860,7 +1006,7 @@ impl ChangeLog {
                     },
                 };
             }
-            cursor = last_seq;
+            cursor = covered_to;
         }
 
         match latest_match {
@@ -870,14 +1016,23 @@ impl ChangeLog {
     }
 
     /// Look up the recorded `data` payload (post-row for Insert/Update, or
-    /// pre-delete snapshot for Delete) for a specific `seq`. Used on conflict
-    /// paths when a row was deleted so policy checks can still evaluate
-    /// against the pre-delete snapshot without leaking existence to
-    /// unauthorized callers.
-    pub fn event_data_at_seq(&self, target_seq: u64) -> Option<serde_json::Value> {
+    /// pre-delete snapshot for Delete) for `(entity, row_id, target_seq)`.
+    /// Matching entity + row_id in addition to seq prevents a duplicate peer
+    /// sequence on an unrelated row from supplying the wrong authorization
+    /// snapshot.
+    pub fn event_data_at_seq(
+        &self,
+        entity: &str,
+        row_id: &str,
+        target_seq: u64,
+    ) -> Option<serde_json::Value> {
         let store = {
             let events = self.events.lock().unwrap();
-            if let Some(ev) = events.iter().rev().find(|e| e.seq == target_seq) {
+            if let Some(ev) = events
+                .iter()
+                .rev()
+                .find(|e| e.seq == target_seq && e.entity == entity && e.row_id == row_id)
+            {
                 return ev.data.clone();
             }
             self.store.clone()
@@ -885,9 +1040,9 @@ impl ChangeLog {
         let store = store?;
         let since = target_seq.saturating_sub(1);
         store
-            .pull_range(since, 8)?
+            .pull_range(since, 16)?
             .into_iter()
-            .find(|e| e.seq == target_seq)
+            .find(|e| e.seq == target_seq && e.entity == entity && e.row_id == row_id)
             .and_then(|e| e.data)
     }
 
@@ -1178,6 +1333,7 @@ impl ChangeLog {
                                     changes,
                                     cursor: SyncCursor { last_seq },
                                     has_more,
+                                    log_epoch: self.log_epoch.clone(),
                                 });
                             }
                             Some(_) => {
@@ -1220,6 +1376,7 @@ impl ChangeLog {
                                     changes: Vec::new(),
                                     cursor: cursor.clone(),
                                     has_more: false,
+                                    log_epoch: self.log_epoch.clone(),
                                 });
                             }
                         }
@@ -1256,6 +1413,7 @@ impl ChangeLog {
             changes,
             cursor: SyncCursor { last_seq },
             has_more,
+            log_epoch: self.log_epoch.clone(),
         })
     }
 
@@ -1287,6 +1445,16 @@ fn now_iso8601() -> String {
         .unwrap_or_default()
         .as_secs();
     format!("{}Z", ts)
+}
+
+fn new_log_epoch() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("ep_{nanos:016x}_{seq:x}")
 }
 
 fn row_lock_stripe(entity: &str, row_id: &str, stripes: usize) -> usize {
@@ -1743,6 +1911,7 @@ mod tests {
                 data: Some(serde_json::json!({"name": "Alice"})),
                 op_id: None,
                 base_seq: None,
+                base_epoch: None,
             }],
             client_id: Some("cl_123".into()),
         };
@@ -1937,7 +2106,7 @@ mod tests {
         assert!(matches!(tracker.claim("op-1"), OpClaim::Proceed));
         assert!(matches!(tracker.claim("op-2"), OpClaim::Proceed));
 
-        tracker.complete("op-1", 42);
+        tracker.complete("op-1", 42, None);
 
         assert_eq!(tracker.order, ["op-1", "op-2"]);
         assert_eq!(tracker.applied_seq("op-1"), Some(42));
@@ -1946,9 +2115,9 @@ mod tests {
     #[test]
     fn op_tracker_complete_without_claim_respects_capacity() {
         let mut tracker = OpTracker::with_capacity(2);
-        tracker.complete("op-1", 1);
-        tracker.complete("op-2", 2);
-        tracker.complete("op-3", 3);
+        tracker.complete("op-1", 1, None);
+        tracker.complete("op-2", 2, None);
+        tracker.complete("op-3", 3, None);
 
         assert_eq!(tracker.order, ["op-2", "op-3"]);
         assert_eq!(tracker.applied_seq("op-1"), None);
@@ -2498,5 +2667,104 @@ mod tests {
             log.check_row_conflict("Task", "t1", 8),
             RowConflictCheck::Modified { server_seq: 10 }
         );
+    }
+
+    #[test]
+    fn check_row_conflict_with_epoch_rejects_prior_lifetime_even_when_seq_matches() {
+        let log1 = ChangeLog::new();
+        let epoch1 = log1
+            .log_epoch()
+            .expect("in-memory log has epoch")
+            .to_string();
+        log1.append("Task", "t1", ChangeKind::Insert, None);
+        log1.append("Task", "t1", ChangeKind::Update, None);
+
+        // Simulated non-persistent server restart: new log reaches seq 2 on t1.
+        let log2 = ChangeLog::new();
+        let epoch2 = log2
+            .log_epoch()
+            .expect("restarted log has epoch")
+            .to_string();
+        assert_ne!(epoch1, epoch2);
+        log2.append("Task", "t1", ChangeKind::Insert, None);
+        log2.append("Task", "t1", ChangeKind::Update, None);
+
+        // Stale watermark from log1 MUST fail closed even though seq == current_seq.
+        assert_eq!(
+            log2.check_row_conflict_with_epoch("Task", "t1", 2, Some(&epoch1)),
+            RowConflictCheck::HistoryUnavailable { server_seq: 2 }
+        );
+        // Matching epoch at tip is Clean.
+        assert_eq!(
+            log2.check_row_conflict_with_epoch("Task", "t1", 2, Some(&epoch2)),
+            RowConflictCheck::Clean
+        );
+    }
+
+    #[test]
+    fn check_row_conflict_detects_gap_after_out_of_order_peer_eviction() {
+        // Capacity-2 ring: seq 12 (t1), seq 13 (t2), seq 11 (t3) -> ring holds [13, 11].
+        let log = ChangeLog::with_capacity(2);
+        for (seq, row_id) in [(12, "t1"), (13, "t2"), (11, "t3")] {
+            log.append_peer(ChangeEvent {
+                seq,
+                entity: "Task".into(),
+                row_id: row_id.into(),
+                kind: ChangeKind::Update,
+                data: None,
+                prev_data: None,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            });
+        }
+        // Seq 12 was evicted; must return HistoryUnavailable, NOT Clean.
+        assert_eq!(
+            log.check_row_conflict("Task", "t1", 10),
+            RowConflictCheck::HistoryUnavailable { server_seq: 13 }
+        );
+    }
+
+    #[test]
+    fn check_row_conflict_disk_prefix_stops_at_ring_boundary() {
+        // Ring holds [4, 5]; disk dropped seq 4 so disk holds [1, 2, 3, 5].
+        // Together disk [2, 3] + ring [4, 5] cover (1, 5] completely!
+        let store = std::sync::Arc::new(GappedStore {
+            events: Mutex::new(Vec::new()),
+            drop_seq: 4,
+        });
+        let log = ChangeLog::with_capacity(2).with_store(store);
+        for i in 1..=5 {
+            log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+        }
+        assert_eq!(
+            log.check_row_conflict("Task", "t99", 1),
+            RowConflictCheck::Clean
+        );
+    }
+
+    #[test]
+    fn event_data_at_seq_matches_entity_and_row_id() {
+        let log = ChangeLog::new();
+        log.append_peer(ChangeEvent {
+            seq: 7,
+            entity: "Note".into(),
+            row_id: "bob_n1".into(),
+            kind: ChangeKind::Delete,
+            data: Some(serde_json::json!({"id": "bob_n1", "userId": "bob"})),
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        });
+        // Duplicate peer seq on a different row appended later.
+        log.append_peer(ChangeEvent {
+            seq: 7,
+            entity: "Note".into(),
+            row_id: "alice_n1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "alice_n1", "userId": "alice"})),
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        });
+        let bob = log.event_data_at_seq("Note", "bob_n1", 7).unwrap();
+        assert_eq!(bob["userId"], "bob");
+        assert!(log.event_data_at_seq("Note", "other", 7).is_none());
     }
 }

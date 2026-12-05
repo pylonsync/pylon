@@ -362,6 +362,12 @@ interface ReconcileOutcome {
 export class SyncEngine {
   private config: SyncEngineConfig;
   private cursor: SyncCursor = { last_seq: 0 };
+  /** Lifetime token echoed by non-persistent in-memory server logs on pull. */
+  private logEpoch: string | null = null;
+  /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
+   *  pushes them and broadcasts `mutations-failed`, but suppresses its own
+   *  `onConflict` callback so only the originating tab runs `onConflict` once. */
+  private forwardedOpIds = new Set<string>();
   private running = false;
   /** Real-time transport — owns its own socket / timers / backoff.
    *  The engine just calls start/stop/send and consumes inbound events
@@ -760,8 +766,12 @@ export class SyncEngine {
     return this.mutations.pending().length;
   }
 
-  private outboxCache: { version: number; uploadVersion: number; value: Outbox } | null =
-    null;
+  private outboxCache: {
+    version: number;
+    uploadVersion: number;
+    owner: string | null | undefined;
+    value: Outbox;
+  } | null = null;
 
   /**
    * Writes made here that the server has not applied yet (`pending`:
@@ -774,10 +784,12 @@ export class SyncEngine {
   outbox(): Outbox {
     const version = this.mutations.version();
     const uploadVersion = this.uploads.version();
+    const owner = this.currentOwner();
     if (
       this.outboxCache &&
       this.outboxCache.version === version &&
-      this.outboxCache.uploadVersion === uploadVersion
+      this.outboxCache.uploadVersion === uploadVersion &&
+      this.outboxCache.owner === owner
     ) {
       return this.outboxCache.value;
     }
@@ -785,15 +797,15 @@ export class SyncEngine {
     const byTime = (a: OutboxItem, b: OutboxItem) => a.createdAt - b.createdAt;
     const value: Outbox = {
       pending: [
-        ...byCreatedAt(this.mutations.pending().slice()).map(toOutboxItem),
+        ...byCreatedAt(this.mutations.pending().slice()).map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "pending").map(uploadOutboxItem),
       ].sort(byTime),
       failed: [
-        ...this.mutations.failed().map(toOutboxItem),
+        ...this.mutations.failed().map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "failed").map(uploadOutboxItem),
       ].sort(byTime),
     };
-    this.outboxCache = { version, uploadVersion, value };
+    this.outboxCache = { version, uploadVersion, owner, value };
     return value;
   }
 
@@ -849,17 +861,40 @@ export class SyncEngine {
     const { entity, row_id: rowId, kind } = m.change;
     const before = this.store.get(entity, rowId);
     const prev = before ? { ...before } : null;
-    // Refresh `base_seq` on retry when conflict detection is active (or the
-    // original op used `base_seq`), taking max(cursor.last_seq, m.serverSeq)
-    // so an immediate retry inside `onConflict` succeeds against the observed
-    // server version without re-sending the stale watermark.
+    // Refresh `base_seq` (and `base_epoch`) on retry when conflict detection is
+    // active or the original op used `base_seq`:
+    // - For a normal row conflict in the same log lifetime, use
+    //   `max(cursor.last_seq, m.serverSeq)` so an immediate retry inside
+    //   `onConflict` succeeds against the observed server version.
+    // - When `resyncRequired` is true (or `serverSeq < original base_seq` after
+    //   a non-persistent server restart), do NOT carry forward the stale higher
+    //   cursor from the old lifetime: resync the replica first so `cursor` and
+    //   `logEpoch` reflect the live server log, then derive the fresh base.
+    const needsLifetimeReset =
+      m.resyncRequired === true ||
+      (m.serverSeq !== undefined &&
+        m.change.base_seq !== undefined &&
+        m.serverSeq < m.change.base_seq);
+    if (needsLifetimeReset && opts?.baseSeq === undefined) {
+      await this.resetReplica({ wipeMutations: false });
+      await this.pull();
+    }
     let refreshedBaseSeq: number | null | undefined;
+    let refreshedBaseEpoch: string | null | undefined;
+    let isAutoBase = false;
     if (kind !== "insert") {
       if (opts?.baseSeq !== undefined) {
         refreshedBaseSeq = opts.baseSeq;
+        refreshedBaseEpoch = this.logEpoch;
       } else if (this.config.conflictDetection || m.change.base_seq !== undefined) {
-        const latest = Math.max(this.cursor.last_seq, m.serverSeq ?? 0);
+        const latest = needsLifetimeReset
+          ? this.cursor.last_seq > 0
+            ? this.cursor.last_seq
+            : m.serverSeq ?? 0
+          : Math.max(this.cursor.last_seq, m.serverSeq ?? 0);
         refreshedBaseSeq = latest > 0 ? latest : null;
+        refreshedBaseEpoch = this.logEpoch;
+        isAutoBase = Boolean(this.config.conflictDetection);
       }
     }
     const newId = this.mutations.retry(
@@ -867,6 +902,8 @@ export class SyncEngine {
       data,
       kind === "insert" ? undefined : prev,
       refreshedBaseSeq,
+      refreshedBaseEpoch,
+      isAutoBase,
     );
     const change = this.mutations.get(newId)!.change;
     if (kind === "insert") {
@@ -1454,6 +1491,10 @@ export class SyncEngine {
       },
       onMutationsForwarded: (ops: PendingMutation[]) => {
         for (const op of ops) {
+          // Track that this op originated on a follower tab so the leader
+          // delegates `onConflict` firing to the originating tab instead of
+          // firing `onConflict` on both tabs (which would double-retry).
+          this.forwardedOpIds.add(op.id);
           // Thread the follower's captured `prevRow` so a server
           // rejection of this forwarded update/delete restores the
           // canonical value rather than deleting it. Without it the
@@ -1462,7 +1503,14 @@ export class SyncEngine {
           // DELETE the leader's still-valid row. The follower's prevRow
           // (its pre-edit value) equals the leader's canonical row, so
           // restoring it is correct on both tabs.
-          this.mutations.add(op.change, op.prevRow, op.owner, op.ownerPending, op.createdAt);
+          this.mutations.add(
+            op.change,
+            op.prevRow,
+            op.owner,
+            op.ownerPending,
+            op.createdAt,
+            op.autoBaseSeq,
+          );
         }
         void this.pushNew(ops.map((op) => op.id));
       },
@@ -1495,6 +1543,7 @@ export class SyncEngine {
           code?: string;
           serverSeq?: number;
           serverRow?: Row | null;
+          resyncRequired?: boolean;
         }[],
       ) => {
         // The leader pushed this follower's forwarded mutation and the
@@ -1507,8 +1556,14 @@ export class SyncEngine {
         for (const op of ops) {
           const m = this.mutations.get(op.opId);
           const meta =
-            op.serverSeq !== undefined || op.serverRow !== undefined
-              ? { serverSeq: op.serverSeq, serverRow: op.serverRow }
+            op.serverSeq !== undefined ||
+            op.serverRow !== undefined ||
+            op.resyncRequired !== undefined
+              ? {
+                  serverSeq: op.serverSeq,
+                  serverRow: op.serverRow,
+                  resyncRequired: op.resyncRequired,
+                }
               : undefined;
           if (op.code === "DISCARDED") {
             // Another user is signed in: drop it without restoring rows
@@ -2258,6 +2313,7 @@ export class SyncEngine {
   ): Promise<void> {
     const wipeMutations = opts.wipeMutations === true;
     this.cursor = { last_seq: 0 };
+    this.logEpoch = null;
     // The replica is about to be wiped and will re-pull from 0 (org switch,
     // identity flip, or a 410 cursor reset). Re-enter "loading" until that
     // re-pull lands rows — otherwise switching to another org flashes an empty
@@ -2557,6 +2613,7 @@ export class SyncEngine {
           query += `&snapshot_after=${snapshotAfter}`;
         }
         const resp = await this.request<PullResponse>("GET", `/api/sync/pull?${query}`);
+        this.logEpoch = typeof resp.log_epoch === "string" ? resp.log_epoch : null;
         if (pendingApply) await pendingApply;
         pendingApply = this.enqueueApply(resp.changes, resp.cursor, {
           isPull: true,
@@ -4153,8 +4210,16 @@ export class SyncEngine {
       // the correct status on each mutation by id, never by position.
       // Test: `push_partial_failure_maps_results_by_op_id`.
       const appliedIds: string[] = [];
+      const appliedPredecessors: Array<{
+        entity: string;
+        rowId: string;
+        origBase: number | undefined;
+        appliedSeq: number;
+        wasInsert: boolean;
+      }> = [];
       let maxAppliedSeq = 0;
       let maxConflictSeq = 0;
+      let needsReplicaResync = false;
       let hasInFlightDedupe = false;
       if (Array.isArray(resp.results)) {
         const byOpId = new Map<string, PushOpResult>();
@@ -4179,8 +4244,16 @@ export class SyncEngine {
           // deduped: legacy server response — treat as replayed.
           if (r.status === "applied" || r.status === "replayed" || r.status === "deduped") {
             appliedIds.push(m.id);
-            if (typeof r.seq === "number" && r.seq > maxAppliedSeq) {
-              maxAppliedSeq = r.seq;
+            this.forwardedOpIds.delete(m.id);
+            if (typeof r.seq === "number") {
+              if (r.seq > maxAppliedSeq) maxAppliedSeq = r.seq;
+              appliedPredecessors.push({
+                entity: m.change.entity,
+                rowId: m.change.row_id,
+                origBase: m.change.base_seq,
+                appliedSeq: r.seq,
+                wasInsert: m.change.kind === "insert",
+              });
             }
           } else if (r.status === "pending") {
             // A concurrent push carrying this op_id is still in
@@ -4202,12 +4275,24 @@ export class SyncEngine {
               typeof r.server_seq === "number" ? r.server_seq : undefined;
             const serverRow =
               r.server_row !== undefined ? r.server_row : undefined;
-            if (serverSeq !== undefined && serverSeq > maxConflictSeq) {
+            const resyncRequired =
+              r.resync_required === true ||
+              (code === "CONFLICT" &&
+                serverSeq !== undefined &&
+                m.change.base_seq !== undefined &&
+                serverSeq < m.change.base_seq)
+                ? true
+                : undefined;
+            if (resyncRequired) {
+              needsReplicaResync = true;
+            } else if (serverSeq !== undefined && serverSeq > maxConflictSeq) {
               maxConflictSeq = serverSeq;
             }
             const meta =
-              serverSeq !== undefined || serverRow !== undefined
-                ? { serverSeq, serverRow }
+              serverSeq !== undefined ||
+              serverRow !== undefined ||
+              resyncRequired !== undefined
+                ? { serverSeq, serverRow, resyncRequired }
                 : undefined;
             this.failPushedMutation(m, msg, code, meta);
           }
@@ -4233,6 +4318,18 @@ export class SyncEngine {
       }
 
       this.mutations.markAppliedMany(appliedIds);
+      // Advance auto-stamped `base_seq` on any subsequent same-row edits that
+      // were queued while this push was in flight so consecutive edits by this
+      // client do not self-conflict across push requests.
+      for (const pred of appliedPredecessors) {
+        this.mutations.advanceAutoBaseSeq(
+          pred.entity,
+          pred.rowId,
+          pred.origBase,
+          pred.appliedSeq,
+          pred.wasInsert,
+        );
+      }
 
       // Broadcast per-op outcomes BEFORE clearing locally so followers
       // can update their queue status. Filter strictly by current
@@ -4248,6 +4345,7 @@ export class SyncEngine {
         code?: string;
         serverSeq?: number;
         serverRow?: Row | null;
+        resyncRequired?: boolean;
       }[] = [];
       for (const m of pending) {
         const opId = m.change.op_id;
@@ -4261,6 +4359,7 @@ export class SyncEngine {
             code: m.errorCode,
             ...(m.serverSeq !== undefined ? { serverSeq: m.serverSeq } : {}),
             ...(m.serverRow !== undefined ? { serverRow: m.serverRow } : {}),
+            ...(m.resyncRequired !== undefined ? { resyncRequired: m.resyncRequired } : {}),
           });
         }
       }
@@ -4273,11 +4372,13 @@ export class SyncEngine {
 
       this.mutations.clear();
 
-      // Catch-up pull: if the server confirmed an apply OR reported a newer
-      // conflict seq ahead of our local cursor, pull now so the local replica
-      // converges to the server's latest state (including deletes/defaults)
-      // without waiting for WS broadcast.
-      if (Math.max(maxAppliedSeq, maxConflictSeq) > this.cursor.last_seq) {
+      // Recovery: if the server reported an invalid/evicted log lifetime
+      // (`resync_required`), reset the replica non-destructively so our cursor
+      // and `logEpoch` re-align with the live server. Otherwise trigger a
+      // catch-up pull when any applied or conflicting seq is ahead of our cursor.
+      if (needsReplicaResync) {
+        void this.resetReplica({ wipeMutations: false }).then(() => this.pull());
+      } else if (Math.max(maxAppliedSeq, maxConflictSeq) > this.cursor.last_seq) {
         // Fire-and-forget — pull() is internally serialized via
         // inFlightPull so concurrent triggers from WS + this branch
         // coalesce.
@@ -4446,24 +4547,47 @@ export class SyncEngine {
     m: PendingMutation,
     error: string,
     code?: string,
-    meta?: { serverSeq?: number; serverRow?: Row | null },
+    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
   ): void {
+    const wasForwarded = this.forwardedOpIds.delete(m.id);
     const { entity, row_id, kind } = m.change;
     if (kind === "insert") {
       // No tombstone — a future legitimate insert of this id must work.
       this.store.rollbackOptimisticInsert(entity, row_id);
     } else if (kind === "update" || kind === "delete") {
-      // On CONFLICT with a visible authoritative `serverRow`, converge the
-      // local store directly to the server's latest row rather than rolling
-      // back to an older `prevRow`. Otherwise restore the captured `prevRow`.
-      if (code === "CONFLICT" && meta?.serverRow !== undefined) {
-        this.store.restoreRow(entity, row_id, meta.serverRow);
+      // On CONFLICT with a visible authoritative `serverRow`, apply through the
+      // per-row freshness check (and verify no newer live event is held in
+      // `pullHold` for this row) so a delayed conflict response at seq 12 can
+      // never overwrite a live WS/pull event at seq 13 for the same row.
+      if (code === "CONFLICT" && meta?.serverRow !== undefined && !meta.resyncRequired) {
+        const heldNewer =
+          meta.serverSeq !== undefined &&
+          this.pullHold !== null &&
+          this.pullHold.some(
+            (ev) =>
+              ev.entity === entity &&
+              ev.row_id === row_id &&
+              ev.seq > meta.serverSeq!,
+          );
+        if (!heldNewer) {
+          this.store.applyConflictSnapshot(
+            entity,
+            row_id,
+            meta.serverRow,
+            meta.serverSeq,
+          );
+        }
       } else if (m.prevRow !== undefined) {
         this.store.restoreRow(entity, row_id, m.prevRow);
       }
     }
     this.mutations.markFailed(m.id, error, code, meta);
+    // Fire `onConflict` ONLY on the tab that originated the mutation. A leader
+    // processing a forwarded follower mutation delegates `onConflict` to the
+    // follower via `mutations-failed`, ensuring a single replacement write
+    // across all tabs when `onConflict` invokes `retryWrite`.
     if (
+      !wasForwarded &&
       code === "CONFLICT" &&
       (kind === "update" || kind === "delete") &&
       this.config.onConflict
@@ -4479,6 +4603,7 @@ export class SyncEngine {
           baseSeq: m.change.base_seq,
           serverSeq: meta?.serverSeq,
           serverRow: meta?.serverRow,
+          resyncRequired: meta?.resyncRequired,
           message: error,
         });
       } catch (err) {
@@ -4562,11 +4687,12 @@ export class SyncEngine {
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
     this.store.optimisticUpdate(entity, id, data);
+    const autoStamped =
+      opts?.baseSeq === undefined &&
+      Boolean(this.config.conflictDetection) &&
+      this.cursor.last_seq > 0;
     const baseSeq =
-      opts?.baseSeq ??
-      (this.config.conflictDetection && this.cursor.last_seq > 0
-        ? this.cursor.last_seq
-        : undefined);
+      opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
     const opId = this.mutations.add(
       {
         entity,
@@ -4574,10 +4700,13 @@ export class SyncEngine {
         kind: "update",
         data: data as Row,
         ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
+        ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
       },
       prev,
       this.currentOwner(),
       this.currentOwner() === undefined,
+      undefined,
+      autoStamped,
     );
     await this.sendAndAwait(opId);
   }
@@ -4595,21 +4724,25 @@ export class SyncEngine {
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
     this.store.optimisticDelete(entity, id);
+    const autoStamped =
+      opts?.baseSeq === undefined &&
+      Boolean(this.config.conflictDetection) &&
+      this.cursor.last_seq > 0;
     const baseSeq =
-      opts?.baseSeq ??
-      (this.config.conflictDetection && this.cursor.last_seq > 0
-        ? this.cursor.last_seq
-        : undefined);
+      opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
     const opId = this.mutations.add(
       {
         entity,
         row_id: id,
         kind: "delete",
         ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
+        ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
       },
       prev,
       this.currentOwner(),
       this.currentOwner() === undefined,
+      undefined,
+      autoStamped,
     );
     await this.sendAndAwait(opId);
   }

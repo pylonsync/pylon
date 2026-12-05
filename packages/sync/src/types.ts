@@ -30,6 +30,10 @@ export interface PullResponse {
   /** On a snapshot's last page: the entities it holds every visible row
    *  of. Rows of these entities that it did not send are gone. */
   snapshot_entities?: string[];
+  /** Generation token for non-persistent in-memory server change logs.
+   *  Echoed back on guarded pushes as `base_epoch` so watermarks from a
+   *  prior server restart cannot match a freshly-restarted counter. */
+  log_epoch?: string;
 }
 
 /**
@@ -80,16 +84,30 @@ export interface PushOpResult {
   status: "applied" | "replayed" | "pending" | "error" | "deduped";
   seq?: number;
   error?: { code: string; message: string } | string;
-  /** Authoritative sequence that superseded `base_seq` on a `CONFLICT` error. */
+  /**
+   * Server sequence reported on a `CONFLICT` error. When `resync_required` is
+   * falsy, this is the sequence that superseded `base_seq` for this row. When
+   * `resync_required` is `true`, history between `base_seq` and the current
+   * log could not be verified (evicted retention or non-persistent server
+   * restart) — `server_seq` is the server's current tip (which may be lower
+   * than `base_seq`), and the client must resync before retrying.
+   */
   server_seq?: number;
   /** Policy-checked, replication-projected server row returned on `CONFLICT` when visible. */
   server_row?: Row | null;
+  /**
+   * `true` when `CONFLICT` means the server could not verify history since
+   * `base_seq` (evicted log or restarted non-persistent log epoch) rather than
+   * proving a newer row modification in the same log lifetime. Callers must
+   * resync the replica before deriving a new `base_seq`.
+   */
+  resync_required?: boolean;
 }
 
 /**
  * Conflict detail delivered to `SyncEngineConfig.onConflict` (and attached
  * to `MutationRejectedError`) when an update/delete carrying `base_seq`
- * collides with a newer server change.
+ * collides with a newer server change or cannot verify history.
  */
 export interface SyncConflict {
   opId: string;
@@ -102,10 +120,18 @@ export interface SyncConflict {
   prevRow?: Row | null;
   /** Client's optimistic-concurrency watermark (`base_seq`). */
   baseSeq?: number;
-  /** Authoritative server sequence that superseded `baseSeq`. */
+  /**
+   * Server sequence associated with this conflict. When `resyncRequired` is
+   * falsy, this is the sequence that superseded `baseSeq`. When
+   * `resyncRequired` is `true`, this is the server's current sequence (which
+   * may be lower than `baseSeq` after a non-persistent restart) and does not
+   * prove a newer row version in the same log lifetime.
+   */
   serverSeq?: number;
   /** Current server row (projected) when visible to the caller. */
   serverRow?: Row | null;
+  /** `true` when history could not be established and the replica must resync. */
+  resyncRequired?: boolean;
   /** Server error message. */
   message: string;
 }
@@ -131,10 +157,17 @@ export interface ClientChange {
   op_id?: string;
   /**
    * Optional optimistic-concurrency watermark. When supplied on `update` or
-   * `delete`, the server rejects the op with `CONFLICT` (plus `server_seq`
-   * and visible `server_row`) if the row changed after `base_seq`.
+   * `delete`, the server rejects the op with `CONFLICT` (plus `server_seq`,
+   * visible `server_row`, and `resync_required` if history could not be
+   * verified) if the row changed after `base_seq` or history is unavailable.
    */
   base_seq?: number;
+  /**
+   * Optional change-log lifetime token echoed from `PullResponse.log_epoch`.
+   * Rejects stale watermarks across non-persistent server restarts even when
+   * the restarted counter reaches `base_seq`.
+   */
+  base_epoch?: string;
 }
 
 /**
