@@ -5,37 +5,50 @@
 //! updates directly through the Postgres database Pylon already connects to —
 //! no Redis or external relay required.
 //!
+//! ## Session-Affine Endpoint Requirement
+//!
+//! Postgres `LISTEN` subscriptions and session-level `SET` statements require
+//! a **session-affine** PostgreSQL connection (a direct Postgres endpoint or
+//! PgBouncer in *session* pooling mode). Transaction-mode poolers (such as
+//! PgBouncer in transaction pooling mode) do not preserve `LISTEN` across
+//! transactions and can silently drop fanout even when `NOTIFY` succeeds.
+//! When `DATABASE_URL` points at a transaction pooler, do **not** use the
+//! `PYLON_CLUSTER_BUS=postgres` shorthand — instead set
+//! `PYLON_CLUSTER_BUS=postgres://...` to a direct or session-pooled URL.
+//!
 //! ## Wire & Outbox Design
 //!
-//! Postgres `NOTIFY` has a hard 8,000-byte UTF-8 payload limit:
-//! - Payloads `<= 7,500` bytes are shipped inline via `SELECT pg_notify($1, $2)`
-//!   (single round-trip, zero table writes).
-//! - Larger payloads (wide rows, CRDT snapshots) are inserted into
-//!   `_pylon_cluster_outbox` and notified via a compact pointer
-//!   `{"__outbox_id": <id>, "instance_id": "<sender>"}` inside a single
-//!   transaction. Because Postgres delivers `NOTIFY` only on `COMMIT`, the
-//!   outbox row is guaranteed visible before any peer receives the notification.
-//! - Self-originated notifications are skipped BEFORE any outbox lookup by
-//!   comparing `instance_id` against [`PgBus::instance_id`].
-//! - Expired outbox rows are pruned on a time-based cadence (including on boot)
-//!   so rows never accumulate indefinitely across restarts.
+//! Every published [`Envelope`] is stored in `_pylon_cluster_outbox` and
+//! signaled via a compact opaque pointer on `NOTIFY`:
+//! `{"__outbox_id": <id>, "instance_id": "<sender>"}` inside a single
+//! transaction:
+//! - **Confidentiality (CWE-200)**: Postgres `NOTIFY` payloads are visible to
+//!   any role connected to the same database, so raw row/session payloads are
+//!   never placed on `pg_notify`. `_pylon_cluster_outbox` revokes `PUBLIC`
+//!   privileges so only authorized bus roles can insert or read payloads.
+//! - **Integrity & Replay Protection (CWE-345)**: Subscribers never dispatch
+//!   raw `NOTIFY` JSON; every pointer is resolved against `_pylon_cluster_outbox`
+//!   matching `(id, channel, namespace)`, filtered by a pre-`LISTEN` high-water
+//!   cutoff and bounded seen-ID tracker (`BoundedOutboxSeen`) so non-peer DB
+//!   logins cannot forge or replay cluster events.
+//! - **Ordering & Idempotency**: Both small and large (> 8 KB) envelopes travel
+//!   through the same ordered outbox queue so sequence order is strictly
+//!   preserved. Each publish allocates a random 128-bit `publish_id` once
+//!   (`ON CONFLICT (publish_id) DO NOTHING`), preventing duplicate peer delivery
+//!   when a connection drops after commit before the client reads the reply.
+//! - **Cleanup**: Expired outbox rows are pruned on boot and on a time-based
+//!   cadence on every healthy subscriber iteration.
 //!
 //! ## Connections & Timeouts
 //!
 //! All established connections configure both TCP keepalives (finite dead-peer
 //! detection on blackholed sockets) and Postgres `statement_timeout` /
-//! `lock_timeout`:
-//! - **publish**: dedicated background publisher thread (`pylon-pg-bus-pub`)
-//!   with single-retry reconnect and a hard per-call wait deadline
-//!   (`PUBLISH_WAIT_TIMEOUT`) so a stalled DB socket never wedges callers.
-//! - **subscribe**: dedicated background thread (`pylon-pg-bus-sub`) in
-//!   `LISTEN` mode with periodic `SELECT 1` heartbeats, exponential-backoff
-//!   reconnect, and pending notification preservation across connection drops.
-//! - **best-effort (`try_publish`)**: bounded non-blocking channel (256)
-//!   serviced by a lazy background thread that opens a PG connection only on
-//!   first `try_publish`.
+//! `lock_timeout`, and connection setup itself is bounded by a client-enforced
+//! wall-clock deadline (`CONNECT_SETUP_TIMEOUT`) so a silent TCP peer cannot
+//! stall boot or reconnect indefinitely.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -45,18 +58,20 @@ use std::time::{Duration, Instant};
 use postgres::fallible_iterator::FallibleIterator;
 use pylon_cluster::{ClusterBus, Envelope, SubscriberHandler};
 use pylon_storage::postgres::live::connect_pg_with_keepalives;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
 /// Default Postgres `LISTEN`/`NOTIFY` channel name.
 pub const DEFAULT_PG_CHANNEL: &str = "pylon_cluster_bus";
 
-/// Maximum UTF-8 byte length shipped inline via `pg_notify` (leaves headroom
-/// under Postgres's 8,000-byte `NOTIFY` payload limit).
-pub const INLINE_NOTIFY_MAX_BYTES: usize = 7_500;
-
 /// Postgres identifier maximum length (NAMEDATALEN - 1).
 const MAX_PG_IDENT_BYTES: usize = 63;
+
+/// Hard client-enforced wall-clock deadline for establishing a bus connection
+/// and completing session setup (`PG_SESSION_TIMEOUTS_SQL`, boot DDL, `LISTEN`).
+const CONNECT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounded buffer for `publish` handoff to `pylon-pg-bus-pub`.
 const PUBLISH_QUEUE_CAP: usize = 512;
@@ -70,6 +85,9 @@ const BEST_EFFORT_QUEUE_CAP: usize = 256;
 
 /// Cap on pending outbox pointers retained across subscriber reconnects.
 const MAX_PENDING_OUTBOX: usize = 512;
+
+/// Bounded capacity of seen outbox IDs tracked for replay/duplicate defense.
+const SEEN_OUTBOX_CAP: usize = 8_192;
 
 /// TCP keepalive settings on established bus connections (dead peer detected
 /// in `10s + 3 * 2s = 16s` max instead of the OS default 2-hour timer).
@@ -100,19 +118,38 @@ const OUTBOX_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
 const OUTBOX_TTL_SQL: &str =
     "DELETE FROM _pylon_cluster_outbox WHERE created_at < NOW() - INTERVAL '10 minutes'";
 
+/// Transaction-serialized bootstrap DDL for `_pylon_cluster_outbox`.
+///
+/// Uses `pg_advisory_xact_lock` so concurrent first boots on a fresh database
+/// never race on `CREATE TABLE IF NOT EXISTS` catalog entries, and revokes
+/// `PUBLIC` access so unprivileged DB logins cannot read or forge bus rows.
 const CREATE_OUTBOX_TABLE_SQL: &str = "\
+SELECT pg_advisory_xact_lock(hashtext('_pylon_cluster_outbox'));\
 CREATE TABLE IF NOT EXISTS _pylon_cluster_outbox (\
     id BIGSERIAL PRIMARY KEY,\
+    publish_id TEXT,\
     channel TEXT NOT NULL,\
+    namespace TEXT NOT NULL DEFAULT '',\
     instance_id TEXT NOT NULL,\
     payload TEXT NOT NULL,\
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\
 );\
+ALTER TABLE _pylon_cluster_outbox ADD COLUMN IF NOT EXISTS publish_id TEXT;\
+ALTER TABLE _pylon_cluster_outbox ADD COLUMN IF NOT EXISTS namespace TEXT NOT NULL DEFAULT '';\
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pylon_cluster_outbox_publish_id \
+    ON _pylon_cluster_outbox (publish_id) WHERE publish_id IS NOT NULL;\
 CREATE INDEX IF NOT EXISTS idx_pylon_cluster_outbox_created_at \
-    ON _pylon_cluster_outbox (created_at);";
+    ON _pylon_cluster_outbox (created_at);\
+DO $$\
+BEGIN\
+    REVOKE ALL ON TABLE _pylon_cluster_outbox FROM PUBLIC;\
+    REVOKE ALL ON SEQUENCE _pylon_cluster_outbox_id_seq FROM PUBLIC;\
+EXCEPTION WHEN insufficient_privilege THEN\
+    NULL;\
+END $$;";
 
-/// Compact `NOTIFY` payload emitted when the serialized [`Envelope`] exceeds
-/// [`INLINE_NOTIFY_MAX_BYTES`].
+/// Compact opaque `NOTIFY` pointer emitted for every published envelope.
+/// Carries no row or session payload.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct OutboxPointer {
     #[serde(rename = "__outbox_id")]
@@ -120,21 +157,36 @@ struct OutboxPointer {
     instance_id: String,
 }
 
-/// Decoded inbound `NOTIFY` payload before any outbox lookup.
-#[derive(Debug)]
-enum DecodedNotification {
-    Inline(Envelope),
-    Outbox(OutboxPointer),
+fn decode_notification(raw: &str) -> Result<OutboxPointer, String> {
+    let ptr: OutboxPointer =
+        serde_json::from_str(raw).map_err(|e| format!("bad outbox pointer JSON: {e}"))?;
+    if ptr.outbox_id <= 0 || ptr.instance_id.is_empty() {
+        return Err("invalid outbox pointer fields".into());
+    }
+    Ok(ptr)
 }
 
-fn decode_notification(raw: &str) -> Result<DecodedNotification, String> {
-    if let Ok(ptr) = serde_json::from_str::<OutboxPointer>(raw) {
-        if ptr.outbox_id > 0 && !ptr.instance_id.is_empty() {
-            return Ok(DecodedNotification::Outbox(ptr));
-        }
+/// Cryptographically random 128-bit hex identifier, safe across concurrent
+/// replicas even when two processes boot on the exact same clock tick.
+fn random_hex_id() -> String {
+    let mut buf = [0u8; 16];
+    OsRng.fill_bytes(&mut buf);
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
     }
-    let env: Envelope = serde_json::from_str(raw).map_err(|e| format!("bad envelope JSON: {e}"))?;
-    Ok(DecodedNotification::Inline(env))
+    out
+}
+
+/// Normalize an optional namespace for exact storage/matching in
+/// `_pylon_cluster_outbox`.
+fn normalized_namespace(namespace: Option<&str>) -> String {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Derive a safe, collision-resistant Postgres `LISTEN`/`NOTIFY` identifier
@@ -143,9 +195,9 @@ fn decode_notification(raw: &str) -> Result<DecodedNotification, String> {
 /// Guarantees:
 /// - Contains only `[a-z0-9_]` and starts with an ASCII letter (`p`).
 /// - Length is strictly `<= 63` bytes (Postgres `NAMEDATALEN - 1`).
-/// - Every non-empty namespace carries a deterministic 8-hex SHA-256 suffix of
-///   the raw namespace so distinct namespaces (e.g. `app-a` vs `app_a` vs
-///   `app_a_<hash>`) never collide onto the same channel.
+/// - Every non-empty namespace carries a deterministic 24-hex (96-bit) SHA-256
+///   suffix of the raw namespace, and `_pylon_cluster_outbox` additionally
+///   stores and verifies the exact full namespace on every read.
 pub fn derive_channel(namespace: Option<&str>) -> String {
     let Some(raw) = namespace.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_PG_CHANNEL.to_string();
@@ -162,38 +214,86 @@ pub fn derive_channel(namespace: Option<&str>) -> String {
     }
 
     let hash = Sha256::digest(raw.as_bytes());
-    let suffix = format!(
-        "_{:02x}{:02x}{:02x}{:02x}",
-        hash[0], hash[1], hash[2], hash[3]
-    );
+    let mut suffix = String::with_capacity(25);
+    suffix.push('_');
+    for b in &hash[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
     let max_prefix = MAX_PG_IDENT_BYTES - suffix.len();
     let mut prefix = format!("pylon_cluster_{sanitized}");
     if prefix.len() > max_prefix {
         prefix.truncate(max_prefix);
     }
-    format!("{prefix}{suffix}")
+    let ident = format!("{prefix}{suffix}");
+    debug_assert!(ident.len() <= MAX_PG_IDENT_BYTES);
+    ident
 }
 
-/// Redact userinfo (`user:password@`) AND strip query/fragment parameters
-/// (which may carry `?password=...`, `?sslpassword=...`, `?passfile=...`, etc.)
-/// before writing a connection URL to logs or error messages.
+/// Format only allowlisted, non-secret connection target fields (`host`, `port`,
+/// `dbname`) using the real `postgres::Config` parser so passwords containing
+/// literal `/`, `@`, or query-string secrets can never leak into logs (CWE-532).
 pub fn redact_url_credentials(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.split(['?', '#']).next().unwrap_or("").to_string();
+    let Ok(cfg) = postgres::Config::from_str(url) else {
+        return "<redacted>".to_string();
     };
-    let after_scheme = scheme_end + 3;
-    let without_query = url[after_scheme..].split(['?', '#']).next().unwrap_or("");
-    let authority_end = without_query.find('/').unwrap_or(without_query.len());
-    let authority = &without_query[..authority_end];
-    if let Some(at_pos) = authority.rfind('@') {
-        let host_and_path = &without_query[at_pos + 1..];
-        format!("{}***@{}", &url[..after_scheme], host_and_path)
+    let hosts: Vec<String> = cfg
+        .get_hosts()
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| {
+            let host_str = match h {
+                postgres::config::Host::Tcp(s) => s.clone(),
+                #[cfg(unix)]
+                postgres::config::Host::Unix(p) => p.display().to_string(),
+            };
+            match cfg.get_ports().get(idx).or_else(|| cfg.get_ports().first()) {
+                Some(port) => format!("{host_str}:{port}"),
+                None => host_str,
+            }
+        })
+        .collect();
+    let host_part = if hosts.is_empty() {
+        "localhost".to_string()
     } else {
-        format!("{}{}", &url[..after_scheme], without_query)
+        hosts.join(",")
+    };
+    match cfg.get_dbname() {
+        Some(db) if !db.is_empty() => format!("postgres://{host_part}/{db}"),
+        _ => format!("postgres://{host_part}"),
     }
 }
 
-fn connect_bus_client(url: &str) -> Result<postgres::Client, String> {
+/// Run a blocking Postgres connect/setup closure on a short-lived helper thread
+/// under a hard client-enforced wall-clock deadline (`CONNECT_SETUP_TIMEOUT`).
+/// Ensures a peer that accepts TCP and then stops responding to SQL statements
+/// (before `PG_SESSION_TIMEOUTS_SQL` takes effect) cannot hang boot or reconnect.
+fn run_with_setup_deadline<T, F>(label: &'static str, op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    thread::Builder::new()
+        .name(format!("pylon-pg-setup-{label}"))
+        .spawn(move || {
+            let _ = tx.send(op());
+        })
+        .map_err(|e| format!("spawn {label} setup thread: {e}"))?;
+
+    match rx.recv_timeout(CONNECT_SETUP_TIMEOUT) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "{label} connection setup timed out after {}s",
+            CONNECT_SETUP_TIMEOUT.as_secs()
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(format!("{label} connection setup thread terminated"))
+        }
+    }
+}
+
+fn connect_bus_client_blocking(url: &str) -> Result<postgres::Client, String> {
     let mut client = connect_pg_with_keepalives(
         url,
         PG_KEEPALIVE_IDLE,
@@ -206,53 +306,166 @@ fn connect_bus_client(url: &str) -> Result<postgres::Client, String> {
     Ok(client)
 }
 
+fn connect_bus_client(url: &str) -> Result<postgres::Client, String> {
+    let url_owned = url.to_string();
+    run_with_setup_deadline("client", move || connect_bus_client_blocking(&url_owned))
+}
+
 fn ensure_outbox_table(client: &mut postgres::Client) -> Result<(), String> {
     client
         .batch_execute(CREATE_OUTBOX_TABLE_SQL)
         .map_err(|e| format!("create _pylon_cluster_outbox: {e}"))
 }
 
+fn current_max_outbox_id(
+    client: &mut postgres::Client,
+    channel: &str,
+    namespace: &str,
+) -> Result<i64, String> {
+    let row = client
+        .query_one(
+            "SELECT COALESCE(MAX(id), 0) FROM _pylon_cluster_outbox \
+             WHERE channel = $1 AND namespace = $2",
+            &[&channel, &namespace],
+        )
+        .map_err(|e| format!("query outbox high-water mark: {e}"))?;
+    Ok(row.get(0))
+}
+
 fn publish_on_client(
     client: &mut postgres::Client,
     channel: &str,
+    namespace: &str,
+    publish_id: &str,
     envelope: &Envelope,
 ) -> Result<(), String> {
     let json =
         serde_json::to_string(envelope).map_err(|e| format!("serialize cluster envelope: {e}"))?;
-    if json.len() <= INLINE_NOTIFY_MAX_BYTES {
-        client
-            .execute("SELECT pg_notify($1, $2)", &[&channel, &json])
-            .map_err(|e| format!("pg_notify inline: {e}"))?;
-        return Ok(());
-    }
 
-    // Spillover path: insert into `_pylon_cluster_outbox` + notify pointer in
-    // ONE transaction so the row is committed and visible the instant peers
-    // receive the `NOTIFY`.
+    // Store EVERY envelope in `_pylon_cluster_outbox` and emit ONLY an opaque
+    // pointer via `pg_notify` inside ONE transaction so:
+    //  1. Raw row/session data is never exposed over DB-wide Postgres NOTIFY.
+    //  2. Outbox row visibility is atomic with NOTIFY delivery on COMMIT.
+    //  3. `ON CONFLICT (publish_id) DO NOTHING` makes connection-drop retries
+    //     idempotent when the first attempt already committed before reply.
     let mut tx = client
         .transaction()
         .map_err(|e| format!("pg_bus outbox begin tx: {e}"))?;
-    let row = tx
-        .query_one(
-            "INSERT INTO _pylon_cluster_outbox (channel, instance_id, payload) \
-             VALUES ($1, $2, $3) RETURNING id",
-            &[&channel, &envelope.instance_id, &json],
+    let maybe_row = tx
+        .query_opt(
+            "INSERT INTO _pylon_cluster_outbox (publish_id, channel, namespace, instance_id, payload) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (publish_id) WHERE publish_id IS NOT NULL DO NOTHING \
+             RETURNING id",
+            &[&publish_id, &channel, &namespace, &envelope.instance_id, &json],
         )
         .map_err(|e| format!("pg_bus outbox insert: {e}"))?;
-    let outbox_id: i64 = row.get(0);
-    let pointer = serde_json::to_string(&OutboxPointer {
-        outbox_id,
-        instance_id: envelope.instance_id.clone(),
-    })
-    .map_err(|e| format!("serialize outbox pointer: {e}"))?;
-    tx.execute("SELECT pg_notify($1, $2)", &[&channel, &pointer])
-        .map_err(|e| format!("pg_notify outbox pointer: {e}"))?;
+    if let Some(row) = maybe_row {
+        let outbox_id: i64 = row.get(0);
+        let pointer = serde_json::to_string(&OutboxPointer {
+            outbox_id,
+            instance_id: envelope.instance_id.clone(),
+        })
+        .map_err(|e| format!("serialize outbox pointer: {e}"))?;
+        tx.execute("SELECT pg_notify($1, $2)", &[&channel, &pointer])
+            .map_err(|e| format!("pg_notify outbox pointer: {e}"))?;
+    }
     tx.commit()
         .map_err(|e| format!("pg_bus outbox commit: {e}"))?;
     Ok(())
 }
 
+/// Bounded replay & duplicate defense for subscriber outbox IDs.
+///
+/// Tracks:
+/// - `min_allowed_id`: initialized to the pre-`LISTEN` max outbox ID so stale
+///   pre-boot rows cannot be replayed by a non-peer DB login, and monotonically
+///   bumped whenever the oldest entry is evicted from the bounded set.
+/// - `seen_ids` / `seen_publish_ids`: exact duplicate rejection within the
+///   active window.
+struct BoundedOutboxSeen {
+    min_allowed_id: i64,
+    seen_ids: HashSet<i64>,
+    id_order: VecDeque<i64>,
+    seen_publish_ids: HashSet<String>,
+    publish_order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedOutboxSeen {
+    fn new(min_allowed_id: i64, cap: usize) -> Self {
+        Self {
+            min_allowed_id,
+            seen_ids: HashSet::new(),
+            id_order: VecDeque::new(),
+            seen_publish_ids: HashSet::new(),
+            publish_order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Cheap pre-lookup filter: returns `false` if this outbox ID predates
+    /// subscription start or was already delivered.
+    fn should_fetch(&self, outbox_id: i64) -> bool {
+        outbox_id > self.min_allowed_id && !self.seen_ids.contains(&outbox_id)
+    }
+
+    /// Mark an outbox ID (and optional `publish_id`) as delivered. Returns
+    /// `false` if already seen (caller must skip dispatch).
+    fn record_delivered(&mut self, outbox_id: i64, publish_id: Option<&str>) -> bool {
+        if outbox_id <= self.min_allowed_id || !self.seen_ids.insert(outbox_id) {
+            return false;
+        }
+        self.id_order.push_back(outbox_id);
+        while self.id_order.len() > self.cap {
+            if let Some(evicted) = self.id_order.pop_front() {
+                self.seen_ids.remove(&evicted);
+                if evicted > self.min_allowed_id {
+                    self.min_allowed_id = evicted;
+                }
+            }
+        }
+        if let Some(pid) = publish_id.filter(|s| !s.is_empty()) {
+            if !self.seen_publish_ids.insert(pid.to_string()) {
+                return false;
+            }
+            self.publish_order.push_back(pid.to_string());
+            while self.publish_order.len() > self.cap {
+                if let Some(evicted) = self.publish_order.pop_front() {
+                    self.seen_publish_ids.remove(&evicted);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Classify a `postgres::Error` during outbox lookup as transient (retain
+/// pointer and reconnect) vs non-retryable (log error and discard pointer so
+/// permanent permission/schema errors cannot wedge delivery forever).
+fn is_transient_lookup_error(err: &postgres::Error) -> bool {
+    if err.is_closed() {
+        return true;
+    }
+    let Some(db_err) = err.as_db_error() else {
+        // I/O, TLS, socket EOF, timeout without a SQLSTATE → transient.
+        return true;
+    };
+    let code = db_err.code().code();
+    // Class 08: connection exception
+    // Class 40: transaction rollback (serialization/deadlock)
+    // Class 53: insufficient resources
+    // Class 57: operator intervention (admin shutdown, query_canceled / statement_timeout)
+    // 55P03: lock_not_available
+    code.starts_with("08")
+        || code.starts_with("40")
+        || code.starts_with("53")
+        || code.starts_with("57")
+        || code == "55P03"
+}
+
 struct PublishReq {
+    publish_id: String,
     envelope: Envelope,
     ack: SyncSender<()>,
 }
@@ -262,7 +475,7 @@ pub struct PgBus {
     channel: String,
     instance_id: String,
     publish_tx: Mutex<Option<SyncSender<PublishReq>>>,
-    best_effort_tx: Mutex<Option<SyncSender<Envelope>>>,
+    best_effort_tx: Mutex<Option<SyncSender<(String, Envelope)>>>,
     handlers: Arc<Mutex<Vec<SubscriberHandler>>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -270,25 +483,40 @@ pub struct PgBus {
 impl PgBus {
     /// Connect to Postgres and start the background publish & `LISTEN` threads.
     ///
-    /// Boot-time failures return `Err` so the caller can fail fast instead of
-    /// silently degrading to single-machine mode.
+    /// Requires a **session-affine** Postgres endpoint (direct Postgres or
+    /// session-mode pooler — not a transaction-mode pooler). Boot-time
+    /// failures (including setup timeouts) return `Err` so the caller fails
+    /// fast instead of silently degrading to single-machine mode.
     pub fn connect(url: &str, namespace: Option<&str>) -> Result<Self, String> {
         let channel = derive_channel(namespace);
-        let instance_id = pylon_storage::postgres::generate_id();
+        let ns_exact = normalized_namespace(namespace);
+        let instance_id = random_hex_id();
 
         // Open and verify the publish connection + ensure `_pylon_cluster_outbox`
-        // + run an initial best-effort TTL prune so expired rows from prior
-        // restarts never accumulate indefinitely.
-        let mut pub_client = connect_bus_client(url)?;
-        ensure_outbox_table(&mut pub_client)?;
-        if let Err(e) = pub_client.execute(OUTBOX_TTL_SQL, &[]) {
-            debug!("[pg-bus] initial outbox prune skipped: {e}");
-        }
+        // + run an initial best-effort TTL prune under a client-enforced
+        // wall-clock deadline so a silent peer never hangs startup.
+        let url_pub = url.to_string();
+        let pub_client = run_with_setup_deadline("pub-boot", move || {
+            let mut c = connect_bus_client_blocking(&url_pub)?;
+            ensure_outbox_table(&mut c)?;
+            if let Err(e) = c.execute(OUTBOX_TTL_SQL, &[]) {
+                debug!("[pg-bus] initial outbox prune skipped: {e}");
+            }
+            Ok(c)
+        })?;
 
-        // Open and verify the initial subscriber connection + `LISTEN` at boot
-        // so misconfigured URLs or missing permissions fail fast.
-        let mut sub_client = connect_bus_client(url)?;
-        listen_channel(&mut sub_client, &channel)?;
+        // Open and verify the initial subscriber connection, capture the
+        // pre-LISTEN outbox high-water mark (blocking replays of pre-boot
+        // rows), and run `LISTEN` under the same setup deadline.
+        let url_sub = url.to_string();
+        let ch_sub = channel.clone();
+        let ns_sub = ns_exact.clone();
+        let (sub_client, boot_cutoff_id) = run_with_setup_deadline("sub-boot", move || {
+            let mut c = connect_bus_client_blocking(&url_sub)?;
+            let cutoff = current_max_outbox_id(&mut c, &ch_sub, &ns_sub)?;
+            listen_channel(&mut c, &ch_sub)?;
+            Ok((c, cutoff))
+        })?;
 
         let handlers: Arc<Mutex<Vec<SubscriberHandler>>> = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -299,6 +527,7 @@ impl PgBus {
         {
             let url_owned = url.to_string();
             let channel_owned = channel.clone();
+            let ns_owned = ns_exact.clone();
             let shutdown_ref = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name("pylon-pg-bus-pub".into())
@@ -306,6 +535,7 @@ impl PgBus {
                     publish_loop(
                         url_owned,
                         channel_owned,
+                        ns_owned,
                         Some(pub_client),
                         pub_rx,
                         shutdown_ref,
@@ -314,10 +544,11 @@ impl PgBus {
                 .map_err(|e| format!("spawn pylon-pg-bus-pub: {e}"))?;
         }
 
-        // Spawn subscriber loop (also runs periodic time-based outbox pruning).
+        // Spawn subscriber loop (ordered outbox resolution + periodic pruning).
         {
             let url_owned = url.to_string();
             let channel_owned = channel.clone();
+            let ns_owned = ns_exact.clone();
             let instance_owned = instance_id.clone();
             let handlers_ref = Arc::clone(&handlers);
             let shutdown_ref = Arc::clone(&shutdown);
@@ -327,8 +558,10 @@ impl PgBus {
                     subscriber_loop(
                         url_owned,
                         channel_owned,
+                        ns_owned,
                         instance_owned,
                         Some(sub_client),
+                        boot_cutoff_id,
                         handlers_ref,
                         shutdown_ref,
                     );
@@ -337,15 +570,16 @@ impl PgBus {
         }
 
         // Spawn lazy best-effort publisher thread for `try_publish`.
-        let (be_tx, be_rx) = mpsc::sync_channel::<Envelope>(BEST_EFFORT_QUEUE_CAP);
+        let (be_tx, be_rx) = mpsc::sync_channel::<(String, Envelope)>(BEST_EFFORT_QUEUE_CAP);
         {
             let url_owned = url.to_string();
             let channel_owned = channel.clone();
+            let ns_owned = ns_exact;
             let shutdown_ref = Arc::clone(&shutdown);
             thread::Builder::new()
                 .name("pylon-pg-bus-be".into())
                 .spawn(move || {
-                    best_effort_loop(url_owned, channel_owned, be_rx, shutdown_ref);
+                    best_effort_loop(url_owned, channel_owned, ns_owned, be_rx, shutdown_ref);
                 })
                 .map_err(|e| format!("spawn pylon-pg-bus-be: {e}"))?;
         }
@@ -353,7 +587,7 @@ impl PgBus {
         info!(
             channel = %channel,
             instance_id = %instance_id,
-            url = %redact_url_credentials(url),
+            target = %redact_url_credentials(url),
             "[pg-bus] Postgres LISTEN/NOTIFY cluster bus connected"
         );
 
@@ -395,6 +629,7 @@ impl ClusterBus for PgBus {
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         let req = PublishReq {
+            publish_id: random_hex_id(),
             envelope: envelope.clone(),
             ack: ack_tx,
         };
@@ -427,7 +662,7 @@ impl ClusterBus for PgBus {
         let Some(tx) = guard.as_ref() else {
             return false;
         };
-        match tx.try_send(envelope.clone()) {
+        match tx.try_send((random_hex_id(), envelope.clone())) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         }
@@ -448,6 +683,7 @@ impl ClusterBus for PgBus {
 fn publish_loop(
     url: String,
     channel: String,
+    namespace: String,
     mut client: Option<postgres::Client>,
     rx: mpsc::Receiver<PublishReq>,
     shutdown: Arc<AtomicBool>,
@@ -462,7 +698,7 @@ fn publish_loop(
         }
         let mut published = false;
         if let Some(c) = client.as_mut() {
-            if publish_on_client(c, &channel, &req.envelope).is_ok() {
+            if publish_on_client(c, &channel, &namespace, &req.publish_id, &req.envelope).is_ok() {
                 published = true;
             } else {
                 client = None;
@@ -474,7 +710,16 @@ fn publish_loop(
                     if let Err(e) = ensure_outbox_table(&mut fresh) {
                         warn!("[pg-bus] reconnect outbox check failed: {e}");
                     }
-                    if let Err(e) = publish_on_client(&mut fresh, &channel, &req.envelope) {
+                    // Same `req.publish_id`: if the previous attempt committed
+                    // before its response was lost, `ON CONFLICT DO NOTHING`
+                    // avoids inserting or notifying a second time.
+                    if let Err(e) = publish_on_client(
+                        &mut fresh,
+                        &channel,
+                        &namespace,
+                        &req.publish_id,
+                        &req.envelope,
+                    ) {
                         warn!("[pg-bus] publish failed after reconnect: {e}");
                     } else {
                         client = Some(fresh);
@@ -482,7 +727,7 @@ fn publish_loop(
                 }
                 Err(e) => {
                     warn!(
-                        url = %redact_url_credentials(&url),
+                        target = %redact_url_credentials(&url),
                         error = %e,
                         "[pg-bus] publish reconnect failed; dropping envelope"
                     );
@@ -514,25 +759,20 @@ fn dispatch_envelope(handlers: &Arc<Mutex<Vec<SubscriberHandler>>>, env: Envelop
     }
 }
 
-/// Process a batch of raw `NOTIFY` payloads: dispatch inline envelopes
-/// immediately (they require no DB round-trip) and enqueue non-self outbox
-/// pointers into `pending_outbox` so they survive connection drops.
-fn partition_notifications(
+/// Enqueue inbound `NOTIFY` outbox pointers in exact arrival order while
+/// skipping self-originated, malformed, pre-boot, or already-seen pointers.
+fn enqueue_notifications(
     raw_batch: Vec<String>,
     instance_id: &str,
-    handlers: &Arc<Mutex<Vec<SubscriberHandler>>>,
+    seen: &BoundedOutboxSeen,
     pending_outbox: &mut VecDeque<OutboxPointer>,
 ) {
     for raw in raw_batch {
         match decode_notification(&raw) {
-            Ok(DecodedNotification::Inline(env)) => {
-                if env.instance_id != instance_id {
-                    dispatch_envelope(handlers, env);
-                }
-            }
-            Ok(DecodedNotification::Outbox(ptr)) => {
-                // Self-event skip BEFORE querying `_pylon_cluster_outbox`.
-                if ptr.instance_id == instance_id {
+            Ok(ptr) => {
+                // Skip self-originated and already-seen/pre-boot pointers BEFORE
+                // querying `_pylon_cluster_outbox`.
+                if ptr.instance_id == instance_id || !seen.should_fetch(ptr.outbox_id) {
                     continue;
                 }
                 if pending_outbox.len() >= MAX_PENDING_OUTBOX {
@@ -541,17 +781,20 @@ fn partition_notifications(
                 pending_outbox.push_back(ptr);
             }
             Err(e) => {
-                warn!(error = %e, "[pg-bus] skipping malformed notification payload");
+                warn!(error = %e, "[pg-bus] skipping malformed or non-pointer notification payload");
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn subscriber_loop(
     url: String,
     channel: String,
+    namespace: String,
     instance_id: String,
     mut client: Option<postgres::Client>,
+    boot_cutoff_id: i64,
     handlers: Arc<Mutex<Vec<SubscriberHandler>>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -559,55 +802,81 @@ fn subscriber_loop(
     let max_backoff = Duration::from_secs(5);
     let mut last_heartbeat = Instant::now();
     let mut last_prune = Instant::now();
-    // Preserves already-received outbox pointers across transient connection
-    // drops so notifications drained before an error are never lost.
+    // Preserves already-received outbox pointers in strict FIFO arrival order
+    // across transient connection drops.
     let mut pending_outbox: VecDeque<OutboxPointer> = VecDeque::new();
+    let mut seen = BoundedOutboxSeen::new(boot_cutoff_id, SEEN_OUTBOX_CAP);
 
     while !shutdown.load(Ordering::Acquire) {
         let active = match client.as_mut() {
             Some(c) => c,
-            None => match connect_bus_client(&url).and_then(|mut c| {
-                listen_channel(&mut c, &channel)?;
-                Ok(c)
-            }) {
-                Ok(c) => {
-                    info!(channel = %channel, "[pg-bus] subscriber reconnected");
-                    backoff = Duration::from_millis(200);
-                    last_heartbeat = Instant::now();
-                    client = Some(c);
-                    client.as_mut().unwrap()
+            None => {
+                let url_reconn = url.clone();
+                let ch_reconn = channel.clone();
+                match run_with_setup_deadline("sub-reconn", move || {
+                    let mut c = connect_bus_client_blocking(&url_reconn)?;
+                    listen_channel(&mut c, &ch_reconn)?;
+                    Ok(c)
+                }) {
+                    Ok(c) => {
+                        info!(channel = %channel, "[pg-bus] subscriber reconnected");
+                        backoff = Duration::from_millis(200);
+                        last_heartbeat = Instant::now();
+                        client = Some(c);
+                        client.as_mut().unwrap()
+                    }
+                    Err(e) => {
+                        warn!(
+                            channel = %channel,
+                            target = %redact_url_credentials(&url),
+                            error = %e,
+                            retry_ms = backoff.as_millis() as u64,
+                            "[pg-bus] subscriber reconnect failed"
+                        );
+                        sleep_interruptible(backoff, &shutdown);
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    warn!(
-                        channel = %channel,
-                        url = %redact_url_credentials(&url),
-                        error = %e,
-                        retry_ms = backoff.as_millis() as u64,
-                        "[pg-bus] subscriber reconnect failed"
-                    );
-                    sleep_interruptible(backoff, &shutdown);
-                    backoff = (backoff * 2).min(max_backoff);
-                    continue;
-                }
-            },
+            }
         };
 
-        // Drain any outbox pointers preserved from a previous connection error
-        // before waiting for new notifications.
+        // Drain pending outbox pointers in strict arrival order before waiting
+        // for new notifications.
         let mut outbox_err = false;
         while let Some(ptr) = pending_outbox.front().cloned() {
+            if !seen.should_fetch(ptr.outbox_id) {
+                pending_outbox.pop_front();
+                continue;
+            }
             match active.query_opt(
-                "SELECT payload FROM _pylon_cluster_outbox WHERE id = $1 AND channel = $2",
-                &[&ptr.outbox_id, &channel],
+                "SELECT publish_id, instance_id, payload \
+                 FROM _pylon_cluster_outbox \
+                 WHERE id = $1 AND channel = $2 AND namespace = $3 \
+                   AND created_at >= NOW() - INTERVAL '10 minutes'",
+                &[&ptr.outbox_id, &channel, &namespace],
             ) {
                 Ok(Some(row)) => {
                     pending_outbox.pop_front();
-                    let payload: String = row.get(0);
+                    let publish_id: Option<String> = row.get(0);
+                    let row_instance_id: String = row.get(1);
+                    let payload: String = row.get(2);
+                    if row_instance_id == instance_id {
+                        continue;
+                    }
                     match serde_json::from_str::<Envelope>(&payload) {
-                        Ok(env) if env.instance_id != instance_id => {
-                            dispatch_envelope(&handlers, env);
+                        Ok(env) => {
+                            if env.instance_id != row_instance_id {
+                                warn!(
+                                    outbox_id = ptr.outbox_id,
+                                    "[pg-bus] outbox envelope instance_id mismatch; skipping"
+                                );
+                                continue;
+                            }
+                            if seen.record_delivered(ptr.outbox_id, publish_id.as_deref()) {
+                                dispatch_envelope(&handlers, env);
+                            }
                         }
-                        Ok(_) => {}
                         Err(e) => {
                             warn!(
                                 outbox_id = ptr.outbox_id,
@@ -621,23 +890,41 @@ fn subscriber_loop(
                     pending_outbox.pop_front();
                     debug!(
                         outbox_id = ptr.outbox_id,
-                        "[pg-bus] outbox row already pruned before delivery"
+                        "[pg-bus] outbox row missing, expired, or namespace-mismatched"
                     );
                 }
                 Err(e) => {
-                    warn!(
-                        outbox_id = ptr.outbox_id,
-                        error = %e,
-                        "[pg-bus] failed to load outbox payload; reconnecting and retrying"
-                    );
-                    outbox_err = true;
-                    break;
+                    if is_transient_lookup_error(&e) {
+                        warn!(
+                            outbox_id = ptr.outbox_id,
+                            error = %e,
+                            "[pg-bus] transient outbox lookup failure; reconnecting and retrying"
+                        );
+                        outbox_err = true;
+                        break;
+                    } else {
+                        error!(
+                            outbox_id = ptr.outbox_id,
+                            error = %e,
+                            "[pg-bus] permanent outbox lookup error; discarding pointer"
+                        );
+                        pending_outbox.pop_front();
+                    }
                 }
             }
         }
         if outbox_err {
             client = None;
             continue;
+        }
+
+        // Periodic time-based outbox pruning runs on EVERY healthy iteration
+        // (even when every batch carries outbox pointers).
+        if last_prune.elapsed() >= OUTBOX_PRUNE_INTERVAL {
+            if let Err(e) = active.execute(OUTBOX_TTL_SQL, &[]) {
+                debug!("[pg-bus] periodic outbox prune skipped: {e}");
+            }
+            last_prune = Instant::now();
         }
 
         // Wait up to `SUBSCRIBER_POLL_SLICE` for the first notification, then
@@ -681,11 +968,11 @@ fn subscriber_loop(
             }
         }
 
-        // Always dispatch inline envelopes and preserve outbox pointers from
-        // `received` EVEN IF `conn_broken` tripped partway through draining.
+        // Always preserve received outbox pointers EVEN IF `conn_broken`
+        // tripped partway through draining.
         if !received.is_empty() {
             last_heartbeat = Instant::now();
-            partition_notifications(received, &instance_id, &handlers, &mut pending_outbox);
+            enqueue_notifications(received, &instance_id, &seen, &mut pending_outbox);
         }
 
         if conn_broken {
@@ -694,18 +981,9 @@ fn subscriber_loop(
         }
 
         // Immediately resolve newly-enqueued outbox pointers on the active
-        // connection before sleeping again (if any lookup fails, the pointer
-        // stays at the front of `pending_outbox` and retries after reconnect).
+        // connection before sleeping again.
         if !pending_outbox.is_empty() {
             continue;
-        }
-
-        // Periodic time-based outbox pruning (runs independent of publish count).
-        if last_prune.elapsed() >= OUTBOX_PRUNE_INTERVAL {
-            if let Err(e) = active.execute(OUTBOX_TTL_SQL, &[]) {
-                debug!("[pg-bus] periodic outbox prune skipped: {e}");
-            }
-            last_prune = Instant::now();
         }
 
         if last_heartbeat.elapsed() >= SUBSCRIBER_HEARTBEAT {
@@ -723,12 +1001,13 @@ fn subscriber_loop(
 fn best_effort_loop(
     url: String,
     channel: String,
-    rx: mpsc::Receiver<Envelope>,
+    namespace: String,
+    rx: mpsc::Receiver<(String, Envelope)>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut client: Option<postgres::Client> = None;
     while !shutdown.load(Ordering::Acquire) {
-        let Ok(env) = rx.recv() else {
+        let Ok((publish_id, env)) = rx.recv() else {
             break;
         };
         if shutdown.load(Ordering::Acquire) {
@@ -747,7 +1026,7 @@ fn best_effort_loop(
             }
         }
         if let Some(c) = client.as_mut() {
-            if let Err(e) = publish_on_client(c, &channel, &env) {
+            if let Err(e) = publish_on_client(c, &channel, &namespace, &publish_id, &env) {
                 debug!("[pg-bus] best-effort publish failed; resetting conn: {e}");
                 client = None;
             }
@@ -768,34 +1047,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_channel_separates_clean_normalized_and_hash_colliding_namespaces() {
+    fn derive_channel_uses_96_bit_digest_and_respects_63_byte_limit() {
         assert_eq!(derive_channel(None), DEFAULT_PG_CHANNEL);
         assert_eq!(derive_channel(Some("")), DEFAULT_PG_CHANNEL);
         assert_eq!(derive_channel(Some("   ")), DEFAULT_PG_CHANNEL);
 
-        // Every non-empty namespace gets a hash suffix so clean names cannot
-        // collide with normalized outputs (e.g. `app-a` vs `app_a_f2524ca2`).
         let dash = derive_channel(Some("app-a"));
         let under = derive_channel(Some("app_a"));
         let lookalike_suffix = dash.strip_prefix("pylon_cluster_").unwrap();
         let lookalike = derive_channel(Some(lookalike_suffix));
         assert_ne!(dash, under);
-        assert_ne!(
-            dash, lookalike,
-            "clean namespace matching a normalized+hashed output must still get its own channel"
-        );
+        assert_ne!(dash, lookalike);
         assert!(dash.len() <= MAX_PG_IDENT_BYTES);
         assert!(lookalike.len() <= MAX_PG_IDENT_BYTES);
         assert!(dash
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
-        // Deterministic across calls.
         assert_eq!(dash, derive_channel(Some("app-a")));
 
-        // Very long namespace is truncated within Postgres's 63-byte limit and
-        // preserves uniqueness via hash suffix.
-        let long_a = format!("tenant_{}_a", "x".repeat(80));
-        let long_b = format!("tenant_{}_b", "x".repeat(80));
+        // Former 32-bit prefix collision pair must produce distinct channels.
+        let long_a = format!("tenant_{}23802", "x".repeat(80));
+        let long_b = format!("tenant_{}216006", "x".repeat(80));
         let ch_a = derive_channel(Some(&long_a));
         let ch_b = derive_channel(Some(&long_b));
         assert!(ch_a.len() <= MAX_PG_IDENT_BYTES);
@@ -804,101 +1076,130 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_credentials_masks_userinfo_and_strips_query_secrets() {
+    fn redact_url_credentials_never_exposes_passwords_including_literal_slashes() {
         assert_eq!(
             redact_url_credentials("postgres://admin:s3cr3t@db.internal:5432/app?sslmode=require"),
-            "postgres://***@db.internal:5432/app"
+            "postgres://db.internal:5432/app"
         );
         assert_eq!(
             redact_url_credentials("postgres://svc@db/app?password=example&sslmode=require"),
-            "postgres://***@db/app"
+            "postgres://db:5432/app"
         );
-        assert_eq!(
-            redact_url_credentials("postgresql://user:p@ss@host/db?sslpassword=secret"),
-            "postgresql://***@host/db"
+        // URLs with unsupported options or unencoded `@` fail closed to `<redacted>`.
+        let unknown_opt =
+            redact_url_credentials("postgresql://user:p@ss@host/db?sslpassword=secret");
+        assert!(!unknown_opt.contains("p@ss"));
+        assert!(!unknown_opt.contains("secret"));
+        assert_eq!(unknown_opt, "<redacted>");
+        // Password containing a literal `/` (accepted by tokio-postgres URL parser).
+        let slash_pwd = redact_url_credentials("postgres://user:sec/ret@db.internal:5432/app");
+        assert!(
+            !slash_pwd.contains("sec"),
+            "must not leak password: {slash_pwd}"
         );
-        assert_eq!(
-            redact_url_credentials("postgres://localhost:5432/pylon"),
-            "postgres://localhost:5432/pylon"
+        assert!(
+            !slash_pwd.contains("ret"),
+            "must not leak password: {slash_pwd}"
         );
+        assert_eq!(slash_pwd, "postgres://db.internal:5432/app");
+
+        // Unparseable / non-Postgres URL falls back to `<redacted>`.
+        let bad = redact_url_credentials("sqlite://secret/pass@local.db");
+        assert!(!bad.contains("secret"));
+        assert!(!bad.contains("pass"));
+        assert_eq!(bad, "<redacted>");
     }
 
     #[test]
-    fn decode_notification_distinguishes_inline_envelopes_from_outbox_pointers() {
-        let env = Envelope::presence("inst-1", serde_json::json!({"user": "u1"}));
-        let inline_json = serde_json::to_string(&env).unwrap();
-        match decode_notification(&inline_json).unwrap() {
-            DecodedNotification::Inline(decoded) => {
-                assert_eq!(decoded.instance_id, "inst-1");
-                assert_eq!(decoded.kind, "presence");
-            }
-            DecodedNotification::Outbox(_) => panic!("expected inline envelope"),
-        }
-
+    fn decode_notification_accepts_only_valid_outbox_pointers() {
         let ptr = serde_json::to_string(&OutboxPointer {
             outbox_id: 42,
             instance_id: "inst-2".into(),
         })
         .unwrap();
-        match decode_notification(&ptr).unwrap() {
-            DecodedNotification::Outbox(decoded) => {
-                assert_eq!(decoded.outbox_id, 42);
-                assert_eq!(decoded.instance_id, "inst-2");
-            }
-            DecodedNotification::Inline(_) => panic!("expected outbox pointer"),
-        }
+        let decoded = decode_notification(&ptr).unwrap();
+        assert_eq!(decoded.outbox_id, 42);
+        assert_eq!(decoded.instance_id, "inst-2");
 
+        // Raw inline envelopes are rejected so unauthenticated DB logins cannot
+        // inject arbitrary events over NOTIFY.
+        let raw_env = serde_json::to_string(&Envelope::presence(
+            "inst-1",
+            serde_json::json!({"user": "u1"}),
+        ))
+        .unwrap();
+        assert!(decode_notification(&raw_env).is_err());
         assert!(decode_notification("not json").is_err());
     }
 
     #[test]
-    fn partition_notifications_dispatches_inline_and_preserves_outbox_pointers() {
-        let seen: Arc<Mutex<Vec<Envelope>>> = Arc::new(Mutex::new(Vec::new()));
-        let handlers: Arc<Mutex<Vec<SubscriberHandler>>> = Arc::new(Mutex::new(vec![{
-            let s = Arc::clone(&seen);
-            Arc::new(move |e| s.lock().unwrap().push(e))
-        }]));
+    fn enqueue_notifications_preserves_order_and_blocks_self_or_replayed_ids() {
+        let mut seen = BoundedOutboxSeen::new(10, 4);
         let mut pending = VecDeque::new();
 
-        let peer_inline =
-            serde_json::to_string(&Envelope::presence("peer-1", serde_json::json!({"ok": 1})))
-                .unwrap();
-        let self_inline =
-            serde_json::to_string(&Envelope::presence("self-1", serde_json::json!({"ok": 2})))
-                .unwrap();
-        let peer_outbox = serde_json::to_string(&OutboxPointer {
-            outbox_id: 99,
+        let pre_boot = serde_json::to_string(&OutboxPointer {
+            outbox_id: 10,
             instance_id: "peer-1".into(),
         })
         .unwrap();
-        let self_outbox = serde_json::to_string(&OutboxPointer {
-            outbox_id: 100,
+        let peer_1 = serde_json::to_string(&OutboxPointer {
+            outbox_id: 11,
+            instance_id: "peer-1".into(),
+        })
+        .unwrap();
+        let self_2 = serde_json::to_string(&OutboxPointer {
+            outbox_id: 12,
             instance_id: "self-1".into(),
         })
         .unwrap();
+        let peer_3 = serde_json::to_string(&OutboxPointer {
+            outbox_id: 13,
+            instance_id: "peer-1".into(),
+        })
+        .unwrap();
 
-        partition_notifications(
-            vec![peer_inline, self_inline, peer_outbox, self_outbox],
+        enqueue_notifications(
+            vec![pre_boot, peer_1, self_2, peer_3],
             "self-1",
-            &handlers,
+            &seen,
             &mut pending,
         );
+        let ids: Vec<i64> = pending.iter().map(|p| p.outbox_id).collect();
+        assert_eq!(ids, vec![11, 13]);
 
-        assert_eq!(seen.lock().unwrap().len(), 1);
-        assert_eq!(seen.lock().unwrap()[0].payload["ok"], 1);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].outbox_id, 99);
+        // Once delivered, duplicate outbox_id or duplicate publish_id is rejected.
+        assert!(seen.record_delivered(11, Some("pub-a")));
+        assert!(!seen.should_fetch(11));
+        assert!(!seen.record_delivered(11, Some("pub-a")));
+        assert!(!seen.record_delivered(14, Some("pub-a")));
+
+        // Eviction advances min_allowed_id so evicted IDs cannot be replayed either.
+        assert!(seen.record_delivered(15, Some("pub-b")));
+        assert!(seen.record_delivered(16, Some("pub-c")));
+        assert!(seen.record_delivered(17, Some("pub-d")));
+        assert!(seen.record_delivered(18, Some("pub-e")));
+        assert!(!seen.should_fetch(11));
     }
 
-    /// Live Postgres integration test covering BOTH inline `NOTIFY` and
-    /// > 7,500-byte `_pylon_cluster_outbox` spillover + self-event filtering.
+    #[test]
+    fn random_hex_id_generates_unique_128_bit_ids() {
+        let a = random_hex_id();
+        let b = random_hex_id();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert_ne!(a, b);
+    }
+
+    /// Live Postgres integration test covering large-before-small ordering,
+    /// outbox delivery, and deterministic self-event filtering using a peer
+    /// marker on the same ordered receive path.
     /// Run with `PYLON_TEST_PG_URL=postgres://... cargo test -p pylon-runtime pg_bus -- --ignored`.
     #[test]
     #[ignore]
-    fn live_pg_bus_delivers_inline_and_outbox_envelopes_and_skips_self() {
+    fn live_pg_bus_preserves_order_and_skips_self() {
         let url = std::env::var("PYLON_TEST_PG_URL")
             .expect("set PYLON_TEST_PG_URL to run live pg_bus test");
-        let ns = format!("test_{}", pylon_storage::postgres::generate_id());
+        let ns = format!("test_{}", random_hex_id());
         let bus_a = PgBus::connect(&url, Some(&ns)).expect("bus_a connect");
         let bus_b = PgBus::connect(&url, Some(&ns)).expect("bus_b connect");
 
@@ -911,18 +1212,22 @@ mod tests {
             bus_b.subscribe(Arc::new(move |e| rb.lock().unwrap().push(e)));
         }
 
-        // 1. Small inline envelope.
+        // 1. Publish a LARGE (> 8 KB) envelope followed immediately by a SMALL
+        //    envelope from bus_a: bus_b must receive them in strict order.
+        let big_body = "x".repeat(9_500);
+        let large = Envelope::presence(bus_a.instance_id(), serde_json::json!({"blob": big_body}));
         let small = Envelope::presence(bus_a.instance_id(), serde_json::json!({"msg": "hi"}));
+        bus_a.publish(&large);
         bus_a.publish(&small);
 
-        // 2. Large (> 7,500 bytes) spillover envelope through `_pylon_cluster_outbox`.
-        let big_body = "x".repeat(INLINE_NOTIFY_MAX_BYTES + 2_000);
-        let large = Envelope::presence(bus_a.instance_id(), serde_json::json!({"blob": big_body}));
-        bus_a.publish(&large);
+        // 2. Publish a distinct peer marker from bus_b so we can wait until
+        //    bus_a's subscriber has advanced past bus_a's own notifications.
+        let marker = Envelope::presence(bus_b.instance_id(), serde_json::json!({"marker": true}));
+        bus_b.publish(&marker);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if received_b.lock().unwrap().len() >= 2 {
+            if received_b.lock().unwrap().len() >= 2 && !received_a.lock().unwrap().is_empty() {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
@@ -932,13 +1237,17 @@ mod tests {
         assert_eq!(
             got_b.len(),
             2,
-            "bus_b must receive both inline and outbox envelopes"
+            "bus_b must receive both large and small envelopes"
         );
-        assert_eq!(got_b[0].payload["msg"], "hi");
-        assert_eq!(got_b[1].payload["blob"], big_body);
-        assert!(
-            received_a.lock().unwrap().is_empty(),
-            "bus_a must filter out its own self-originated notifications"
+        assert_eq!(got_b[0].payload["blob"], big_body);
+        assert_eq!(got_b[1].payload["msg"], "hi");
+
+        let got_a = received_a.lock().unwrap();
+        assert_eq!(
+            got_a.len(),
+            1,
+            "bus_a must receive only bus_b's marker, never its own notifications"
         );
+        assert_eq!(got_a[0].payload["marker"], true);
     }
 }

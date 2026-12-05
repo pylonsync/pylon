@@ -10719,9 +10719,16 @@ fn json_error(code: &str, message: &str) -> String {
 /// Construct the cluster bus from env.
 ///
 /// Resolution order:
+///  - `PYLON_CLUSTER_BUS=relay` / `durable-object` → [`pylon_cluster::RelayBus`]
+///    using the existing PylonSync Durable Object.
+///  - `PYLON_CLUSTER_BUS=postgres` / `pg` (reusing `DATABASE_URL`) or
+///    `postgres://...` / `postgresql://...` → [`crate::pg_bus::PgBus`]
+///    (Postgres `LISTEN`/`NOTIFY` + `_pylon_cluster_outbox`). Requires a
+///    **session-affine** Postgres endpoint (direct Postgres or session-mode
+///    pooler); transaction-mode poolers (e.g. PgBouncer transaction pooling)
+///    cannot maintain `LISTEN` subscriptions — point `PYLON_CLUSTER_BUS` at a
+///    separate direct/session-pooled URL in those deployments.
 ///  - `PYLON_CLUSTER_BUS=redis://...` → [`pylon_cluster::RedisBus`].
-///  - `PYLON_CLUSTER_BUS=relay` → [`pylon_cluster::RelayBus`] using the
-///    existing PylonSync Durable Object.
 ///  - unset or empty → [`pylon_cluster::NoopBus`].
 ///
 /// `PYLON_CLUSTER_NAMESPACE` optionally prefixes the Redis channel —
@@ -10825,6 +10832,10 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
 /// Resolve `PYLON_CLUSTER_BUS` when configured for Postgres `LISTEN`/`NOTIFY`.
 /// Accepts `"postgres"` / `"pg"` (reusing `DATABASE_URL`) or a direct
 /// `postgres://` / `postgresql://` connection URL.
+///
+/// Note: Postgres `LISTEN` requires a session-affine endpoint (direct Postgres
+/// or session-mode pooler). When `DATABASE_URL` uses transaction pooling,
+/// configure `PYLON_CLUSTER_BUS` with a separate direct/session-pooled URL.
 fn resolve_pg_cluster_bus_url(bus_env: &str, database_url: Option<&str>) -> Result<String, String> {
     if bus_env == "postgres" || bus_env == "pg" {
         let Some(db_url) = database_url.map(str::trim).filter(|s| !s.is_empty()) else {
