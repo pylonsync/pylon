@@ -1317,7 +1317,38 @@ pub mod live {
     ///
     /// Anything we don't understand is dropped from the URL silently
     /// (defense against future libpq additions confusing the parser).
+    /// Percent-decode a PostgreSQL URL query component (`%XX` bytes, matching
+    /// `tokio-postgres`'s `percent_encoding::percent_decode_str` handling).
+    fn percent_decode_url_component(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     pub fn parse_pg_url_ssl(url: &str) -> (String, PgUrlSsl) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SslModeIntent {
+            Unset,
+            Disable,
+            Prefer,
+            Require,
+        }
+
         let (base, query) = match url.find('?') {
             Some(idx) => (&url[..idx], &url[idx + 1..]),
             None => {
@@ -1331,67 +1362,65 @@ pub mod live {
             }
         };
 
-        let mut use_tls = false;
-        let mut explicit_disable = false;
-        let mut ca_path: Option<String> = None;
+        let mut mode_intent = SslModeIntent::Unset;
+        let mut saw_sslrootcert = false;
+        let mut raw_ca_path: Option<String> = None;
         let mut kept: Vec<String> = Vec::new();
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
             }
-            let (k, v) = match pair.find('=') {
+            let (raw_k, raw_v) = match pair.find('=') {
                 Some(i) => (&pair[..i], &pair[i + 1..]),
                 None => (pair, ""),
             };
-            match k {
-                "sslmode" => match v.to_ascii_lowercase().as_str() {
-                    "disable" | "allow" => {
-                        // Explicit `sslmode=disable` takes precedence even when
-                        // `sslrootcert` is also present in the URL.
-                        explicit_disable = true;
-                        use_tls = false;
-                        ca_path = None;
-                        kept.push("sslmode=disable".to_string());
-                    }
-                    "prefer" => {
-                        // Postgres crate's default; let it through.
-                        explicit_disable = false;
-                        kept.push("sslmode=prefer".to_string());
-                    }
-                    "require" | "verify-ca" | "verify-full" | "" => {
-                        // All the "use TLS" modes. Rust crate only
-                        // accepts `require`; verify-* would be
-                        // rejected. Normalize to `require` and let
-                        // our TLS connector handle cert verification.
-                        explicit_disable = false;
-                        use_tls = true;
-                        kept.push("sslmode=require".to_string());
-                    }
-                    other => {
-                        tracing::warn!(
-                            "[pg] unknown sslmode='{other}' — defaulting to require + TLS"
-                        );
-                        explicit_disable = false;
-                        use_tls = true;
-                        kept.push("sslmode=require".to_string());
-                    }
-                },
-                "sslrootcert" => {
-                    if !explicit_disable {
-                        if v.is_empty() || v == "system" {
-                            // Use the OS trust store. Matches libpq when
-                            // `sslrootcert` is unset.
-                        } else {
-                            // Explicit CA file — captured here, loaded
-                            // by connect_pg at connect time. Decoding
-                            // the URL would be over-engineered (the
-                            // path is filesystem-local, not URL-encoded
-                            // in practice). Strip from the cleaned URL
-                            // because the postgres crate would error on
-                            // it.
-                            ca_path = Some(v.to_string());
+            let k = percent_decode_url_component(raw_k);
+            match k.as_str() {
+                "sslmode" => {
+                    let v = percent_decode_url_component(raw_v);
+                    match v.to_ascii_lowercase().as_str() {
+                        "disable" | "allow" => {
+                            // Track final `sslmode` independently from `sslrootcert` so
+                            // a single `disable` keeps TLS off (and skips CA reads),
+                            // while a subsequent TLS mode still retains `sslrootcert`.
+                            mode_intent = SslModeIntent::Disable;
+                            kept.push("sslmode=disable".to_string());
                         }
-                        use_tls = true;
+                        "prefer" => {
+                            // Postgres crate's default; let it through.
+                            mode_intent = SslModeIntent::Prefer;
+                            kept.push("sslmode=prefer".to_string());
+                        }
+                        "require" | "verify-ca" | "verify-full" | "" => {
+                            // All the "use TLS" modes. Rust crate only
+                            // accepts `require`; verify-* would be
+                            // rejected. Normalize to `require` and let
+                            // our TLS connector handle cert verification.
+                            mode_intent = SslModeIntent::Require;
+                            kept.push("sslmode=require".to_string());
+                        }
+                        other => {
+                            tracing::warn!(
+                                "[pg] unknown sslmode='{other}' — defaulting to require + TLS"
+                            );
+                            mode_intent = SslModeIntent::Require;
+                            kept.push("sslmode=require".to_string());
+                        }
+                    }
+                }
+                "sslrootcert" => {
+                    saw_sslrootcert = true;
+                    let v = percent_decode_url_component(raw_v);
+                    if v.is_empty() || v == "system" {
+                        // Use the OS trust store. Matches libpq when
+                        // `sslrootcert` is unset.
+                        raw_ca_path = None;
+                    } else {
+                        // Explicit CA file — captured here, loaded by
+                        // `build_pg_config_and_tls` at connect time. Strip
+                        // from the cleaned URL because the postgres crate
+                        // rejects it.
+                        raw_ca_path = Some(v);
                     }
                 }
                 _ => {
@@ -1402,6 +1431,18 @@ pub mod live {
                 }
             }
         }
+
+        let (use_tls, ca_path) = match mode_intent {
+            SslModeIntent::Disable => (false, None),
+            SslModeIntent::Require => (true, raw_ca_path),
+            SslModeIntent::Unset | SslModeIntent::Prefer => {
+                if saw_sslrootcert {
+                    (true, raw_ca_path)
+                } else {
+                    (false, None)
+                }
+            }
+        };
 
         let cleaned = if kept.is_empty() {
             base.to_string()
@@ -1520,6 +1561,8 @@ pub mod live {
                 "postgres://h/db?sslrootcert=system&sslmode=disable",
                 "postgres://h/db?sslmode=disable&sslrootcert=/etc/pylon/ca.pem",
                 "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&sslmode=disable",
+                "postgres://h/db?%73slmode=disable&sslrootcert=system",
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&%73slmode=%64isable",
             ] {
                 let (cleaned, ssl) = parse_pg_url_ssl(url);
                 assert!(!ssl.use_tls, "disable must win for {url}");
@@ -1538,6 +1581,24 @@ pub mod live {
                     "disable mode must survive build_pg_config_and_tls for {url}"
                 );
                 assert!(tls.is_none());
+            }
+        }
+
+        #[test]
+        fn tls_mode_after_disable_retains_sslrootcert_in_either_order() {
+            for url in [
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&sslmode=disable&sslmode=verify-full",
+                "postgres://h/db?sslmode=disable&sslrootcert=/etc/pylon/ca.pem&sslmode=verify-full",
+                "postgres://h/db?sslmode=disable&sslmode=verify-full&sslrootcert=/etc/pylon/ca.pem",
+            ] {
+                let (cleaned, ssl) = parse_pg_url_ssl(url);
+                assert!(ssl.use_tls, "later TLS mode must enable TLS for {url}");
+                assert_eq!(
+                    ssl.ca_path.as_deref(),
+                    Some("/etc/pylon/ca.pem"),
+                    "CA path must be retained for {url}"
+                );
+                assert_eq!(cleaned, "postgres://h/db?sslmode=disable&sslmode=require");
             }
         }
 

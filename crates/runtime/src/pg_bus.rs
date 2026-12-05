@@ -25,7 +25,9 @@
 //! - **Confidentiality (CWE-200)**: Postgres `NOTIFY` payloads are visible to
 //!   any role connected to the same database, so raw row/session payloads are
 //!   never placed on `pg_notify`. `_pylon_cluster_outbox` revokes `PUBLIC`
-//!   privileges so only authorized bus roles can insert or read payloads.
+//!   table and sequence privileges so ambient database roles cannot read or
+//!   forge payloads; deployments using custom `ALTER DEFAULT PRIVILEGES` should
+//!   scope grants exclusively to authorized Pylon bus roles.
 //! - **Integrity & Replay Protection (CWE-345 / CWE-294)**: Subscribers never
 //!   dispatch raw `NOTIFY` JSON; every pointer is resolved against
 //!   `_pylon_cluster_outbox` matching `(id, channel, namespace)` inside the
@@ -1209,15 +1211,18 @@ fn dispatch_envelope(handlers: &Arc<Mutex<Vec<SubscriberHandler>>>, env: Envelop
 
 /// Enqueue inbound `NOTIFY` outbox pointers in exact arrival order while
 /// skipping self-originated, malformed, pre-boot, or already-seen pointers.
-/// When the in-memory queue reaches `MAX_PENDING_OUTBOX`, sets `need_outbox_scan`
-/// so durable catch-up recovery replays all unread rows in `ORDER BY id ASC`
-/// before processing later events (never silently dropping unread rows).
+/// When the in-memory queue reaches `MAX_PENDING_OUTBOX`, marks a fresh
+/// durable catch-up scan (`need_outbox_scan = true`, `scan_after_id = 0`) so
+/// unread rows are replayed in `ORDER BY id ASC` without losing lower-ID rows
+/// committed during the overflow gap.
 fn enqueue_notifications(
     raw_batch: Vec<String>,
     instance_id: &str,
     seen: &OutboxSeenTracker,
     pending_outbox: &mut VecDeque<OutboxPointer>,
     need_outbox_scan: &mut bool,
+    scan_after_id: &mut i64,
+    scan_retry_at: &mut Option<Instant>,
 ) {
     for raw in raw_batch {
         match decode_notification(&raw) {
@@ -1229,6 +1234,8 @@ fn enqueue_notifications(
                 }
                 if pending_outbox.len() >= MAX_PENDING_OUTBOX {
                     *need_outbox_scan = true;
+                    *scan_after_id = 0;
+                    *scan_retry_at = None;
                 } else {
                     pending_outbox.push_back(ptr);
                 }
@@ -1325,16 +1332,32 @@ async fn recover_outbox_scan_page(
         },
     };
     let page_len = rows.len() as i64;
-    for row in rows {
+    let last_row_id = rows.last().map(|r| r.get::<_, i64>(0));
+    // Exclude already-seen and self-originated rows BEFORE awaiting any
+    // dispatch slot so an earlier row's `record_delivered` cannot prune an
+    // already-delivered ID out of `seen` while a later cached row in the same
+    // page is still waiting to be processed.
+    let candidates: Vec<(i64, Option<String>, String, String)> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let id: i64 = row.get(0);
+            let publish_id: Option<String> = row.get(1);
+            let row_instance_id: String = row.get(2);
+            let payload: String = row.get(3);
+            if row_instance_id == instance_id || !seen.should_fetch(id) {
+                None
+            } else {
+                Some((id, publish_id, row_instance_id, payload))
+            }
+        })
+        .collect();
+    for (id, publish_id, row_instance_id, payload) in candidates {
         if shutdown.load(Ordering::Acquire) {
             return ScanPageOutcome::Shutdown;
         }
-        let id: i64 = row.get(0);
-        let publish_id: Option<String> = row.get(1);
-        let row_instance_id: String = row.get(2);
-        let payload: String = row.get(3);
-        if row_instance_id == instance_id || !seen.should_fetch(id) {
-            *scan_after_id = id;
+        // Keep a handoff-time check in case a duplicate ID appears within the page.
+        if !seen.should_fetch(id) {
+            *scan_after_id = (*scan_after_id).max(id);
             continue;
         }
         match serde_json::from_str::<Envelope>(&payload) {
@@ -1344,23 +1367,26 @@ async fn recover_outbox_scan_page(
                 else {
                     return ScanPageOutcome::Shutdown;
                 };
-                if seen.record_delivered(id, publish_id.as_deref()) {
+                if seen.should_fetch(id) && seen.record_delivered(id, publish_id.as_deref()) {
                     permit.send(env);
                 }
-                *scan_after_id = id;
+                *scan_after_id = (*scan_after_id).max(id);
             }
             Ok(_) => {
                 warn!(
                     outbox_id = id,
                     "[pg-bus] outbox envelope instance_id mismatch; skipping"
                 );
-                *scan_after_id = id;
+                *scan_after_id = (*scan_after_id).max(id);
             }
             Err(e) => {
                 warn!(outbox_id = id, error = %e, "[pg-bus] malformed outbox envelope JSON");
-                *scan_after_id = id;
+                *scan_after_id = (*scan_after_id).max(id);
             }
         }
+    }
+    if let Some(last_id) = last_row_id {
+        *scan_after_id = (*scan_after_id).max(last_id);
     }
     if page_len >= OUTBOX_SCAN_PAGE_SIZE {
         ScanPageOutcome::MorePages
@@ -1400,6 +1426,8 @@ async fn subscriber_loop(
             &seen,
             &mut pending_outbox,
             &mut need_outbox_scan,
+            &mut scan_after_id,
+            &mut scan_retry_at,
         );
     }
 
@@ -1427,13 +1455,12 @@ async fn subscriber_loop(
                 Ok((s, _, _)) => {
                     info!(channel = %channel, "[pg-bus] subscriber reconnected");
                     backoff = Duration::from_millis(200);
-                    // After a reconnect, ensure a durable outbox scan covers any
-                    // events missed while disconnected (preserving in-progress
-                    // `scan_after_id` if a scan was already underway).
-                    if !need_outbox_scan {
-                        need_outbox_scan = true;
-                        scan_after_id = 0;
-                    }
+                    // Every reconnect introduces a new notification gap: a
+                    // lower-ID peer transaction may have committed while
+                    // disconnected, so restart scan coverage from 0 even if a
+                    // previous scan was mid-way. `seen` prevents replays.
+                    need_outbox_scan = true;
+                    scan_after_id = 0;
                     scan_retry_at = None;
                     active = Some(s);
                     active.as_mut().unwrap()
@@ -1461,10 +1488,10 @@ async fn subscriber_loop(
         };
 
         if sub.overflowed.swap(false, Ordering::AcqRel) {
-            if !need_outbox_scan {
-                need_outbox_scan = true;
-                scan_after_id = 0;
-            }
+            // A fresh notification-buffer overflow creates a new gap; restart
+            // recovery coverage from 0 while relying on `seen` for dedup.
+            need_outbox_scan = true;
+            scan_after_id = 0;
             scan_retry_at = None;
         }
 
@@ -1477,6 +1504,9 @@ async fn subscriber_loop(
                 let mut scan_transient_err = false;
                 let mut scan_stopped = false;
                 loop {
+                    if sub.overflowed.swap(false, Ordering::AcqRel) {
+                        scan_after_id = 0;
+                    }
                     match recover_outbox_scan_page(
                         &sub.client,
                         &channel,
@@ -1491,6 +1521,11 @@ async fn subscriber_loop(
                     .await
                     {
                         ScanPageOutcome::Complete => {
+                            if sub.overflowed.swap(false, Ordering::AcqRel) {
+                                scan_after_id = 0;
+                                scan_backoff = Duration::from_secs(1);
+                                continue;
+                            }
                             need_outbox_scan = false;
                             scan_after_id = 0;
                             scan_backoff = Duration::from_secs(1);
@@ -1680,10 +1715,8 @@ async fn subscriber_loop(
             }
             _ = overflow_notify.notified() => {
                 if sub.overflowed.swap(false, Ordering::AcqRel) {
-                    if !need_outbox_scan {
-                        need_outbox_scan = true;
-                        scan_after_id = 0;
-                    }
+                    need_outbox_scan = true;
+                    scan_after_id = 0;
                     scan_retry_at = None;
                 }
             }
@@ -1722,6 +1755,8 @@ async fn subscriber_loop(
                             &seen,
                             &mut pending_outbox,
                             &mut need_outbox_scan,
+                            &mut scan_after_id,
+                            &mut scan_retry_at,
                         );
                     }
                     None => {
@@ -1941,12 +1976,16 @@ mod tests {
         })
         .unwrap();
 
+        let mut scan_after_id = 0i64;
+        let mut scan_retry_at = None;
         enqueue_notifications(
             vec![boot_replay, late_commit_41, self_43, peer_44],
             "self-1",
             &seen,
             &mut pending,
             &mut need_scan,
+            &mut scan_after_id,
+            &mut scan_retry_at,
         );
         assert!(!need_scan);
         // 42 blocked (pre-boot), 43 blocked (self), 41 and 44 accepted in exact arrival order!
@@ -1965,10 +2004,13 @@ mod tests {
         assert!(seen.should_fetch(40));
         assert!(seen.record_delivered(40, Some("pub-late")));
 
-        // Overflowing the in-memory pending queue triggers durable outbox scan
+        // Overflowing the in-memory pending queue triggers a fresh durable outbox
+        // scan from 0 (resetting any in-progress cursor and retry backoff)
         // instead of silently evicting the oldest pointer.
         let mut overflow_q = VecDeque::new();
-        let mut overflow_flag = false;
+        let mut overflow_flag = true;
+        let mut overflow_after_id = 200i64;
+        let mut overflow_retry_at = Some(Instant::now() + Duration::from_secs(10));
         let batch: Vec<String> = (1000..1000 + MAX_PENDING_OUTBOX as i64 + 5)
             .map(|id| {
                 serde_json::to_string(&OutboxPointer {
@@ -1978,8 +2020,18 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        enqueue_notifications(batch, "self-1", &seen, &mut overflow_q, &mut overflow_flag);
+        enqueue_notifications(
+            batch,
+            "self-1",
+            &seen,
+            &mut overflow_q,
+            &mut overflow_flag,
+            &mut overflow_after_id,
+            &mut overflow_retry_at,
+        );
         assert!(overflow_flag);
+        assert_eq!(overflow_after_id, 0);
+        assert!(overflow_retry_at.is_none());
         assert_eq!(overflow_q.front().unwrap().outbox_id, 1000);
     }
 
