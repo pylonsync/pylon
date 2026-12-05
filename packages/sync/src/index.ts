@@ -859,26 +859,36 @@ export class SyncEngine {
       );
     }
     const { entity, row_id: rowId, kind } = m.change;
-    const before = this.store.get(entity, rowId);
-    const prev = before ? { ...before } : null;
     // Refresh `base_seq` (and `base_epoch`) on retry when conflict detection is
     // active or the original op used `base_seq`:
-    // - For a normal row conflict in the same log lifetime, use
-    //   `max(cursor.last_seq, m.serverSeq)` so an immediate retry inside
-    //   `onConflict` succeeds against the observed server version.
     // - When `resyncRequired` is true (or `serverSeq < original base_seq` after
-    //   a non-persistent server restart), do NOT carry forward the stale higher
-    //   cursor from the old lifetime: resync the replica first so `cursor` and
-    //   `logEpoch` reflect the live server log, then derive the fresh base.
+    //   a non-persistent server restart), require a confirmed replica resync
+    //   BEFORE capturing the rollback row or replacing the failed write.
     const needsLifetimeReset =
       m.resyncRequired === true ||
       (m.serverSeq !== undefined &&
         m.change.base_seq !== undefined &&
         m.serverSeq < m.change.base_seq);
     if (needsLifetimeReset && opts?.baseSeq === undefined) {
+      if (!this.isMultiTabLeader) {
+        throw reject(
+          "RESYNC_REQUIRED",
+          "Wait for the active tab to finish resyncing before retrying this write.",
+        );
+      }
       await this.resetReplica({ wipeMutations: false });
       await this.pull();
+      if (!this._synced) {
+        throw reject(
+          "RESYNC_FAILED",
+          "Could not resync replica with server before retrying this write.",
+        );
+      }
     }
+    // Capture rollback snapshot AFTER any resync so a subsequent rejection
+    // restores the refreshed row rather than stale pre-resync data.
+    const before = this.store.get(entity, rowId);
+    const prev = before ? { ...before } : null;
     let refreshedBaseSeq: number | null | undefined;
     let refreshedBaseEpoch: string | null | undefined;
     let isAutoBase = false;
@@ -1450,7 +1460,11 @@ export class SyncEngine {
       onAppliedReceived: (
         changes: ChangeEvent[],
         targetCursor: SyncCursor | undefined,
+        logEpoch?: string | null,
       ) => {
+        if (logEpoch !== undefined) {
+          this.logEpoch = logEpoch;
+        }
         // `fromBroadcast: true` suppresses re-broadcast in case a
         // promotion lands between this enqueue and the apply.
         if (changes.length > 0) {
@@ -2079,12 +2093,13 @@ export class SyncEngine {
     if (
       this.isMultiTabLeader &&
       !opts.fromBroadcast &&
-      filtered.length > 0
+      (filtered.length > 0 || (candidate !== null && this.logEpoch !== null))
     ) {
       this.broadcastToTabs({
         type: "applied",
         changes: filtered,
         targetCursor: candidate ?? undefined,
+        logEpoch: this.logEpoch,
       });
     }
   }

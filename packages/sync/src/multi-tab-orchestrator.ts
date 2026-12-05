@@ -61,6 +61,7 @@ export interface MultiTabOrchestratorHooks {
   onAppliedReceived(
     changes: ChangeEvent[],
     targetCursor: SyncCursor | undefined,
+    logEpoch?: string | null,
   ): void;
   /** Inbound reconcile batch from the current leader. */
   onReconciledReceived(
@@ -272,8 +273,17 @@ export class MultiTabOrchestrator {
     this.broker?.broadcastApp(payload);
   }
 
-  broadcastApplied(changes: ChangeEvent[], targetCursor?: SyncCursor): void {
-    this.broadcastRaw({ type: "applied", changes, targetCursor });
+  broadcastApplied(
+    changes: ChangeEvent[],
+    targetCursor?: SyncCursor,
+    logEpoch?: string | null,
+  ): void {
+    this.broadcastRaw({
+      type: "applied",
+      changes,
+      targetCursor,
+      ...(logEpoch !== undefined ? { logEpoch } : {}),
+    });
   }
 
   broadcastReconciled(
@@ -355,8 +365,12 @@ export class MultiTabOrchestrator {
       case "applied": {
         const changes = msg.changes as ChangeEvent[] | undefined;
         const targetCursor = msg.targetCursor as SyncCursor | undefined;
-        if (Array.isArray(changes) || targetCursor) {
-          this.hooks.onAppliedReceived(changes ?? [], targetCursor);
+        const logEpoch =
+          msg.logEpoch === null || typeof msg.logEpoch === "string"
+            ? msg.logEpoch
+            : undefined;
+        if (Array.isArray(changes) || targetCursor || logEpoch !== undefined) {
+          this.hooks.onAppliedReceived(changes ?? [], targetCursor, logEpoch);
         }
         break;
       }

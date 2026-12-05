@@ -11445,12 +11445,25 @@ mod privileged_user_write_tests {
             assert_eq!(mv["results"][1]["status"], "error", "{resp}");
             assert_eq!(mv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
 
-            // 2. Reusing an applied op_id ("s2", which was Insert Note/n2) with
-            //    a different row_id ("n1") MUST NOT advance n1's batch history!
+            // 2. Create unrelated Note/n2 AFTER the last edit to n1 so its seq
+            //    is strictly greater than every edit to n1; reusing s2 with
+            //    row_id="n1" MUST NOT skip n1's earlier external edit!
+            let seed_n2 = serde_json::json!({
+                "changes": [{
+                    "op_id": "s_after_n1",
+                    "entity": "Note",
+                    "row_id": "n2_late",
+                    "kind": "insert",
+                    "data": { "id": "n2_late", "name": "late" }
+                }]
+            })
+            .to_string();
+            let (_, _, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n2, None);
+
             let spoofed_replay = serde_json::json!({
                 "changes": [
                     {
-                        "op_id": "s2",
+                        "op_id": "s_after_n1",
                         "entity": "Note",
                         "row_id": "n1",
                         "kind": "insert",

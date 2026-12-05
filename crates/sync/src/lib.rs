@@ -214,9 +214,14 @@ pub enum RowConflictCheck {
     /// A newer event for `(entity, row_id)` exists at `server_seq > base_seq`.
     Modified { server_seq: u64 },
     /// The change log cannot verify whether `(entity, row_id)` changed since
-    /// `base_seq` (either `base_seq` was evicted without a contiguous disk
-    /// log, or `base_seq > current_seq` after a non-persistent restart).
+    /// `base_seq` (confirmed retention gap, evicted log without a store,
+    /// mismatched `log_epoch`, or `base_seq > current_seq`). Clients must
+    /// resync before retrying.
     HistoryUnavailable { server_seq: u64 },
+    /// The persisted `ChangeLogStore` encountered a transient read error
+    /// while verifying evicted history. The write must be rejected retryably
+    /// WITHOUT forcing a full replica resync.
+    StoreUnavailable,
 }
 
 // ---------------------------------------------------------------------------
@@ -688,8 +693,10 @@ impl ChangeLog {
                 }
             }
         }
+        // Retain `log_epoch` here: async `ChangeLogStore` persistence can lag
+        // behind published tip seqs across an abrupt restart, so only a
+        // durable `SeqProvider` (`with_seq`) clears the per-boot epoch fence.
         self.store = Some(store);
-        self.log_epoch = None;
         self
     }
 
@@ -854,7 +861,27 @@ impl ChangeLog {
         base_seq: u64,
         base_epoch: Option<&str>,
     ) -> RowConflictCheck {
-        let (current_seq, missing_until, store) = {
+        let empty = std::collections::HashSet::new();
+        self.check_row_conflict_excluding(entity, row_id, base_seq, base_epoch, &empty)
+    }
+
+    /// Like [`Self::check_row_conflict_with_epoch`], ignoring events whose
+    /// `seq` is in `excluded_seqs` (exact sequences already attributed to
+    /// earlier ops for this same `(entity, row_id)` in the same push batch).
+    ///
+    /// Merges sequence coverage from both the in-memory ring and the persisted
+    /// `ChangeLogStore` so out-of-order peer arrivals split across memory and
+    /// disk still verify cleanly, while transient store read failures return
+    /// [`RowConflictCheck::StoreUnavailable`] instead of triggering resyncs.
+    pub fn check_row_conflict_excluding(
+        &self,
+        entity: &str,
+        row_id: &str,
+        base_seq: u64,
+        base_epoch: Option<&str>,
+        excluded_seqs: &std::collections::HashSet<u64>,
+    ) -> RowConflictCheck {
+        let (current_seq, ring_seqs, missing_until, store) = {
             let events = self.events.lock().unwrap();
             let current_seq = *self.seq.lock().unwrap();
 
@@ -883,7 +910,11 @@ impl ChangeLog {
                 if !has_peers && e.seq <= base_seq {
                     break;
                 }
-                if e.seq > base_seq && e.entity == entity && e.row_id == row_id {
+                if e.seq > base_seq
+                    && !excluded_seqs.contains(&e.seq)
+                    && e.entity == entity
+                    && e.row_id == row_id
+                {
                     max_in_mem = Some(max_in_mem.map_or(e.seq, |m| m.max(e.seq)));
                     if !has_peers {
                         break;
@@ -894,46 +925,36 @@ impl ChangeLog {
                 return RowConflictCheck::Modified { server_seq };
             }
 
-            // Compute the highest sequence `missing_until` in `(base_seq, current_seq]`
-            // NOT covered by a contiguous in-memory suffix reaching `current_seq`.
-            // This ensures out-of-order peer evictions (e.g. ring `[13, 11]` missing 12)
-            // never return `Clean` without verifying the missing range on disk.
+            // Fast contiguous suffix check for the common ordered path;
+            // collect retained seqs in `(base_seq, current_seq]` only if the
+            // ring does not form a complete suffix down to `base_seq + 1`.
             let mut expected = current_seq;
             if !has_peers {
                 for e in events.iter().rev() {
                     if e.seq == expected {
                         expected = expected.saturating_sub(1);
                         if expected <= base_seq {
-                            break;
+                            return RowConflictCheck::Clean;
                         }
                     } else if e.seq < expected {
                         break;
                     }
                 }
-            } else {
-                let mut seqs: Vec<u64> = events
-                    .iter()
-                    .map(|e| e.seq)
-                    .filter(|&s| s > base_seq && s <= current_seq)
-                    .collect();
-                seqs.sort_unstable();
-                seqs.dedup();
-                for &s in seqs.iter().rev() {
-                    if s == expected {
-                        expected = expected.saturating_sub(1);
-                        if expected <= base_seq {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
             }
 
-            if expected <= base_seq {
+            let ring_seqs: std::collections::HashSet<u64> = events
+                .iter()
+                .map(|e| e.seq)
+                .filter(|&s| s > base_seq && s <= current_seq)
+                .collect();
+            let mut missing_until = current_seq;
+            while missing_until > base_seq && ring_seqs.contains(&missing_until) {
+                missing_until -= 1;
+            }
+            if missing_until <= base_seq {
                 return RowConflictCheck::Clean;
             }
-            (current_seq, expected, self.store.clone())
+            (current_seq, ring_seqs, missing_until, self.store.clone())
         };
 
         let Some(store) = store else {
@@ -942,19 +963,23 @@ impl ChangeLog {
             };
         };
 
-        // Verify persisted coverage strictly for `(base_seq, missing_until]`
-        // (sequences the in-memory suffix does not cover). Do not require disk
-        // to duplicate sequences already covered by the in-memory ring.
+        // Verify combined (disk ∪ ring) coverage strictly across
+        // `(base_seq, missing_until]`. A seq already held in `ring_seqs`
+        // satisfies coverage even if disk doesn't hold it, and a transient
+        // store error (`None`) returns `StoreUnavailable` instead of forcing
+        // a client replica reset.
         const PAGE_SIZE: usize = 512;
-        let mut cursor = base_seq;
+        let mut needed = base_seq.saturating_add(1);
         let mut latest_match: Option<u64> = None;
-        while cursor < missing_until {
-            let Some(page) = store.pull_range(cursor, PAGE_SIZE) else {
+        while needed <= missing_until {
+            if ring_seqs.contains(&needed) {
+                needed = needed.saturating_add(1);
+                continue;
+            }
+            let Some(page) = store.pull_range(needed.saturating_sub(1), PAGE_SIZE) else {
                 return match latest_match {
                     Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::HistoryUnavailable {
-                        server_seq: current_seq,
-                    },
+                    None => RowConflictCheck::StoreUnavailable,
                 };
             };
             if page.is_empty() {
@@ -965,24 +990,32 @@ impl ChangeLog {
                     },
                 };
             }
-            let expected_first = cursor.saturating_add(1);
-            let mut prev_seq: Option<u64> = None;
-            let mut contiguous = page.first().map(|e| e.seq) == Some(expected_first);
+            let mut progressed = false;
             for e in &page {
+                if e.seq < needed {
+                    continue;
+                }
                 if e.seq > missing_until {
                     break;
                 }
-                if let Some(p) = prev_seq {
-                    if e.seq != p.saturating_add(1) {
-                        contiguous = false;
-                    }
+                while needed < e.seq && ring_seqs.contains(&needed) {
+                    needed = needed.saturating_add(1);
                 }
-                prev_seq = Some(e.seq);
-                if e.entity == entity && e.row_id == row_id {
+                if e.seq != needed {
+                    return match latest_match {
+                        Some(server_seq) => RowConflictCheck::Modified { server_seq },
+                        None => RowConflictCheck::HistoryUnavailable {
+                            server_seq: current_seq,
+                        },
+                    };
+                }
+                if !excluded_seqs.contains(&e.seq) && e.entity == entity && e.row_id == row_id {
                     latest_match = Some(latest_match.map_or(e.seq, |m| m.max(e.seq)));
                 }
+                needed = needed.saturating_add(1);
+                progressed = true;
             }
-            if !contiguous {
+            if !progressed {
                 return match latest_match {
                     Some(server_seq) => RowConflictCheck::Modified { server_seq },
                     None => RowConflictCheck::HistoryUnavailable {
@@ -990,23 +1023,6 @@ impl ChangeLog {
                     },
                 };
             }
-            let Some(covered_to) = prev_seq else {
-                return match latest_match {
-                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::HistoryUnavailable {
-                        server_seq: current_seq,
-                    },
-                };
-            };
-            if covered_to <= cursor {
-                return match latest_match {
-                    Some(server_seq) => RowConflictCheck::Modified { server_seq },
-                    None => RowConflictCheck::HistoryUnavailable {
-                        server_seq: current_seq,
-                    },
-                };
-            }
-            cursor = covered_to;
         }
 
         match latest_match {
@@ -1447,6 +1463,7 @@ fn now_iso8601() -> String {
     format!("{}Z", ts)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn new_log_epoch() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
@@ -1455,6 +1472,19 @@ fn new_log_epoch() -> String {
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("ep_{nanos:016x}_{seq:x}")
+}
+
+/// Workers-compatible epoch generator: `SystemTime::now()` panics on
+/// `wasm32-unknown-unknown`, so mix an atomic counter with `RandomState`
+/// entropy instead.
+#[cfg(target_arch = "wasm32")]
+fn new_log_epoch() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(seq);
+    format!("ep_{:016x}_{seq:x}", h.finish())
 }
 
 fn row_lock_stripe(entity: &str, row_id: &str, stripes: usize) -> usize {
@@ -2766,5 +2796,71 @@ mod tests {
         let bob = log.event_data_at_seq("Note", "bob_n1", 7).unwrap();
         assert_eq!(bob["userId"], "bob");
         assert!(log.event_data_at_seq("Note", "other", 7).is_none());
+    }
+
+    #[test]
+    fn check_row_conflict_returns_store_unavailable_on_transient_read_error() {
+        #[derive(Debug)]
+        struct FailingStore;
+        impl ChangeLogStore for FailingStore {
+            fn append(&self, _event: &ChangeEvent) {}
+            fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
+                Vec::new()
+            }
+            fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
+                None // transient read failure
+            }
+        }
+        let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(FailingStore));
+        for i in 1..=5 {
+            log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+        }
+        assert_eq!(
+            log.check_row_conflict("Task", "t99", 1),
+            RowConflictCheck::StoreUnavailable
+        );
+    }
+
+    #[test]
+    fn check_row_conflict_merges_ring_and_disk_coverage_for_split_sequences() {
+        // Disk holds [3, 4]; ring holds [2, 4] (seq 2 arrived as a late peer
+        // event after seq 3 was evicted). Together ring ∪ disk cover {2, 3, 4}.
+        #[derive(Debug)]
+        struct StaticDisk(Vec<ChangeEvent>);
+        impl ChangeLogStore for StaticDisk {
+            fn append(&self, _event: &ChangeEvent) {}
+            fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
+                Vec::new()
+            }
+            fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+                Some(
+                    self.0
+                        .iter()
+                        .filter(|e| e.seq > since)
+                        .take(limit)
+                        .cloned()
+                        .collect(),
+                )
+            }
+        }
+        let ev = |seq: u64, row: &str| ChangeEvent {
+            seq,
+            entity: "Task".into(),
+            row_id: row.into(),
+            kind: ChangeKind::Insert,
+            data: None,
+            prev_data: None,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+        };
+        let disk = std::sync::Arc::new(StaticDisk(vec![ev(3, "t3"), ev(4, "t4")]));
+        let log = ChangeLog::with_capacity(2).with_store(disk);
+        log.append_peer(ev(3, "t3"));
+        log.append_peer(ev(4, "t4"));
+        log.append_peer(ev(2, "t2")); // evicts seq 3 from cap-2 ring -> ring holds [4, 2]
+
+        assert_eq!(
+            log.check_row_conflict("Task", "t99", 1),
+            RowConflictCheck::Clean
+        );
     }
 }

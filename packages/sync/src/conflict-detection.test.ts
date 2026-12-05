@@ -105,6 +105,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     let serverSeq = 10;
     let conflictTriggered = false;
     const conflicts: SyncConflict[] = [];
+    let rowInsideOnConflict: Record<string, unknown> | null = null;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -226,7 +227,10 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       persist: false,
       multiTab: false,
       conflictDetection: true,
-      onConflict: (c) => conflicts.push(c),
+      onConflict: (c) => {
+        conflicts.push(c);
+        rowInsideOnConflict = engine?.store.get("Note", "n1") ?? null;
+      },
     });
     await engine.start();
     await engine.pull();
@@ -253,11 +257,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(sentBatches[1]![0]!.base_seq).toBe(11);
     expect(sentBatches[1]![0]!.base_epoch).toBe("ep_boot_1");
 
+    // Assert direct conflict snapshot convergence synchronously inside
+    // onConflict — BEFORE the async catch-up pull runs!
+    expect(rowInsideOnConflict).toEqual({ id: "n1", title: "v2-server" });
+
     // Assert conflict itself triggered the catch-up pull BEFORE calling retryWrite.
     await flushMicrotasks();
     expect(pullCount).toBeGreaterThan(pullsBeforeConflict);
 
-    // Local store converged immediately to authoritative server_row.
+    // Local store holds authoritative server_row.
     expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "v2-server" });
 
     // onConflict received the full conflict context.

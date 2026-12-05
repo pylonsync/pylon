@@ -328,6 +328,28 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
             ),
         );
     }
+    // Validate `log_epoch` on snapshot continuations: if a non-persistent
+    // server restarted between pages, continuing with the old `snapshot_seq`
+    // and pairing it with the new `log_epoch` would silently skip rows or
+    // issue an invalid watermark. Fail closed with 410 so the client starts a
+    // fresh snapshot from page 1.
+    if let Some(token_epoch) = snapshot_after_parsed
+        .as_ref()
+        .and_then(|v| v.get("ep").and_then(|s| s.as_str()))
+    {
+        if ctx.change_log.log_epoch() != Some(token_epoch) {
+            return (
+                410,
+                serde_json::json!({
+                    "error": {
+                        "code": "RESYNC_REQUIRED",
+                        "message": "Snapshot continuation epoch expired; restart snapshot pull from since=0"
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
     let snapshot_after: Option<(String, Option<String>)> =
         snapshot_after_parsed.as_ref().and_then(|v| {
             let entity = v.get("e").and_then(|s| s.as_str())?.to_string();
@@ -770,6 +792,9 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
         if let Some(b) = b {
             payload["b"] = serde_json::json!(b);
         }
+        if let Some(ep) = ctx.change_log.log_epoch() {
+            payload["ep"] = serde_json::json!(ep);
+        }
         let payload = payload.to_string();
         url_encode(&payload)
     });
@@ -1204,11 +1229,12 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
     // its op_id (or array index when op_id is absent) to know exactly which
     // mutations applied, were deduplicated, or failed.
     let mut op_results: Vec<serde_json::Value> = Vec::with_capacity(push_req.changes.len());
-    // Tracks rows already applied (or replayed) earlier in THIS batch so
-    // sequential offline writes to one row (e.g. Insert → Update, or multiple
-    // Updates stamped with the same offline `base_seq`) advance their
-    // effective watermark instead of self-conflicting.
-    let mut batch_row_seqs: std::collections::HashMap<(String, String), BatchRowSeq> =
+    // Tracks per-`(entity, row_id)` exact batch-owned seqs AND per-exact-base
+    // verified watermarks (`base_seq -> seq`) from earlier ops in THIS batch.
+    // Because each verified span is keyed by its EXACT `base_seq`, a guarded op
+    // with `base_seq = 12` can never extend an older `base_seq = 10` across an
+    // external edit at seq 12, and unguarded ops never add a verified span.
+    let mut batch_history: std::collections::HashMap<(String, String), BatchRowHistory> =
         std::collections::HashMap::new();
 
     let manifest = ctx.store.manifest();
@@ -1342,11 +1368,10 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                         &change.kind,
                         change.base_seq,
                     ) {
-                        record_batch_row_seq(
-                            &mut batch_row_seqs,
+                        record_batch_row_history(
+                            &mut batch_history,
                             &change.entity,
                             &change.row_id,
-                            &change.kind,
                             change.base_seq,
                             seq,
                         );
@@ -1393,17 +1418,24 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
         let step = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if matches!(change.kind, ChangeKind::Update | ChangeKind::Delete) {
                 if let Some(base_seq) = change.base_seq {
-                    let effective_base = effective_batch_base_seq(
-                        &batch_row_seqs,
-                        &change.entity,
-                        &change.row_id,
-                        base_seq,
-                    );
-                    let conflict_check = ctx.change_log.check_row_conflict_with_epoch(
+                    let empty_own = std::collections::HashSet::new();
+                    let (effective_base, own_seqs) =
+                        match batch_history.get(&(change.entity.clone(), change.row_id.clone())) {
+                            Some(hist) => (
+                                hist.verified_for_base
+                                    .get(&base_seq)
+                                    .copied()
+                                    .unwrap_or(base_seq),
+                                &hist.own_seqs,
+                            ),
+                            None => (base_seq, &empty_own),
+                        };
+                    let conflict_check = ctx.change_log.check_row_conflict_excluding(
                         &change.entity,
                         &change.row_id,
                         effective_base,
                         change.base_epoch.as_deref(),
+                        own_seqs,
                     );
                     if !matches!(conflict_check, pylon_sync::RowConflictCheck::Clean) {
                         match evaluate_push_conflict(
@@ -1418,10 +1450,9 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                             PushConflictDisposition::Conflict(entry) => {
                                 return StepOutcome::ConflictEntry(entry);
                             }
-                            PushConflictDisposition::StoreError { code, message } => {
-                                return StepOutcome::Error(MutationError::Store { code, message });
+                            PushConflictDisposition::Error(err) => {
+                                return StepOutcome::Error(err);
                             }
-                            PushConflictDisposition::Fallthrough => {}
                         }
                     }
                 }
@@ -1483,14 +1514,15 @@ fn handle_push(ctx: &RouterContext, body: &str) -> (u16, String) {
                     max_seq = out.seq;
                 }
                 applied += 1;
-                record_batch_row_seq(
-                    &mut batch_row_seqs,
-                    &change.entity,
-                    &out.row_id,
-                    &change.kind,
-                    change.base_seq,
-                    out.seq,
-                );
+                if out.seq > 0 {
+                    record_batch_row_history(
+                        &mut batch_history,
+                        &change.entity,
+                        &out.row_id,
+                        change.base_seq,
+                        out.seq,
+                    );
+                }
                 op_results.push(result_envelope(
                     "applied",
                     Some(&out.row_id),
@@ -1577,93 +1609,54 @@ impl Drop for OpClaimGuard<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BatchRowBase {
-    /// Row was inserted earlier in this batch; any `base_seq <= last_seq` from
-    /// the same offline session is valid.
-    InsertedInBatch,
-    /// Row was updated/deleted with a verified `base_seq` earlier in this batch.
-    Guarded(u64),
-    /// Row was updated/deleted without a `base_seq` (LWW). Must NEVER allow a
-    /// subsequent guarded write in the batch to skip pre-batch history.
-    Unguarded,
+#[derive(Default)]
+struct BatchRowHistory {
+    /// Exact seqs applied or exact-replayed for this row in THIS batch.
+    own_seqs: std::collections::HashSet<u64>,
+    /// For each exact `base_seq` already verified in this batch, the highest
+    /// `seq` proven clean from that exact `base_seq`.
+    verified_for_base: std::collections::HashMap<u64, u64>,
 }
 
-#[derive(Clone, Copy)]
-struct BatchRowSeq {
-    base: BatchRowBase,
-    /// Highest seq assigned to this row by an earlier op in this batch.
-    last_seq: u64,
-}
-
-fn record_batch_row_seq(
-    batch_row_seqs: &mut std::collections::HashMap<(String, String), BatchRowSeq>,
+fn record_batch_row_history(
+    batch_history: &mut std::collections::HashMap<(String, String), BatchRowHistory>,
     entity: &str,
     row_id: &str,
-    kind: &ChangeKind,
     base_seq: Option<u64>,
     seq: u64,
 ) {
-    let key = (entity.to_string(), row_id.to_string());
-    match batch_row_seqs.get_mut(&key) {
-        Some(entry) => {
-            if matches!(kind, ChangeKind::Insert) {
-                entry.base = BatchRowBase::InsertedInBatch;
-            }
-            if seq > entry.last_seq {
-                entry.last_seq = seq;
-            }
-        }
-        None => {
-            let base = if matches!(kind, ChangeKind::Insert) {
-                BatchRowBase::InsertedInBatch
-            } else if let Some(b) = base_seq {
-                BatchRowBase::Guarded(b)
-            } else {
-                BatchRowBase::Unguarded
-            };
-            batch_row_seqs.insert(
-                key,
-                BatchRowSeq {
-                    base,
-                    last_seq: seq,
-                },
-            );
-        }
-    }
-}
-
-fn effective_batch_base_seq(
-    batch_row_seqs: &std::collections::HashMap<(String, String), BatchRowSeq>,
-    entity: &str,
-    row_id: &str,
-    base_seq: u64,
-) -> u64 {
-    let Some(prev) = batch_row_seqs.get(&(entity.to_string(), row_id.to_string())) else {
-        return base_seq;
-    };
-    match prev.base {
-        BatchRowBase::InsertedInBatch if base_seq <= prev.last_seq => prev.last_seq,
-        BatchRowBase::Guarded(ab) if base_seq >= ab && base_seq <= prev.last_seq => prev.last_seq,
-        _ => base_seq,
+    let entry = batch_history
+        .entry((entity.to_string(), row_id.to_string()))
+        .or_default();
+    entry.own_seqs.insert(seq);
+    if let Some(b) = base_seq {
+        entry
+            .verified_for_base
+            .entry(b)
+            .and_modify(|s| {
+                if seq > *s {
+                    *s = seq;
+                }
+            })
+            .or_insert(seq);
     }
 }
 
 enum PushConflictDisposition {
     Conflict(serde_json::Value),
-    StoreError { code: String, message: String },
-    Fallthrough,
+    Error(MutationError),
 }
 
-/// Evaluate a non-`Clean` conflict check before running `run_push_op`.
+/// Evaluate a non-`Clean` conflict check without ever falling through to
+/// `run_push_op` (which would risk committing a stale write if a transient
+/// read or time-based policy changed between checks).
 ///
-/// - Verifies write authorization against the authoritative row (or the
-///   pre-delete snapshot matched by `(entity, row_id, server_seq)`) before
-///   disclosing `CONFLICT` or `server_seq`.
-/// - Returns `StoreError` on transient store read failures instead of falling
-///   through to `run_push_op` (which would otherwise commit a stale write).
-/// - Sets `"resync_required": true` when the conflict stems from unavailable
-///   history (evicted log or restarted log epoch) so clients know to resync.
+/// - `StoreUnavailable` -> retryable `SYNC_LOG_UNAVAILABLE` error (no resync).
+/// - `PolicyResult::Denied` -> returns `PolicyDenied` (or `NotFound` for a
+///   missing row on `Update`) directly without re-entering the mutation path.
+/// - `Modified` / `HistoryUnavailable` (authorized) -> returns `CONFLICT` with
+///   `server_seq`, optional `resync_required: true`, and policy-checked,
+///   replication-projected `server_row` when visible.
 fn evaluate_push_conflict(
     ctx: &RouterContext,
     manifest: &pylon_kernel::AppManifest,
@@ -1674,11 +1667,20 @@ fn evaluate_push_conflict(
     check: pylon_sync::RowConflictCheck,
 ) -> PushConflictDisposition {
     if matches!(change.kind, ChangeKind::Update) && change.data.is_none() {
-        return PushConflictDisposition::Fallthrough;
+        return PushConflictDisposition::Error(MutationError::Store {
+            code: "INVALID_INPUT".into(),
+            message: "update requires data".into(),
+        });
     }
 
     let (server_seq, message, is_modified, resync_required) = match check {
-        pylon_sync::RowConflictCheck::Clean => return PushConflictDisposition::Fallthrough,
+        pylon_sync::RowConflictCheck::Clean => unreachable!("called only on non-Clean check"),
+        pylon_sync::RowConflictCheck::StoreUnavailable => {
+            return PushConflictDisposition::Error(MutationError::Store {
+                code: "SYNC_LOG_UNAVAILABLE".into(),
+                message: "Change log temporarily unavailable; retry shortly".into(),
+            });
+        }
         pylon_sync::RowConflictCheck::Modified { server_seq } => (
             server_seq,
             format!(
@@ -1702,17 +1704,17 @@ fn evaluate_push_conflict(
     let current_row = match ctx.store.get_by_id(&change.entity, &change.row_id) {
         Ok(row) => row,
         Err(e) => {
-            return PushConflictDisposition::StoreError {
+            return PushConflictDisposition::Error(MutationError::Store {
                 code: e.code,
                 message: e.message,
-            };
+            });
         }
     };
 
     // Authorize against the authoritative row (or the pre-delete snapshot for
     // this exact `(entity, row_id, server_seq)` when deleted) before disclosing
-    // `CONFLICT` or `server_seq`. Unauthorized callers fall through to
-    // `run_push_op` and receive the normal `POLICY_DENIED` / `NOT_FOUND`.
+    // `CONFLICT` or `server_seq`. Unauthorized callers receive the direct
+    // `POLICY_DENIED` / `NOT_FOUND` error without re-entering `run_push_op`.
     let auth_target = match &current_row {
         Some(row) => Some(row.clone()),
         None if is_modified => {
@@ -1733,10 +1735,20 @@ fn evaluate_push_conflict(
             ctx.auth_ctx,
             auth_target.as_ref(),
         ),
-        ChangeKind::Insert => return PushConflictDisposition::Fallthrough,
+        ChangeKind::Insert => unreachable!("insert never enters conflict evaluation"),
     };
-    if !matches!(write_policy, pylon_policy::PolicyResult::Allowed) {
-        return PushConflictDisposition::Fallthrough;
+    if let pylon_policy::PolicyResult::Denied {
+        policy_name,
+        reason,
+    } = write_policy
+    {
+        if current_row.is_none() && matches!(change.kind, ChangeKind::Update) {
+            return PushConflictDisposition::Error(MutationError::NotFound);
+        }
+        return PushConflictDisposition::Error(MutationError::PolicyDenied {
+            policy: policy_name,
+            reason,
+        });
     }
 
     let mut entry = serde_json::json!({
