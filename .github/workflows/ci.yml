@@ -91,6 +91,7 @@ jobs:
               - 'packages/csharp/**'
               - 'packages/realtime/src/*.fixtures.json'
               - '.github/workflows/ci.yml'
+          predicate-quantifier: 'some-with-excludes'
 
   fmt:
     name: rustfmt
