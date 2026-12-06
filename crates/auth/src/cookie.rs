@@ -50,6 +50,13 @@ pub struct CookieConfig {
     pub path: String,
 }
 
+fn secure_cookie_setting(value: Option<&std::ffi::OsStr>, is_dev: bool) -> bool {
+    match value {
+        Some(value) => !(value == "0" || value.eq_ignore_ascii_case("false")),
+        None => !is_dev,
+    }
+}
+
 impl CookieConfig {
     /// Build from environment, with `default_name` derived from the app's
     /// manifest name (falls back to `pylon` if the manifest is unnamed).
@@ -57,7 +64,7 @@ impl CookieConfig {
     ///   - PYLON_COOKIE_NAME — overrides the derived default.
     ///   - PYLON_COOKIE_DOMAIN — e.g. `.pylonsync.com` for cross-subdomain.
     ///   - PYLON_COOKIE_SECURE — `1`/`true`/`0`/`false`. Auto-disabled in
-    ///     dev unless explicitly forced.
+    ///     dev when unset. Invalid values require secure transport.
     ///   - PYLON_COOKIE_SAME_SITE — `strict`|`lax`|`none`. Default `lax`.
     pub fn from_env(default_name: &str) -> Self {
         let is_dev = std::env::var("PYLON_DEV_MODE")
@@ -70,10 +77,8 @@ impl CookieConfig {
             .ok()
             .filter(|s| !s.is_empty());
 
-        let secure = match std::env::var("PYLON_COOKIE_SECURE") {
-            Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-            Err(_) => !is_dev,
-        };
+        let secure =
+            secure_cookie_setting(std::env::var_os("PYLON_COOKIE_SECURE").as_deref(), is_dev);
 
         let same_site = match std::env::var("PYLON_COOKIE_SAME_SITE")
             .as_deref()
@@ -347,6 +352,22 @@ mod tests {
         assert!(v.contains("s=;"));
         assert!(!v.contains("Domain="));
         assert!(!v.contains("Secure"));
+    }
+
+    #[test]
+    fn secure_cookie_setting_requires_an_explicit_override() {
+        for is_dev in [false, true] {
+            assert_eq!(secure_cookie_setting(None, is_dev), !is_dev);
+            for value in ["0", "FALSE"] {
+                assert!(!secure_cookie_setting(Some(value.as_ref()), is_dev));
+            }
+            for value in ["1", "TRUE", "", "ture"] {
+                assert!(
+                    secure_cookie_setting(Some(value.as_ref()), is_dev),
+                    "{value:?}"
+                );
+            }
+        }
     }
 
     #[test]
