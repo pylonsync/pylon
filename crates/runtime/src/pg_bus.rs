@@ -928,13 +928,19 @@ impl PgBus {
                             let _ = boot_tx.send(Err(e));
                             return;
                         }
-                        if let Err(e) = tokio::time::timeout(
+                        match tokio::time::timeout(
                             QUERY_TIMEOUT,
                             pub_active.client.execute(OUTBOX_TTL_SQL, &[]),
                         )
                         .await
                         {
-                            debug!("[pg-bus] initial outbox prune timed out: {e}");
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                debug!("[pg-bus] initial outbox prune failed: {e}");
+                            }
+                            Err(e) => {
+                                debug!("[pg-bus] initial outbox prune timed out: {e}");
+                            }
                         }
 
                         let (sub_active, boot_visible_ids, initial_notifs) =
@@ -1066,17 +1072,36 @@ impl ClusterBus for PgBus {
             envelope: envelope.clone(),
             ack: ack_tx,
         };
-        if let Err(err) = tx.try_send(req) {
-            warn!(
-                channel = %self.channel,
-                error = ?err,
-                "[pg-bus] publish queue saturated or closed; dropping envelope"
-            );
-            return;
-        }
-        // Bounded synchronous wait so callers (including sync HTTP handlers)
-        // never hang past `PUBLISH_WAIT_TIMEOUT`.
+        // Bounded synchronous enqueue + ack wait so transient queue bursts
+        // backpressure up to `PUBLISH_WAIT_TIMEOUT` instead of dropping
+        // reliable envelopes immediately, while never hanging callers past
+        // the deadline.
         let deadline = Instant::now() + PUBLISH_WAIT_TIMEOUT;
+        let mut pending_req = req;
+        loop {
+            match tx.try_send(pending_req) {
+                Ok(()) => break,
+                Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                    warn!(
+                        channel = %self.channel,
+                        "[pg-bus] publish channel closed; dropping envelope"
+                    );
+                    return;
+                }
+                Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        warn!(
+                            channel = %self.channel,
+                            timeout_ms = PUBLISH_WAIT_TIMEOUT.as_millis() as u64,
+                            "[pg-bus] publish queue remained full past wait deadline; dropping envelope"
+                        );
+                        return;
+                    }
+                    pending_req = returned;
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         loop {
             match ack_rx.try_recv() {
                 Ok(()) | Err(oneshot::error::TryRecvError::Closed) => break,
@@ -1267,12 +1292,15 @@ async fn reserve_dispatch_permit<'a>(
     shutdown: &AtomicBool,
     shutdown_notify: &Notify,
 ) -> Option<tokio_mpsc::Permit<'a, Envelope>> {
+    let notified = shutdown_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     if shutdown.load(Ordering::Acquire) {
         return None;
     }
     tokio::select! {
         biased;
-        _ = shutdown_notify.notified() => None,
+        _ = &mut notified => None,
         res = dispatch_tx.reserve() => res.ok(),
     }
 }
@@ -1418,6 +1446,7 @@ async fn subscriber_loop(
     let mut scan_after_id: i64 = 0;
     let mut scan_backoff = Duration::from_secs(1);
     let mut scan_retry_at: Option<Instant> = None;
+    let mut defer_followup_scan = false;
 
     if !initial_notifs.is_empty() {
         enqueue_notifications(
@@ -1488,8 +1517,11 @@ async fn subscriber_loop(
         };
 
         if sub.overflowed.swap(false, Ordering::AcqRel) {
-            // A fresh notification-buffer overflow creates a new gap; restart
-            // recovery coverage from 0 while relying on `seen` for dedup.
+            // A fresh notification-buffer overflow creates a new gap; drain
+            // stale driver-queued pointers so the channel regains headroom,
+            // and restart recovery coverage from 0 while relying on `seen` for
+            // dedup.
+            while sub.notif_rx.try_recv().is_ok() {}
             need_outbox_scan = true;
             scan_after_id = 0;
             scan_retry_at = None;
@@ -1498,8 +1530,9 @@ async fn subscriber_loop(
         // Drain durable recovery pages and pending outbox pointers ONLY once
         // all startup subscribers are ready (`drain_ready`).
         if drain_ready.load(Ordering::Acquire) {
-            let scan_due =
-                need_outbox_scan && scan_retry_at.is_none_or(|when| Instant::now() >= when);
+            let scan_due = need_outbox_scan
+                && !defer_followup_scan
+                && scan_retry_at.is_none_or(|when| Instant::now() >= when);
             if scan_due {
                 let mut scan_transient_err = false;
                 let mut scan_stopped = false;
@@ -1519,9 +1552,16 @@ async fn subscriber_loop(
                     {
                         ScanPageOutcome::Complete => {
                             if sub.overflowed.swap(false, Ordering::AcqRel) {
+                                // Drain the driver queue so it regains headroom
+                                // and yield through the main `select!` once to
+                                // service queued notifications and due timers
+                                // before starting the follow-up sweep from 0.
+                                while sub.notif_rx.try_recv().is_ok() {}
                                 scan_after_id = 0;
                                 scan_backoff = Duration::from_secs(1);
-                                continue;
+                                scan_retry_at = None;
+                                defer_followup_scan = true;
+                                break;
                             }
                             need_outbox_scan = false;
                             scan_after_id = 0;
@@ -1712,6 +1752,7 @@ async fn subscriber_loop(
             }
             _ = overflow_notify.notified() => {
                 if sub.overflowed.swap(false, Ordering::AcqRel) {
+                    while sub.notif_rx.try_recv().is_ok() {}
                     need_outbox_scan = true;
                     scan_after_id = 0;
                     scan_retry_at = None;
@@ -1729,8 +1770,14 @@ async fn subscriber_loop(
                         break;
                     }
                     res = prune_fut => {
-                        if let Err(e) = res {
-                            debug!("[pg-bus] periodic outbox prune timed out: {e}");
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                debug!("[pg-bus] periodic outbox prune failed: {e}");
+                            }
+                            Err(e) => {
+                                debug!("[pg-bus] periodic outbox prune timed out: {e}");
+                            }
                         }
                     }
                 }
@@ -1787,7 +1834,9 @@ async fn subscriber_loop(
                     }
                 }
             }
+            _ = tokio::task::yield_now(), if defer_followup_scan => {}
         }
+        defer_followup_scan = false;
     }
     drop(active);
 }
