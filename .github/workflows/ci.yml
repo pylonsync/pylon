@@ -4,7 +4,12 @@ on:
   push:
     branches: [main, master]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,6 +21,9 @@ env:
 jobs:
   # -----------------------------------------------------------------
   # Detect what changed. All expensive jobs gate on these outputs.
+  # Draft PRs skip this job (and therefore all expensive jobs) so
+  # intermediate review commits don't burn 3-OS runner minutes; marking
+  # the PR ready for review fires `ready_for_review` and runs CI once.
   # Docs-only / marketing-site-only changes return
   # rust=false + ts=false → every test job is skipped → the terminal
   # `ci-passed` job still runs and reports green so branch protection
@@ -24,6 +32,7 @@ jobs:
   changes:
     name: detect changes
     runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       ts: ${{ steps.filter.outputs.ts }}
@@ -63,6 +72,8 @@ jobs:
               - '.github/workflows/ci.yml'
             ts:
               - 'packages/**'
+              - '!packages/swift/**'
+              - '!packages/csharp/**'
               - 'examples/**'
               - 'package.json'
               - 'bun.lockb'
