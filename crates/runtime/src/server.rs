@@ -3554,8 +3554,10 @@ fn start_server(
     // reconcile() backstop is the only mechanism that eventually
     // closes the gap (on next reconnect / tab-refocus). Live UX
     // requires the bus.
-    let cluster_bus: Arc<dyn pylon_cluster::ClusterBus> =
-        build_cluster_bus(&runtime.manifest().name);
+    let (cluster_bus, pg_cluster_bus): (
+        Arc<dyn pylon_cluster::ClusterBus>,
+        Option<Arc<crate::pg_bus::PgBus>>,
+    ) = build_cluster_bus(&runtime.manifest().name);
     // Messages between shards on different machines travel on the bus too.
     if let Some(host) = &wasm_shards {
         host.attach_bus(Arc::clone(&cluster_bus));
@@ -3642,6 +3644,11 @@ fn start_server(
         Some(Arc::clone(&reactive_registry)),
         Some(Arc::clone(&policy_engine)),
     );
+    // All startup subscribers (shard host + datastore fanout) are now wired;
+    // release any startup peer notifications buffered by PgBus in FIFO order.
+    if let Some(pg) = &pg_cluster_bus {
+        pg.start_draining();
+    }
     // App-facing email: backs the function runner's ctx.email.send hook,
     // reading PYLON_EMAIL_* only (arbitrary recipient + body → must be the
     // customer's own provider). One identity across the FFI boundary into
@@ -10719,9 +10726,16 @@ fn json_error(code: &str, message: &str) -> String {
 /// Construct the cluster bus from env.
 ///
 /// Resolution order:
+///  - `PYLON_CLUSTER_BUS=relay` / `durable-object` → [`pylon_cluster::RelayBus`]
+///    using the existing PylonSync Durable Object.
+///  - `PYLON_CLUSTER_BUS=postgres` / `pg` (reusing `DATABASE_URL`) or
+///    `postgres://...` / `postgresql://...` → [`crate::pg_bus::PgBus`]
+///    (Postgres `LISTEN`/`NOTIFY` + `_pylon_cluster_outbox`). Requires a
+///    **session-affine** Postgres endpoint (direct Postgres or session-mode
+///    pooler); transaction-mode poolers (e.g. PgBouncer transaction pooling)
+///    cannot maintain `LISTEN` subscriptions — point `PYLON_CLUSTER_BUS` at a
+///    separate direct/session-pooled URL in those deployments.
 ///  - `PYLON_CLUSTER_BUS=redis://...` → [`pylon_cluster::RedisBus`].
-///  - `PYLON_CLUSTER_BUS=relay` → [`pylon_cluster::RelayBus`] using the
-///    existing PylonSync Durable Object.
 ///  - unset or empty → [`pylon_cluster::NoopBus`].
 ///
 /// `PYLON_CLUSTER_NAMESPACE` optionally prefixes the Redis channel —
@@ -10733,7 +10747,12 @@ fn json_error(code: &str, message: &str) -> String {
 /// you ask for cluster fanout but Redis is unreachable. Better to
 /// surface the misconfiguration loudly than to silently degrade to
 /// single-machine mode where peer machines stay deaf.
-fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> {
+fn build_cluster_bus(
+    manifest_name: &str,
+) -> (
+    Arc<dyn pylon_cluster::ClusterBus>,
+    Option<Arc<crate::pg_bus::PgBus>>,
+) {
     let url = std::env::var("PYLON_CLUSTER_BUS").unwrap_or_default();
     if url.is_empty() {
         let required = std::env::var("PYLON_CLUSTER_REQUIRED")
@@ -10748,7 +10767,7 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
         tracing::info!(
             "[cluster] PYLON_CLUSTER_BUS unset — running with single-machine fanout (NoopBus)"
         );
-        return Arc::new(pylon_cluster::NoopBus::new());
+        return (Arc::new(pylon_cluster::NoopBus::new()), None);
     }
     let namespace = std::env::var("PYLON_CLUSTER_NAMESPACE").ok();
     if url == "relay" || url == "durable-object" {
@@ -10764,7 +10783,7 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
             })
             .unwrap_or_else(|| manifest_name.to_string());
         match pylon_cluster::RelayBus::connect(&relay_url, &relay_secret, &relay_app) {
-            Ok(bus) => Arc::new(bus),
+            Ok(bus) => (Arc::new(bus), None),
             Err(error) => {
                 tracing::error!(
                     "[cluster] durable relay failed to connect: {error}. Refusing to boot."
@@ -10772,26 +10791,97 @@ fn build_cluster_bus(manifest_name: &str) -> Arc<dyn pylon_cluster::ClusterBus> 
                 std::process::exit(1);
             }
         }
-    } else if url.starts_with("redis://") || url.starts_with("rediss://") {
-        match pylon_cluster::RedisBus::connect(&url, namespace.as_deref()) {
-            Ok(bus) => Arc::new(bus),
+    } else if url == "postgres"
+        || url == "pg"
+        || url.starts_with("postgres://")
+        || url.starts_with("postgresql://")
+    {
+        let pg_url =
+            match resolve_pg_cluster_bus_url(&url, std::env::var("DATABASE_URL").ok().as_deref()) {
+                Ok(u) => u,
+                Err(e) => {
+                    tracing::error!("[cluster] {e}. Refusing to boot.");
+                    std::process::exit(1);
+                }
+            };
+        let pg_namespace = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let m = manifest_name.trim();
+                (!m.is_empty()).then_some(m)
+            });
+        match crate::pg_bus::PgBus::connect_deferred(&pg_url, pg_namespace) {
+            Ok(bus) => {
+                let pg = Arc::new(bus);
+                let dyn_bus: Arc<dyn pylon_cluster::ClusterBus> = pg.clone();
+                (dyn_bus, Some(pg))
+            }
             Err(e) => {
                 tracing::error!(
-                    "[cluster] PYLON_CLUSTER_BUS=\"{url}\" failed to connect: {e}. \
+                    "[cluster] PYLON_CLUSTER_BUS (postgres {}) failed to connect: {e}. \
                      Refusing to boot — multi-machine deploys MUST have a working bus, \
                      and falling back to NoopBus would silently break cross-machine sync. \
-                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine."
+                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine.",
+                    crate::pg_bus::redact_url_credentials(&pg_url)
+                );
+                std::process::exit(1);
+            }
+        }
+    } else if url.starts_with("redis://") || url.starts_with("rediss://") {
+        match pylon_cluster::RedisBus::connect(&url, namespace.as_deref()) {
+            Ok(bus) => (Arc::new(bus), None),
+            Err(e) => {
+                tracing::error!(
+                    "[cluster] PYLON_CLUSTER_BUS=\"{}\" failed to connect: {e}. \
+                     Refusing to boot — multi-machine deploys MUST have a working bus, \
+                     and falling back to NoopBus would silently break cross-machine sync. \
+                     Either fix the URL or unset PYLON_CLUSTER_BUS to run single-machine.",
+                    crate::pg_bus::redact_url_credentials(&url)
                 );
                 std::process::exit(1);
             }
         }
     } else {
         tracing::error!(
-            "[cluster] PYLON_CLUSTER_BUS=\"{url}\" — use relay, redis://, or rediss://. \
-             Refusing to boot."
+            "[cluster] PYLON_CLUSTER_BUS=\"{}\" — use postgres, postgres://, postgresql://, relay, redis://, or rediss://. \
+             Refusing to boot.",
+            crate::pg_bus::redact_url_credentials(&url)
         );
         std::process::exit(1);
     }
+}
+
+/// Resolve `PYLON_CLUSTER_BUS` when configured for Postgres `LISTEN`/`NOTIFY`.
+/// Accepts `"postgres"` / `"pg"` (reusing `DATABASE_URL`) or a direct
+/// `postgres://` / `postgresql://` connection URL.
+///
+/// Note: Postgres `LISTEN` requires a session-affine endpoint (direct Postgres
+/// or session-mode pooler). When `DATABASE_URL` uses transaction pooling,
+/// configure `PYLON_CLUSTER_BUS` with a separate direct/session-pooled URL.
+fn resolve_pg_cluster_bus_url(bus_env: &str, database_url: Option<&str>) -> Result<String, String> {
+    if bus_env == "postgres" || bus_env == "pg" {
+        let Some(db_url) = database_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "PYLON_CLUSTER_BUS=\"{bus_env}\" requires DATABASE_URL to be set to a postgres:// or postgresql:// URL"
+            ));
+        };
+        if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
+            return Ok(db_url.to_string());
+        }
+        return Err(format!(
+            "PYLON_CLUSTER_BUS=\"{bus_env}\" requires a Postgres DATABASE_URL, got \"{}\"",
+            crate::pg_bus::redact_url_credentials(db_url)
+        ));
+    }
+    if bus_env.starts_with("postgres://") || bus_env.starts_with("postgresql://") {
+        return Ok(bus_env.to_string());
+    }
+    Err(format!(
+        "unsupported Postgres cluster bus value \"{}\"",
+        crate::pg_bus::redact_url_credentials(bus_env)
+    ))
 }
 
 /// Verify a request carries one of: PYLON_ADMIN_TOKEN bearer,
@@ -10837,6 +10927,31 @@ mod dev_admin_gate_tests {
         assert!(!dev_admin_endpoints_open(true, Some("admintok"), None));
         assert!(!dev_admin_endpoints_open(true, None, Some("metricstok")));
         assert!(!dev_admin_endpoints_open(true, Some("a"), Some("m")));
+    }
+
+    #[test]
+    fn resolve_pg_cluster_bus_url_handles_shorthand_direct_and_errors() {
+        use super::resolve_pg_cluster_bus_url;
+
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres", Some("postgres://u:p@db/app")).unwrap(),
+            "postgres://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("pg", Some("postgresql://u:p@db/app")).unwrap(),
+            "postgresql://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres://u:p@other/bus", None).unwrap(),
+            "postgres://u:p@other/bus"
+        );
+        assert!(resolve_pg_cluster_bus_url("postgres", None).is_err());
+        let err =
+            resolve_pg_cluster_bus_url("postgres", Some("sqlite://secret@local.db")).unwrap_err();
+        assert!(
+            !err.contains("secret"),
+            "error must redact credentials: {err}"
+        );
     }
 }
 
