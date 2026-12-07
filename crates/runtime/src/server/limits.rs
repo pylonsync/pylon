@@ -22,7 +22,7 @@ use crate::metrics::Metrics;
 
 pub(super) struct DispatchLimiter {
     /// Total in-flight worker threads across all clients.
-    pub(super) in_flight: std::sync::atomic::AtomicUsize,
+    in_flight: std::sync::atomic::AtomicUsize,
     /// Hard cap on `in_flight`.
     pub(super) global_cap: usize,
     /// Per-IP cap reuses the streaming limiter's pattern.
@@ -119,7 +119,7 @@ impl Drop for GlobalSlot {
 // ---------------------------------------------------------------------------
 
 pub(super) struct StreamLimiter {
-    pub(super) in_flight: std::sync::atomic::AtomicUsize,
+    in_flight: std::sync::atomic::AtomicUsize,
     pub(super) global_cap: usize,
     per_ip: Arc<crate::ip_limit::IpConnCounter>,
 }
@@ -158,6 +158,10 @@ impl StreamLimiter {
         };
         let ip_guard = self.per_ip.acquire(ip)?;
         Some((global, ip_guard))
+    }
+
+    pub(super) fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

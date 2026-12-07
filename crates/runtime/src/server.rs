@@ -8022,9 +8022,7 @@ fn start_server(
     let elapsed = start.elapsed();
     let final_in_flight = dispatch_limiter.in_flight();
     let final_pending = pending_here();
-    let final_streams = stream_limiter
-        .in_flight
-        .load(std::sync::atomic::Ordering::Acquire);
+    let final_streams = stream_limiter.in_flight();
     tracing::warn!(
         "Drain complete in {:.1}s (timeout {}s, in-flight http={}, pending jobs={}, streams={})",
         elapsed.as_secs_f32(),

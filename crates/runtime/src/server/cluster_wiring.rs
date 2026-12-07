@@ -561,10 +561,7 @@ pub(super) fn build_cluster_bus(
 /// Note: Postgres `LISTEN` requires a session-affine endpoint (direct Postgres
 /// or session-mode pooler). When `DATABASE_URL` uses transaction pooling,
 /// configure `PYLON_CLUSTER_BUS` with a separate direct/session-pooled URL.
-pub(super) fn resolve_pg_cluster_bus_url(
-    bus_env: &str,
-    database_url: Option<&str>,
-) -> Result<String, String> {
+fn resolve_pg_cluster_bus_url(bus_env: &str, database_url: Option<&str>) -> Result<String, String> {
     if bus_env == "postgres" || bus_env == "pg" {
         let Some(db_url) = database_url.map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(format!(
@@ -586,4 +583,32 @@ pub(super) fn resolve_pg_cluster_bus_url(
         "unsupported Postgres cluster bus value \"{}\"",
         crate::pg_bus::redact_url_credentials(bus_env)
     ))
+}
+
+#[cfg(test)]
+mod pg_cluster_bus_url_tests {
+    use super::resolve_pg_cluster_bus_url;
+
+    #[test]
+    fn resolve_pg_cluster_bus_url_handles_shorthand_direct_and_errors() {
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres", Some("postgres://u:p@db/app")).unwrap(),
+            "postgres://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("pg", Some("postgresql://u:p@db/app")).unwrap(),
+            "postgresql://u:p@db/app"
+        );
+        assert_eq!(
+            resolve_pg_cluster_bus_url("postgres://u:p@other/bus", None).unwrap(),
+            "postgres://u:p@other/bus"
+        );
+        assert!(resolve_pg_cluster_bus_url("postgres", None).is_err());
+        let err =
+            resolve_pg_cluster_bus_url("postgres", Some("sqlite://secret@local.db")).unwrap_err();
+        assert!(
+            !err.contains("secret"),
+            "error must redact credentials: {err}"
+        );
+    }
 }

@@ -50,31 +50,6 @@ mod dev_admin_gate_tests {
         assert!(!dev_admin_endpoints_open(true, None, Some("metricstok")));
         assert!(!dev_admin_endpoints_open(true, Some("a"), Some("m")));
     }
-
-    #[test]
-    fn resolve_pg_cluster_bus_url_handles_shorthand_direct_and_errors() {
-        use super::super::cluster_wiring::resolve_pg_cluster_bus_url;
-
-        assert_eq!(
-            resolve_pg_cluster_bus_url("postgres", Some("postgres://u:p@db/app")).unwrap(),
-            "postgres://u:p@db/app"
-        );
-        assert_eq!(
-            resolve_pg_cluster_bus_url("pg", Some("postgresql://u:p@db/app")).unwrap(),
-            "postgresql://u:p@db/app"
-        );
-        assert_eq!(
-            resolve_pg_cluster_bus_url("postgres://u:p@other/bus", None).unwrap(),
-            "postgres://u:p@other/bus"
-        );
-        assert!(resolve_pg_cluster_bus_url("postgres", None).is_err());
-        let err =
-            resolve_pg_cluster_bus_url("postgres", Some("sqlite://secret@local.db")).unwrap_err();
-        assert!(
-            !err.contains("secret"),
-            "error must redact credentials: {err}"
-        );
-    }
 }
 
 /// Whether to warn at boot that the dedicated SSE port serves UNAUTHENTICATED
