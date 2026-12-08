@@ -188,14 +188,14 @@ impl Drop for StreamGlobalSlot {
 ///   - Caller MUST NOT touch `request` or call `respond` after this returns
 ///     true; both have been moved into the stream thread.
 pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
-    request: tiny_http::Request,
-    response: tiny_http::Response<R>,
+    request: crate::http_transport::Request,
+    response: crate::http_transport::Response<R>,
     stream_limiter: &Arc<StreamLimiter>,
     peer_ip: std::net::IpAddr,
     metrics: Arc<Metrics>,
     method: String,
     status: u16,
-) -> Result<(), tiny_http::Request> {
+) -> Result<(), crate::http_transport::Request> {
     let slot = match stream_limiter.acquire(peer_ip) {
         Some(g) => g,
         None => return Err(request),
@@ -229,7 +229,7 @@ pub(super) const WS_REVALIDATE_INTERVAL: std::time::Duration = std::time::Durati
 /// moment the stream ends; the connection then serves the client's next
 /// request. HTTP/1.0 has no chunked encoding, so its body ends at close:
 /// [`SseBody::for_request`] takes the connection out of tiny_http
-/// ([`tiny_http::Request::into_detached_stream`]) and closes it when the
+/// ([`crate::http_transport::Request::into_detached_stream`]) and closes it when the
 /// body ends. Without that, an HTTP/1.0 request with `Connection:
 /// keep-alive` left the connection open with no end to the body.
 pub(crate) struct SseBody<W: std::io::Write> {
@@ -247,8 +247,11 @@ impl SseBody<Box<dyn std::io::Write + Send>> {
     /// `own_connection` is set; HTTP/1.0 always takes the connection so
     /// the body can end by closing it. A TLS or Unix-socket connection
     /// cannot be taken and stays with tiny_http.
-    pub(crate) fn for_request(request: tiny_http::Request, own_connection: bool) -> Self {
-        let chunked = *request.http_version() >= tiny_http::HTTPVersion(1, 1);
+    pub(crate) fn for_request(
+        request: crate::http_transport::Request,
+        own_connection: bool,
+    ) -> Self {
+        let chunked = *request.http_version() >= crate::http_transport::HTTPVersion(1, 1);
         if chunked && !own_connection {
             return Self {
                 inner: request.into_writer(),
@@ -282,10 +285,10 @@ impl SseBody<Box<dyn std::io::Write + Send>> {
 impl<W: std::io::Write> SseBody<W> {
     /// A body over any writer, framed for `http_version` (tests).
     #[cfg(test)]
-    pub(crate) fn new(inner: W, http_version: &tiny_http::HTTPVersion) -> Self {
+    pub(crate) fn new(inner: W, http_version: &crate::http_transport::HTTPVersion) -> Self {
         Self {
             inner,
-            chunked: *http_version >= tiny_http::HTTPVersion(1, 1),
+            chunked: *http_version >= crate::http_transport::HTTPVersion(1, 1),
             owned: None,
         }
     }
@@ -376,7 +379,7 @@ impl<W: std::io::Write> SseBody<W> {
 /// `Err(request)` when the limiter is at cap (caller answers 503).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_hub_sse(
-    request: tiny_http::Request,
+    request: crate::http_transport::Request,
     hub: Arc<crate::stream_hub::StreamHub>,
     entry: Arc<crate::stream_hub::StreamEntry>,
     stream_id: String,
@@ -391,7 +394,7 @@ pub(super) fn spawn_hub_sse(
     peer_ip: std::net::IpAddr,
     metrics: Arc<Metrics>,
     cors_origin: String,
-) -> Result<(), tiny_http::Request> {
+) -> Result<(), crate::http_transport::Request> {
     let slot = match stream_limiter.acquire(peer_ip) {
         Some(g) => g,
         None => return Err(request),
@@ -510,7 +513,7 @@ pub(super) const FINITE_STREAM_BUFFER_CAPACITY: usize = 64;
 
 /// A streaming response body backed by an MPSC channel.
 ///
-/// When used as the body of a `tiny_http::Response`, it causes the server to
+/// When used as the body of a `crate::http_transport::Response`, it causes the server to
 /// write data as it arrives through the channel. Dropping the sender closes
 /// the stream (EOF).
 pub(crate) struct StreamingBody {
@@ -576,7 +579,7 @@ mod sse_body_tests {
     #[test]
     fn http_1_1_body_is_chunked_and_ends_with_the_terminal_chunk() {
         let mut out = Vec::new();
-        let mut body = SseBody::new(&mut out, &tiny_http::HTTPVersion(1, 1));
+        let mut body = SseBody::new(&mut out, &crate::http_transport::HTTPVersion(1, 1));
         assert_eq!(body.head_headers(), "Transfer-Encoding: chunked\r\n");
         body.write_head("HEAD\r\n\r\n").unwrap();
         body.send(b"data: a\n\n").unwrap();
@@ -591,7 +594,7 @@ mod sse_body_tests {
     #[test]
     fn http_1_0_body_is_raw_and_ends_at_close() {
         let mut out = Vec::new();
-        let mut body = SseBody::new(&mut out, &tiny_http::HTTPVersion(1, 0));
+        let mut body = SseBody::new(&mut out, &crate::http_transport::HTTPVersion(1, 0));
         assert_eq!(body.head_headers(), "Connection: close\r\n");
         body.send(b"data: a\n\n").unwrap();
         body.finish().unwrap();

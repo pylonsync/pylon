@@ -10,7 +10,7 @@ mod ws_and_health;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use tiny_http::{Header, Method, Response};
+use crate::http_transport::{Header, Method, Response};
 
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
@@ -18,7 +18,7 @@ use crate::server::*;
 /// Entry point executed on each per-request HTTP worker thread.
 pub(in crate::server) fn handle_request(
     ctx: Arc<ServerContext>,
-    request: tiny_http::Request,
+    request: crate::http_transport::Request,
     dispatch_peer_ip: IpAddr,
     dispatch_peer_ip_str: String,
     shard_forwarded_ip: Option<String>,
@@ -61,7 +61,7 @@ pub(in crate::server) fn handle_request(
 
 fn build_request_meta(
     ctx: &ServerContext,
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     dispatch_peer_ip: IpAddr,
     dispatch_peer_ip_str: String,
     shard_forwarded_ip: Option<String>,
@@ -191,12 +191,10 @@ fn build_request_meta(
         // Metrics leave Studio requests out of the app's numbers.
         crate::metrics::set_current_request_studio(is_studio_request(
             &url,
-            request.headers().iter().any(|h| {
-                h.field
-                    .as_str()
-                    .as_str()
-                    .eq_ignore_ascii_case(STUDIO_HEADER)
-            }),
+            request
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().eq_ignore_ascii_case(STUDIO_HEADER)),
         ));
     }
 
@@ -217,8 +215,8 @@ fn build_request_meta(
 fn run_middleware_and_auth(
     ctx: &ServerContext,
     meta: &RequestMeta,
-    mut request: tiny_http::Request,
-) -> Option<(tiny_http::Request, AuthedRequest)> {
+    mut request: crate::http_transport::Request,
+) -> Option<(crate::http_transport::Request, AuthedRequest)> {
     let runtime = &ctx.runtime;
     let mt = &ctx.metrics;
     let metrics = &ctx.metrics;
@@ -421,12 +419,10 @@ fn run_middleware_and_auth(
     // routes as a user (or, lifted, as an admin).
     let studio_request = is_studio_request(
         &url,
-        request.headers().iter().any(|h| {
-            h.field
-                .as_str()
-                .as_str()
-                .eq_ignore_ascii_case(STUDIO_HEADER)
-        }),
+        request
+            .headers()
+            .iter()
+            .any(|h| h.field.as_str().eq_ignore_ascii_case(STUDIO_HEADER)),
     );
     let studio_cookie = studio_cookie_name(&cookie_config);
     let cookie_names: Vec<&str> = if studio_request {
@@ -438,7 +434,7 @@ fn run_middleware_and_auth(
         request
             .headers()
             .iter()
-            .map(|h| (h.field.as_str().as_str(), h.value.as_str())),
+            .map(|h| (h.field.as_str(), h.value.as_str())),
         &cookie_names,
     );
     let surface = if studio_request {
@@ -477,11 +473,11 @@ fn run_middleware_and_auth(
             let body = format!(
                 r#"{{"error":{{"code":"{reason}","message":"Bearer token is malformed, expired, or revoked"}}}}"#
             );
-            let resp = tiny_http::Response::from_string(body)
+            let resp = crate::http_transport::Response::from_string(body)
                 .with_status_code(401)
                 .with_header(
                     "Content-Type: application/json"
-                        .parse::<tiny_http::Header>()
+                        .parse::<crate::http_transport::Header>()
                         .unwrap(),
                 );
             let _ = request.respond(resp);
@@ -552,8 +548,8 @@ fn run_middleware_and_auth(
 fn read_request_body(
     ctx: &ServerContext,
     meta: &RequestMeta,
-    mut request: tiny_http::Request,
-) -> Option<(tiny_http::Request, String)> {
+    mut request: crate::http_transport::Request,
+) -> Option<(crate::http_transport::Request, String)> {
     let mt = &ctx.metrics;
     let method = meta.method.clone();
     let cors_origin = &meta.cors_origin;

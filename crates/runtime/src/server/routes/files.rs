@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use std::io::Read;
 
-use tiny_http::{Header, Method, Response};
+use crate::http_transport::{Header, Method, Response};
 
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
@@ -12,8 +12,8 @@ pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
     authed: &AuthedRequest,
-    mut request: tiny_http::Request,
-) -> Option<tiny_http::Request> {
+    mut request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
     let file_ops = &ctx.file_ops;
     let mt = &ctx.metrics;
     let method = meta.method.clone();

@@ -22,8 +22,8 @@
 
 use std::sync::Arc;
 
+use crate::http_transport::{Header, Method, Response, Server};
 use pylon_plugin::builtin::cache::CachePlugin;
-use tiny_http::{Header, Method, Response, Server};
 
 use crate::cache_handlers::{
     handle_cache_command, handle_cache_delete, handle_cache_get, handle_pubsub_channels,
@@ -113,7 +113,7 @@ pub fn start_cache_server_with_options(
     // client on Windows.
     let listener = crate::bind_dual_stack_tcp(port)
         .map_err(|e| format!("Failed to start cache server: {e}"))?;
-    let server = Server::from_listener(listener, None)
+    let server = Server::from_listeners(vec![listener])
         .map_err(|e| format!("Failed to start cache server: {e}"))?;
 
     tracing::warn!("pylon cache server listening on http://localhost:{port}");
@@ -200,7 +200,7 @@ pub fn start_cache_server_with_options(
 /// Constant-time compare of the `Authorization: Bearer <token>` header
 /// against the configured token. Returns false if the header is missing,
 /// malformed, or the token doesn't match.
-fn check_bearer(request: &tiny_http::Request, expected: &str) -> bool {
+fn check_bearer(request: &crate::http_transport::Request, expected: &str) -> bool {
     let auth_header = match request
         .headers()
         .iter()

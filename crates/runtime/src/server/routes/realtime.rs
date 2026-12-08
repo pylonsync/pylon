@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tiny_http::{Header, Method, Response};
+use crate::http_transport::{Header, Method, Response};
 
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
@@ -12,8 +12,8 @@ pub(super) fn try_handle(
     meta: &RequestMeta,
     authed: &AuthedRequest,
     body: &str,
-    request: tiny_http::Request,
-) -> Option<tiny_http::Request> {
+    request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
     let mt = &ctx.metrics;
     let fn_ops_dyn = &ctx.fn_ops_dyn;
     let shards_ref = &ctx.shard_registry;
@@ -278,7 +278,7 @@ pub(super) fn try_handle(
                 }
 
                 let response = with_security_headers(Response::new(
-                    tiny_http::StatusCode(200),
+                    crate::http_transport::StatusCode(200),
                     vec![
                         Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
                         Header::from_bytes("Cache-Control", "no-cache").unwrap(),
@@ -344,7 +344,7 @@ pub(super) fn try_handle(
             .trim_end_matches('/')
             .to_string();
 
-        let respond_json = |request: tiny_http::Request, status: u16, body: String| {
+        let respond_json = |request: crate::http_transport::Request, status: u16, body: String| {
             let response = with_security_headers(
                 Response::from_string(&body)
                     .with_status_code(status)
@@ -385,12 +385,7 @@ pub(super) fn try_handle(
         let last_event_id = request
             .headers()
             .iter()
-            .find(|h| {
-                h.field
-                    .as_str()
-                    .as_str()
-                    .eq_ignore_ascii_case("Last-Event-ID")
-            })
+            .find(|h| h.field.as_str().eq_ignore_ascii_case("Last-Event-ID"))
             .and_then(|h| h.value.as_str().trim().parse::<u64>().ok());
         let since = last_event_id
             .or_else(|| {

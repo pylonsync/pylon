@@ -3231,7 +3231,7 @@ pub(crate) fn percent_decode_token(s: &str) -> Option<String> {
 //
 // Flow:
 //   1. server.rs detects `Upgrade: websocket` on a /api/sync/ws GET
-//      and hands the tiny_http::Request here along with the bearer
+//      and hands the crate::http_transport::Request here along with the bearer
 //      token already extracted from headers / subprotocol.
 //   2. We compute Sec-WebSocket-Accept ourselves (sha1 + base64 of
 //      the client's Sec-WebSocket-Key + the magic GUID), build a
@@ -3279,13 +3279,13 @@ pub struct WsUpgradeRequest {
 /// `Sec-WebSocket-Key`, or no `Upgrade: websocket`). `cookie_names` are the
 /// session cookies to read, first match wins (see `Credentials`).
 pub fn inspect_ws_upgrade(
-    headers: &[tiny_http::Header],
+    headers: &[crate::http_transport::Header],
     cookie_names: &[&str],
 ) -> Option<WsUpgradeRequest> {
     let header = |name: &str| {
         headers
             .iter()
-            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
     };
     if !header("Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
@@ -3293,9 +3293,7 @@ pub fn inspect_ws_upgrade(
     }
     let sec_key = header("Sec-WebSocket-Key")?.to_string();
     let credentials = Credentials::from_headers(
-        headers
-            .iter()
-            .map(|h| (h.field.as_str().as_str(), h.value.as_str())),
+        headers.iter().map(|h| (h.field.as_str(), h.value.as_str())),
         cookie_names,
     );
     Some(WsUpgradeRequest {
@@ -3311,7 +3309,7 @@ pub fn inspect_ws_upgrade(
 /// Spawn this on its own thread — the loop blocks on `socket.read()`.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_http_upgrade(
-    request: tiny_http::Request,
+    request: crate::http_transport::Request,
     upgrade: WsUpgradeRequest,
     identity: Result<Identity, &'static str>,
     hub: Arc<WsHub>,
@@ -3321,16 +3319,25 @@ pub fn handle_http_upgrade(
     rooms: Option<Arc<dyn RoomBridge>>,
 ) {
     let accept = ws_accept_value(&upgrade.sec_key);
-    let mut response = tiny_http::Response::empty(101)
-        .with_header(tiny_http::Header::from_bytes(&b"Upgrade"[..], &b"websocket"[..]).unwrap())
-        .with_header(tiny_http::Header::from_bytes(&b"Connection"[..], &b"Upgrade"[..]).unwrap())
+    let mut response = crate::http_transport::Response::empty(101)
         .with_header(
-            tiny_http::Header::from_bytes(&b"Sec-WebSocket-Accept"[..], accept.as_bytes()).unwrap(),
+            crate::http_transport::Header::from_bytes(&b"Upgrade"[..], &b"websocket"[..]).unwrap(),
+        )
+        .with_header(
+            crate::http_transport::Header::from_bytes(&b"Connection"[..], &b"Upgrade"[..]).unwrap(),
+        )
+        .with_header(
+            crate::http_transport::Header::from_bytes(
+                &b"Sec-WebSocket-Accept"[..],
+                accept.as_bytes(),
+            )
+            .unwrap(),
         );
     if let Some(proto) = &upgrade.credentials.subprotocol {
-        if let Ok(h) =
-            tiny_http::Header::from_bytes(&b"Sec-WebSocket-Protocol"[..], proto.as_bytes())
-        {
+        if let Ok(h) = crate::http_transport::Header::from_bytes(
+            &b"Sec-WebSocket-Protocol"[..],
+            proto.as_bytes(),
+        ) {
             response = response.with_header(h);
         }
     }
@@ -3781,8 +3788,8 @@ mod tests {
         // CSWSH gate: the cookie counts only when the dispatch site trusts
         // the Origin; an explicit token (header or subprotocol) is not
         // ambient and needs no Origin.
-        fn hdr(name: &str, value: &str) -> tiny_http::Header {
-            tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+        fn hdr(name: &str, value: &str) -> crate::http_transport::Header {
+            crate::http_transport::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
         }
         let sessions = Arc::new(SessionStore::new());
         let cookie_session = sessions.create("user-cookie".into());
@@ -3796,7 +3803,7 @@ mod tests {
             accounts: None,
             enrich: None,
         };
-        let upgrade = |extra: Vec<tiny_http::Header>| {
+        let upgrade = |extra: Vec<crate::http_transport::Header>| {
             let mut headers = vec![
                 hdr("Upgrade", "websocket"),
                 hdr("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tiny_http::{Header, Response};
+use crate::http_transport::{Header, Response};
 
 /// Common security headers applied to every response.
 ///
@@ -910,7 +910,7 @@ mod canonical_redirect_tests {
 /// an Origin that matches the Host also passes (see the CSRF allowlist
 /// comment at boot).
 pub(super) fn csrf_check(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     csrf: &pylon_plugin::builtin::csrf::CsrfPlugin,
     is_dev: bool,
 ) -> Result<(), pylon_plugin::PluginError> {
@@ -918,7 +918,7 @@ pub(super) fn csrf_check(
         request
             .headers()
             .iter()
-            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str().to_string())
     };
     let host = if is_dev { header("Host") } else { None };

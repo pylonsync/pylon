@@ -26,9 +26,9 @@
 //! inside the frontend root. Path-traversal attempts (`../../etc/passwd`)
 //! fall through to SPA fallback or 404.
 
+use crate::http_transport::{Header, Method, Request, Response};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use tiny_http::{Header, Method, Request, Response};
 
 mod dev_git;
 mod offline;
@@ -511,7 +511,7 @@ fn request_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
     request
         .headers()
         .iter()
-        .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .find(|header| header.field.as_str().eq_ignore_ascii_case(name))
         .map(|header| header.value.as_str())
 }
 
@@ -688,7 +688,7 @@ fn respond_reader_with_headers<R: std::io::Read + std::io::Seek + Send + 'static
     }
     headers.extend(extra);
     let response = Response::new(
-        tiny_http::StatusCode(status),
+        crate::http_transport::StatusCode(status),
         headers,
         reader.take(length as u64),
         Some(length),
@@ -1276,11 +1276,7 @@ fn check_dev_token(request: &Request) -> DevTokenCheck {
     };
     let want = format!("Bearer {token}");
     let ok = request.headers().iter().any(|h| {
-        h.field
-            .as_str()
-            .as_str()
-            .eq_ignore_ascii_case("authorization")
-            && h.value.as_str() == want.as_str()
+        h.field.as_str().eq_ignore_ascii_case("authorization") && h.value.as_str() == want.as_str()
     });
     if ok {
         DevTokenCheck::Ok
@@ -1338,7 +1334,7 @@ fn is_data_route_kind(kind: Option<&str>) -> bool {
 /// Read one request header, lower-cased name match.
 fn header_value(request: &Request, name: &str) -> Option<String> {
     request.headers().iter().find_map(|h| {
-        if h.field.as_str().as_str().eq_ignore_ascii_case(name) {
+        if h.field.as_str().eq_ignore_ascii_case(name) {
             Some(h.value.as_str().to_string())
         } else {
             None
@@ -2271,7 +2267,7 @@ fn serve_via_proxy(proxy_base: &str, request: Request, cors_origin: &str) -> Res
     // no business seeing API bearer tokens).
     let mut req = agent.request("GET", &target);
     for h in request.headers() {
-        let name = h.field.as_str().as_str();
+        let name = h.field.as_str();
         if matches!(
             name.to_ascii_lowercase().as_str(),
             "host" | "authorization" | "cookie" | "connection" | "content-length"
@@ -2850,7 +2846,7 @@ fn serve_via_ssr_rpc(
     let mut cookies_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for h in request.headers() {
-        let name = h.field.as_str().as_str().to_ascii_lowercase();
+        let name = h.field.as_str().to_ascii_lowercase();
         let value = h.value.as_str().to_string();
         if name == "cookie" {
             for pair in value.split(';') {
@@ -3189,12 +3185,8 @@ fn serve_via_ssr_rpc(
             if design_render {
                 // A design render is a dev tool's private snapshot: never stored
                 // by a browser or a shared cache.
-                response_headers.retain(|h| {
-                    !h.field
-                        .as_str()
-                        .as_str()
-                        .eq_ignore_ascii_case("cache-control")
-                });
+                response_headers
+                    .retain(|h| !h.field.as_str().eq_ignore_ascii_case("cache-control"));
                 if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
                     response_headers.push(h);
                 }
@@ -3211,7 +3203,7 @@ fn serve_via_ssr_rpc(
                     response_headers.push(h);
                 }
                 let response = Response::new(
-                    tiny_http::StatusCode(status),
+                    crate::http_transport::StatusCode(status),
                     response_headers,
                     crate::compress::StreamingEncoder::new(body_rx, encoding),
                     None,
@@ -3220,7 +3212,7 @@ fn serve_via_ssr_rpc(
                 let _ = respond(request, response);
             } else {
                 let response = Response::new(
-                    tiny_http::StatusCode(status),
+                    crate::http_transport::StatusCode(status),
                     response_headers,
                     crate::server::StreamingBody::new(body_rx),
                     None, // content-length unknown → tiny_http uses chunked transfer
@@ -3517,11 +3509,7 @@ fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
 /// navigation.
 pub fn is_nav_request(request: &Request) -> bool {
     request.headers().iter().any(|h| {
-        h.field
-            .as_str()
-            .as_str()
-            .eq_ignore_ascii_case("x-pylon-nav")
-            && h.value.as_str().trim() == "1"
+        h.field.as_str().eq_ignore_ascii_case("x-pylon-nav") && h.value.as_str().trim() == "1"
     })
 }
 
@@ -3531,11 +3519,7 @@ pub fn is_nav_request(request: &Request) -> bool {
 /// [`RenderInFlight::admit`] to refuse the render.
 pub fn is_prefetch_request(request: &Request) -> bool {
     request.headers().iter().any(|h| {
-        h.field
-            .as_str()
-            .as_str()
-            .eq_ignore_ascii_case("x-pylon-prefetch")
-            && h.value.as_str().trim() == "1"
+        h.field.as_str().eq_ignore_ascii_case("x-pylon-prefetch") && h.value.as_str().trim() == "1"
     })
 }
 
@@ -3683,7 +3667,7 @@ fn bucket_cdn_sharing_enabled() -> bool {
 /// The request `Host` header value, if present.
 fn request_host(request: &Request) -> Option<String> {
     request.headers().iter().find_map(|h| {
-        if h.field.as_str().as_str().eq_ignore_ascii_case("host") {
+        if h.field.as_str().eq_ignore_ascii_case("host") {
             Some(h.value.as_str().to_string())
         } else {
             None
@@ -4140,11 +4124,11 @@ fn revalidate_in_background(
             .unwrap_or_else(|e| e.into_inner());
         release_revalidation(&mut started, key, claimed_at);
     };
-    let mut again = tiny_http::TestRequest::new()
+    let mut again = crate::http_transport::TestRequest::new()
         .with_method(Method::Get)
         .with_path(request.url());
     for header in request.headers() {
-        if !header_stays_out_of_revalidation(header.field.as_str().as_str()) {
+        if !header_stays_out_of_revalidation(header.field.as_str()) {
             again = again.with_header(header.clone());
         }
     }
@@ -4214,11 +4198,7 @@ fn serve_cached_ssr_stale(
         },
     ) {
         // Drop the stored Cache-Control; we re-apply a short one below.
-        if h.field
-            .as_str()
-            .as_str()
-            .eq_ignore_ascii_case("cache-control")
-        {
+        if h.field.as_str().eq_ignore_ascii_case("cache-control") {
             continue;
         }
         resp = resp.with_header(h);
@@ -4289,7 +4269,7 @@ fn serve_via_form_rpc(
         std::collections::HashMap::new();
     let mut content_type = String::new();
     for h in request.headers() {
-        let name = h.field.as_str().as_str().to_ascii_lowercase();
+        let name = h.field.as_str().to_ascii_lowercase();
         let value = h.value.as_str().to_string();
         if name == "cookie" {
             for pair in value.split(';') {
@@ -4439,7 +4419,7 @@ fn serve_via_form_rpc(
     };
 
     let response = Response::new(
-        tiny_http::StatusCode(status),
+        crate::http_transport::StatusCode(status),
         // Form-handler (POST) path — never a shareable GET, so never `public`
         // (anon or bucket). A route handler sets its own content type, so the
         // variant carries nothing.
@@ -4904,7 +4884,7 @@ fn build_ssr_response_headers(
     // never emit a conflicting duplicate.
     let has = |out: &[Header], name: &str| {
         out.iter()
-            .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+            .any(|h| h.field.as_str().eq_ignore_ascii_case(name))
     };
     // The app's CORS origin is a default too. A route that answers every
     // origin (a public JSON feed, a widget's config read from customer sites)
@@ -4933,7 +4913,7 @@ fn build_ssr_response_headers(
     if let (Some(list), true) = (ancestors, is_dev_mode()) {
         let mut rewritten = Vec::with_capacity(out.len());
         for h in out.drain(..) {
-            let name = h.field.as_str().as_str();
+            let name = h.field.as_str();
             if name.eq_ignore_ascii_case("X-Frame-Options") {
                 continue;
             }
@@ -5117,7 +5097,7 @@ fn ssr_error_response(status: u16, cors_origin: &str) -> Response<std::io::Curso
 /// JSON (an API/fetch call). Used to decide if an early short-circuit (rate
 /// limit, etc.) should render the friendly HTML error page instead of the API
 /// JSON envelope. Defaults to false (JSON) when no Accept header is present.
-pub(crate) fn request_prefers_html(request: &tiny_http::Request) -> bool {
+pub(crate) fn request_prefers_html(request: &crate::http_transport::Request) -> bool {
     request.headers().iter().any(|h| {
         let field = h.field.as_str();
         (field == "Accept" || field == "accept") && {
@@ -5840,7 +5820,7 @@ fn serve_pylon_client_bundle(
     };
 
     let mut response = Response::new(
-        tiny_http::StatusCode(200),
+        crate::http_transport::StatusCode(200),
         Vec::new(),
         file,
         Some(length),
@@ -5944,7 +5924,7 @@ fn session_cookie_present(cfg: &FrontendConfig, request: &Request) -> bool {
         return false;
     };
     for h in request.headers() {
-        if !h.field.as_str().as_str().eq_ignore_ascii_case("cookie") {
+        if !h.field.as_str().eq_ignore_ascii_case("cookie") {
             continue;
         }
         if cookie_header_has_named(h.value.as_str(), &cookie_cfg.name) {
@@ -5972,7 +5952,7 @@ fn session_authenticated(cfg: &FrontendConfig, request: &Request) -> bool {
     };
     let mut token: Option<String> = None;
     for h in request.headers() {
-        if !h.field.as_str().as_str().eq_ignore_ascii_case("cookie") {
+        if !h.field.as_str().eq_ignore_ascii_case("cookie") {
             continue;
         }
         for pair in h.value.as_str().split(';') {
@@ -6172,7 +6152,7 @@ mod tests {
             (Some("bytes=128-"), 416, 0..0, Some("bytes */128")),
             (Some("bytes=0-1,5-6"), 200, 0..128, None),
         ];
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let worker = std::thread::spawn(move || {
             for _ in 0..6 {
@@ -6241,7 +6221,7 @@ mod tests {
             let (file, _) = open_static_file(&path).unwrap();
             file.entity_tag().unwrap()
         };
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let served = path.clone();
         let worker = std::thread::spawn(move || {
@@ -6346,7 +6326,7 @@ mod tests {
             file,
             read: Arc::clone(&read),
         };
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let worker = std::thread::spawn(move || {
             let request = server
@@ -6449,9 +6429,9 @@ mod tests {
     fn dev_live_reload_sse_flushes_hello_immediately() {
         use std::io::{Read as _, Write as _};
 
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind ephemeral");
+        let server = crate::http_transport::Server::http("127.0.0.1:0").expect("bind ephemeral");
         let port = match server.server_addr() {
-            tiny_http::ListenAddr::IP(addr) => addr.port(),
+            crate::http_transport::ListenAddr::IP(addr) => addr.port(),
             _ => unreachable!("bound to an IP addr"),
         };
         let handler = std::thread::spawn(move || {
@@ -6772,7 +6752,7 @@ mod tests {
         let header = |name: &str| {
             resp.headers()
                 .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
                 .map(|h| h.value.as_str().to_string())
         };
         assert_eq!(header("cache-control").as_deref(), Some("no-store"));
@@ -7391,7 +7371,7 @@ mod tests {
         hdrs.iter()
             .map(|h| {
                 (
-                    h.field.as_str().as_str().to_ascii_lowercase(),
+                    h.field.as_str().to_ascii_lowercase(),
                     h.value.as_str().to_string(),
                 )
             })

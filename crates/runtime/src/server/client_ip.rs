@@ -153,7 +153,10 @@ mod client_ip_source_warning_tests {
     }
 }
 
-pub(super) fn resolve_client_ip(request: &tiny_http::Request, trust_proxy_hops: usize) -> String {
+pub(super) fn resolve_client_ip(
+    request: &crate::http_transport::Request,
+    trust_proxy_hops: usize,
+) -> String {
     let socket_ip = request
         .remote_addr()
         .map(|a| a.ip().to_string())
@@ -166,7 +169,7 @@ pub(super) fn resolve_client_ip(request: &tiny_http::Request, trust_proxy_hops: 
             request
                 .headers()
                 .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
                 .map(|h| h.value.as_str().to_string())
         },
         client_ip_headers(),
