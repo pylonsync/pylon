@@ -107,29 +107,38 @@ pub fn configured_host(value: &str) -> String {
     }
 }
 
-/// The request hosts a configured value trusts. An `https:` URL on the
-/// default port trusts its host both bare and as `host:443`; browsers send
-/// either, and an off-loopback origin is always rendered as https. Any other
-/// value trusts exactly its host: an `http:` URL does not add `:80`, which
-/// would render as `https://host:80`. Mirrors `configuredHosts` in
-/// packages/functions/src/ssr-runtime.ts.
+/// The request hosts a configured value trusts: its parsed host
+/// ([`configured_host`]), and its authority as written when that differs
+/// (`http://hooks.example.com:80` also trusts `hooks.example.com:80`). An
+/// `https:` URL with no port also trusts `host:443`; browsers send either,
+/// and an off-loopback origin is always rendered as https. No other default
+/// port is added: an implicit `:80` would render as `https://host:80`.
+/// Mirrors `configuredHosts` in packages/functions/src/ssr-runtime.ts.
 pub fn configured_hosts(value: &str) -> Vec<String> {
     let host = configured_host(value);
     if host.is_empty() {
         return Vec::new();
     }
-    let https_default =
-        url::Url::parse(value.trim()).is_ok_and(|u| u.scheme() == "https" && u.port().is_none());
-    if https_default {
-        vec![format!("{host}:443"), host]
-    } else {
-        vec![host]
+    let mut hosts = vec![host.clone()];
+    let written = host_of(value);
+    if written != host {
+        hosts.push(written);
     }
+    let https_no_port =
+        url::Url::parse(value.trim()).is_ok_and(|u| u.scheme() == "https" && u.port().is_none());
+    let with_443 = format!("{host}:443");
+    if https_no_port && !hosts.contains(&with_443) {
+        hosts.push(with_443);
+    }
+    hosts
 }
 
-/// The lowercase authority (`host[:port]`) of a request host header value, as
-/// sent. It is never URL-parsed; [`is_valid_authority`] screens it before use.
-fn host_of(value: &str) -> String {
+/// The lowercase authority (`host[:port]`) of a URL or bare host value, as
+/// written: no URL parsing, so a default port is kept.
+/// `https://App.example.com:8443/base` → `app.example.com:8443`. Request host
+/// headers go through this and [`is_valid_authority`]; configured values go
+/// through [`configured_host`].
+pub fn host_of(value: &str) -> String {
     let t = value.trim();
     if t.is_empty() {
         return String::new();
@@ -274,7 +283,16 @@ mod tests {
     fn configured_hosts_add_the_https_default_port_only() {
         assert_eq!(
             configured_hosts("https://docs.example.com:443/x"),
-            vec!["docs.example.com:443", "docs.example.com"]
+            vec!["docs.example.com", "docs.example.com:443"]
+        );
+        assert_eq!(
+            configured_hosts("https://docs.example.com"),
+            vec!["docs.example.com", "docs.example.com:443"]
+        );
+        // An explicit port is trusted as written; no implicit :80 is added.
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
         );
         assert_eq!(
             configured_hosts("HTTPS://Docs.Example.com:8443/base"),
@@ -294,6 +312,27 @@ mod tests {
         );
         assert_eq!(configured_host("http://[::1]:80/"), "[::1]");
         assert!(configured_hosts("https://").is_empty());
+    }
+
+    #[test]
+    fn request_url_trusts_an_explicitly_configured_http_port() {
+        let cfg = PublicOriginConfig {
+            public_url: "https://app.example.com".into(),
+            canonical_host: String::new(),
+            trusted_hosts: vec!["http://hooks.example.com:80".into()],
+        };
+        assert_eq!(
+            request_public_url(
+                &hdrs(&[
+                    ("host", "hooks.example.com:80"),
+                    ("x-forwarded-proto", "http")
+                ]),
+                "/hook",
+                &cfg,
+                |_| false
+            ),
+            "http://hooks.example.com:80/hook"
+        );
     }
 
     #[test]

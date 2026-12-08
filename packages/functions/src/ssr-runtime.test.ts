@@ -62,6 +62,14 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     expect(
       resolveOrigin({ host: "docs.example.com:443", trustedHostsCsv: "https://docs.example.com:443/x" }),
     ).toBe("https://docs.example.com:443");
+    // An explicitly written port is trusted as written.
+    expect(
+      resolveOrigin({
+        host: "hooks.example.com:80",
+        trustedHostsCsv: "http://hooks.example.com:80",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://hooks.example.com:80");
     // Only an https URL adds its default port.
     expect(
       resolveOrigin({ host: "docs.example.com:80", publicUrl: "http://docs.example.com" }),

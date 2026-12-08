@@ -1279,23 +1279,23 @@ function hostOf(value: string): string {
   }
 }
 
-/** The request hosts a configured value trusts. An `https:` URL on the
- *  default port trusts its host both bare and as `host:443`; browsers send
- *  either, and an off-loopback origin is always rendered as https. Any other
- *  value trusts exactly its host: an `http:` URL does not add `:80`, which
- *  would render as `https://host:80`. Mirrors `configured_hosts` in
+/** The request hosts a configured value trusts: its parsed host, and its
+ *  authority as written when that differs (`http://hooks.example.com:80`
+ *  also trusts `hooks.example.com:80`). An `https:` URL with no port also
+ *  trusts `host:443`; browsers send either, and an off-loopback origin is
+ *  always rendered as https. No other default port is added: an implicit
+ *  `:80` would render as `https://host:80`. Mirrors `configured_hosts` in
  *  crates/router/src/public_url.rs. */
 function configuredHosts(value: string): string[] {
   const host = hostOf(value);
   if (!host) return [];
   const t = value.trim();
   if (!t.includes("://")) return [host];
-  try {
-    const u = new URL(t);
-    return u.protocol === "https:" && !u.port ? [`${host}:443`, host] : [host];
-  } catch {
-    return [host];
-  }
+  const hosts = new Set([host]);
+  // The authority as written, a default port kept: `http://h:80` → `h:80`.
+  hosts.add((t.split("://")[1] ?? "").split("/")[0].toLowerCase());
+  if (new URL(t).protocol === "https:" && !new URL(t).port) hosts.add(`${host}:443`);
+  return [...hosts];
 }
 
 /** Pure origin resolution (exported for tests).
