@@ -35,3 +35,7 @@ android/app/build/
 # Local OIDC signing keys
 oidc-signing-key.pem
 *.oidc-key.pem
+
+# fix-layout-shift: the saved browser session and the recordings
+auth.json
+out/layout-shift/

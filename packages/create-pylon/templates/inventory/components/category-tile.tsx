@@ -31,7 +31,7 @@ export function CategoryTile({
         className,
       )}
     >
-      {ICONS[name] ?? <Package />}
+      {Object.hasOwn(ICONS, name) ? ICONS[name] : <Package />}
     </span>
   );
 }

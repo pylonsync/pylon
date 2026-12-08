@@ -65,16 +65,17 @@ function useArrivals(offers: Offer[]): (id: string) => boolean {
   return (id) => !seen.current!.has(id);
 }
 
+// A neutral pill; the dot carries the status color.
 function StatusTag({ status }: { status: Offer["status"] }) {
+  const dot = status === "pending" ? "bg-signal" : status === "accepted" ? "bg-success" : null;
   return (
     <span
       className={cn(
-        "rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize",
-        status === "pending" && "bg-muted text-foreground",
-        status === "accepted" && "bg-muted text-foreground",
-        status === "declined" && "bg-muted text-muted-foreground",
+        "inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-semibold capitalize",
+        status === "declined" ? "text-muted-foreground" : "text-foreground",
       )}
     >
+      {dot ? <span aria-hidden="true" className={cn("size-1.5 rounded-full", dot)} /> : null}
       {status}
     </span>
   );
