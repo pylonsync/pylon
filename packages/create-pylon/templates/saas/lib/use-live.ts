@@ -2,12 +2,18 @@ import React, { createContext, useContext, useEffect, useState } from "react";
 import { db } from "@pylonsync/react";
 
 // Inside <StaticRows>, useLiveRows returns the rows it was given and ignores
-// the synced replica. `/internal/stress` uses it to render the dashboard from
-// fixtures.
+// the synced replica, and usePreview() returns true so components skip
+// server reads and session controls. `/internal/stress` uses it to render the
+// dashboard from fixtures without touching the signed-in session.
 const StaticRowsContext = createContext(false);
 
 export function StaticRows({ children }: { children: React.ReactNode }) {
   return React.createElement(StaticRowsContext.Provider, { value: true }, children);
+}
+
+/** True inside <StaticRows>: the tree renders fixtures, not the live session. */
+export function usePreview(): boolean {
+  return useContext(StaticRowsContext);
 }
 
 /**

@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { normalizeProjectDescription, normalizeProjectName } from "../lib/projects";
+import {
+  normalizeProjectDescription,
+  normalizeProjectName,
+  projectDescriptionForUpdate,
+} from "../lib/projects";
 
 // Tier 1 (pure logic) — the validation functions/updateProject.ts enforces
 // server-side, tested without a running app. Keep decision logic like this in
@@ -22,4 +26,14 @@ test("normalizeProjectDescription trims and caps at 500 characters", () => {
   expect(normalizeProjectDescription(undefined)).toBe("");
   expect(normalizeProjectDescription("a".repeat(500))).toBe("a".repeat(500));
   expect(normalizeProjectDescription("a".repeat(501))).toBeNull();
+});
+
+test("projectDescriptionForUpdate keeps an unchanged long description and limits a new one", () => {
+  const old = "a".repeat(800);
+  expect(projectDescriptionForUpdate(old, old)).toBe(old);
+  expect(projectDescriptionForUpdate(`  ${old} `, old)).toBe(old);
+  expect(projectDescriptionForUpdate(`${old}b`, old)).toBeNull();
+  expect(projectDescriptionForUpdate("a".repeat(501), null)).toBeNull();
+  expect(projectDescriptionForUpdate("  New  ", old)).toBe("New");
+  expect(projectDescriptionForUpdate(undefined, old)).toBe("");
 });

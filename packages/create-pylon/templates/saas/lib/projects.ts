@@ -24,3 +24,17 @@ export function normalizeProjectDescription(raw: string | null | undefined): str
   const description = (raw ?? "").trim();
   return description.length > MAX_DESCRIPTION ? null : description;
 }
+
+/**
+ * The description to store on an update: like normalizeProjectDescription,
+ * but an unchanged description passes even when it is over the limit, so a
+ * project saved before the limit existed can still be renamed.
+ */
+export function projectDescriptionForUpdate(
+  raw: string | null | undefined,
+  current: string | null | undefined,
+): string | null {
+  const description = (raw ?? "").trim();
+  if (description === (current ?? "").trim()) return description;
+  return normalizeProjectDescription(description);
+}

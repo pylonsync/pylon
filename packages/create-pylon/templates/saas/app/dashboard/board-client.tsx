@@ -35,7 +35,7 @@ import {
   type TaskRow,
   type TaskStatus,
 } from "@/lib/tasks";
-import { useLiveRows } from "@/lib/use-live";
+import { useLiveRows, usePreview } from "@/lib/use-live";
 import { formatCount } from "@/lib/utils";
 import { errorText, inputCls, type Project } from "./projects-client";
 
@@ -70,8 +70,11 @@ export function Board({
   const pr = progressOf(tasks);
 
   // Names for the assignee picker. The roster endpoint joins each member's
-  // email and name on the server.
+  // email and name on the server. A fixture preview has no real workspace to
+  // read.
+  const preview = usePreview();
   useEffect(() => {
+    if (preview) return;
     let alive = true;
     listOrgMembers(tenantId)
       .then((rows: OrgMember[]) => {
@@ -82,7 +85,7 @@ export function Board({
     return () => {
       alive = false;
     };
-  }, [tenantId]);
+  }, [tenantId, preview]);
 
   async function setStatus(t: TaskRow, status: string) {
     setError(null);

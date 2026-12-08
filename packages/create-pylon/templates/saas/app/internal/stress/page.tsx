@@ -14,8 +14,10 @@ export const metadata: Metadata = {
 // workspace, one of everything, and 1,000 tasks. Use it to check a change to
 // the dashboard against bad data before you ship it.
 //
-// It renders only when the request comes to a loopback host (`pylon dev` on
-// localhost). Any other host gets a 404, so a deployed app never serves it.
+// It renders only for a loopback host. The runtime reports a loopback host
+// only in dev mode (`pylon dev`); in production `host` is never loopback, so
+// a deployed app returns 404 here. The fixtures render inside <StaticRows>,
+// which turns off the session controls and server reads.
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 
 export default function StressPage({ host, searchParams, response }: PageProps) {

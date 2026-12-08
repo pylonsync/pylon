@@ -45,3 +45,8 @@ test("initials skip emoji and suffixes and keep whole letters", () => {
 test("names longer than the UI limit are cut", () => {
   expect(personName({ displayName: "x".repeat(500) })).toHaveLength(60);
 });
+
+test("initials do not depend on the runtime locale", () => {
+  // Turkish locale rules would give "İ" for "i"; server and browser must agree.
+  expect(initials("ipek yılmaz")).toBe("IY");
+});

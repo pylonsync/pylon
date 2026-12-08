@@ -1,5 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
-import { MAX_DESCRIPTION, normalizeProjectDescription, normalizeProjectName } from "../lib/projects";
+import { MAX_DESCRIPTION, projectDescriptionForUpdate, normalizeProjectName } from "../lib/projects";
 
 // updateProject — the reference example for a first-party server function, and
 // the core authoring loop end to end: entity → policy → FUNCTION → call it from
@@ -34,12 +34,6 @@ export default mutation<
     if (!name) {
       throw ctx.error("INVALID_ARGS", "Project name must be 1–80 characters.");
     }
-    const normalized = normalizeProjectDescription(args.description);
-    if (normalized === null) {
-      throw ctx.error("INVALID_ARGS", `Project description must be ${MAX_DESCRIPTION} characters or fewer.`);
-    }
-    const description = normalized || undefined;
-
     // Load the target row, then authorize against ITS OWN workspace — never a
     // caller-supplied org id.
     const project = await ctx.db.get("Project", args.projectId);
@@ -47,6 +41,17 @@ export default mutation<
       throw ctx.error("NOT_FOUND", "Project not found.");
     }
     await ctx.requireMember(project.orgId as string);
+
+    // The length limit applies to a new description. A description saved
+    // before the limit existed can stay as it is when only the name changes.
+    const normalized = projectDescriptionForUpdate(
+      args.description,
+      typeof project.description === "string" ? project.description : null,
+    );
+    if (normalized === null) {
+      throw ctx.error("INVALID_ARGS", `Project description must be ${MAX_DESCRIPTION} characters or fewer.`);
+    }
+    const description = normalized || undefined;
 
     // Authorized above, so write through the explicit trusted-handler surface
     // (also correct under PYLON_STRICT_FN_POLICIES).

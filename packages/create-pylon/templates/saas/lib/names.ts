@@ -71,5 +71,7 @@ export function initials(name: string): string {
     .filter(Boolean);
   if (letters.length === 0) return "?";
   const picked = letters.length === 1 ? letters[0] : letters[0] + letters[letters.length - 1];
-  return picked.toLocaleUpperCase();
+  // toUpperCase, not toLocaleUpperCase: the server and the browser can have
+  // different locales, and the two renders must match.
+  return picked.toUpperCase();
 }

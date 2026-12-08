@@ -129,6 +129,9 @@ export function Members({
   );
 }
 
+/** Loading rows shown for the roster; the members page reads one row more. */
+export const MEMBER_SKELETON_ROWS = 20;
+
 // The roster comes from the framework's members endpoint, which joins each
 // member's email + name server-side (the User read policy blocks reading other
 // users via sync, so this trusted endpoint is the only place to get identities).
@@ -223,7 +226,16 @@ function MembersList({
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
-    <Card title="Members" action={<Count n={members?.length ?? memberCount} />}>
+    <Card
+      title="Members"
+      action={
+        members ? (
+          <Count n={members.length} />
+        ) : memberCount <= MEMBER_SKELETON_ROWS ? (
+          <Count n={memberCount} />
+        ) : null
+      }
+    >
       {canManage && (
         <form onSubmit={invite} className="flex items-center gap-2">
           <input
@@ -251,7 +263,7 @@ function MembersList({
           ? // Loading rows: one per member in the server render, each the
             // height of a real row, so the list keeps its height when the
             // roster lands.
-            Array.from({ length: Math.max(1, Math.min(memberCount, 20)) }).map((_, i) => (
+            Array.from({ length: Math.max(1, Math.min(memberCount, MEMBER_SKELETON_ROWS)) }).map((_, i) => (
               <li key={i} className="flex items-center gap-3 py-2.5">
                 <div className="size-8 shrink-0 animate-pulse rounded-full bg-zinc-100" />
                 <div className="flex h-9 flex-col justify-center gap-2">

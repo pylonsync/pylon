@@ -26,7 +26,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Avatar, ProjectMark } from "@/components/task-ui";
-import { useLiveRows } from "@/lib/use-live";
+import { useLiveRows, usePreview } from "@/lib/use-live";
 import { siteConfig } from "@/lib/site.config";
 
 export type NavKey = "overview" | "projects" | "members" | "billing" | "settings";
@@ -177,6 +177,7 @@ function Sidebar({
   onNavigate: () => void;
 }) {
   const router = useRouter();
+  const preview = usePreview();
   const live = useLiveRows<ShellProject>("Project", projects, tenantId)
     .filter((p) => (p.status ?? "active") !== "archived")
     .sort((a, b) => a.name.localeCompare(b.name, "en"));
@@ -194,7 +195,13 @@ function Sidebar({
       </div>
 
       {/* Switching workspaces re-renders the dashboard for the new tenant.
-          router.push re-fetches the SSR page without a full reload. */}
+          router.push re-fetches the SSR page without a full reload. A fixture
+          preview shows the name only. */}
+      {preview ? (
+        <div className="truncate rounded-md border border-zinc-200/80 bg-white px-2 py-1.5 text-[13px] shadow-[0_1px_1px_rgba(0,0,0,0.03)]" title={orgName}>
+          {orgName}
+        </div>
+      ) : (
       <div className="[&>div]:w-full [&_button[aria-haspopup]]:w-full [&_button[aria-haspopup]]:justify-start [&_button[aria-haspopup]]:border-zinc-200/80 [&_button[aria-haspopup]]:bg-white [&_button[aria-haspopup]]:px-2 [&_button[aria-haspopup]]:py-1.5 [&_button[aria-haspopup]]:text-[13px] [&_button[aria-haspopup]]:shadow-[0_1px_1px_rgba(0,0,0,0.03)] [&_button[aria-haspopup]>span:nth-child(2)]:flex-1 [&_button[aria-haspopup]>span:nth-child(2)]:text-left">
         <OrganizationSwitcher
           hidePersonal
@@ -205,6 +212,7 @@ function Sidebar({
           }}
         />
       </div>
+      )}
 
       <nav className="mt-4 flex-1 overflow-y-auto">
         <div className="space-y-px">
@@ -249,7 +257,13 @@ function Sidebar({
         </div>
       </nav>
 
-      <UserMenu userId={userId} name={userName} email={userEmail} />
+      {preview ? (
+        <div className="flex items-center gap-2.5 px-2 py-2">
+          <AccountCard name={userName} email={userEmail} />
+        </div>
+      ) : (
+        <UserMenu userId={userId} name={userName} email={userEmail} />
+      )}
     </div>
   );
 }
@@ -280,6 +294,22 @@ function NavItem({
   );
 }
 
+function AccountCard({ name, email }: { name: string; email: string }) {
+  return (
+    <>
+      <Avatar name={name} />
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="block truncate text-[13px] font-medium text-zinc-800" title={name}>
+          {name}
+        </span>
+        <span className="block truncate text-[11.5px] text-zinc-500" title={email}>
+          {email}
+        </span>
+      </span>
+    </>
+  );
+}
+
 // Account card pinned to the bottom of the sidebar. Native <details>, so it
 // opens on click with no extra state; the menu opens upward.
 function UserMenu({ userId, name, email }: { userId: string; name: string; email: string }) {
@@ -291,15 +321,7 @@ function UserMenu({ userId, name, email }: { userId: string; name: string; email
   return (
     <details className="relative">
       <summary className="flex cursor-pointer select-none list-none items-center gap-2.5 rounded-lg px-2 py-2 transition-colors marker:hidden hover:bg-zinc-200/50 active:bg-zinc-200/80 [&::-webkit-details-marker]:hidden">
-        <Avatar name={name} />
-        <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[13px] font-medium text-zinc-800" title={name}>
-            {name}
-          </span>
-          <span className="block truncate text-[11.5px] text-zinc-500" title={email}>
-            {email}
-          </span>
-        </span>
+        <AccountCard name={name} email={email} />
         <ChevronsUpDown className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
       </summary>
       <div className="absolute bottom-full left-0 z-40 mb-2 w-full min-w-52 overflow-hidden rounded-xl bg-white p-1 shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_16px_48px_-16px_rgba(0,0,0,0.25)]">
