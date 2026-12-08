@@ -1295,6 +1295,8 @@ export function resolveOrigin(opts: {
   publicUrl?: string;
   canonicalHost?: string;
   trustedHostsCsv?: string;
+  /** Loopback hosts are trusted only in dev mode. */
+  devMode?: boolean;
 }): string {
   const publicUrl = (opts.publicUrl || "").trim().replace(/\/+$/, "");
   const host = opts.host?.trim().toLowerCase();
@@ -1307,7 +1309,7 @@ export function resolveOrigin(opts: {
     add(opts.publicUrl || "");
     add(opts.canonicalHost || "");
     for (const x of (opts.trustedHostsCsv || "").split(",")) add(x);
-    const isLoopback = isLoopbackHost(host);
+    const isLoopback = opts.devMode === true && isLoopbackHost(host);
     if (isLoopback || allow.has(host)) {
       // Off-loopback (prod) we ALWAYS use https and never honor the request's
       // X-Forwarded-Proto. The SSR cache is keyed only by host (not proto), so
@@ -1341,6 +1343,7 @@ function resolveRequestOrigin(headers: Record<string, string> | undefined): stri
     publicUrl: env.PYLON_PUBLIC_URL,
     canonicalHost: env.PYLON_CANONICAL_HOST,
     trustedHostsCsv: env.PYLON_TRUSTED_HOSTS,
+    devMode: isDevMode(),
   });
 }
 

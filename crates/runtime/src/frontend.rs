@@ -3455,6 +3455,10 @@ fn is_loopback_host(host: &str) -> bool {
 /// spraying arbitrary `Host` headers can't multiply cache entries. Only the
 /// finite set of operator-configured trusted hosts gets its own bucket.
 ///
+/// A loopback host is trusted only in dev mode. The bucket is also the page's
+/// `host` prop, and a production server must not let a request that sends
+/// `Host: localhost` reach a page as a loopback host.
+///
 /// MUST stay in sync with `resolveOrigin`'s allowlist in
 /// packages/functions/src/ssr-runtime.ts (same env vars + loopback rule).
 fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
@@ -3463,7 +3467,7 @@ fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
         return String::new();
     }
     if is_loopback_host(&host) {
-        return host;
+        return if is_dev_mode() { host } else { String::new() };
     }
     let mut allow: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut add = |v: &str| {
@@ -8013,14 +8017,17 @@ mod tests {
             )),
             "session presence still separates nav entries"
         );
-        // Loopback hosts each get their own bucket (untrusted public hosts
-        // deliberately collapse to one, so a Host sprayer can't multiply
-        // entries — see ssr_cache_host_bucket).
+        // In dev mode loopback hosts each get their own bucket (untrusted public
+        // hosts deliberately collapse to one, so a Host sprayer can't multiply
+        // entries — see ssr_cache_host_bucket). Drives global env; CI runs
+        // --test-threads=1.
+        std::env::set_var("PYLON_DEV_MODE", "1");
         assert_ne!(
             key(&ssr_cache_vary(Some("127.0.0.1"), true, false)),
             key(&ssr_cache_vary(Some("localhost"), true, false)),
             "host still separates nav entries"
         );
+        std::env::remove_var("PYLON_DEV_MODE");
     }
 
     #[test]
@@ -8219,7 +8226,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_host_bucket_trusts_only_allowlisted_and_loopback_hosts() {
+    fn cache_host_bucket_trusts_only_allowlisted_and_dev_loopback_hosts() {
         // Drives global env; CI runs --test-threads=1 so this is safe.
         std::env::remove_var("PYLON_PUBLIC_URL");
         std::env::remove_var("PYLON_CANONICAL_HOST");
@@ -8252,7 +8259,8 @@ mod tests {
             ssr_cache_host_bucket(Some("WWW.Example.COM")),
             "www.example.com"
         );
-        // Loopback always trusted (dev).
+        // Loopback is trusted in dev mode only.
+        std::env::set_var("PYLON_DEV_MODE", "1");
         assert_eq!(
             ssr_cache_host_bucket(Some("localhost:4321")),
             "localhost:4321"
@@ -8261,6 +8269,16 @@ mod tests {
             ssr_cache_host_bucket(Some("127.0.0.1:4321")),
             "127.0.0.1:4321"
         );
+        for prod in [None, Some("0"), Some("false")] {
+            match prod {
+                Some(v) => std::env::set_var("PYLON_DEV_MODE", v),
+                None => std::env::remove_var("PYLON_DEV_MODE"),
+            }
+            assert_eq!(ssr_cache_host_bucket(Some("localhost:4321")), "");
+            assert_eq!(ssr_cache_host_bucket(Some("127.0.0.1")), "");
+            assert_eq!(ssr_cache_host_bucket(Some("[::1]:4321")), "");
+        }
+        std::env::remove_var("PYLON_DEV_MODE");
 
         // UNtrusted / spoofed / absent hosts ALL collapse to the "" bucket —
         // they render identical canonical-origin URLs (so sharing is correct)
@@ -8282,7 +8300,7 @@ mod tests {
         // serves its own absolute URLs) while everything in the "" untrusted
         // bucket shares ONE entry. Env-free — bucket *derivation* from the
         // allowlist is covered by
-        // `cache_host_bucket_trusts_only_allowlisted_and_loopback_hosts`.
+        // `cache_host_bucket_trusts_only_allowlisted_and_dev_loopback_hosts`.
         let k = |bucket: &str| {
             crate::ssr_cache::cache_key("/p", "/p", &[("host".to_string(), bucket.to_string())])
         };
