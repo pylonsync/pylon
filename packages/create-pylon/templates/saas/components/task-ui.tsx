@@ -92,28 +92,14 @@ export function PriorityIcon({
   );
 }
 
-// Stable avatar color per person, hashed from their id.
-const AVATAR_TONES = [
-  "bg-[#e0e7ff] text-[#3730a3]",
-  "bg-[#dcfce7] text-[#166534]",
-  "bg-[#fef3c7] text-[#92400e]",
-  "bg-[#fce7f3] text-[#9d174d]",
-  "bg-[#e0f2fe] text-[#075985]",
-  "bg-[#ede9fe] text-[#5b21b6]",
-];
-
-export function toneFor(key: string): string {
-  let h = 0;
-  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
-  return AVATAR_TONES[h % AVATAR_TONES.length];
-}
+// Avatars and project marks share one neutral surface. Color is kept for
+// state (overdue dates, urgent priority), so a chip never reads as a status.
+const CHIP = "bg-zinc-100 text-zinc-600 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.04)]";
 
 export function Avatar({
-  id,
   name,
   size = "sm",
 }: {
-  id: string;
   name: string;
   size?: "xs" | "sm" | "md";
 }) {
@@ -122,7 +108,7 @@ export function Avatar({
   return (
     <span
       title={name}
-      className={`inline-flex shrink-0 items-center justify-center rounded-full font-semibold ${dims} ${toneFor(id)}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-full font-semibold ${dims} ${CHIP}`}
     >
       {initials(name)}
     </span>
@@ -142,10 +128,14 @@ export function EmptyAvatar({ size = "sm" }: { size?: "xs" | "sm" }) {
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/** "Sep 30" from `YYYY-MM-DD`, read as a calendar day (no time zone shift). */
-export function shortDay(day: string): string {
-  const [, m, d] = day.split("-").map(Number);
-  return `${MONTHS[(m ?? 1) - 1]} ${d}`;
+/**
+ * "Sep 30" from `YYYY-MM-DD`, read as a calendar day (no time zone shift).
+ * The year is added when it differs from the year of `today`: "Nov 3, 2025".
+ */
+export function shortDay(day: string, today?: string): string {
+  const [y, m, d] = day.split("-").map(Number);
+  const label = `${MONTHS[(m ?? 1) - 1]} ${d}`;
+  return today && today.slice(0, 4) !== day.slice(0, 4) ? `${label}, ${y}` : label;
 }
 
 /**
@@ -171,7 +161,13 @@ export function DueLabel({
       : days <= 1
         ? "text-amber-600"
         : "text-zinc-500";
-  const label = done ? shortDay(due) : days === 0 ? "Today" : days === 1 ? "Tomorrow" : shortDay(due);
+  const label = done
+    ? shortDay(due, today)
+    : days === 0
+      ? "Today"
+      : days === 1
+        ? "Tomorrow"
+        : shortDay(due, today);
   return <span className={`whitespace-nowrap text-[12px] tabular-nums ${tone}`}>{label}</span>;
 }
 
@@ -188,10 +184,10 @@ export function Progress({ percent, className = "" }: { percent: number; classNa
 }
 
 /** Project monogram tile, colored per project. */
-export function ProjectMark({ id, name, className = "size-7 text-[11px]" }: { id: string; name: string; className?: string }) {
+export function ProjectMark({ name, className = "size-7 text-[11px]" }: { name: string; className?: string }) {
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center rounded-md font-semibold ${className} ${toneFor(id)}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-md font-semibold ${className} ${CHIP}`}
     >
       {initials(name)}
     </span>

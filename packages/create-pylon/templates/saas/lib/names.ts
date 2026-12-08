@@ -44,10 +44,32 @@ export function firstName(p: {
   return personName(p).split(/\s+/)[0] ?? "";
 }
 
-/** One or two initials for an avatar. */
+// Words that are not part of a family name, so they never give an initial.
+const SUFFIXES = new Set(["jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v", "phd", "md"]);
+
+const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/** The first grapheme of `word` that is a letter, or "" when it has none. */
+function firstLetter(word: string): string {
+  for (const { segment } of segmenter.segment(word)) {
+    if (/\p{L}/u.test(segment)) return segment;
+  }
+  return "";
+}
+
+/**
+ * One or two initials for an avatar: the first letter of the first and last
+ * words. Words without a letter (an emoji) and suffixes (Jr, III) are
+ * skipped. "?" when no word has a letter.
+ */
 export function initials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  const letters = parts.length === 1 ? parts[0].slice(0, 1) : parts[0][0] + parts[parts.length - 1][0];
-  return letters.toUpperCase();
+  const letters = name
+    .trim()
+    .split(/\s+/)
+    .filter((w) => !SUFFIXES.has(w.toLowerCase()))
+    .map(firstLetter)
+    .filter(Boolean);
+  if (letters.length === 0) return "?";
+  const picked = letters.length === 1 ? letters[0] : letters[0] + letters[letters.length - 1];
+  return picked.toLocaleUpperCase();
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn, Link } from "@pylonsync/react";
 import { Archive, ArchiveRestore, Check, FolderPlus, Pencil, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Avatar, Progress, ProjectMark } from "@/components/task-ui";
 import { FREE_PROJECT_LIMIT, TRIAL_DAYS, planById } from "@/lib/plans";
+import { MAX_DESCRIPTION } from "@/lib/projects";
 import { progressOf, type TaskRow } from "@/lib/tasks";
 import { useLiveRows } from "@/lib/use-live";
 
@@ -27,7 +29,7 @@ export interface Project {
 }
 
 export const inputCls =
-  "h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-[13.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5";
+  "h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-[13.5px] text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition-[border-color,box-shadow] placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5";
 
 /** The server's error message without its `CODE: ` prefix. */
 export function errorText(err: unknown): string {
@@ -108,7 +110,7 @@ export function ProjectsPage({
               type="button"
               onClick={() => setView(v)}
               className={
-                "rounded-md px-3 py-1 font-medium transition-colors " +
+                "rounded-md px-3 py-1 font-medium transition-[color,background-color,transform] duration-150 ease-out-strong active:scale-[0.97] " +
                 (view === v ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.08)]" : "text-zinc-500 hover:text-zinc-800")
               }
             >
@@ -158,10 +160,12 @@ export function ProjectsPage({
                   className="group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors hover:bg-zinc-50/70 md:grid-cols-[minmax(0,1fr)_200px_96px_80px_92px] md:gap-6"
                 >
                   <Link href={`/dashboard/projects/${p.id}`} className="flex min-w-0 items-center gap-3">
-                    <ProjectMark id={p.id} name={p.name} className="size-8 text-[11px]" />
+                    <ProjectMark name={p.name} className="size-8 text-[11px]" />
                     <span className="min-w-0">
-                      <span className="block truncate text-[14px] font-medium text-zinc-900">{p.name}</span>
-                      <span className="block truncate text-[12.5px] text-zinc-500">
+                      <span title={p.name} className="block truncate text-[14px] font-medium text-zinc-900">
+                        {p.name}
+                      </span>
+                      <span title={p.description || undefined} className="block truncate text-[12.5px] text-zinc-500">
                         {p.description || "No description"}
                       </span>
                     </span>
@@ -170,14 +174,14 @@ export function ProjectsPage({
                   <span className="hidden -space-x-1 md:flex">
                     {team(own).map((m) => (
                       <span key={m.id} className="rounded-full ring-2 ring-white">
-                        <Avatar id={m.id} name={m.name} size="xs" />
+                        <Avatar name={m.name} size="xs" />
                       </span>
                     ))}
                   </span>
                   <span className="hidden text-right font-mono text-[12.5px] tabular-nums text-zinc-600 md:block">
                     {pr.total - pr.done}
                   </span>
-                  <div className="col-start-2 row-start-1 flex items-center justify-end gap-0.5 md:col-start-auto md:row-start-auto md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                  <div className="col-start-2 row-start-1 flex items-center justify-end gap-0.5 md:col-start-auto md:row-start-auto md:pointer-fine:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
                     <IconBtn label="Edit project" onClick={() => setEditing(p)}>
                       <Pencil className="size-3.5" />
                     </IconBtn>
@@ -249,7 +253,7 @@ function IconBtn({
       title={label}
       onClick={onClick}
       className={
-        "flex size-7 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 " +
+        "flex size-7 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 active:bg-zinc-200 " +
         (danger ? "hover:text-red-600" : "hover:text-zinc-800")
       }
     >
@@ -340,6 +344,7 @@ function ProjectDialog({
               value={desc}
               onChange={(e) => setDesc(e.target.value)}
               rows={3}
+              maxLength={MAX_DESCRIPTION}
               placeholder="What the project delivers, and by when"
               className={inputCls + " h-auto resize-none py-2"}
             />
@@ -351,7 +356,7 @@ function ProjectDialog({
             </Button>
             <Button type="submit" size="sm" disabled={busy || !name.trim()}>
               <Check className="size-3.5" />
-              {busy ? "Saving…" : project ? "Save changes" : "Create project"}
+              <BusyLabel busy={busy} idle={project ? "Save changes" : "Create project"} pending="Saving…" />
             </Button>
           </DialogFooter>
         </form>

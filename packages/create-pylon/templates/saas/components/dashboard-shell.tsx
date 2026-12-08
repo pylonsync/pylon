@@ -100,12 +100,12 @@ export function DashboardShell({
     />
   );
   return (
-    <div className="min-h-screen bg-[#f4f4f5] text-zinc-900 md:flex">
+    <div data-app-shell className="min-h-svh bg-[#f4f4f5] text-zinc-900 md:flex">
       <aside className="sticky top-0 hidden h-screen w-[244px] shrink-0 md:block">{sidebar}</aside>
 
       {/* Mobile top bar + drawer. */}
       <Sheet open={drawer} onOpenChange={setDrawer}>
-        <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b border-zinc-200/80 bg-white/90 px-3 backdrop-blur md:hidden">
+        <header className="sticky top-0 z-30 flex h-[calc(3.5rem+env(safe-area-inset-top,0px))] items-center gap-2 border-b border-zinc-200/80 bg-white/90 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] pt-[env(safe-area-inset-top,0px)] backdrop-blur md:hidden">
           <SheetTrigger
             aria-label="Open navigation"
             className="flex size-9 items-center justify-center rounded-lg text-zinc-600 transition-colors hover:bg-zinc-100"
@@ -113,7 +113,7 @@ export function DashboardShell({
             <Menu className="size-[18px]" strokeWidth={1.75} />
           </SheetTrigger>
           <div className="min-w-0 flex-1 truncate text-[14px] font-medium">{title}</div>
-          <Avatar id={userId} name={userName} />
+          <Avatar name={userName} />
         </header>
         <SheetContent
           className="block w-[280px] max-w-[85vw] bg-[#f4f4f5] shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_24px_64px_-12px_rgba(0,0,0,0.3)] md:hidden"
@@ -134,7 +134,7 @@ export function DashboardShell({
       </Sheet>
 
       <div className="min-w-0 flex-1 md:py-2 md:pr-2">
-        <div className="flex min-h-screen flex-col bg-white md:min-h-[calc(100vh-1rem)] md:rounded-xl md:shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.04)]">
+        <div className="flex min-h-svh flex-col bg-white md:min-h-[calc(100vh-1rem)] md:rounded-xl md:shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.04)]">
           <div className="hidden h-12 shrink-0 items-center gap-1.5 border-b border-zinc-100 px-6 text-[13px] md:flex">
             {parent ? (
               <>
@@ -144,9 +144,11 @@ export function DashboardShell({
                 <ChevronRight className="size-3.5 text-zinc-300" />
               </>
             ) : null}
-            <span className="truncate font-medium text-zinc-900">{title}</span>
+            <span className="truncate font-medium text-zinc-900" title={title}>
+              {title}
+            </span>
           </div>
-          <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 md:px-8 md:py-8">{children}</main>
+          <main className="min-w-0 flex-1 py-6 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 md:px-8 md:py-8">{children}</main>
         </div>
       </div>
     </div>
@@ -224,11 +226,13 @@ function Sidebar({
                     "flex items-center gap-2 rounded-md px-2 py-[5px] text-[13px] transition-colors " +
                     (activeProjectId === p.id
                       ? "bg-white font-medium text-zinc-900 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.05)]"
-                      : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900")
+                      : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900 active:bg-zinc-200/80")
                   }
                 >
-                  <ProjectMark id={p.id} name={p.name} className="size-[18px] text-[8.5px]" />
-                  <span className="truncate">{p.name}</span>
+                  <ProjectMark name={p.name} className="size-[18px] text-[8.5px]" />
+                  <span className="truncate" title={p.name}>
+                    {p.name}
+                  </span>
                 </Link>
               ))}
             </div>
@@ -267,7 +271,7 @@ function NavItem({
         "flex items-center gap-2.5 rounded-md px-2 py-[6px] text-[13px] transition-colors " +
         (isActive
           ? "bg-white font-medium text-zinc-900 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_1px_2px_rgba(0,0,0,0.05)]"
-          : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900")
+          : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900 active:bg-zinc-200/80")
       }
     >
       <item.Icon className={"size-4 " + (isActive ? "text-zinc-800" : "text-zinc-400")} strokeWidth={1.75} />
@@ -286,18 +290,22 @@ function UserMenu({ userId, name, email }: { userId: string; name: string; email
   }
   return (
     <details className="relative">
-      <summary className="flex cursor-pointer select-none list-none items-center gap-2.5 rounded-lg px-2 py-2 transition-colors marker:hidden hover:bg-zinc-200/50 [&::-webkit-details-marker]:hidden">
-        <Avatar id={userId} name={name} />
+      <summary className="flex cursor-pointer select-none list-none items-center gap-2.5 rounded-lg px-2 py-2 transition-colors marker:hidden hover:bg-zinc-200/50 active:bg-zinc-200/80 [&::-webkit-details-marker]:hidden">
+        <Avatar name={name} />
         <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[13px] font-medium text-zinc-800">{name}</span>
-          <span className="block truncate text-[11.5px] text-zinc-500">{email}</span>
+          <span className="block truncate text-[13px] font-medium text-zinc-800" title={name}>
+            {name}
+          </span>
+          <span className="block truncate text-[11.5px] text-zinc-500" title={email}>
+            {email}
+          </span>
         </span>
         <ChevronsUpDown className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
       </summary>
       <div className="absolute bottom-full left-0 z-40 mb-2 w-full min-w-52 overflow-hidden rounded-xl bg-white p-1 shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_16px_48px_-16px_rgba(0,0,0,0.25)]">
         <a
           href="/"
-          className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] text-zinc-700 transition-colors hover:bg-zinc-50"
+          className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-[13px] text-zinc-700 transition-colors hover:bg-zinc-50 active:bg-zinc-100"
         >
           <ExternalLink className="size-4 text-zinc-400" strokeWidth={1.75} />
           View site
@@ -305,7 +313,7 @@ function UserMenu({ userId, name, email }: { userId: string; name: string; email
         <button
           type="button"
           onClick={onSignOut}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] text-zinc-700 transition-colors hover:bg-zinc-50"
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] text-zinc-700 transition-colors hover:bg-zinc-50 active:bg-zinc-100"
         >
           <LogOut className="size-4 text-zinc-400" strokeWidth={1.75} />
           Sign out

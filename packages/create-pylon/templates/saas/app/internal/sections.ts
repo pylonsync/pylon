@@ -17,6 +17,7 @@ export const DESIGN_SECTIONS: InternalSection[] = [
 
 export const COMPONENT_SECTIONS: InternalSection[] = [
   { id: "button", title: "Button" },
+  { id: "busy-label", title: "Busy label" },
   { id: "badge", title: "Badge" },
   { id: "text-fields", title: "Input, Label, Textarea" },
   { id: "select", title: "Select" },

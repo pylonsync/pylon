@@ -1,5 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
-import { normalizeProjectName } from "../lib/projects";
+import { MAX_DESCRIPTION, normalizeProjectDescription, normalizeProjectName } from "../lib/projects";
 
 // updateProject — the reference example for a first-party server function, and
 // the core authoring loop end to end: entity → policy → FUNCTION → call it from
@@ -34,7 +34,11 @@ export default mutation<
     if (!name) {
       throw ctx.error("INVALID_ARGS", "Project name must be 1–80 characters.");
     }
-    const description = args.description?.trim() || undefined;
+    const normalized = normalizeProjectDescription(args.description);
+    if (normalized === null) {
+      throw ctx.error("INVALID_ARGS", `Project description must be ${MAX_DESCRIPTION} characters or fewer.`);
+    }
+    const description = normalized || undefined;
 
     // Load the target row, then authorize against ITS OWN workspace — never a
     // caller-supplied org id.

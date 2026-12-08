@@ -3,7 +3,6 @@
 @layer ui-sdk;
 
 @import "tailwindcss";
-@import "tw-animate-css";
 
 /* Tailwind v4 scans these globs for class names. Add an @source line when you
    put markup in another directory. */
@@ -93,6 +92,13 @@
   --sidebar-ring: oklch(0.552 0.016 285.938);
 }
 
+/* Motion curves. `ease-out-strong` for anything that enters, leaves, or
+   answers a press; `ease-drawer` for panels that slide in from an edge. */
+@theme {
+  --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
 @theme inline {
   --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-sm: calc(var(--radius) - 4px);
@@ -159,5 +165,47 @@
   }
   button {
     cursor: pointer;
+  }
+}
+
+/* Mobile platform baseline. */
+@layer base {
+  html {
+    /* No gray flash on tap; controls give their own :active feedback. */
+    -webkit-tap-highlight-color: transparent;
+    /* No font inflation in landscape. */
+    -webkit-text-size-adjust: 100%;
+  }
+  /* The dashboard is an app with its own scroll areas: no pull-to-refresh or
+     page bounce there. Marketing pages keep the browser default. */
+  html:has([data-app-shell]) {
+    overscroll-behavior: none;
+  }
+  /* Taps fire at once, with no wait for a double-tap zoom. */
+  a,
+  button,
+  summary,
+  select,
+  label,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+  /* A long press on a control does not select its label. Text content stays
+     selectable. */
+  button,
+  summary,
+  [role="button"] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+/* iOS zooms the page when it focuses a field with text under 16px. Outside
+   any layer, so it wins over the text-size utilities on fields. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
   }
 }

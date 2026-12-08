@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn, Link } from "@pylonsync/react";
 import { ArrowRight, FolderPlus, Sparkles } from "lucide-react";
 import { SetupChecklist, type SetupState } from "@/components/setup-checklist";
@@ -17,6 +18,7 @@ import {
 import { FREE_PROJECT_LIMIT } from "@/lib/plans";
 import { compareTasks, daysUntil, progressOf, type TaskRow } from "@/lib/tasks";
 import { useLiveRows } from "@/lib/use-live";
+import { formatCount } from "@/lib/utils";
 import type { Project } from "./projects-client";
 
 // The Overview. Projects and tasks start from the server-rendered rows and
@@ -95,7 +97,7 @@ export function Overview({
         {active.length > 0 ? (
           <Link
             href="/dashboard/projects"
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[13px] font-medium text-zinc-700 shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors hover:bg-zinc-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[13px] font-medium text-zinc-700 shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors hover:bg-zinc-50 active:bg-zinc-100"
           >
             All projects <ArrowRight className="size-3.5" />
           </Link>
@@ -109,14 +111,18 @@ export function Overview({
       ) : (
         <>
           <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-200/60 lg:grid-cols-4">
-            <Stat label="Open tasks" value={open.length} note={`${liveTasks.length - open.length} done`} />
+            <Stat
+              label="Open tasks"
+              value={formatCount(open.length)}
+              note={`${formatCount(liveTasks.length - open.length)} done`}
+            />
             <Stat
               label="Due in 7 days"
-              value={dueThisWeek}
-              note={overdue > 0 ? `${overdue} overdue` : "none overdue"}
+              value={formatCount(dueThisWeek)}
+              note={overdue > 0 ? `${formatCount(overdue)} overdue` : "none overdue"}
               alert={overdue > 0}
             />
-            <Stat label="Completed this week" value={doneThisWeek} note="last 7 days" />
+            <Stat label="Completed this week" value={formatCount(doneThisWeek)} note="last 7 days" />
             <Stat
               label="Plan"
               value={<span className="capitalize">{plan}</span>}
@@ -126,7 +132,7 @@ export function Overview({
                     {active.length} of {FREE_PROJECT_LIMIT} projects used
                   </Link>
                 ) : (
-                  `${memberCount} ${memberCount === 1 ? "member" : "members"}`
+                  `${formatCount(memberCount)} ${memberCount === 1 ? "member" : "members"}`
                 )
               }
             />
@@ -148,7 +154,7 @@ export function Overview({
                       type="button"
                       onClick={() => setScope(key)}
                       className={
-                        "rounded px-2 py-0.5 font-medium transition-colors " +
+                        "rounded px-2 py-0.5 font-medium transition-[color,background-color,transform] duration-150 ease-out-strong active:scale-[0.97] " +
                         (scope === key ? "bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,0.08)]" : "text-zinc-500 hover:text-zinc-800")
                       }
                     >
@@ -167,24 +173,26 @@ export function Overview({
                     <li key={t.id}>
                       <Link
                         href={`/dashboard/projects/${t.projectId}`}
-                        className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-zinc-50"
+                        className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-zinc-50 active:bg-zinc-100"
                       >
                         <PriorityIcon priority={t.priority} />
                         <StatusIcon status={t.status} />
-                        <span className="min-w-0 flex-1 truncate text-[13.5px] text-zinc-800">{t.title}</span>
+                        <span title={t.title} className="line-clamp-2 min-w-0 flex-1 break-words text-[13.5px] text-zinc-800 sm:line-clamp-1">
+                          {t.title}
+                        </span>
                         <span className="hidden max-w-[10rem] items-center gap-1.5 truncate text-[12px] text-zinc-500 sm:inline-flex">
-                          <ProjectMark
-                            id={t.projectId}
-                            name={projectName.get(t.projectId) ?? "?"}
+                          <ProjectMark name={projectName.get(t.projectId) ?? "?"}
                             className="size-4 text-[7.5px]"
                           />
-                          <span className="truncate">{projectName.get(t.projectId)}</span>
+                          <span className="truncate" title={projectName.get(t.projectId)}>
+                            {projectName.get(t.projectId)}
+                          </span>
                         </span>
-                        <span className="w-16 text-right">
+                        <span className="min-w-16 shrink-0 text-right">
                           <DueLabel due={t.dueDate} today={today} />
                         </span>
                         {t.assigneeId ? (
-                          <Avatar id={t.assigneeId} name={t.assigneeName || "Member"} size="xs" />
+                          <Avatar name={t.assigneeName || "Member"} size="xs" />
                         ) : (
                           <EmptyAvatar size="xs" />
                         )}
@@ -213,11 +221,11 @@ export function Overview({
                       <li key={p.id}>
                         <Link
                           href={`/dashboard/projects/${p.id}`}
-                          className="block px-4 py-3 transition-colors hover:bg-zinc-50"
+                          className="block px-4 py-3 transition-colors hover:bg-zinc-50 active:bg-zinc-100"
                         >
                           <div className="flex items-center gap-2.5">
-                            <ProjectMark id={p.id} name={p.name} className="size-6 text-[9.5px]" />
-                            <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-zinc-900">
+                            <ProjectMark name={p.name} className="size-6 text-[9.5px]" />
+                            <span title={p.name} className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-zinc-900">
                               {p.name}
                             </span>
                             <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">
@@ -242,12 +250,14 @@ export function Overview({
                   {recent.map((t) => (
                     <li key={t.id} className="flex items-center gap-2.5 px-4 py-2.5">
                       <StatusIcon status="done" />
-                      <span className="min-w-0 flex-1 truncate text-[13px] text-zinc-600">{t.title}</span>
+                      <span title={t.title} className="min-w-0 flex-1 truncate text-[13px] text-zinc-600">
+                        {t.title}
+                      </span>
                       {t.assigneeId ? (
-                        <Avatar id={t.assigneeId} name={t.assigneeName || "Member"} size="xs" />
+                        <Avatar name={t.assigneeName || "Member"} size="xs" />
                       ) : null}
-                      <span className="w-12 text-right text-[12px] tabular-nums text-zinc-400">
-                        {shortDay(t.completedAt!.slice(0, 10))}
+                      <span className="min-w-12 shrink-0 whitespace-nowrap text-right text-[12px] tabular-nums text-zinc-400">
+                        {shortDay(t.completedAt!.slice(0, 10), today)}
                       </span>
                     </li>
                   ))}
@@ -322,7 +332,7 @@ function EmptyWorkspace({ orgId, canSeed }: { orgId: string; canSeed: boolean })
             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-4 text-[13px] font-medium text-zinc-800 transition-colors hover:bg-zinc-50 disabled:opacity-60"
           >
             <Sparkles className="size-3.5 text-zinc-500" strokeWidth={1.75} />
-            {busy ? "Adding…" : "Add sample projects"}
+            <BusyLabel busy={busy} idle="Add sample projects" pending="Adding…" />
           </button>
         ) : null}
       </div>

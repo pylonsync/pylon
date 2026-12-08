@@ -30,6 +30,18 @@ test("greetings use the first word; avatars use two initials", () => {
   expect(initials("")).toBe("?");
 });
 
+test("initials skip emoji and suffixes and keep whole letters", () => {
+  expect(initials("🙂 Sam")).toBe("S");
+  expect(initials("🚀 Launch plan")).toBe("LP");
+  expect(initials("🎉🎉🎉")).toBe("?");
+  expect(initials("Bartholomew Fitzgerald-Montgomery III")).toBe("BF");
+  expect(initials("Martin Luther King Jr.")).toBe("MK");
+  expect(initials("Łukasz Ćwik")).toBe("ŁĆ");
+  expect(initials("ウェブサイト")).toBe("ウ");
+  // "é" written as "e" + a combining accent stays one letter.
+  expect(initials("émile Zola")).toBe("ÉZ");
+});
+
 test("names longer than the UI limit are cut", () => {
   expect(personName({ displayName: "x".repeat(500) })).toHaveLength(60);
 });

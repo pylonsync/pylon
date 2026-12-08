@@ -27,7 +27,17 @@ export default function RootLayout({ children }: LayoutProps) {
     >
       <head>
         <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {/* viewport-fit=cover lets the page fill the screen behind the notch;
+            the shell pads its content back with env(safe-area-inset-*).
+            resizes-content makes the Android keyboard shrink the layout. */}
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+        />
+        {/* The app is light in both OS color schemes, so the browser chrome
+            matches the white top bars in both. */}
+        <meta name="color-scheme" content="light" />
+        <meta name="theme-color" content="#ffffff" />
         {/* No <title> here on purpose — each page's exported `metadata` /
             `generateMetadata` sets it. A hardcoded title in the layout would
             render first and win over the page's, so every tab would read
@@ -39,7 +49,7 @@ export default function RootLayout({ children }: LayoutProps) {
             in app.ts to change it. Tailwind's compiled stylesheet is injected
             here too. */}
       </head>
-      <body className="flex min-h-screen flex-col bg-background text-foreground antialiased">
+      <body className="flex min-h-svh flex-col bg-background text-foreground antialiased">
         {children}
       </body>
     </html>

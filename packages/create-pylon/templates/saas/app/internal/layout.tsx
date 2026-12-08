@@ -54,8 +54,10 @@ function NavGroup({ title, href, sections, current }: NavGroupProps) {
 }
 
 export default function InternalLayout({ children, pathname }: InternalLayoutProps) {
+  // `/internal/stress` renders the full dashboard, sidebar included.
+  if (pathname === "/internal/stress") return <>{children}</>;
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground md:flex-row">
+    <div className="flex min-h-svh flex-col bg-background text-foreground md:flex-row">
       <aside className="border-b md:sticky md:top-0 md:h-screen md:w-60 md:shrink-0 md:overflow-y-auto md:border-b-0 md:border-r">
         <nav
           aria-label="Internal"

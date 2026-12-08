@@ -1,5 +1,14 @@
-import { useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useState } from "react";
 import { db } from "@pylonsync/react";
+
+// Inside <StaticRows>, useLiveRows returns the rows it was given and ignores
+// the synced replica. `/internal/stress` uses it to render the dashboard from
+// fixtures.
+const StaticRowsContext = createContext(false);
+
+export function StaticRows({ children }: { children: React.ReactNode }) {
+  return React.createElement(StaticRowsContext.Provider, { value: true }, children);
+}
 
 /**
  * Rows of `entity` for one workspace, live. The server render and the first
@@ -17,9 +26,10 @@ export function useLiveRows<T extends { orgId: string }>(
   initial: T[],
   orgId: string,
 ): T[] {
+  const fixed = useContext(StaticRowsContext);
   const [hydrated, setHydrated] = useState(false);
   useEffect(() => setHydrated(true), []);
   const { data, loading } = db.useQuery<T>(entity);
-  if (!hydrated || loading) return initial;
+  if (fixed || !hydrated || loading) return initial;
   return data.filter((row) => row.orgId === orgId);
 }

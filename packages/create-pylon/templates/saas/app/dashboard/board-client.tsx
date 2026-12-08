@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn } from "@pylonsync/react";
 import { listOrgMembers, type OrgMember } from "@pylonsync/client";
 import { CalendarDays, Plus, Trash2 } from "lucide-react";
@@ -35,9 +36,13 @@ import {
   type TaskStatus,
 } from "@/lib/tasks";
 import { useLiveRows } from "@/lib/use-live";
+import { formatCount } from "@/lib/utils";
 import { errorText, inputCls, type Project } from "./projects-client";
 
 type Member = { userId: string; name: string };
+
+/** Cards a column shows before its "Show all" button. */
+const COLUMN_LIMIT = 50;
 
 // A project's task board: one column per status. Tasks start from the server
 // render and stay live, so a change made in another tab or by a teammate
@@ -61,6 +66,7 @@ export function Board({
   const [editing, setEditing] = useState<TaskRow | null>(null);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Set<TaskStatus>>(() => new Set());
   const pr = progressOf(tasks);
 
   // Names for the assignee picker. The roster endpoint joins each member's
@@ -91,7 +97,7 @@ export function Board({
     <div className="-mx-4 sm:-mx-6 md:-mx-8">
       <div className="flex flex-wrap items-start justify-between gap-4 px-4 sm:px-6 md:px-8">
         <div className="flex min-w-0 items-start gap-3">
-          <ProjectMark id={project.id} name={project.name} className="mt-0.5 size-9 text-[12px]" />
+          <ProjectMark name={project.name} className="mt-0.5 size-9 text-[12px]" />
           <div className="min-w-0">
             <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-zinc-900">{project.name}</h1>
             {project.description ? (
@@ -121,28 +127,38 @@ export function Board({
         <div className="grid grid-cols-1 gap-3 px-4 sm:px-6 md:min-w-[880px] md:grid-cols-4 md:px-8">
           {TASK_STATUSES.map((status) => {
             const col = tasks.filter((t) => t.status === status).sort(compareTasks);
+            const shown = expanded.has(status) ? col : col.slice(0, COLUMN_LIMIT);
             return (
               <section key={status} className="flex flex-col rounded-xl bg-zinc-50 p-1.5 md:min-h-[320px]">
                 <header className="flex items-center gap-2 px-2 pb-2 pt-1.5">
                   <StatusIcon status={status} />
                   <h2 className="text-[13px] font-medium text-zinc-800">{STATUS_LABEL[status]}</h2>
-                  <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">{col.length}</span>
+                  <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">{formatCount(col.length)}</span>
                   <button
                     type="button"
                     aria-label={`Add a task to ${STATUS_LABEL[status]}`}
                     onClick={() => setAdding(status)}
-                    className="ml-auto flex size-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-700"
+                    className="ml-auto flex size-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-700 active:bg-zinc-200"
                   >
                     <Plus className="size-3.5" />
                   </button>
                 </header>
                 <ul className="flex flex-col gap-1.5">
-                  {col.map((t) => (
+                  {shown.map((t) => (
                     <li key={t.id}>
                       <TaskCard task={t} today={today} onOpen={() => setEditing(t)} onStatus={(s) => void setStatus(t, s)} />
                     </li>
                   ))}
                 </ul>
+                {shown.length < col.length ? (
+                  <button
+                    type="button"
+                    onClick={() => setExpanded((prev) => new Set(prev).add(status))}
+                    className="mt-1.5 h-8 rounded-lg text-[12.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-800"
+                  >
+                    Show all {formatCount(col.length)}
+                  </button>
+                ) : null}
               </section>
             );
           })}
@@ -212,7 +228,7 @@ function TaskCard({
         <DueLabel due={task.dueDate} today={today} done={done} />
         <span className="ml-auto">
           {task.assigneeId ? (
-            <Avatar id={task.assigneeId} name={task.assigneeName || "Member"} size="xs" />
+            <Avatar name={task.assigneeName || "Member"} size="xs" />
           ) : (
             <EmptyAvatar size="xs" />
           )}
@@ -386,7 +402,7 @@ function TaskDialog({
                 Cancel
               </Button>
               <Button type="submit" size="sm" disabled={busy || !title.trim()}>
-                {busy ? "Saving…" : task ? "Save changes" : "Create task"}
+                <BusyLabel busy={busy} idle={task ? "Save changes" : "Create task"} pending="Saving…" />
               </Button>
             </div>
           </DialogFooter>

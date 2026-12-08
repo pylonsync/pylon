@@ -12,3 +12,15 @@ export function normalizeProjectName(raw: string): string | null {
   if (name.length < 1 || name.length > 80) return null;
   return name;
 }
+
+/** Longest project description. The project dialog sets the same maxLength. */
+export const MAX_DESCRIPTION = 500;
+
+/**
+ * Trimmed description, "" when it is empty, or null when it is longer than
+ * MAX_DESCRIPTION characters.
+ */
+export function normalizeProjectDescription(raw: string | null | undefined): string | null {
+  const description = (raw ?? "").trim();
+  return description.length > MAX_DESCRIPTION ? null : description;
+}
