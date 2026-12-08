@@ -69,22 +69,19 @@ jobs:
 
       - name: SBOMs and scans
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir -p results
           version="$(npm view @pylonsync/cli version)"
           images=""
           for image in "ghcr.io/pylonsync/pylon:$version" "ghcr.io/pylonsync/pylon-builder:$version"; do
             name="$(echo "$image" | tr '/:' '__')"
-            if syft scan "registry:$image" -q -o "cyclonedx-json=sbom-$name.json"; then
-              trivy sbom -q --format json --severity MEDIUM,HIGH,CRITICAL \
-                --ignorefile .trivyignore.yaml "sbom-$name.json" > "results/trivy-$name.json"
-              images="$images $image"
-            else
-              echo "::warning::Could not build an SBOM for $image"
-            fi
+            syft scan "registry:$image" -q -o "cyclonedx-json=sbom-$name.json"
+            trivy sbom -q --format json --severity MEDIUM,HIGH,CRITICAL \
+              --ignorefile .trivyignore.yaml "sbom-$name.json" > "results/trivy-$name.json"
+            images="$images $image"
           done
           # Exit 1 means findings; the report decides what matters.
-          python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ] || exit $?
+          python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ]
           audit=passed; cargo audit >/dev/null 2>&1 || audit=failed
           deny=passed; cargo deny check >/dev/null 2>&1 || deny=failed
           ignores=passed; bash tools/check-security-ignores.sh || ignores=failed
@@ -126,13 +123,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          prev="$(gh run list --workflow security-daily.yml --status completed --limit 10 \
-            --json databaseId --jq '.[].databaseId' | grep -v "^${GITHUB_RUN_ID}$" | head -1 || true)"
-          if [[ -n "$prev" ]] && gh run download "$prev" -n security-findings -D previous 2>/dev/null; then
-            echo "PREVIOUS=previous/findings.json" >> "$GITHUB_ENV"
-          else
-            echo "PREVIOUS=" >> "$GITHUB_ENV"
-          fi
+          runs="$(gh run list --workflow security-daily.yml --branch "$GITHUB_REF_NAME" --status completed --limit 30 \
+            --json databaseId --jq '.[].databaseId')"
+          previous=""
+          for run in $runs; do
+            [[ "$run" != "$GITHUB_RUN_ID" ]] || continue
+            dir="previous/$run"
+            if gh run download "$run" -n security-findings -D "$dir" &&
+              jq -e 'type == "array" and all(.[]; [.where, .package, .version, .id] | all(type == "string"))' "$dir/findings.json" >/dev/null; then
+              previous="$dir/findings.json"
+              break
+            fi
+          done
+          echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
 
       - name: Report
         run: |

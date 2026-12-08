@@ -54,10 +54,9 @@ def load(path):
 
 
 def from_trivy(path, labels):
-    data = load(path)
+    with open(path) as report:
+        data = json.load(report)
     out = []
-    if not data:
-        return out
     # meta.json may label each scan ("image (apps that run it)"); otherwise
     # the image reference, without the digest.
     stem = os.path.basename(path)[len("trivy-"):-len(".json")]
