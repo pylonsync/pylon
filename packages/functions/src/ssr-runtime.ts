@@ -1279,23 +1279,39 @@ function hostOf(value: string): string {
   }
 }
 
-/** The request hosts a configured value trusts: its parsed host, and its
- *  authority as written when that differs (`http://hooks.example.com:80`
- *  also trusts `hooks.example.com:80`). An `https:` URL with no port also
- *  trusts `host:443`; browsers send either, and an off-loopback origin is
- *  always rendered as https. No other default port is added: an implicit
- *  `:80` would render as `https://host:80`. Mirrors `configured_hosts` in
+/** The request hosts a configured value trusts: its parsed host, and, when
+ *  the value spells out the scheme's default port, that host with the port
+ *  (`http://hooks.example.com:80` also trusts `hooks.example.com:80`). Both
+ *  use the parser's normalized host, so a raw spelling such as `127.1` never
+ *  reaches the allowlist. An `https:` URL with no port also trusts
+ *  `host:443`; browsers send either, and an off-loopback origin is always
+ *  rendered as https. No other default port is added: an implicit `:80`
+ *  would render as `https://host:80`. Mirrors `configured_hosts` in
  *  crates/router/src/public_url.rs. */
 function configuredHosts(value: string): string[] {
   const host = hostOf(value);
   if (!host) return [];
   const t = value.trim();
   if (!t.includes("://")) return [host];
-  const hosts = new Set([host]);
-  // The authority as written, a default port kept: `http://h:80` → `h:80`.
-  hosts.add((t.split("://")[1] ?? "").split("/")[0].toLowerCase());
-  if (new URL(t).protocol === "https:" && !new URL(t).port) hosts.add(`${host}:443`);
-  return [...hosts];
+  const u = new URL(t);
+  // A non-default port is already part of `host`.
+  if (u.port) return [host];
+  const port = explicitPort(t) ?? (u.protocol === "https:" ? "443" : null);
+  return port ? [host, `${host}:${port}`] : [host];
+}
+
+/** The port a URL spells out in its authority, if any. The authority ends at
+ *  the first `/`, `?` or `#`; user info before `@` is skipped. */
+function explicitPort(url: string): string | null {
+  const i = url.indexOf("://");
+  if (i < 0) return null;
+  const authority = url.slice(i + 3).split(/[/?#]/)[0];
+  const hostPort = authority.slice(authority.lastIndexOf("@") + 1);
+  const afterHost = hostPort.slice(hostPort.lastIndexOf("]") + 1);
+  const colon = afterHost.lastIndexOf(":");
+  if (colon < 0) return null;
+  const port = afterHost.slice(colon + 1);
+  return /^\d+$/.test(port) ? port : null;
 }
 
 /** Pure origin resolution (exported for tests).

@@ -108,29 +108,47 @@ pub fn configured_host(value: &str) -> String {
 }
 
 /// The request hosts a configured value trusts: its parsed host
-/// ([`configured_host`]), and its authority as written when that differs
-/// (`http://hooks.example.com:80` also trusts `hooks.example.com:80`). An
-/// `https:` URL with no port also trusts `host:443`; browsers send either,
-/// and an off-loopback origin is always rendered as https. No other default
-/// port is added: an implicit `:80` would render as `https://host:80`.
-/// Mirrors `configuredHosts` in packages/functions/src/ssr-runtime.ts.
+/// ([`configured_host`]), and, when the value spells out the scheme's default
+/// port, that host with the port (`http://hooks.example.com:80` also trusts
+/// `hooks.example.com:80`). Both use the parser's normalized host, so a raw
+/// spelling such as `127.1` never reaches the allowlist. An `https:` URL with
+/// no port also trusts `host:443`; browsers send either, and an off-loopback
+/// origin is always rendered as https. No other default port is added: an
+/// implicit `:80` would render as `https://host:80`. Mirrors
+/// `configuredHosts` in packages/functions/src/ssr-runtime.ts.
 pub fn configured_hosts(value: &str) -> Vec<String> {
     let host = configured_host(value);
     if host.is_empty() {
         return Vec::new();
     }
     let mut hosts = vec![host.clone()];
-    let written = host_of(value);
-    if written != host {
-        hosts.push(written);
+    let Ok(u) = url::Url::parse(value.trim()) else {
+        return hosts;
+    };
+    if u.port().is_some() {
+        // A non-default port is already part of `host`.
+        return hosts;
     }
-    let https_no_port =
-        url::Url::parse(value.trim()).is_ok_and(|u| u.scheme() == "https" && u.port().is_none());
-    let with_443 = format!("{host}:443");
-    if https_no_port && !hosts.contains(&with_443) {
-        hosts.push(with_443);
+    let port =
+        explicit_port(value.trim()).or_else(|| (u.scheme() == "https").then(|| "443".to_string()));
+    if let Some(port) = port {
+        hosts.push(format!("{host}:{port}"));
     }
     hosts
+}
+
+/// The port a URL spells out in its authority, if any. The authority ends at
+/// the first `/`, `?` or `#`; user info before `@` is skipped.
+fn explicit_port(url: &str) -> Option<String> {
+    let rest = &url[url.find("://")? + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let after_host = match host_port.rfind(']') {
+        Some(i) => &host_port[i + 1..],
+        None => host_port,
+    };
+    let port = after_host.rsplit_once(':')?.1;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then(|| port.to_string())
 }
 
 /// The lowercase authority (`host[:port]`) of a URL or bare host value, as
@@ -293,6 +311,24 @@ mod tests {
         assert_eq!(
             configured_hosts("http://hooks.example.com:80"),
             vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        // The port ends at a query or fragment.
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80?tenant=a"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80#x"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        // The parser's host is used: `127.1` is never trusted as spelled.
+        assert_eq!(
+            configured_hosts("http://127.1:80"),
+            vec!["127.0.0.1", "127.0.0.1:80"]
+        );
+        assert_eq!(
+            configured_hosts("http://hooks.example.com"),
+            vec!["hooks.example.com"]
         );
         assert_eq!(
             configured_hosts("HTTPS://Docs.Example.com:8443/base"),

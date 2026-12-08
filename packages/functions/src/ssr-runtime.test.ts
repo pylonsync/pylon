@@ -70,6 +70,16 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
         publicUrl: "https://app.example.com",
       }),
     ).toBe("https://hooks.example.com:80");
+    // The port ends at a query or fragment.
+    for (const configured of ["http://hooks.example.com:80?tenant=a", "http://hooks.example.com:80#x"]) {
+      expect(
+        resolveOrigin({ host: "hooks.example.com:80", trustedHostsCsv: configured, publicUrl: "https://app.example.com" }),
+      ).toBe("https://hooks.example.com:80");
+    }
+    // The parser's host is used: `127.1:80` as spelled is never trusted.
+    expect(
+      resolveOrigin({ host: "127.1:80", trustedHostsCsv: "http://127.1:80", publicUrl: "https://app.example.com" }),
+    ).toBe("https://app.example.com");
     // Only an https URL adds its default port.
     expect(
       resolveOrigin({ host: "docs.example.com:80", publicUrl: "http://docs.example.com" }),
