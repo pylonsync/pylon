@@ -258,7 +258,8 @@ const flags = {
 	template: takeValue(args, "--template"),
 	platforms: takeValue(args, "--platforms"),
 	skipInstall: args.includes("--skip-install"),
-	// --skill: install the Pylon skill into the new project. Off by default.
+	// --skill: install the Pylon skill and the design skills into the new
+	// project. Off by default.
 	// --no-skill is still accepted and changes nothing.
 	skill: args.includes("--skill"),
 	help: args.includes("--help") || args.includes("-h"),
@@ -378,7 +379,9 @@ ${tmplLines.join("\n")}
                          template is a single full-stack app and ignores it
   --bun|--pnpm|--yarn|--npm
   --skip-install         scaffold only, don't run install
-  --skill                add the Pylon skill to the project for Claude Code, Codex and Cursor
+  --skill                add the Pylon skill and the design skills (break-ui, fix-layout-shift,
+                         mobile-native, review-animations, emil-design-eng, ...) for
+                         Claude Code, Codex and Cursor
 
 Examples:
   npm create @pylonsync/pylon@latest my-app                 # default — the smallest SSR app that runs
@@ -772,31 +775,40 @@ if (!flags.skipInstall) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional: install the Pylon skill into the project's coding agent.
+// Optional: install the Pylon skill and the design skills into the project's
+// coding agent.
 //
-// On a TTY the skills.sh CLI installs it from the public pylon-skills repo
-// and asks which agents to install to. Without a TTY that prompt cancels the
-// install, and the CLI needs git, which slim CI and container images do not
-// have. So the package also carries the skill file, and the scaffolder writes
-// it to .agents/skills/pylon (read by Codex, Cursor and the other agents that
-// use that directory) with a link from .claude/skills/pylon for Claude Code.
+// The design skills are Emil Kowalski's (github.com/emilkowalski/skills, MIT):
+// break-ui, fix-layout-shift, mobile-native, review-animations,
+// emil-design-eng, and the rest of that repo. AGENTS.md tells the agent the
+// order to run the UI review skills in.
+//
+// On a TTY the skills.sh CLI installs each repo and asks which agents to
+// install to. Without a TTY that prompt cancels the install, and the CLI
+// needs git, which slim CI and container images do not have. So the package
+// also carries the skill files, and the scaffolder writes them to
+// .agents/skills/<name> (read by Codex, Cursor and the other agents that use
+// that directory) with a link from .claude/skills/<name> for Claude Code.
 // That is the same layout the CLI produces.
 // ---------------------------------------------------------------------------
 
 const SKILL_REPO = "pylonsync/pylon-skills";
-const SKILL_INSTALL_CMD = `npx skills add ${SKILL_REPO}`;
+const DESIGN_SKILL_REPO = "emilkowalski/skills";
+const SKILL_INSTALL_CMD = `npx skills add ${SKILL_REPO} && npx skills add ${DESIGN_SKILL_REPO} --skill '*'`;
 // skill/ is copied in when the package is published. A source checkout reads
 // the canonical file.
-const BUNDLED_SKILL = [
-	join(HERE, "..", "skill", "SKILL.md"),
-	join(HERE, "..", "..", "..", "skills", "pylon", "SKILL.md"),
-].find((p) => existsSync(p));
+const BUNDLED_PYLON_SKILL = [
+	join(HERE, "..", "skill"),
+	join(HERE, "..", "..", "..", "skills", "pylon"),
+].find((dir) => existsSync(join(dir, "SKILL.md")));
+// design-skills/ is checked in; scripts/sync-design-skills.mjs updates it.
+const BUNDLED_DESIGN_SKILLS = join(HERE, "..", "design-skills");
 
-async function runSkillsCli(extraArgs) {
+async function runSkillsCli(repo, extraArgs) {
 	const { spawnSync } = await import("node:child_process");
 	const result = spawnSync(
 		"npx",
-		["-y", "skills", "add", SKILL_REPO, ...extraArgs],
+		["-y", "skills", "add", repo, ...extraArgs],
 		{
 			cwd: root,
 			stdio: stdin.isTTY ? "inherit" : ["ignore", "inherit", "inherit"],
@@ -806,38 +818,69 @@ async function runSkillsCli(extraArgs) {
 	return result.status === 0;
 }
 
-function writeBundledSkill() {
-	if (!BUNDLED_SKILL) return false;
-	const dir = join(root, ".agents", "skills", "pylon");
+/** Copy the skill in `src` to .agents/skills/<name> and link it for Claude Code. */
+function writeBundledSkill(name, src) {
+	const dir = join(root, ".agents", "skills", name);
 	mkdirSync(dir, { recursive: true });
-	copyFileSync(BUNDLED_SKILL, join(dir, "SKILL.md"));
+	cpSync(src, dir, { recursive: true });
 	const claudeSkills = join(root, ".claude", "skills");
-	const claudeLink = join(claudeSkills, "pylon");
+	const claudeLink = join(claudeSkills, name);
 	mkdirSync(claudeSkills, { recursive: true });
 	if (!existsSync(claudeLink)) {
 		try {
-			symlinkSync(join("..", "..", ".agents", "skills", "pylon"), claudeLink, "dir");
+			symlinkSync(join("..", "..", ".agents", "skills", name), claudeLink, "dir");
 		} catch {
 			// Windows without the symlink privilege.
-			mkdirSync(claudeLink, { recursive: true });
-			copyFileSync(BUNDLED_SKILL, join(claudeLink, "SKILL.md"));
+			cpSync(src, claudeLink, { recursive: true });
 		}
 	}
+}
+
+function writeBundledPylonSkill() {
+	if (!BUNDLED_PYLON_SKILL) return false;
+	writeBundledSkill("pylon", BUNDLED_PYLON_SKILL);
 	return true;
 }
 
+function writeBundledDesignSkills() {
+	if (!existsSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"))) return false;
+	const { skills } = JSON.parse(
+		readFileSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"), "utf8"),
+	);
+	for (const name of skills) writeBundledSkill(name, join(BUNDLED_DESIGN_SKILLS, name));
+	// The skills are MIT; the license travels with the copy.
+	copyFileSync(
+		join(BUNDLED_DESIGN_SKILLS, "LICENSE"),
+		join(root, ".agents", "skills", "LICENSE.emilkowalski-skills"),
+	);
+	return true;
+}
+
+/** Install one repo's skills: the CLI on a TTY, else the bundled copy, else the CLI with no prompts. */
+async function installSkills(repo, cliArgs, writeBundled) {
+	if (stdin.isTTY && (await runSkillsCli(repo, cliArgs))) return true;
+	if (writeBundled()) return true;
+	if (stdin.isTTY) return false;
+	return runSkillsCli(repo, [
+		...cliArgs,
+		"-y",
+		...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
+	]);
+}
+
 let skillInstalled = false;
+let designSkillsInstalled = false;
 if (flags.skill) {
 	console.log("\nAdding the Pylon skill to your coding agent...");
-	if (stdin.isTTY) skillInstalled = await runSkillsCli([]);
-	if (!skillInstalled) skillInstalled = writeBundledSkill();
-	if (!skillInstalled && !stdin.isTTY) {
-		skillInstalled = await runSkillsCli([
-			"-y",
-			...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
-		]);
-	}
-	if (!skillInstalled) console.warn("\nThe skill was not added.");
+	skillInstalled = await installSkills(SKILL_REPO, [], writeBundledPylonSkill);
+	if (!skillInstalled) console.warn("\nThe Pylon skill was not added.");
+	console.log("\nAdding the design skills to your coding agent...");
+	designSkillsInstalled = await installSkills(
+		DESIGN_SKILL_REPO,
+		["--skill", "*"],
+		writeBundledDesignSkills,
+	);
+	if (!designSkillsInstalled) console.warn("\nThe design skills were not added.");
 }
 
 // ---------------------------------------------------------------------------
@@ -871,11 +914,11 @@ if (platforms.includes("ios"))
 if (platforms.includes("expo"))
 	layoutLines.push("  apps/expo         Expo + React Native");
 
-const skillLine = skillInstalled
-	? "\nPylon skill added to your coding agent (Claude Code / Codex / Cursor).\n"
-	: flags.skill
-		? `\nAdd the Pylon skill to your coding agent:\n  cd ${projectName} && ${SKILL_INSTALL_CMD}\n`
-		: "";
+const skillLine = !flags.skill
+	? ""
+	: skillInstalled && designSkillsInstalled
+		? "\nPylon skill and design skills added to your coding agent (Claude Code / Codex / Cursor).\n"
+		: `\nAdd the skills to your coding agent:\n  cd ${projectName} && ${SKILL_INSTALL_CMD}\n`;
 
 // Coding agents (Claude Code / Cursor / Codex) read AGENTS.md on their own.
 const agentsLine = existsSync(join(root, "AGENTS.md"))

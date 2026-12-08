@@ -469,7 +469,32 @@ test("--skill adds the skill with no network, git, or prompt", () => {
 		readFileSync(join(root, ".claude", "skills", "pylon", "SKILL.md"), "utf8"),
 		canonical,
 	);
-	assert.match(res.stdout, /Pylon skill added/);
+	assert.match(res.stdout, /Pylon skill and design skills added/);
+
+	// Every design skill from the pinned copy, for both agent layouts, with
+	// the upstream license.
+	const bundled = resolve(HERE, "..", "design-skills");
+	const { skills } = JSON.parse(readFileSync(join(bundled, "SOURCE.json"), "utf8"));
+	for (const name of ["break-ui", "fix-layout-shift", "mobile-native", "review-animations", "emil-design-eng"]) {
+		assert.ok(skills.includes(name), `SOURCE.json lists ${name}`);
+	}
+	for (const name of skills) {
+		const want = readFileSync(join(bundled, name, "SKILL.md"), "utf8");
+		assert.equal(readFileSync(join(root, ".agents", "skills", name, "SKILL.md"), "utf8"), want, name);
+		assert.ok(lstatSync(join(root, ".claude", "skills", name)).isSymbolicLink(), name);
+		assert.equal(readFileSync(join(root, ".claude", "skills", name, "SKILL.md"), "utf8"), want, name);
+	}
+	// Supporting files come along with the SKILL.md.
+	assert.ok(existsSync(join(root, ".agents", "skills", "fix-layout-shift", "scripts", "shifts.cjs")));
+	assert.match(
+		readFileSync(join(root, ".agents", "skills", "LICENSE.emilkowalski-skills"), "utf8"),
+		/MIT License[\s\S]*Emil Kowalski/,
+	);
+});
+
+test("the published package ships the design skills", () => {
+	const pkg = JSON.parse(readFileSync(resolve(HERE, "..", "package.json"), "utf8"));
+	assert.ok(pkg.files.includes("design-skills"));
 });
 
 test("--no-skill adds no skill", () => {
@@ -478,6 +503,66 @@ test("--no-skill adds no skill", () => {
 	assert.equal(res.status, 0, res.stderr);
 	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
 	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
+});
+
+// Templates put no colored text on a tinted background (pastel avatars,
+// tinted status chips, tinted error boxes). A chip is neutral; a dot or a
+// border carries the color. The check reads every class string and flags one
+// that has, with no variant prefix, a tinted background (a 50-200 shade, an
+// opacity, or a -soft token in a hue or a status color) and a colored text.
+const HUES = "red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
+const STATUS = "brand|primary|accent|success|warning|warn|danger|destructive|error|info|ok|signal|stage-[a-z]+";
+const TINTED_BG = new RegExp(
+	`^bg-(?:(?:${HUES})-(?:50|100|200)(?:/\\d+)?|(?:${HUES})-\\d{3}/[\\d.\\[\\]]+|(?:${STATUS})(?:-soft|-subtle|-tint)?/[\\d.\\[\\]]+|(?:${STATUS})-(?:soft|subtle|tint)|\\[#[0-9a-fA-F]{6}\\])$`,
+);
+const COLORED_TEXT = new RegExp(
+	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
+);
+
+function sourceFiles(dir) {
+	const out = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		if (entry.name === "node_modules") continue;
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...sourceFiles(path));
+		else if (/\.(tsx|ts)$/.test(entry.name)) out.push(path);
+	}
+	return out;
+}
+
+test("no template puts colored text on a tinted background", () => {
+	const templates = resolve(HERE, "..", "templates");
+	const found = [];
+	for (const file of sourceFiles(templates)) {
+		const lines = readFileSync(file, "utf8").split("\n");
+		lines.forEach((line, i) => {
+			for (const [literal] of line.matchAll(/"[^"]*"|`[^`]*`|'[^']*'/g)) {
+				const classes = literal.slice(1, -1).split(/\s+/);
+				const bg = classes.find((c) => TINTED_BG.test(c));
+				const text = classes.find((c) => COLORED_TEXT.test(c));
+				if (bg && text) found.push(`${file.slice(templates.length + 1)}:${i + 1} ${bg} ${text}`);
+			}
+		});
+	}
+	assert.deepEqual(found, []);
+});
+
+test("the tinted-chip check catches the patterns it is for", () => {
+	for (const [bg, text] of [
+		["bg-violet-100", "text-violet-700"],
+		["bg-indigo-500/15", "text-indigo-500"],
+		["bg-destructive/10", "text-destructive"],
+		["bg-brand-soft", "text-brand"],
+		["bg-success/14", "text-success-foreground"],
+		["bg-[#e0e7ff]", "text-indigo-800"],
+		["bg-stage-proposal/12", "text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]"],
+	]) {
+		assert.ok(TINTED_BG.test(bg), bg);
+		assert.ok(COLORED_TEXT.test(text), text);
+	}
+	for (const neutral of ["bg-zinc-100", "bg-muted", "bg-foreground/[0.06]", "bg-white", "bg-primary"]) {
+		assert.ok(!TINTED_BG.test(neutral), neutral);
+	}
 });
 
 // Every template with a frontend ships the same UI base: primitives built on

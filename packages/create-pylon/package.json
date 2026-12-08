@@ -17,6 +17,7 @@
     "bin",
     "templates",
     "skill",
+    "design-skills",
     "LICENSE"
   ],
   "engines": {

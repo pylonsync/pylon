@@ -41,7 +41,7 @@ gotchas. Add it to your agent with one command:
 npx skills add pylonsync/pylon-skills
 ```
 
-`npm create @pylonsync/pylon@latest my-app -- --skill` also installs it into a new app.
+`npm create @pylonsync/pylon@latest my-app -- --skill` also installs it into a new app, together with Emil Kowalski's design skills ([emilkowalski/skills](https://github.com/emilkowalski/skills), MIT): `break-ui`, `fix-layout-shift`, `mobile-native`, `review-animations`, `emil-design-eng`, and the rest of that repo.
 
 ## What you get
 
