@@ -46,7 +46,9 @@ fn http_1_0_streaming_closes_and_delivers_to_right_client_under_concurrency() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut got = Vec::new();
-    let _ = first.read_to_end(&mut got);
+    first
+        .read_to_end(&mut got)
+        .expect("HTTP/1.0 streaming response must close cleanly with EOF");
     let text = String::from_utf8_lossy(&got);
     assert!(
         text.contains("for-first"),
@@ -148,7 +150,11 @@ fn aborted_stream_omits_terminal_chunk_so_client_sees_truncation() {
         .unwrap();
 
     let mut raw = Vec::new();
-    let _ = conn.read_to_end(&mut raw);
+    match conn.read_to_end(&mut raw) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(e) => panic!("aborted stream must close or reset promptly, got: {e}"),
+    }
     let text = String::from_utf8_lossy(&raw);
     assert!(text.starts_with("HTTP/1.1 200"), "{text:?}");
     assert!(text.contains("data: partial\n\n"), "{text:?}");
@@ -157,5 +163,41 @@ fn aborted_stream_omits_terminal_chunk_so_client_sees_truncation() {
         "aborted stream must NOT emit a clean terminal chunk: {text:?}"
     );
 
+    worker.join().unwrap();
+}
+
+#[test]
+fn short_eager_response_reader_fails_instead_of_sending_truncated_206() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+
+    let worker = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        let short_body = std::io::Cursor::new(b"12345".to_vec());
+        let resp = Response::new(
+            StatusCode(206),
+            vec![Header::from_bytes("Content-Range", "bytes 0-9/100").unwrap()],
+            short_body,
+            Some(10),
+            None,
+        );
+        let err = req
+            .respond(resp)
+            .expect_err("short reader must fail instead of publishing truncated 206");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    });
+
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    conn.write_all(b"GET /range HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    conn.read_to_end(&mut raw)
+        .expect("server must close cleanly after 500 fallback");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 500"),
+        "truncated 206 must not be published as 206; got: {text:?}"
+    );
     worker.join().unwrap();
 }

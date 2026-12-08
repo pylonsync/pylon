@@ -608,7 +608,33 @@ fn read_request_body(
     ) {
         use std::io::Read;
         let mut limited = request.as_reader().take((max_body_size as u64) + 1);
-        let _ = limited.read_to_string(&mut body);
+        if let Err(err) = limited.read_to_string(&mut body) {
+            let (status, code, msg) = if err.kind() == std::io::ErrorKind::TimedOut {
+                (408u16, "REQUEST_TIMEOUT", "Request body read timed out")
+            } else {
+                (
+                    400u16,
+                    "INVALID_BODY",
+                    "Incomplete or invalid UTF-8 request body",
+                )
+            };
+            let err_body = json_error(code, msg);
+            let response = with_security_headers(
+                Response::from_string(&err_body)
+                    .with_status_code(status)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "Access-Control-Allow-Origin",
+                            cors_origin.as_bytes().to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let _ = request.respond(response);
+            mt.record_request(method.as_str(), status);
+            return None;
+        }
     }
     // Stamp bytes_in for the shipper's per-request rollup. The
     // central dispatch loop is the only path that reads the body,

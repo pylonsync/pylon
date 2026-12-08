@@ -13,12 +13,14 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{mpsc, Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
@@ -35,9 +37,34 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 /// switching to chunked/streamed delivery via an async channel.
 const EAGER_BODY_MAX_BYTES: usize = 1024 * 1024;
 
-/// Idle / header-read timeout for HTTP/1.x connections (Slowloris defense and
-/// keep-alive idle eviction).
+/// Idle / header-read timeout for HTTP/1.x connections and initial protocol
+/// detection (Slowloris defense and keep-alive idle eviction).
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Fixed-length request bodies up to this size are read asynchronously before
+/// enqueueing the request into the synchronous worker pool, preventing slow
+/// small-body clients from tying up dispatch slots and rejecting truncated
+/// small uploads before routing.
+const SMALL_BODY_PREBUFFER_MAX: usize = 1024;
+
+/// Deadline for pre-buffering a small (`<= 1 KiB`) fixed-length request body.
+const SMALL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-chunk idle timeout while streaming a larger or chunked request body on
+/// a synchronous worker thread.
+const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum total duration allowed to read a single request body on a worker
+/// thread before timing out and releasing the dispatch slot.
+const BODY_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum consecutive accept errors on a listener before exiting the accept
+/// loop and signaling listener failure when no healthy listener remains.
+const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 64;
+
+/// Maximum time an aborted streaming response waits for previously queued
+/// frames to make socket write progress before forcing abrupt termination.
+const STREAM_ABORT_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Shared multi-thread Tokio runtime dedicated to HTTP socket I/O.
 ///
@@ -410,20 +437,94 @@ impl Response<io::Empty> {
 }
 
 // ---------------------------------------------------------------------------
-// Hyper response body & streaming handle
+// Connection write-progress tracker & Hyper response body
 // ---------------------------------------------------------------------------
+
+struct WriteTracker {
+    bytes_written: AtomicU64,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WriteTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes_written: AtomicU64::new(0),
+            waker: Mutex::new(None),
+        })
+    }
+
+    fn progress(&self) -> u64 {
+        self.bytes_written.load(Ordering::Acquire)
+    }
+
+    fn record_write(&self, n: usize) {
+        if n > 0 {
+            self.bytes_written.fetch_add(n as u64, Ordering::Release);
+            if let Some(w) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn register_waker(&self, waker: &Waker) {
+        *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker.clone());
+    }
+}
+
+struct TrackedStream<S> {
+    inner: S,
+    tracker: Arc<WriteTracker>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TrackedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll {
+            self.tracker.record_write(n);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct PendingAbort {
+    err: io::Error,
+    target_progress: u64,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
 
 enum TransportBody {
     Empty,
     Full(Option<Bytes>),
     Stream {
         rx: tokio_mpsc::Receiver<Result<Bytes, io::Error>>,
+        aborted: Arc<AtomicBool>,
+        write_tracker: Option<Arc<WriteTracker>>,
         finished: bool,
-        /// Deferred stream error held for one poll turn after delivering data
-        /// frames so hyper flushes already-buffered headers and chunks to the
-        /// socket before aborting the connection.
-        pending_err: Option<io::Error>,
+        pending_abort: Option<PendingAbort>,
         delivered_since_pending: bool,
+        progress_at_last_frame: u64,
     },
 }
 
@@ -443,16 +544,34 @@ impl Body for TransportBody {
             },
             TransportBody::Stream {
                 rx,
+                aborted,
+                write_tracker,
                 finished,
-                pending_err,
+                pending_abort,
                 delivered_since_pending,
+                progress_at_last_frame,
             } => {
                 if *finished {
                     return Poll::Ready(None);
                 }
-                if let Some(err) = pending_err.take() {
-                    *finished = true;
-                    return Poll::Ready(Some(Err(err)));
+                if let Some(mut pa) = pending_abort.take() {
+                    let progressed = write_tracker
+                        .as_ref()
+                        .is_none_or(|t| t.progress() > pa.target_progress);
+                    if progressed || pa.deadline.as_mut().poll(cx).is_ready() {
+                        *finished = true;
+                        return Poll::Ready(Some(Err(pa.err)));
+                    }
+                    if let Some(t) = write_tracker.as_ref() {
+                        t.register_waker(cx.waker());
+                        // Re-check after registering waker to avoid missed wakeups.
+                        if t.progress() > pa.target_progress {
+                            *finished = true;
+                            return Poll::Ready(Some(Err(pa.err)));
+                        }
+                    }
+                    *pending_abort = Some(pa);
+                    return Poll::Pending;
                 }
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some(Ok(bytes))) => {
@@ -461,14 +580,29 @@ impl Body for TransportBody {
                             Poll::Pending
                         } else {
                             *delivered_since_pending = true;
+                            *progress_at_last_frame =
+                                write_tracker.as_ref().map_or(0, |t| t.progress());
                             Poll::Ready(Some(Ok(Frame::data(bytes))))
                         }
                     }
                     Poll::Ready(Some(Err(err))) => {
-                        if *delivered_since_pending {
+                        let need_flush = *delivered_since_pending
+                            && write_tracker
+                                .as_ref()
+                                .is_some_and(|t| t.progress() <= *progress_at_last_frame);
+                        if need_flush {
                             *delivered_since_pending = false;
-                            *pending_err = Some(err);
-                            cx.waker().wake_by_ref();
+                            if let Some(t) = write_tracker.as_ref() {
+                                t.register_waker(cx.waker());
+                            }
+                            let mut deadline =
+                                Box::pin(tokio::time::sleep(STREAM_ABORT_FLUSH_TIMEOUT));
+                            let _ = deadline.as_mut().poll(cx);
+                            *pending_abort = Some(PendingAbort {
+                                err,
+                                target_progress: *progress_at_last_frame,
+                                deadline,
+                            });
                             Poll::Pending
                         } else {
                             *finished = true;
@@ -476,8 +610,35 @@ impl Body for TransportBody {
                         }
                     }
                     Poll::Ready(None) => {
-                        *finished = true;
-                        Poll::Ready(None)
+                        if aborted.load(Ordering::Acquire) {
+                            let err =
+                                io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted");
+                            let need_flush = *delivered_since_pending
+                                && write_tracker
+                                    .as_ref()
+                                    .is_some_and(|t| t.progress() <= *progress_at_last_frame);
+                            if need_flush {
+                                *delivered_since_pending = false;
+                                if let Some(t) = write_tracker.as_ref() {
+                                    t.register_waker(cx.waker());
+                                }
+                                let mut deadline =
+                                    Box::pin(tokio::time::sleep(STREAM_ABORT_FLUSH_TIMEOUT));
+                                let _ = deadline.as_mut().poll(cx);
+                                *pending_abort = Some(PendingAbort {
+                                    err,
+                                    target_progress: *progress_at_last_frame,
+                                    deadline,
+                                });
+                                Poll::Pending
+                            } else {
+                                *finished = true;
+                                Poll::Ready(Some(Err(err)))
+                            }
+                        } else {
+                            *finished = true;
+                            Poll::Ready(None)
+                        }
                     }
                     Poll::Pending => {
                         *delivered_since_pending = false;
@@ -512,10 +673,11 @@ impl Body for TransportBody {
 /// writes and flushes it immediately over HTTP/1.1 (chunked), HTTP/1.0
 /// (close-delimited), or HTTP/2 (`DATA` frames). Calling [`finish`] emits the
 /// clean stream terminator (`0\r\n\r\n` / close / `END_STREAM`); calling
-/// [`abort`] signals a stream error so `hyper` terminates the response without
-/// a terminal chunk (or sends `RST_STREAM` on HTTP/2).
+/// [`abort`] signals a stream error without blocking so `hyper` terminates the
+/// response without a terminal chunk (or sends `RST_STREAM` on HTTP/2).
 pub struct ResponseStream {
     tx: Option<tokio_mpsc::Sender<Result<Bytes, io::Error>>>,
+    aborted: Arc<AtomicBool>,
 }
 
 impl ResponseStream {
@@ -542,13 +704,12 @@ impl ResponseStream {
 
     /// Abort the response mid-stream so the client observes truncation rather
     /// than a clean EOF (no HTTP/1.1 terminal chunk; HTTP/2 `RST_STREAM`).
+    /// Non-blocking even when a stalled peer has filled the body channel.
     pub fn abort(mut self) {
+        self.aborted.store(true, Ordering::Release);
         if let Some(tx) = self.tx.take() {
             let err = io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted");
-            // Best effort: if the channel is full, try_send may miss; use
-            // blocking_send so hyper receives the abort signal unless the
-            // receiver already dropped.
-            let _ = tx.blocking_send(Err(err));
+            let _ = tx.try_send(Err(err));
         }
     }
 }
@@ -662,6 +823,7 @@ struct HyperBodyReader {
     body: hyper::body::Incoming,
     buf: Bytes,
     eof: bool,
+    deadline: std::time::Instant,
 }
 
 impl Read for HyperBodyReader {
@@ -679,9 +841,35 @@ impl Read for HyperBodyReader {
             return Ok(0);
         }
         loop {
-            let next = self.rt.block_on(std::future::poll_fn(|cx| {
-                Pin::new(&mut self.body).poll_frame(cx)
-            }));
+            let now = std::time::Instant::now();
+            if now >= self.deadline {
+                self.eof = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request body read exceeded deadline",
+                ));
+            }
+            let wait = self
+                .deadline
+                .saturating_duration_since(now)
+                .min(BODY_READ_IDLE_TIMEOUT);
+            let next = self.rt.block_on(async {
+                tokio::time::timeout(
+                    wait,
+                    std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)),
+                )
+                .await
+            });
+            let next = match next {
+                Ok(frame_opt) => frame_opt,
+                Err(_) => {
+                    self.eof = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request body read timed out",
+                    ));
+                }
+            };
             match next {
                 None => {
                     self.eof = true;
@@ -711,6 +899,54 @@ impl Read for HyperBodyReader {
     }
 }
 
+/// Normalize HTTP/2 split `Cookie` header fields per RFC 9113 §8.2.3 by
+/// joining multiple `Cookie` entries with `"; "` before exposing headers to
+/// HTTP/1.1-style route and session readers.
+fn normalize_http2_cookies(headers: &mut HeaderMap) {
+    let cookie_values: Vec<&[u8]> = headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .map(|value| value.as_bytes())
+        .collect();
+    if cookie_values.len() > 1 {
+        let joined = cookie_values.join(&b"; "[..]);
+        if let Ok(value) = HttpHeaderValue::from_bytes(&joined) {
+            headers.remove(http::header::COOKIE);
+            headers.insert(http::header::COOKIE, value);
+        }
+    }
+}
+
+/// Collect a small fixed-length request body asynchronously before handing the
+/// request to the synchronous worker pool. Returns `Err(408)` on timeout or
+/// `Err(400)` on premature EOF / stream error / size mismatch.
+async fn collect_small_body(
+    mut body: hyper::body::Incoming,
+    expected_len: usize,
+) -> Result<Vec<u8>, http::StatusCode> {
+    let collect = async {
+        let mut out = Vec::with_capacity(expected_len);
+        while let Some(frame_res) =
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        {
+            let frame = frame_res.map_err(|_| http::StatusCode::BAD_REQUEST)?;
+            if let Ok(data) = frame.into_data() {
+                if out.len().saturating_add(data.len()) > expected_len {
+                    return Err(http::StatusCode::BAD_REQUEST);
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        if out.len() != expected_len {
+            return Err(http::StatusCode::BAD_REQUEST);
+        }
+        Ok(out)
+    };
+    tokio::time::timeout(SMALL_BODY_READ_TIMEOUT, collect)
+        .await
+        .map_err(|_| http::StatusCode::REQUEST_TIMEOUT)?
+}
+
 // ---------------------------------------------------------------------------
 // Request
 // ---------------------------------------------------------------------------
@@ -719,6 +955,7 @@ struct LiveResponder {
     tx: oneshot::Sender<http::Response<TransportBody>>,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
     rt: tokio::runtime::Handle,
+    write_tracker: Arc<WriteTracker>,
 }
 
 struct RequestInner {
@@ -743,27 +980,25 @@ struct RequestInner {
 pub struct Request(Box<RequestInner>);
 
 impl Request {
-    fn from_hyper(
-        mut req: hyper::Request<hyper::body::Incoming>,
+    fn from_parts_and_body(
+        mut parts: http::request::Parts,
+        body: RequestBody,
+        body_length: Option<usize>,
+        on_upgrade: Option<hyper::upgrade::OnUpgrade>,
         remote_addr: SocketAddr,
         tx: oneshot::Sender<http::Response<TransportBody>>,
         rt: tokio::runtime::Handle,
+        write_tracker: Arc<WriteTracker>,
     ) -> Self {
-        let on_upgrade = if req.headers().contains_key(http::header::UPGRADE) {
-            Some(hyper::upgrade::on(&mut req))
-        } else {
-            None
-        };
-        let (mut parts, body) = req.into_parts();
         let method = Method::from_http(&parts.method);
         let http_version = HTTPVersion::from_http(parts.version);
 
-        // HTTP/2 carries the request host in `:authority` and fills `uri`
-        // with scheme + authority + path; normalize `url` to path+query and
-        // expose `:authority` as `Host` when no explicit `Host` header exists
-        // so downstream route, CORS, and CSRF checks behave identically on
-        // HTTP/1.1 and HTTP/2.
+        // HTTP/2 carries the request host in `:authority`, fills `uri` with
+        // scheme + authority + path, and permits split `Cookie` header fields
+        // (RFC 9113 §8.2.3). Normalize all three so downstream routing, auth,
+        // CORS, and CSRF checks behave identically on HTTP/1.1 and HTTP/2.
         let url = if parts.version == http::Version::HTTP_2 {
+            normalize_http2_cookies(&mut parts.headers);
             if !parts.headers.contains_key(http::header::HOST) {
                 if let Some(auth) = parts.uri.authority() {
                     if let Ok(val) = HttpHeaderValue::from_str(auth.as_str()) {
@@ -780,17 +1015,6 @@ impl Request {
             parts.uri.to_string()
         };
 
-        let body_length = if let Some(cl) = parts.headers.get(http::header::CONTENT_LENGTH) {
-            cl.to_str()
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        } else {
-            body.size_hint()
-                .exact()
-                .and_then(|n| usize::try_from(n).ok())
-        };
-
         Self(Box::new(RequestInner {
             method,
             url,
@@ -799,13 +1023,13 @@ impl Request {
             remote_addr: Some(remote_addr),
             http_version,
             body_length,
-            body: RequestBody::Hyper(HyperBodyReader {
-                rt: rt.clone(),
-                body,
-                buf: Bytes::new(),
-                eof: false,
+            body,
+            responder: Some(LiveResponder {
+                tx,
+                on_upgrade,
+                rt,
+                write_tracker,
             }),
-            responder: Some(LiveResponder { tx, on_upgrade, rt }),
         }))
     }
 
@@ -905,7 +1129,16 @@ impl Request {
             Some(len) if len <= EAGER_BODY_MAX_BYTES => {
                 let mut buf = Vec::with_capacity(len);
                 response.reader.take(len as u64).read_to_end(&mut buf)?;
-                builder = builder.header(http::header::CONTENT_LENGTH, buf.len().to_string());
+                if buf.len() != len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "response body ended early: declared {len} bytes, read {}",
+                            buf.len()
+                        ),
+                    ));
+                }
+                builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
                 let http_resp = builder
                     .body(TransportBody::Full(Some(Bytes::from(buf))))
                     .map_err(io::Error::other)?;
@@ -921,12 +1154,16 @@ impl Request {
                     builder = builder.header(http::header::CONNECTION, "close");
                 }
                 let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(16);
+                let aborted = Arc::new(AtomicBool::new(false));
                 let http_resp = builder
                     .body(TransportBody::Stream {
                         rx,
+                        aborted: Arc::clone(&aborted),
+                        write_tracker: Some(Arc::clone(&responder.write_tracker)),
                         finished: false,
-                        pending_err: None,
+                        pending_abort: None,
                         delivered_since_pending: false,
+                        progress_at_last_frame: 0,
                     })
                     .map_err(io::Error::other)?;
                 responder.tx.send(http_resp).map_err(|_| {
@@ -942,7 +1179,19 @@ impl Request {
                         None => chunk_buf.len(),
                     };
                     match response.reader.read(&mut chunk_buf[..max_read]) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            if let Some(missing) = remaining.filter(|&r| r > 0) {
+                                aborted.store(true, Ordering::Release);
+                                let err = io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!("response body truncated: {missing} bytes remaining"),
+                                );
+                                let _ =
+                                    tx.try_send(Err(io::Error::new(err.kind(), err.to_string())));
+                                return Err(err);
+                            }
+                            break;
+                        }
                         Ok(n) => {
                             if let Some(r) = &mut remaining {
                                 *r -= n;
@@ -959,7 +1208,8 @@ impl Request {
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            let _ = tx.blocking_send(Err(io::Error::new(e.kind(), e.to_string())));
+                            aborted.store(true, Ordering::Release);
+                            let _ = tx.try_send(Err(io::Error::new(e.kind(), e.to_string())));
                             return Err(e);
                         }
                     }
@@ -980,9 +1230,13 @@ impl Request {
         close_connection: bool,
     ) -> io::Result<ResponseStream> {
         let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(32);
+        let aborted = Arc::new(AtomicBool::new(false));
         let inner = *self.0;
         let Some(responder) = inner.responder else {
-            return Ok(ResponseStream { tx: Some(tx) });
+            return Ok(ResponseStream {
+                tx: Some(tx),
+                aborted,
+            });
         };
         let status = http::StatusCode::from_u16(status_code.0)
             .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
@@ -1013,16 +1267,22 @@ impl Request {
         let http_resp = builder
             .body(TransportBody::Stream {
                 rx,
+                aborted: Arc::clone(&aborted),
+                write_tracker: Some(Arc::clone(&responder.write_tracker)),
                 finished: false,
-                pending_err: None,
+                pending_abort: None,
                 delivered_since_pending: false,
+                progress_at_last_frame: 0,
             })
             .map_err(io::Error::other)?;
         responder
             .tx
             .send(http_resp)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))?;
-        Ok(ResponseStream { tx: Some(tx) })
+        Ok(ResponseStream {
+            tx: Some(tx),
+            aborted,
+        })
     }
 
     /// Perform an HTTP `101 Switching Protocols` upgrade and return a
@@ -1050,6 +1310,7 @@ impl Request {
                     tx: responder.tx,
                     on_upgrade: Some(on_upgrade),
                     rt: responder.rt,
+                    write_tracker: responder.write_tracker,
                 });
                 return Err(self);
             }
@@ -1214,6 +1475,7 @@ impl ListenAddr {
 enum QueueItem {
     Request(Request),
     Unblock,
+    ListenerFailed,
 }
 
 struct AcceptGroup {
@@ -1259,14 +1521,17 @@ impl Server {
             }
         }
 
+        let active_listeners = Arc::new(AtomicUsize::new(tokio_listeners.len()));
         let mut handles = Vec::with_capacity(tokio_listeners.len());
         for listener in tokio_listeners {
             let mut task_stop = stop_rx.clone();
             let task_tx = tx.clone();
             let task_handle = handle.clone();
             let task_closed = closed_tx.clone();
+            let task_active = Arc::clone(&active_listeners);
             let jh = handle.spawn(async move {
                 let _closed_guard = task_closed;
+                let mut consecutive_errors: u32 = 0;
                 loop {
                     let accepted = tokio::select! {
                         biased;
@@ -1275,11 +1540,31 @@ impl Server {
                     };
                     match accepted {
                         Ok((stream, peer_addr)) => {
+                            consecutive_errors = 0;
                             let _ = stream.set_nodelay(true);
                             let conn_tx = task_tx.clone();
                             let conn_rt = task_handle.clone();
                             task_handle.spawn(async move {
-                                let io = TokioIo::new(stream);
+                                // Bound the pre-protocol-detection idle window so a peer that
+                                // connects and sends zero bytes cannot pin a socket and task
+                                // beyond `HTTP1_HEADER_READ_TIMEOUT`. Healthy SSE and WebSocket
+                                // connections pass this gate on their very first byte.
+                                let mut first_byte = [0u8; 1];
+                                match tokio::time::timeout(
+                                    HTTP1_HEADER_READ_TIMEOUT,
+                                    stream.peek(&mut first_byte),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(n)) if n > 0 => {}
+                                    _ => return,
+                                }
+
+                                let tracker = WriteTracker::new();
+                                let io = TokioIo::new(TrackedStream {
+                                    inner: stream,
+                                    tracker: Arc::clone(&tracker),
+                                });
                                 let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                                 builder
                                     .http1()
@@ -1293,14 +1578,83 @@ impl Server {
                                     .keep_alive_interval(Some(Duration::from_secs(30)))
                                     .keep_alive_timeout(Duration::from_secs(10));
                                 let svc = service_fn(
-                                    move |req: hyper::Request<hyper::body::Incoming>| {
+                                    move |mut req: hyper::Request<hyper::body::Incoming>| {
                                         let req_tx = conn_tx.clone();
                                         let req_rt = conn_rt.clone();
+                                        let req_tracker = Arc::clone(&tracker);
                                         async move {
+                                            let on_upgrade = if req
+                                                .headers()
+                                                .contains_key(http::header::UPGRADE)
+                                            {
+                                                Some(hyper::upgrade::on(&mut req))
+                                            } else {
+                                                None
+                                            };
+                                            let (parts, incoming) = req.into_parts();
+                                            let body_length = if let Some(cl) =
+                                                parts.headers.get(http::header::CONTENT_LENGTH)
+                                            {
+                                                cl.to_str()
+                                                    .ok()
+                                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                                                    .map(|n| {
+                                                        usize::try_from(n).unwrap_or(usize::MAX)
+                                                    })
+                                            } else {
+                                                incoming
+                                                    .size_hint()
+                                                    .exact()
+                                                    .and_then(|n| usize::try_from(n).ok())
+                                            };
+
+                                            // Pre-read small fixed-length bodies asynchronously
+                                            // before admitting the request into the synchronous
+                                            // worker pool so slow/truncated small uploads never
+                                            // consume dispatch slots or reach route handlers.
+                                            let req_body = if on_upgrade.is_none()
+                                                && body_length.is_some_and(|n| {
+                                                    n > 0 && n <= SMALL_BODY_PREBUFFER_MAX
+                                                }) {
+                                                match collect_small_body(
+                                                    incoming,
+                                                    body_length.unwrap(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(bytes) => {
+                                                        RequestBody::Memory(Cursor::new(bytes))
+                                                    }
+                                                    Err(status) => {
+                                                        let resp = http::Response::builder()
+                                                            .status(status)
+                                                            .body(TransportBody::Empty)
+                                                            .unwrap();
+                                                        return Ok::<_, Infallible>(resp);
+                                                    }
+                                                }
+                                            } else {
+                                                RequestBody::Hyper(HyperBodyReader {
+                                                    rt: req_rt.clone(),
+                                                    body: incoming,
+                                                    buf: Bytes::new(),
+                                                    eof: false,
+                                                    deadline: std::time::Instant::now()
+                                                        + BODY_READ_TOTAL_TIMEOUT,
+                                                })
+                                            };
+
                                             let (resp_tx, resp_rx) =
                                                 oneshot::channel::<http::Response<TransportBody>>();
-                                            let wrapped = Request::from_hyper(
-                                                req, peer_addr, resp_tx, req_rt,
+                                            let wrapped = Request::from_parts_and_body(
+                                                parts,
+                                                req_body,
+                                                body_length,
+                                                on_upgrade,
+                                                peer_addr,
+                                                resp_tx,
+                                                req_rt,
+                                                req_tracker,
                                             );
                                             if req_tx.send(QueueItem::Request(wrapped)).is_err() {
                                                 let resp = http::Response::builder()
@@ -1328,13 +1682,21 @@ impl Server {
                             });
                         }
                         Err(_) => {
-                            // Transient accept error (aborted peer, EMFILE, macOS
-                            // dual-stack reset): never terminate the accept loop.
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            if consecutive_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                                // Listener appears permanently unusable: exit this accept
+                                // task and notify the receive loop if no healthy listener
+                                // remains so `server.rs` can rebuild the listener.
+                                break;
+                            }
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }
                 }
                 drop(listener);
+                if !*task_stop.borrow() && task_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = task_tx.send(QueueItem::ListenerFailed);
+                }
             });
             handles.push(jh);
         }
@@ -1369,6 +1731,7 @@ impl Server {
         match rx.recv() {
             Ok(QueueItem::Request(req)) => Ok(req),
             Ok(QueueItem::Unblock) => Err(io::Error::new(io::ErrorKind::Interrupted, "unblocked")),
+            Ok(QueueItem::ListenerFailed) => Err(io::Error::other("HTTP listener failed")),
             Err(_) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "server closed")),
         }
     }
@@ -1378,6 +1741,7 @@ impl Server {
         match rx.recv_timeout(timeout) {
             Ok(QueueItem::Request(req)) => Ok(Some(req)),
             Ok(QueueItem::Unblock) => Ok(None),
+            Ok(QueueItem::ListenerFailed) => Err(io::Error::other("HTTP listener failed")),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(io::Error::new(io::ErrorKind::BrokenPipe, "server closed"))
@@ -1497,5 +1861,23 @@ mod tests {
     #[should_panic(expected = "invalid HTTP extension method")]
     fn test_request_rejects_non_ascii_extension_method() {
         let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
+    }
+
+    #[test]
+    fn http2_split_cookie_headers_are_joined_with_semicolon_space() {
+        let mut headers = HeaderMap::new();
+        headers.append(http::header::COOKIE, HttpHeaderValue::from_static("a=1"));
+        headers.append(
+            http::header::COOKIE,
+            HttpHeaderValue::from_static("pylon_session=tok123"),
+        );
+        headers.append(http::header::COOKIE, HttpHeaderValue::from_static("c=3"));
+        normalize_http2_cookies(&mut headers);
+        let all: Vec<&str> = headers
+            .get_all(http::header::COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(all, vec!["a=1; pylon_session=tok123; c=3"]);
     }
 }
