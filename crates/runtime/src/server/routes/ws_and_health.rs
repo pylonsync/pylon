@@ -324,10 +324,10 @@ pub(super) fn try_handle(
             }
         }
         let uri = url.to_string();
-        match request.upgrade_detached("websocket", response) {
-            Ok(stream) => {
+        match request.upgrade_async("websocket", response) {
+            Ok(upgrade) => {
                 crate::shard_ws::serve_upgraded(
-                    stream,
+                    upgrade,
                     guard,
                     uri,
                     headers,
@@ -336,9 +336,8 @@ pub(super) fn try_handle(
                 );
                 mt.record_request("GET", 101);
             }
-            // TLS terminated by pylon itself, or a Unix socket: the
-            // socket cannot leave tiny_http. Terminate TLS at a proxy,
-            // or connect to the shard port.
+            // HTTP/2 or non-upgrade connection: cannot perform HTTP/1.1 101
+            // upgrade on this connection.
             Err(request) => {
                 respond_json(
                         request,

@@ -3341,10 +3341,16 @@ pub fn handle_http_upgrade(
             response = response.with_header(h);
         }
     }
-    // Vendored tiny_http: take the connection's halves SEPARATELY so
-    // the reader can block in read() forever while the writer thread
-    // delivers broadcasts instantly (see WriteHalfStream below).
-    let (reader, writer) = request.upgrade_split("websocket", response);
+    // Take the upgraded connection's read and write halves separately so the
+    // reader can block in read() forever while the writer thread delivers
+    // broadcasts instantly (see WriteHalfStream below).
+    let (reader, writer) = match request.upgrade_split("websocket", response) {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::warn!("[ws] HTTP WebSocket upgrade failed: {e}");
+            return;
+        }
+    };
     let stream: Box<dyn WsStream> = Box::new(ReadHalfStream(reader));
     let max_frame: usize = std::env::var("PYLON_WS_MAX_FRAME")
         .ok()

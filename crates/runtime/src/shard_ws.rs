@@ -140,10 +140,10 @@ pub fn admit_main_port(ip: std::net::IpAddr) -> Option<IpConnGuard> {
 }
 
 /// Run a shard connection that arrived on the main HTTP port at `/shard`.
-/// The server has already sent the 101 and detached `stream` from its HTTP
-/// stack; `uri` and `headers` are the upgrade request's.
+/// The server has already sent the 101 and handed over `upgrade`; `uri` and
+/// `headers` are the upgrade request's.
 pub fn serve_upgraded(
-    stream: std::net::TcpStream,
+    upgrade: crate::http_transport::PendingUpgrade,
     guard: IpConnGuard,
     uri: String,
     headers: Vec<(String, String)>,
@@ -151,17 +151,12 @@ pub fn serve_upgraded(
     auth: Arc<AuthResolver>,
 ) {
     let Some(rt) = runtime() else { return };
-    if let Err(e) = stream.set_nonblocking(true) {
-        tracing::warn!("[shard-ws] could not make the socket non-blocking: {e}");
-        return;
-    }
-    let _ = stream.set_nodelay(true);
     rt.spawn(async move {
         let _guard = guard;
-        let stream = match tokio::net::TcpStream::from_std(stream) {
+        let stream = match upgrade.into_stream().await {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("[shard-ws] could not register the socket: {e}");
+                tracing::warn!("[shard-ws] upgraded stream failed: {e}");
                 return;
             }
         };
@@ -184,24 +179,22 @@ pub fn serve_upgraded(
 /// goes to the client first; then bytes flow both ways until either side
 /// closes.
 pub fn splice(
-    client: std::net::TcpStream,
+    upgrade: crate::http_transport::PendingUpgrade,
     upstream: std::net::TcpStream,
     early: Vec<u8>,
     slot: Option<Box<dyn Send>>,
 ) {
     let Some(rt) = runtime() else { return };
-    for s in [&client, &upstream] {
-        if let Err(e) = s.set_nonblocking(true) {
-            tracing::warn!("[shard-ws] could not make the socket non-blocking: {e}");
-            return;
-        }
-        let _ = s.set_nodelay(true);
+    if let Err(e) = upstream.set_nonblocking(true) {
+        tracing::warn!("[shard-ws] could not make the upstream socket non-blocking: {e}");
+        return;
     }
+    let _ = upstream.set_nodelay(true);
     rt.spawn(async move {
         use tokio::io::AsyncWriteExt;
         let _slot = slot;
         let (mut client, mut upstream) = match (
-            tokio::net::TcpStream::from_std(client),
+            upgrade.into_stream().await,
             tokio::net::TcpStream::from_std(upstream),
         ) {
             (Ok(c), Ok(u)) => (c, u),
@@ -523,12 +516,15 @@ fn read_handshake<'a>(
 }
 
 /// One shard connection after the WebSocket handshake.
-async fn run_connection(
-    ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+async fn run_connection<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
     params: HandshakeParams,
     registry: Arc<dyn DynShardRegistry>,
     auth: Arc<AuthResolver>,
-) -> ConnectionEnd {
+) -> ConnectionEnd
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let query = params
         .uri
         .split_once('?')
@@ -851,12 +847,12 @@ async fn run_connection(
     end
 }
 
-type WsSink = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    Message,
->;
+type WsSink<S> = futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>;
 
-async fn close_with(sink: &mut WsSink, code: CloseCode, reason: String) {
+async fn close_with<S>(sink: &mut WsSink<S>, code: CloseCode, reason: String)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let _ = sink
         .send(Message::Close(Some(CloseFrame {
             code,

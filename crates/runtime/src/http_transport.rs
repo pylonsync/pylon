@@ -2,19 +2,62 @@
 //!
 //! All server, route, frontend, WebSocket-upgrade, image-optimization, and
 //! cache-server code talks to the types in this module (`Server`, `Request`,
-//! `Response`, `Header`, `Method`, `StatusCode`, `HTTPVersion`, `TestRequest`)
-//! rather than importing a concrete HTTP server crate directly.
+//! `Response`, `ResponseStream`, `PendingUpgrade`, `UpgradedStream`, `Header`,
+//! `Method`, `StatusCode`, `HTTPVersion`, `TestRequest`) rather than importing
+//! a concrete HTTP server crate directly.
 //!
-//! Currently backed by `tiny_http`; keeping the concrete transport quarantined
-//! here allows swapping the underlying server engine (e.g. to `hyper` 1.x)
-//! without rewriting the ~20 route, frontend, and middleware modules.
+//! Backed by `hyper` 1.x + Tokio (`http1` + `http2` via `hyper-util`'s auto
+//! connection builder), accepting across all bound listeners asynchronously
+//! while preserving a simple synchronous `Server::recv` / `Request::respond`
+//! boundary for the runtime's request worker pool.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+use bytes::{Buf, Bytes};
+use http::header::{HeaderName, HeaderValue as HttpHeaderValue};
+use http::HeaderMap;
+use http_body::{Body, Frame, SizeHint};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
+
+/// Maximum buffered response size read eagerly on the handler thread before
+/// switching to chunked/streamed delivery via an async channel.
+const EAGER_BODY_MAX_BYTES: usize = 1024 * 1024;
+
+/// Idle / header-read timeout for HTTP/1.x connections (Slowloris defense and
+/// keep-alive idle eviction).
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Shared multi-thread Tokio runtime dedicated to HTTP socket I/O.
+///
+/// Process-wide and lazy so tests that spin up dozens of ephemeral `Server`s
+/// do not multiply OS thread pools, while production workloads get a dedicated
+/// I/O reactor isolated from synchronous SQLite / SSR / WASM workers.
+fn http_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("pylon-http-io")
+            .enable_all()
+            .build()
+            .expect("failed to initialize HTTP transport Tokio runtime")
+    })
+}
 
 /// HTTP status code (e.g. `200`, `404`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,6 +78,19 @@ impl From<i32> for StatusCode {
 /// HTTP protocol version `(major, minor)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HTTPVersion(pub u8, pub u8);
+
+impl HTTPVersion {
+    fn from_http(v: http::Version) -> Self {
+        match v {
+            http::Version::HTTP_09 => Self(0, 9),
+            http::Version::HTTP_10 => Self(1, 0),
+            http::Version::HTTP_11 => Self(1, 1),
+            http::Version::HTTP_2 => Self(2, 0),
+            http::Version::HTTP_3 => Self(3, 0),
+            _ => Self(1, 1),
+        }
+    }
+}
 
 /// Returns true iff `b` is a valid HTTP token character (`tchar`, RFC 9110 §5.6.2).
 fn is_http_tchar(b: u8) -> bool {
@@ -89,39 +145,27 @@ impl Method {
         }
     }
 
-    fn from_tiny(m: &tiny_http::Method) -> Self {
-        match m {
-            tiny_http::Method::Get => Method::Get,
-            tiny_http::Method::Head => Method::Head,
-            tiny_http::Method::Post => Method::Post,
-            tiny_http::Method::Put => Method::Put,
-            tiny_http::Method::Delete => Method::Delete,
-            tiny_http::Method::Connect => Method::Connect,
-            tiny_http::Method::Options => Method::Options,
-            tiny_http::Method::Trace => Method::Trace,
-            tiny_http::Method::Patch => Method::Patch,
-            tiny_http::Method::NonStandard(s) => Method::NonStandard(s.as_str().to_string()),
+    fn from_http(m: &http::Method) -> Self {
+        match *m {
+            http::Method::GET => Method::Get,
+            http::Method::HEAD => Method::Head,
+            http::Method::POST => Method::Post,
+            http::Method::PUT => Method::Put,
+            http::Method::DELETE => Method::Delete,
+            http::Method::CONNECT => Method::Connect,
+            http::Method::OPTIONS => Method::Options,
+            http::Method::TRACE => Method::Trace,
+            http::Method::PATCH => Method::Patch,
+            _ => Method::NonStandard(m.as_str().to_string()),
         }
     }
 
-    fn to_tiny(&self) -> tiny_http::Method {
-        match self {
-            Method::Get => tiny_http::Method::Get,
-            Method::Head => tiny_http::Method::Head,
-            Method::Post => tiny_http::Method::Post,
-            Method::Put => tiny_http::Method::Put,
-            Method::Delete => tiny_http::Method::Delete,
-            Method::Connect => tiny_http::Method::Connect,
-            Method::Options => tiny_http::Method::Options,
-            Method::Trace => tiny_http::Method::Trace,
-            Method::Patch => tiny_http::Method::Patch,
-            Method::NonStandard(s) => {
-                assert!(
-                    !s.is_empty() && s.bytes().all(is_http_tchar),
-                    "invalid HTTP extension method: {s:?}"
-                );
-                tiny_http::Method::from_str(s).expect("validated ASCII HTTP token method")
-            }
+    fn validate_synthetic(&self) {
+        if let Method::NonStandard(s) = self {
+            assert!(
+                !s.is_empty() && s.bytes().all(is_http_tchar),
+                "invalid HTTP extension method: {s:?}"
+            );
         }
     }
 }
@@ -137,6 +181,7 @@ impl fmt::Display for Method {
 pub struct HeaderField(String);
 
 impl HeaderField {
+    #[allow(clippy::result_unit_err)]
     pub fn from_bytes<B: AsRef<[u8]>>(bytes: B) -> Result<Self, ()> {
         let raw = bytes.as_ref();
         if raw.is_empty() || !raw.iter().all(|&b| is_http_tchar(b)) {
@@ -186,12 +231,18 @@ impl FromStr for HeaderField {
 pub struct HeaderValue(String);
 
 impl HeaderValue {
+    #[allow(clippy::result_unit_err)]
     pub fn from_bytes<B: AsRef<[u8]>>(bytes: B) -> Result<Self, ()> {
         let raw = bytes.as_ref();
         if !raw
             .iter()
             .all(|&b| b.is_ascii() && b != b'\r' && b != b'\n' && b != 0)
         {
+            return Err(());
+        }
+        // Also ensure compatibility with `http::HeaderValue` (forbids CTLs
+        // other than HTAB).
+        if HttpHeaderValue::from_bytes(raw).is_err() {
             return Err(());
         }
         let s = std::str::from_utf8(raw).map_err(|_| ())?;
@@ -217,25 +268,17 @@ pub struct Header {
 }
 
 impl Header {
+    #[allow(clippy::result_unit_err)]
     pub fn from_bytes<B1: AsRef<[u8]>, B2: AsRef<[u8]>>(field: B1, value: B2) -> Result<Self, ()> {
         let field = HeaderField::from_bytes(field)?;
         let value = HeaderValue::from_bytes(value)?;
         Ok(Self { field, value })
     }
 
-    fn from_tiny(h: &tiny_http::Header) -> Self {
-        Self {
-            field: HeaderField(h.field.as_str().as_str().to_string()),
-            value: HeaderValue(h.value.as_str().to_string()),
-        }
-    }
-
-    fn to_tiny(&self) -> tiny_http::Header {
-        tiny_http::Header::from_bytes(
-            self.field.as_str().as_bytes(),
-            self.value.as_str().as_bytes(),
-        )
-        .expect("validated ASCII HTTP header")
+    fn to_http_pair(&self) -> Option<(HeaderName, HttpHeaderValue)> {
+        let name = HeaderName::from_bytes(self.field.as_str().as_bytes()).ok()?;
+        let val = HttpHeaderValue::from_bytes(self.value.as_str().as_bytes()).ok()?;
+        Some((name, val))
     }
 }
 
@@ -262,7 +305,6 @@ pub struct Response<R: Read> {
     headers: Vec<Header>,
     reader: R,
     data_length: Option<usize>,
-    chunked_threshold: Option<usize>,
 }
 
 impl<R: Read> Response<R> {
@@ -278,7 +320,6 @@ impl<R: Read> Response<R> {
             headers: Vec::with_capacity(headers.len() + additional_headers.unwrap_or(0)),
             reader: data,
             data_length,
-            chunked_threshold: None,
         };
         for h in headers {
             resp.add_header(h);
@@ -327,33 +368,12 @@ impl<R: Read> Response<R> {
         self
     }
 
-    pub fn with_chunked_threshold(mut self, threshold: usize) -> Self {
-        self.chunked_threshold = Some(threshold);
-        self
-    }
-
     pub fn status_code(&self) -> StatusCode {
         self.status_code
     }
 
     pub fn headers(&self) -> &[Header] {
         &self.headers
-    }
-
-    fn into_tiny(self) -> tiny_http::Response<R> {
-        let tiny_headers: Vec<tiny_http::Header> =
-            self.headers.iter().map(Header::to_tiny).collect();
-        let mut resp = tiny_http::Response::new(
-            tiny_http::StatusCode(self.status_code.0),
-            tiny_headers,
-            self.reader,
-            self.data_length,
-            None,
-        );
-        if let Some(threshold) = self.chunked_threshold {
-            resp = resp.with_chunked_threshold(threshold);
-        }
-        resp
     }
 }
 
@@ -389,154 +409,762 @@ impl Response<io::Empty> {
     }
 }
 
-/// An incoming HTTP request abstracted over the underlying transport.
-pub struct Request {
-    inner: tiny_http::Request,
-    method: Method,
-    /// Materialized lazily on the first `.headers()` call so rejected or
-    /// rate-limited requests never copy header strings before admission.
-    headers: OnceLock<Vec<Header>>,
-    http_version: HTTPVersion,
+// ---------------------------------------------------------------------------
+// Hyper response body & streaming handle
+// ---------------------------------------------------------------------------
+
+enum TransportBody {
+    Empty,
+    Full(Option<Bytes>),
+    Stream {
+        rx: tokio_mpsc::Receiver<Result<Bytes, io::Error>>,
+        finished: bool,
+        /// Deferred stream error held for one poll turn after delivering data
+        /// frames so hyper flushes already-buffered headers and chunks to the
+        /// socket before aborting the connection.
+        pending_err: Option<io::Error>,
+        delivered_since_pending: bool,
+    },
 }
 
-impl Request {
-    fn from_tiny(inner: tiny_http::Request) -> Self {
-        let method = Method::from_tiny(inner.method());
-        let v = inner.http_version();
-        let http_version = HTTPVersion(v.0, v.1);
-        Self {
-            inner,
-            method,
-            headers: OnceLock::new(),
-            http_version,
+impl Body for TransportBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            TransportBody::Empty => Poll::Ready(None),
+            TransportBody::Full(opt) => match opt.take() {
+                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
+                _ => Poll::Ready(None),
+            },
+            TransportBody::Stream {
+                rx,
+                finished,
+                pending_err,
+                delivered_since_pending,
+            } => {
+                if *finished {
+                    return Poll::Ready(None);
+                }
+                if let Some(err) = pending_err.take() {
+                    *finished = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                match rx.poll_recv(cx) {
+                    Poll::Ready(Some(Ok(bytes))) => {
+                        if bytes.is_empty() {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        } else {
+                            *delivered_since_pending = true;
+                            Poll::Ready(Some(Ok(Frame::data(bytes))))
+                        }
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        if *delivered_since_pending {
+                            *delivered_since_pending = false;
+                            *pending_err = Some(err);
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        } else {
+                            *finished = true;
+                            Poll::Ready(Some(Err(err)))
+                        }
+                    }
+                    Poll::Ready(None) => {
+                        *finished = true;
+                        Poll::Ready(None)
+                    }
+                    Poll::Pending => {
+                        *delivered_since_pending = false;
+                        Poll::Pending
+                    }
+                }
+            }
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            TransportBody::Empty => true,
+            TransportBody::Full(opt) => opt.as_ref().is_none_or(Bytes::is_empty),
+            TransportBody::Stream { finished, .. } => *finished,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            TransportBody::Empty => SizeHint::with_exact(0),
+            TransportBody::Full(Some(b)) => SizeHint::with_exact(b.len() as u64),
+            TransportBody::Full(None) => SizeHint::with_exact(0),
+            TransportBody::Stream { .. } => SizeHint::default(),
+        }
+    }
+}
+
+/// Unbuffered streaming response writer (SSE, shard relay, live-reload).
+///
+/// Every [`ResponseStream::send`] pushes a frame directly to `hyper`, which
+/// writes and flushes it immediately over HTTP/1.1 (chunked), HTTP/1.0
+/// (close-delimited), or HTTP/2 (`DATA` frames). Calling [`finish`] emits the
+/// clean stream terminator (`0\r\n\r\n` / close / `END_STREAM`); calling
+/// [`abort`] signals a stream error so `hyper` terminates the response without
+/// a terminal chunk (or sends `RST_STREAM` on HTTP/2).
+pub struct ResponseStream {
+    tx: Option<tokio_mpsc::Sender<Result<Bytes, io::Error>>>,
+}
+
+impl ResponseStream {
+    pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = &self.tx else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "response stream closed",
+            ));
+        };
+        tx.blocking_send(Ok(Bytes::copy_from_slice(bytes)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
+
+    /// Cleanly end the response body (emits HTTP/1.1 terminal chunk, closes
+    /// HTTP/1.0 close-delimited connection, or sets HTTP/2 `END_STREAM`).
+    pub fn finish(mut self) -> io::Result<()> {
+        self.tx.take();
+        Ok(())
+    }
+
+    /// Abort the response mid-stream so the client observes truncation rather
+    /// than a clean EOF (no HTTP/1.1 terminal chunk; HTTP/2 `RST_STREAM`).
+    pub fn abort(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let err = io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted");
+            // Best effort: if the channel is full, try_send may miss; use
+            // blocking_send so hyper receives the abort signal unless the
+            // receiver already dropped.
+            let _ = tx.blocking_send(Err(err));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket / protocol upgrade handles
+// ---------------------------------------------------------------------------
+
+/// A pending HTTP `101 Switching Protocols` upgrade whose response headers
+/// have already been dispatched to `hyper`.
+pub struct PendingUpgrade {
+    on_upgrade: hyper::upgrade::OnUpgrade,
+}
+
+impl PendingUpgrade {
+    /// Complete the upgrade asynchronously and return the raw duplex stream.
+    pub async fn into_stream(self) -> io::Result<UpgradedStream> {
+        let upgraded = self
+            .on_upgrade
+            .await
+            .map_err(|e| io::Error::other(format!("HTTP upgrade failed: {e}")))?;
+        Ok(UpgradedStream(TokioIo::new(upgraded)))
+    }
+}
+
+/// Async duplex I/O stream yielded by a completed HTTP `101` upgrade.
+pub struct UpgradedStream(TokioIo<hyper::upgrade::Upgraded>);
+
+impl AsyncRead for UpgradedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for UpgradedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+struct UpgradedReadBridge {
+    rt: tokio::runtime::Handle,
+    half: ReadHalf<UpgradedStream>,
+}
+
+impl Read for UpgradedReadBridge {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.rt.block_on(self.half.read(buf))
+    }
+}
+
+struct UpgradedWriteBridge {
+    rt: tokio::runtime::Handle,
+    half: WriteHalf<UpgradedStream>,
+}
+
+impl Write for UpgradedWriteBridge {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.rt.block_on(self.half.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.rt.block_on(self.half.flush())
+    }
+}
+
+impl Drop for UpgradedWriteBridge {
+    fn drop(&mut self) {
+        let _ = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), self.half.shutdown()).await
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request body reader bridge (hyper::body::Incoming -> std::io::Read)
+// ---------------------------------------------------------------------------
+
+enum RequestBody {
+    Hyper(HyperBodyReader),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl Read for RequestBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            RequestBody::Hyper(r) => r.read(buf),
+            RequestBody::Memory(c) => Read::read(c, buf),
+        }
+    }
+}
+
+struct HyperBodyReader {
+    rt: tokio::runtime::Handle,
+    body: hyper::body::Incoming,
+    buf: Bytes,
+    eof: bool,
+}
+
+impl Read for HyperBodyReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if !self.buf.is_empty() {
+            let n = self.buf.len().min(out.len());
+            out[..n].copy_from_slice(&self.buf[..n]);
+            self.buf.advance(n);
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        loop {
+            let next = self.rt.block_on(std::future::poll_fn(|cx| {
+                Pin::new(&mut self.body).poll_frame(cx)
+            }));
+            match next {
+                None => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Some(Ok(frame)) => {
+                    if let Ok(mut data) = frame.into_data() {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let n = data.len().min(out.len());
+                        out[..n].copy_from_slice(&data[..n]);
+                        data.advance(n);
+                        if !data.is_empty() {
+                            self.buf = data;
+                        }
+                        return Ok(n);
+                    }
+                    // Ignore trailing headers frame.
+                }
+                Some(Err(e)) => {
+                    self.eof = true;
+                    return Err(io::Error::other(e));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
+struct LiveResponder {
+    tx: oneshot::Sender<http::Response<TransportBody>>,
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    rt: tokio::runtime::Handle,
+}
+
+struct RequestInner {
+    method: Method,
+    url: String,
+    raw_headers: HeaderMap,
+    /// Materialized lazily on the first `.headers()` call so rejected or
+    /// rate-limited requests never copy header strings before admission.
+    headers_cache: OnceLock<Vec<Header>>,
+    remote_addr: Option<SocketAddr>,
+    http_version: HTTPVersion,
+    body_length: Option<usize>,
+    body: RequestBody,
+    responder: Option<LiveResponder>,
+}
+
+/// An incoming HTTP request abstracted over the underlying transport.
+///
+/// Heap-boxed so moving `Request` across route handlers (`Option<Request>` /
+/// `Result<(), Request>`) is a single pointer move rather than copying the
+/// full header map and body reader on the stack.
+pub struct Request(Box<RequestInner>);
+
+impl Request {
+    fn from_hyper(
+        mut req: hyper::Request<hyper::body::Incoming>,
+        remote_addr: SocketAddr,
+        tx: oneshot::Sender<http::Response<TransportBody>>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        let on_upgrade = if req.headers().contains_key(http::header::UPGRADE) {
+            Some(hyper::upgrade::on(&mut req))
+        } else {
+            None
+        };
+        let (mut parts, body) = req.into_parts();
+        let method = Method::from_http(&parts.method);
+        let http_version = HTTPVersion::from_http(parts.version);
+
+        // HTTP/2 carries the request host in `:authority` and fills `uri`
+        // with scheme + authority + path; normalize `url` to path+query and
+        // expose `:authority` as `Host` when no explicit `Host` header exists
+        // so downstream route, CORS, and CSRF checks behave identically on
+        // HTTP/1.1 and HTTP/2.
+        let url = if parts.version == http::Version::HTTP_2 {
+            if !parts.headers.contains_key(http::header::HOST) {
+                if let Some(auth) = parts.uri.authority() {
+                    if let Ok(val) = HttpHeaderValue::from_str(auth.as_str()) {
+                        parts.headers.insert(http::header::HOST, val);
+                    }
+                }
+            }
+            parts
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string())
+        } else {
+            parts.uri.to_string()
+        };
+
+        let body_length = if let Some(cl) = parts.headers.get(http::header::CONTENT_LENGTH) {
+            cl.to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        } else {
+            body.size_hint()
+                .exact()
+                .and_then(|n| usize::try_from(n).ok())
+        };
+
+        Self(Box::new(RequestInner {
+            method,
+            url,
+            raw_headers: parts.headers,
+            headers_cache: OnceLock::new(),
+            remote_addr: Some(remote_addr),
+            http_version,
+            body_length,
+            body: RequestBody::Hyper(HyperBodyReader {
+                rt: rt.clone(),
+                body,
+                buf: Bytes::new(),
+                eof: false,
+            }),
+            responder: Some(LiveResponder { tx, on_upgrade, rt }),
+        }))
     }
 
     pub fn method(&self) -> &Method {
-        &self.method
+        &self.0.method
     }
 
     pub fn url(&self) -> &str {
-        self.inner.url()
+        &self.0.url
     }
 
     pub fn headers(&self) -> &[Header] {
-        self.headers
-            .get_or_init(|| self.inner.headers().iter().map(Header::from_tiny).collect())
+        self.0
+            .headers_cache
+            .get_or_init(|| {
+                self.0
+                    .raw_headers
+                    .iter()
+                    .filter_map(|(name, val)| {
+                        let v = val.to_str().ok()?;
+                        Some(Header {
+                            field: HeaderField(name.as_str().to_string()),
+                            value: HeaderValue(v.to_string()),
+                        })
+                    })
+                    .collect()
+            })
             .as_slice()
     }
 
-    /// Case-insensitive lookup for the first header matching `name`.
+    /// Case-insensitive O(1) lookup for the first header matching `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.inner
-            .headers()
-            .iter()
-            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-            .map(|h| h.value.as_str())
+        self.0.raw_headers.get(name).and_then(|v| v.to_str().ok())
     }
 
     pub fn remote_addr(&self) -> Option<&SocketAddr> {
-        self.inner.remote_addr()
+        self.0.remote_addr.as_ref()
     }
 
     pub fn http_version(&self) -> &HTTPVersion {
-        &self.http_version
+        &self.0.http_version
     }
 
     pub fn body_length(&self) -> Option<usize> {
-        self.inner.body_length()
+        self.0.body_length
     }
 
     pub fn as_reader(&mut self) -> &mut dyn Read {
-        self.inner.as_reader()
+        &mut self.0.body
     }
 
-    pub fn respond<R: Read>(self, response: Response<R>) -> io::Result<()> {
-        self.inner.respond(response.into_tiny())
-    }
+    pub fn respond<R: Read>(self, mut response: Response<R>) -> io::Result<()> {
+        let inner = *self.0;
+        let Some(responder) = inner.responder else {
+            // Synthetic `TestRequest`: no wire socket to write to.
+            return Ok(());
+        };
+        let status_u16 = response.status_code.0;
+        let status = http::StatusCode::from_u16(status_u16)
+            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+        let mut builder = http::Response::builder().status(status);
+        for h in &response.headers {
+            if let Some((name, val)) = h.to_http_pair() {
+                builder = builder.header(name, val);
+            }
+        }
 
-    pub fn into_writer(self) -> Box<dyn Write + Send> {
-        self.inner.into_writer()
-    }
+        let no_body_status =
+            (100..200).contains(&status_u16) || status_u16 == 204 || status_u16 == 304;
 
-    pub fn into_detached_stream(self) -> Result<TcpStream, Self> {
-        match self.inner.into_detached_stream() {
-            Ok(stream) => Ok(stream),
-            Err(inner) => Err(Self {
-                inner,
-                method: self.method,
-                headers: self.headers,
-                http_version: self.http_version,
-            }),
+        if inner.method == Method::Head || no_body_status {
+            if inner.method == Method::Head {
+                if let Some(len) = response.data_length {
+                    builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
+                }
+            }
+            let http_resp = builder
+                .body(TransportBody::Empty)
+                .map_err(io::Error::other)?;
+            return responder
+                .tx
+                .send(http_resp)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"));
+        }
+
+        match response.data_length {
+            Some(0) => {
+                builder = builder.header(http::header::CONTENT_LENGTH, "0");
+                let http_resp = builder
+                    .body(TransportBody::Empty)
+                    .map_err(io::Error::other)?;
+                responder
+                    .tx
+                    .send(http_resp)
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+            }
+            Some(len) if len <= EAGER_BODY_MAX_BYTES => {
+                let mut buf = Vec::with_capacity(len);
+                response.reader.take(len as u64).read_to_end(&mut buf)?;
+                builder = builder.header(http::header::CONTENT_LENGTH, buf.len().to_string());
+                let http_resp = builder
+                    .body(TransportBody::Full(Some(Bytes::from(buf))))
+                    .map_err(io::Error::other)?;
+                responder
+                    .tx
+                    .send(http_resp)
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+            }
+            other_len => {
+                if let Some(len) = other_len {
+                    builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
+                } else if inner.http_version < HTTPVersion(1, 1) {
+                    builder = builder.header(http::header::CONNECTION, "close");
+                }
+                let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(16);
+                let http_resp = builder
+                    .body(TransportBody::Stream {
+                        rx,
+                        finished: false,
+                        pending_err: None,
+                        delivered_since_pending: false,
+                    })
+                    .map_err(io::Error::other)?;
+                responder.tx.send(http_resp).map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected")
+                })?;
+
+                let mut remaining = other_len;
+                let mut chunk_buf = [0u8; 8192];
+                loop {
+                    let max_read = match remaining {
+                        Some(0) => break,
+                        Some(r) => r.min(chunk_buf.len()),
+                        None => chunk_buf.len(),
+                    };
+                    match response.reader.read(&mut chunk_buf[..max_read]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(r) = &mut remaining {
+                                *r -= n;
+                            }
+                            if tx
+                                .blocking_send(Ok(Bytes::copy_from_slice(&chunk_buf[..n])))
+                                .is_err()
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "client disconnected",
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(io::Error::new(e.kind(), e.to_string())));
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
-    pub fn upgrade_detached(
+    /// Start an unbuffered streaming response (SSE, shard stream proxy, dev
+    /// live-reload). Headers are sent to `hyper` immediately, and every
+    /// [`ResponseStream::send`] flushes a frame with zero buffering.
+    pub fn into_streaming_response(
         self,
+        status_code: StatusCode,
+        headers: Vec<Header>,
+        content_length: Option<u64>,
+        close_connection: bool,
+    ) -> io::Result<ResponseStream> {
+        let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(32);
+        let inner = *self.0;
+        let Some(responder) = inner.responder else {
+            return Ok(ResponseStream { tx: Some(tx) });
+        };
+        let status = http::StatusCode::from_u16(status_code.0)
+            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+        let mut builder = http::Response::builder().status(status);
+        for h in &headers {
+            if h.field.equiv("Connection")
+                || h.field.equiv("Trailer")
+                || h.field.equiv("Transfer-Encoding")
+                || h.field.equiv("Upgrade")
+                || h.field.equiv("Content-Length")
+            {
+                continue;
+            }
+            if let Some((name, val)) = h.to_http_pair() {
+                builder = builder.header(name, val);
+            }
+        }
+        if let Some(len) = content_length {
+            builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
+        }
+        // RFC 9113 forbids connection-specific headers on HTTP/2.
+        if inner.http_version < HTTPVersion(2, 0)
+            && (close_connection
+                || (content_length.is_none() && inner.http_version < HTTPVersion(1, 1)))
+        {
+            builder = builder.header(http::header::CONNECTION, "close");
+        }
+        let http_resp = builder
+            .body(TransportBody::Stream {
+                rx,
+                finished: false,
+                pending_err: None,
+                delivered_since_pending: false,
+            })
+            .map_err(io::Error::other)?;
+        responder
+            .tx
+            .send(http_resp)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))?;
+        Ok(ResponseStream { tx: Some(tx) })
+    }
+
+    /// Perform an HTTP `101 Switching Protocols` upgrade and return a
+    /// [`PendingUpgrade`] for async consumers (`shard_ws`, `shard_route`).
+    pub fn upgrade_async(
+        mut self,
         protocol: &str,
         response: Response<io::Empty>,
-    ) -> Result<TcpStream, Self> {
-        match self.inner.upgrade_detached(protocol, response.into_tiny()) {
-            Ok(stream) => Ok(stream),
-            Err(inner) => Err(Self {
-                inner,
-                method: self.method,
-                headers: self.headers,
-                http_version: self.http_version,
-            }),
+    ) -> Result<PendingUpgrade, Self> {
+        let can_upgrade = self.0.http_version == HTTPVersion(1, 1)
+            && self
+                .0
+                .responder
+                .as_ref()
+                .is_some_and(|r| r.on_upgrade.is_some());
+        if !can_upgrade {
+            return Err(self);
         }
+        let responder = self.0.responder.take().unwrap();
+        let on_upgrade = responder.on_upgrade.unwrap();
+        let http_resp = match build_upgrade_response(protocol, &response) {
+            Ok(r) => r,
+            Err(_) => {
+                self.0.responder = Some(LiveResponder {
+                    tx: responder.tx,
+                    on_upgrade: Some(on_upgrade),
+                    rt: responder.rt,
+                });
+                return Err(self);
+            }
+        };
+        if responder.tx.send(http_resp).is_err() {
+            return Err(self);
+        }
+        Ok(PendingUpgrade { on_upgrade })
     }
 
+    /// Perform an HTTP `101 Switching Protocols` upgrade and split the upgraded
+    /// duplex stream into independent synchronous read and write halves so a
+    /// blocking reader thread and a broadcast writer thread can run concurrently.
     pub fn upgrade_split(
         self,
         protocol: &str,
         response: Response<io::Empty>,
-    ) -> (Box<dyn Read + Send>, Box<dyn Write + Send>) {
-        self.inner.upgrade_split(protocol, response.into_tiny())
+    ) -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
+        let rt = self
+            .0
+            .responder
+            .as_ref()
+            .map(|r| r.rt.clone())
+            .ok_or_else(|| io::Error::other("cannot upgrade synthetic request"))?;
+        let pending = self
+            .upgrade_async(protocol, response)
+            .map_err(|_| io::Error::other("HTTP upgrade unavailable on this connection"))?;
+        let stream = rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), pending.into_stream()).await
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP upgrade timed out"))??;
+        let (read_half, write_half) = tokio::io::split(stream);
+        Ok((
+            Box::new(UpgradedReadBridge {
+                rt: rt.clone(),
+                half: read_half,
+            }),
+            Box::new(UpgradedWriteBridge {
+                rt,
+                half: write_half,
+            }),
+        ))
     }
 }
 
+fn build_upgrade_response(
+    protocol: &str,
+    response: &Response<io::Empty>,
+) -> Result<http::Response<TransportBody>, http::Error> {
+    let mut builder = http::Response::builder()
+        .status(http::StatusCode::SWITCHING_PROTOCOLS)
+        .header(http::header::UPGRADE, protocol)
+        .header(http::header::CONNECTION, "Upgrade");
+    for h in &response.headers {
+        if let Some((name, val)) = h.to_http_pair() {
+            builder = builder.header(name, val);
+        }
+    }
+    builder.body(TransportBody::Empty)
+}
+
+// ---------------------------------------------------------------------------
+// TestRequest (pure in-memory synthetic request — tests + production SWR)
+// ---------------------------------------------------------------------------
+
 /// Synthetic request builder used by unit tests and background SSR revalidation.
 pub struct TestRequest {
-    inner: tiny_http::TestRequest,
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    remote_addr: Option<SocketAddr>,
+    http_version: HTTPVersion,
 }
 
 impl TestRequest {
     pub fn new() -> Self {
         Self {
-            inner: tiny_http::TestRequest::new(),
+            method: Method::Get,
+            path: "/".to_string(),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            remote_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            http_version: HTTPVersion(1, 1),
         }
     }
 
-    pub fn with_method(self, method: Method) -> Self {
-        Self {
-            inner: self.inner.with_method(method.to_tiny()),
-        }
+    pub fn with_method(mut self, method: Method) -> Self {
+        method.validate_synthetic();
+        self.method = method;
+        self
     }
 
-    pub fn with_path(self, path: &str) -> Self {
-        Self {
-            inner: self.inner.with_path(path),
-        }
+    pub fn with_path(mut self, path: &str) -> Self {
+        self.path = path.to_string();
+        self
     }
 
-    pub fn with_header<H: Into<Header>>(self, header: H) -> Self {
+    pub fn with_header<H: Into<Header>>(mut self, header: H) -> Self {
         let header = header.into();
-        Self {
-            inner: self.inner.with_header(header.to_tiny()),
+        if let Some((name, val)) = header.to_http_pair() {
+            self.headers.append(name, val);
         }
+        self
     }
 
-    pub fn with_body(self, body: &'static str) -> Self {
-        Self {
-            inner: self.inner.with_body(body),
-        }
+    pub fn with_body(mut self, body: &'static str) -> Self {
+        self.body = body.as_bytes().to_vec();
+        self
     }
 
-    pub fn with_remote_addr(self, addr: SocketAddr) -> Self {
-        Self {
-            inner: self.inner.with_remote_addr(addr),
-        }
+    pub fn with_remote_addr(mut self, addr: SocketAddr) -> Self {
+        self.remote_addr = Some(addr);
+        self
     }
 }
 
@@ -548,9 +1176,24 @@ impl Default for TestRequest {
 
 impl From<TestRequest> for Request {
     fn from(tr: TestRequest) -> Self {
-        Self::from_tiny(tiny_http::Request::from(tr.inner))
+        let body_len = tr.body.len();
+        Self(Box::new(RequestInner {
+            method: tr.method,
+            url: tr.path,
+            raw_headers: tr.headers,
+            headers_cache: OnceLock::new(),
+            remote_addr: tr.remote_addr,
+            http_version: tr.http_version,
+            body_length: Some(body_len),
+            body: RequestBody::Memory(Cursor::new(tr.body)),
+            responder: None,
+        }))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Server & listener management
+// ---------------------------------------------------------------------------
 
 /// Bound listener address reported by [`Server::server_addr`].
 #[derive(Debug, Clone)]
@@ -568,71 +1211,224 @@ impl ListenAddr {
     }
 }
 
-/// HTTP server listener abstracted over the underlying transport.
+enum QueueItem {
+    Request(Request),
+    Unblock,
+}
+
+struct AcceptGroup {
+    stop_tx: watch::Sender<bool>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    /// Disconnected once every accept task has dropped its `TcpListener`.
+    closed_rx: mpsc::Receiver<()>,
+}
+
+/// HTTP server listener backed by `hyper` 1.x + Tokio.
 pub struct Server {
-    inner: tiny_http::Server,
+    addr: ListenAddr,
+    rx: Mutex<mpsc::Receiver<QueueItem>>,
+    tx: mpsc::Sender<QueueItem>,
+    accept_group: Mutex<Option<AcceptGroup>>,
 }
 
 impl Server {
     pub fn from_listeners(listeners: Vec<TcpListener>) -> Result<Self, String> {
-        let inner = tiny_http::Server::from_listeners(
-            listeners
-                .into_iter()
-                .map(tiny_http::Listener::from)
-                .collect(),
-            None,
-        )
-        .map_err(|e| format!("Failed to start server: {e}"))?;
-        Ok(Self { inner })
+        if listeners.is_empty() {
+            return Err("Failed to start server: no listeners provided".to_string());
+        }
+        let first_addr = listeners[0]
+            .local_addr()
+            .map_err(|e| format!("Failed to read listener address: {e}"))?;
+
+        let rt = http_runtime();
+        let handle = rt.handle().clone();
+        let (tx, rx) = mpsc::channel::<QueueItem>();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+
+        let mut tokio_listeners = Vec::with_capacity(listeners.len());
+        {
+            let _enter = handle.enter();
+            for listener in listeners {
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("Failed to set listener non-blocking: {e}"))?;
+                let tl = tokio::net::TcpListener::from_std(listener)
+                    .map_err(|e| format!("Failed to register listener with Tokio: {e}"))?;
+                tokio_listeners.push(tl);
+            }
+        }
+
+        let mut handles = Vec::with_capacity(tokio_listeners.len());
+        for listener in tokio_listeners {
+            let mut task_stop = stop_rx.clone();
+            let task_tx = tx.clone();
+            let task_handle = handle.clone();
+            let task_closed = closed_tx.clone();
+            let jh = handle.spawn(async move {
+                let _closed_guard = task_closed;
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = task_stop.changed() => break,
+                        res = listener.accept() => res,
+                    };
+                    match accepted {
+                        Ok((stream, peer_addr)) => {
+                            let _ = stream.set_nodelay(true);
+                            let conn_tx = task_tx.clone();
+                            let conn_rt = task_handle.clone();
+                            task_handle.spawn(async move {
+                                let io = TokioIo::new(stream);
+                                let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+                                builder
+                                    .http1()
+                                    .keep_alive(true)
+                                    .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+                                    .timer(TokioTimer::new())
+                                    .title_case_headers(true);
+                                builder
+                                    .http2()
+                                    .timer(TokioTimer::new())
+                                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                                    .keep_alive_timeout(Duration::from_secs(10));
+                                let svc = service_fn(
+                                    move |req: hyper::Request<hyper::body::Incoming>| {
+                                        let req_tx = conn_tx.clone();
+                                        let req_rt = conn_rt.clone();
+                                        async move {
+                                            let (resp_tx, resp_rx) =
+                                                oneshot::channel::<http::Response<TransportBody>>();
+                                            let wrapped = Request::from_hyper(
+                                                req, peer_addr, resp_tx, req_rt,
+                                            );
+                                            if req_tx.send(QueueItem::Request(wrapped)).is_err() {
+                                                let resp = http::Response::builder()
+                                                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                                                    .body(TransportBody::Empty)
+                                                    .unwrap();
+                                                return Ok::<_, Infallible>(resp);
+                                            }
+                                            match resp_rx.await {
+                                                Ok(resp) => Ok(resp),
+                                                Err(_) => {
+                                                    let resp = http::Response::builder()
+                                                        .status(
+                                                            http::StatusCode::INTERNAL_SERVER_ERROR,
+                                                        )
+                                                        .body(TransportBody::Empty)
+                                                        .unwrap();
+                                                    Ok(resp)
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                                let _ = builder.serve_connection_with_upgrades(io, svc).await;
+                            });
+                        }
+                        Err(_) => {
+                            // Transient accept error (aborted peer, EMFILE, macOS
+                            // dual-stack reset): never terminate the accept loop.
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+                drop(listener);
+            });
+            handles.push(jh);
+        }
+        // Drop the local clone so `closed_rx` disconnects as soon as every
+        // accept task exits and drops its listener.
+        drop(closed_tx);
+
+        Ok(Self {
+            addr: ListenAddr::IP(first_addr),
+            rx: Mutex::new(rx),
+            tx,
+            accept_group: Mutex::new(Some(AcceptGroup {
+                stop_tx,
+                handles,
+                closed_rx,
+            })),
+        })
     }
 
     pub fn http<A: ToSocketAddrs>(addr: A) -> Result<Self, String> {
-        let inner = tiny_http::Server::http(addr)
-            .map_err(|e| format!("Failed to start HTTP server: {e}"))?;
-        Ok(Self { inner })
+        let listener =
+            TcpListener::bind(addr).map_err(|e| format!("Failed to start HTTP server: {e}"))?;
+        Self::from_listeners(vec![listener])
     }
 
     pub fn server_addr(&self) -> ListenAddr {
-        match self.inner.server_addr() {
-            tiny_http::ListenAddr::IP(addr) => ListenAddr::IP(addr),
-            other => ListenAddr::Other(format!("{other:?}")),
-        }
+        self.addr.clone()
     }
 
     pub fn recv(&self) -> io::Result<Request> {
-        self.inner.recv().map(Request::from_tiny)
-    }
-
-    pub fn recv_timeout(&self, timeout: Duration) -> io::Result<Option<Request>> {
-        self.inner
-            .recv_timeout(timeout)
-            .map(|opt| opt.map(Request::from_tiny))
-    }
-
-    pub fn incoming_requests(&self) -> IncomingRequests<'_> {
-        IncomingRequests {
-            inner: self.inner.incoming_requests(),
+        let rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.recv() {
+            Ok(QueueItem::Request(req)) => Ok(req),
+            Ok(QueueItem::Unblock) => Err(io::Error::new(io::ErrorKind::Interrupted, "unblocked")),
+            Err(_) => Err(io::Error::new(io::ErrorKind::BrokenPipe, "server closed")),
         }
     }
 
+    pub fn recv_timeout(&self, timeout: Duration) -> io::Result<Option<Request>> {
+        let rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(QueueItem::Request(req)) => Ok(Some(req)),
+            Ok(QueueItem::Unblock) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "server closed"))
+            }
+        }
+    }
+
+    pub fn incoming_requests(&self) -> IncomingRequests<'_> {
+        IncomingRequests { server: self }
+    }
+
+    /// Stop accepting new TCP connections and release the bound listener
+    /// sockets immediately, while allowing already-open keep-alive connections
+    /// to finish draining requests.
     pub fn close_listeners(&self) {
-        self.inner.close_listeners();
+        let group = self
+            .accept_group
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(group) = group {
+            let _ = group.stop_tx.send(true);
+            for handle in &group.handles {
+                handle.abort();
+            }
+            // Wait briefly for accept tasks to drop their TcpListeners so the
+            // OS immediately refuses new connects and releases the bound port.
+            let _ = group.closed_rx.recv_timeout(Duration::from_secs(1));
+        }
     }
 
     pub fn unblock(&self) {
-        self.inner.unblock();
+        let _ = self.tx.send(QueueItem::Unblock);
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.close_listeners();
     }
 }
 
 pub struct IncomingRequests<'a> {
-    inner: tiny_http::IncomingRequests<'a>,
+    server: &'a Server,
 }
 
 impl<'a> Iterator for IncomingRequests<'a> {
     type Item = Request;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(Request::from_tiny)
+        self.server.recv().ok()
     }
 }
 
@@ -651,23 +1447,6 @@ mod tests {
         assert!(Header::from_bytes("X:Bad", "ok").is_err());
         assert!(Header::from_bytes("X/Test", "ok").is_err());
         assert!(Header::from_bytes("X(Bad)", "ok").is_err());
-    }
-
-    #[test]
-    fn test_request_preserves_valid_extension_method() {
-        let req = Request::from(
-            TestRequest::new()
-                .with_method(Method::NonStandard("PROPFIND".to_string()))
-                .with_path("/dav"),
-        );
-        assert_eq!(req.method(), &Method::NonStandard("PROPFIND".to_string()));
-        assert_eq!(req.method().as_str(), "PROPFIND");
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid HTTP extension method")]
-    fn test_request_rejects_non_ascii_extension_method() {
-        let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
     }
 
     #[test]
@@ -701,5 +1480,22 @@ mod tests {
         assert_eq!(req.method(), &Method::Post);
         assert_eq!(req.url(), "/api/hello?x=1");
         assert_eq!(req.header("x-token"), Some("abc"));
+    }
+
+    #[test]
+    fn test_request_preserves_valid_extension_method() {
+        let req = Request::from(
+            TestRequest::new()
+                .with_method(Method::NonStandard("PROPFIND".to_string()))
+                .with_path("/dav"),
+        );
+        assert_eq!(req.method(), &Method::NonStandard("PROPFIND".to_string()));
+        assert_eq!(req.method().as_str(), "PROPFIND");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid HTTP extension method")]
+    fn test_request_rejects_non_ascii_extension_method() {
+        let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
     }
 }

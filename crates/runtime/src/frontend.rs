@@ -870,45 +870,40 @@ fn dev_boot_id() -> &'static str {
 /// reads a different boot id, and reloads the tab. The matching client
 /// script is injected into every SSR page in dev (see ssr-runtime.ts).
 ///
-/// Written RAW via `Request::into_writer()` + an explicit flush per event —
-/// NOT `respond(request, )`. tiny_http buffers respond() output in a 1KB
-/// BufWriter that it only flushes after the whole body EOFs; this stream
-/// never EOFs, so the status line + `hello` event sat unsent (~45s of
-/// heartbeats to fill 1KB) and the browser's EventSource never connected —
-/// hot reload was dead. The raw writer also moves the connection off the
-/// request-pool worker (the heartbeat loop runs on its own thread), so an
-/// open dev tab doesn't pin a pool slot.
+/// Written via `Request::into_streaming_response()` so the HTTP head + `hello`
+/// event flush immediately with zero buffering over HTTP/1.1 or HTTP/2, while
+/// moving the heartbeat loop off the request worker pool onto its own thread.
 fn serve_dev_live_reload(request: Request, cors_origin: &str) -> Result<(), Request> {
-    // Head + first event in one write. `Connection: close` because we take
-    // the socket over for the stream's lifetime — no further requests ride
-    // this connection (EventSource holds it open; reconnects open fresh).
-    // `retry:` sets the client's reconnect delay; `hello` carries the id.
-    let head = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: text/event-stream\r\n\
-         Cache-Control: no-cache\r\n\
-         Connection: close\r\n\
-         X-Accel-Buffering: no\r\n\
-         Access-Control-Allow-Origin: {cors_origin}\r\n\
-         \r\n\
-         retry: 500\nevent: hello\ndata: {}\n\n",
-        dev_boot_id()
-    );
-    let mut writer = request.into_writer();
+    let mut headers = vec![
+        Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        Header::from_bytes("Cache-Control", "no-cache").unwrap(),
+        Header::from_bytes("X-Accel-Buffering", "no").unwrap(),
+    ];
+    if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", cors_origin) {
+        headers.push(h);
+    }
+    let Ok(mut stream) = request.into_streaming_response(
+        crate::http_transport::StatusCode(200),
+        headers,
+        None,
+        true,
+    ) else {
+        return Ok(());
+    };
+    let hello = format!("retry: 500\nevent: hello\ndata: {}\n\n", dev_boot_id());
     // Register this connection so an in-process reload (`trigger_dev_reload`,
     // used for UI-only edits that don't re-exec the process) can push it a
     // reload event. Dead senders are reaped by the trigger on its next fire.
     let (tx, rx) = std::sync::mpsc::channel::<u64>();
     dev_reload_registry().lock().unwrap().push(tx);
     // Dedicated thread per open dev tab (dev-only endpoint). The heartbeat
-    // keeps proxies/connections alive; a failed write/flush means the client
-    // went away → exit, dropping the writer, which closes the connection.
+    // keeps proxies/connections alive; a failed send means the client went
+    // away → exit, dropping the stream, which closes the connection.
     std::thread::Builder::new()
         .name("pylon-dev-live-reload".into())
         .stack_size(64 * 1024)
         .spawn(move || {
-            use std::io::Write as _;
-            if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
+            if stream.send(hello.as_bytes()).is_err() {
                 return;
             }
             loop {
@@ -919,12 +914,12 @@ fn serve_dev_live_reload(request: Request, cors_origin: &str) -> Result<(), Requ
                         // reloads — the same signal a restart gives, without one.
                         let frame =
                             format!("event: hello\ndata: {}:r{}\n\n", dev_boot_id(), generation);
-                        if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                        if stream.send(frame.as_bytes()).is_err() {
                             return;
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if writer.write_all(b": ping\n\n").is_err() || writer.flush().is_err() {
+                        if stream.send(b": ping\n\n").is_err() {
                             return;
                         }
                     }

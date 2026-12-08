@@ -299,7 +299,7 @@ fn proxy_websocket(
             }
         }
     }
-    match request.upgrade_detached("websocket", response) {
+    match request.upgrade_async("websocket", response) {
         Ok(client) => {
             crate::shard_ws::splice(client, upstream, early, slot);
             101
@@ -308,7 +308,7 @@ fn proxy_websocket(
             let _ = request.respond(json_response(
                 501,
                 "SHARD_UPGRADE_UNSUPPORTED",
-                "this connection cannot be proxied (TLS terminated by pylon)",
+                "this connection cannot be proxied (HTTP/1.1 upgrade unavailable)",
             ));
             501
         }
@@ -317,7 +317,7 @@ fn proxy_websocket(
 
 /// The SSE stream: the machine's response is relayed to the client on a
 /// thread that holds the stream slot, so a long stream never holds a
-/// request worker. See [`relay_stream`] for the framing.
+/// request worker.
 fn proxy_stream(
     request: Request,
     machine_id: &str,
@@ -335,9 +335,6 @@ fn proxy_stream(
         Ok(s) => s,
         Err(e) => return unreachable(request, address, &e),
     };
-    // The body owns the connection so a stream that breaks off upstream
-    // can end the client's response without a terminal chunk.
-    let body = crate::server::SseBody::for_request(request, true);
     let address = address.to_string();
     let _ = std::thread::Builder::new()
         .name("pylon-shard-stream-proxy".into())
@@ -348,7 +345,9 @@ fn proxy_stream(
                 Ok((stream, status, headers, rest)) => {
                     let upstream =
                         std::io::BufReader::new(std::io::Cursor::new(rest).chain(stream));
-                    if relay_stream(status, &headers, upstream, body) == RelayEnd::Truncated {
+                    if relay_stream_to_request(status, &headers, upstream, request)
+                        == RelayEnd::Truncated
+                    {
                         tracing::warn!(
                             "[shards] stream from {address} broke off; cut off the client's"
                         );
@@ -356,19 +355,11 @@ fn proxy_stream(
                 }
                 Err(e) => {
                     tracing::warn!("[shards] proxy to {address} failed: {e}");
-                    let mut writer = body.into_inner();
-                    let body = serde_json::json!({ "error": {
-                        "code": "SHARD_MACHINE_UNREACHABLE",
-                        "message": "the machine that runs the shard did not answer",
-                    }})
-                    .to_string();
-                    let _ = write!(
-                        writer,
-                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = writer.flush();
+                    let _ = request.respond(json_response(
+                        502,
+                        "SHARD_MACHINE_UNREACHABLE",
+                        "the machine that runs the shard did not answer",
+                    ));
                 }
             }
         });
@@ -388,18 +379,101 @@ enum RelayEnd {
     ClientGone,
 }
 
-/// Relay the machine's response (its head already read) to the client.
+/// Relay the machine's response (its head already read) through `hyper`'s
+/// unbuffered streaming response.
 ///
-/// The body is re-framed for the client ([`SseBody`]: chunked on
-/// HTTP/1.1, close-delimited on HTTP/1.0) on a connection the body owns.
-/// A complete body is ended (terminal chunk) and the connection closed.
-/// A body that broke off upstream is not ended: the connection closes
-/// without the terminal chunk, so the client sees a cut-off response,
-/// not a complete one, and an SSE client reconnects at once instead of
-/// waiting out an idle timeout. A body with a `Content-Length` is copied
-/// as is.
-///
-/// [`SseBody`]: crate::server::SseBody
+/// A complete body finishes cleanly (HTTP/1.1 terminal chunk, HTTP/1.0 close,
+/// or HTTP/2 `END_STREAM`). A body that broke off upstream aborts the stream
+/// (`ResponseStream::abort`) so `hyper` terminates the connection without a
+/// terminal chunk (or sends `RST_STREAM` on HTTP/2) and an SSE client
+/// reconnects immediately.
+fn relay_stream_to_request<R: std::io::BufRead>(
+    status: u16,
+    headers: &[(String, String)],
+    mut upstream: R,
+    request: Request,
+) -> RelayEnd {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let chunked =
+        header("Transfer-Encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let length: Option<u64> = if chunked {
+        None
+    } else {
+        header("Content-Length").and_then(|v| v.parse().ok())
+    };
+    let mut out_headers = Vec::new();
+    for (k, v) in headers {
+        let framing = [
+            "transfer-encoding",
+            "content-length",
+            "connection",
+            "keep-alive",
+        ]
+        .iter()
+        .any(|f| k.eq_ignore_ascii_case(f));
+        if !framing {
+            if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                out_headers.push(h);
+            }
+        }
+    }
+    let Ok(mut stream) = request.into_streaming_response(
+        crate::http_transport::StatusCode(status),
+        out_headers,
+        length,
+        true,
+    ) else {
+        return RelayEnd::ClientGone;
+    };
+    if let Some(n) = length {
+        let mut remaining = n;
+        let mut buf = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            match upstream.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    stream.abort();
+                    return RelayEnd::Truncated;
+                }
+                Ok(k) => {
+                    if stream.send(&buf[..k]).is_err() {
+                        stream.abort();
+                        return RelayEnd::ClientGone;
+                    }
+                    remaining -= k as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    stream.abort();
+                    return RelayEnd::Truncated;
+                }
+            }
+        }
+        let _ = stream.finish();
+        return RelayEnd::Complete;
+    }
+    let end = if chunked {
+        relay_chunks(&mut upstream, |data| stream.send(data))
+    } else {
+        relay_until_eof(&mut upstream, |data| stream.send(data))
+    };
+    match end {
+        RelayEnd::Complete => {
+            let _ = stream.finish();
+        }
+        RelayEnd::Truncated | RelayEnd::ClientGone => stream.abort(),
+    }
+    end
+}
+
+/// Test-only helper driving `relay_chunks` / `relay_until_eof` over an
+/// in-memory [`SseBody`](crate::server::SseBody) writer.
+#[cfg(test)]
 fn relay_stream<R: std::io::BufRead, W: Write>(
     status: u16,
     headers: &[(String, String)],
@@ -456,9 +530,9 @@ fn relay_stream<R: std::io::BufRead, W: Write>(
         return RelayEnd::ClientGone;
     }
     let end = if chunked {
-        relay_chunks(&mut upstream, &mut body)
+        relay_chunks(&mut upstream, |data| body.send(data))
     } else {
-        relay_until_eof(&mut upstream, &mut body)
+        relay_until_eof(&mut upstream, |data| body.send(data))
     };
     match end {
         RelayEnd::Complete => {
@@ -469,11 +543,11 @@ fn relay_stream<R: std::io::BufRead, W: Write>(
     end
 }
 
-/// Copy a chunked body's data to `body`, one flush per chunk (SSE events
+/// Copy a chunked body's data to `send`, one flush per chunk (SSE events
 /// must not wait in a buffer).
-fn relay_chunks<R: std::io::BufRead, W: Write>(
+fn relay_chunks<R: std::io::BufRead, F: FnMut(&[u8]) -> std::io::Result<()>>(
     upstream: &mut R,
-    body: &mut crate::server::SseBody<W>,
+    mut send: F,
 ) -> RelayEnd {
     let mut line = String::new();
     let mut data = Vec::new();
@@ -500,16 +574,16 @@ fn relay_chunks<R: std::io::BufRead, W: Write>(
         if !matches!(upstream.read_line(&mut line), Ok(n) if n > 0) {
             return RelayEnd::Truncated;
         }
-        if body.send(&data).is_err() {
+        if send(&data).is_err() {
             return RelayEnd::ClientGone;
         }
     }
 }
 
-/// Copy a close-delimited body to `body` until the machine closes.
-fn relay_until_eof<R: Read, W: Write>(
+/// Copy a close-delimited body to `send` until the machine closes.
+fn relay_until_eof<R: Read, F: FnMut(&[u8]) -> std::io::Result<()>>(
     upstream: &mut R,
-    body: &mut crate::server::SseBody<W>,
+    mut send: F,
 ) -> RelayEnd {
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -517,7 +591,7 @@ fn relay_until_eof<R: Read, W: Write>(
             Ok(0) => return RelayEnd::Complete,
             Err(_) => return RelayEnd::Truncated,
             Ok(n) => {
-                if body.send(&buf[..n]).is_err() {
+                if send(&buf[..n]).is_err() {
                     return RelayEnd::ClientGone;
                 }
             }
@@ -525,6 +599,7 @@ fn relay_until_eof<R: Read, W: Write>(
     }
 }
 
+#[cfg(test)]
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",

@@ -217,74 +217,20 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
 /// one open.
 pub(super) const WS_REVALIDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Body framing for an SSE response written raw through
-/// `Request::into_writer()`.
-///
-/// tiny_http keeps an HTTP/1.1 connection open after the handler drops
-/// the writer, waiting for the client's next request. A body delimited by
-/// connection close therefore never ends: the browser holds the
-/// connection until the server's idle timeout (~50 s), and six such
-/// replies use up its HTTP/1.1 connection pool. So HTTP/1.1 bodies are
-/// chunked, and the terminal zero-length chunk ends the response the
-/// moment the stream ends; the connection then serves the client's next
-/// request. HTTP/1.0 has no chunked encoding, so its body ends at close:
-/// [`SseBody::for_request`] takes the connection out of tiny_http
-/// ([`crate::http_transport::Request::into_detached_stream`]) and closes it when the
-/// body ends. Without that, an HTTP/1.0 request with `Connection:
-/// keep-alive` left the connection open with no end to the body.
+/// HTTP/1.x chunked/close-delimited SSE body framing helper retained for
+/// unit tests of raw upstream/downstream relay framing. Production SSE streams
+/// use [`crate::http_transport::Request::into_streaming_response`] directly on
+/// `hyper`.
+#[cfg(test)]
 pub(crate) struct SseBody<W: std::io::Write> {
     inner: W,
     chunked: bool,
-    /// The connection, when this body owns it (taken out of tiny_http).
-    /// Shut down when the body ends; the response head says
-    /// `Connection: close`.
     owned: Option<std::net::TcpStream>,
 }
 
-impl SseBody<Box<dyn std::io::Write + Send>> {
-    /// The body writer for `request`'s response. HTTP/1.1 keeps the
-    /// connection in tiny_http (chunked; it serves the next request) unless
-    /// `own_connection` is set; HTTP/1.0 always takes the connection so
-    /// the body can end by closing it. A TLS or Unix-socket connection
-    /// cannot be taken and stays with tiny_http.
-    pub(crate) fn for_request(
-        request: crate::http_transport::Request,
-        own_connection: bool,
-    ) -> Self {
-        let chunked = *request.http_version() >= crate::http_transport::HTTPVersion(1, 1);
-        if chunked && !own_connection {
-            return Self {
-                inner: request.into_writer(),
-                chunked,
-                owned: None,
-            };
-        }
-        match request.into_detached_stream() {
-            Ok(stream) => match stream.try_clone() {
-                Ok(writer) => Self {
-                    inner: Box::new(writer),
-                    chunked,
-                    owned: Some(stream),
-                },
-                // Dropping the only handle closes the connection at the end.
-                Err(_) => Self {
-                    inner: Box::new(stream),
-                    chunked,
-                    owned: None,
-                },
-            },
-            Err(request) => Self {
-                inner: request.into_writer(),
-                chunked,
-                owned: None,
-            },
-        }
-    }
-}
-
+#[cfg(test)]
 impl<W: std::io::Write> SseBody<W> {
     /// A body over any writer, framed for `http_version` (tests).
-    #[cfg(test)]
     pub(crate) fn new(inner: W, http_version: &crate::http_transport::HTTPVersion) -> Self {
         Self {
             inner,
@@ -308,9 +254,7 @@ impl<W: std::io::Write> SseBody<W> {
         self.owned.is_some()
     }
 
-    /// End the response without ending the body: the connection closes
-    /// with no terminal chunk, so the client sees a cut-off response, not
-    /// a complete one. For an upstream that broke off mid-stream.
+    /// End the response without ending the body.
     pub(crate) fn abort(self) {
         if let Some(stream) = &self.owned {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -329,8 +273,7 @@ impl<W: std::io::Write> SseBody<W> {
         self.inner.flush()
     }
 
-    /// Write `bytes` as body data and flush, so the client sees each SSE
-    /// frame as soon as it is written.
+    /// Write `bytes` as body data and flush.
     pub(crate) fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -345,9 +288,7 @@ impl<W: std::io::Write> SseBody<W> {
         self.inner.flush()
     }
 
-    /// End the body. Chunked: the terminal chunk, after which the client
-    /// has the whole response. Close-delimited: nothing to write. An
-    /// owned connection is then closed.
+    /// End the body.
     pub(crate) fn finish(&mut self) -> std::io::Result<()> {
         if self.chunked {
             self.inner.write_all(b"0\r\n\r\n")?;
@@ -360,16 +301,12 @@ impl<W: std::io::Write> SseBody<W> {
     }
 }
 
-/// Serve a hub-backed resumable stream as SSE over the raw socket.
+/// Serve a hub-backed resumable stream as SSE.
 ///
 /// Replays frames after `since`, then live-tails with heartbeats until
 /// the stream reaches its terminal frame or the client disconnects.
-/// Written via `Request::into_writer()` with an explicit flush per
-/// event — `request.respond()` sits behind an 8KB chunked-transfer
-/// buffer that would hold early tokens hostage (same fix as the dev
-/// live-reload SSE; see `frontend.rs::serve_dev_live_reload`). The body
-/// is framed by [`SseBody`], so the response ends right after the
-/// terminal frame.
+/// Written via [`crate::http_transport::Request::into_streaming_response`]
+/// with immediate per-frame flushing over HTTP/1.0, HTTP/1.1, and HTTP/2.
 ///
 /// The producer never blocks on this connection: frames come from the
 /// hub's ring, and a disconnect just drops the subscriber while the
@@ -399,35 +336,47 @@ pub(super) fn spawn_hub_sse(
         Some(g) => g,
         None => return Err(request),
     };
-    let mut body = SseBody::for_request(request, false);
+    let mut headers = vec![
+        crate::http_transport::Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+        crate::http_transport::Header::from_bytes("Cache-Control", "no-cache").unwrap(),
+        crate::http_transport::Header::from_bytes("X-Accel-Buffering", "no").unwrap(),
+        crate::http_transport::Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+        crate::http_transport::Header::from_bytes("X-Frame-Options", "DENY").unwrap(),
+        crate::http_transport::Header::from_bytes(
+            "Referrer-Policy",
+            "strict-origin-when-cross-origin",
+        )
+        .unwrap(),
+        crate::http_transport::Header::from_bytes(
+            "Access-Control-Expose-Headers",
+            "X-Pylon-Stream-Id",
+        )
+        .unwrap(),
+    ];
+    if let Ok(h) = crate::http_transport::Header::from_bytes("X-Pylon-Stream-Id", &stream_id) {
+        headers.push(h);
+    }
+    if let Ok(h) =
+        crate::http_transport::Header::from_bytes("Access-Control-Allow-Origin", &cors_origin)
+    {
+        headers.push(h);
+    }
+    let Ok(mut body) = request.into_streaming_response(
+        crate::http_transport::StatusCode(200),
+        headers,
+        None,
+        false,
+    ) else {
+        metrics.record_request(method, 200);
+        return Ok(());
+    };
     let _ = std::thread::Builder::new()
         .name("pylon-fn-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _slot = slot;
-            // Head + retry hint in one write. The stream id travels in
-            // the X-Pylon-Stream-Id header ONLY — an in-band frame
-            // would surface as a bogus data chunk in pre-resume
-            // clients, whereas an extra header and `id:` lines are
-            // ignored by every existing parser. The CORS expose header
-            // makes it readable from browser fetch.
             let prelude = if legacy_quiet { "" } else { "retry: 1000\n\n" };
-            let framing = body.head_headers();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/event-stream\r\n\
-                 Cache-Control: no-cache\r\n\
-                 {framing}\
-                 X-Accel-Buffering: no\r\n\
-                 X-Content-Type-Options: nosniff\r\n\
-                 X-Frame-Options: DENY\r\n\
-                 Referrer-Policy: strict-origin-when-cross-origin\r\n\
-                 X-Pylon-Stream-Id: {stream_id}\r\n\
-                 Access-Control-Expose-Headers: X-Pylon-Stream-Id\r\n\
-                 Access-Control-Allow-Origin: {cors_origin}\r\n\
-                 \r\n"
-            );
-            if body.write_head(&head).is_err() || body.send(prelude.as_bytes()).is_err() {
+            if body.send(prelude.as_bytes()).is_err() {
                 metrics.record_request(method, 200);
                 return;
             }
