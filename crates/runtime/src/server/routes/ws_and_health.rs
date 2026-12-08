@@ -117,7 +117,18 @@ pub(super) fn try_handle(
             .find(|h| h.field.equiv(crate::shard_cluster::AUTH_HEADER))
             .map(|h| h.value.as_str().to_string());
         let mut body = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut request.as_reader().take(1 << 20), &mut body);
+        if let Err(read_err) =
+            std::io::Read::read_to_end(&mut request.as_reader().take(1 << 20), &mut body)
+        {
+            let (status, code, msg) = if read_err.kind() == std::io::ErrorKind::TimedOut {
+                (408u16, "REQUEST_TIMEOUT", "Request body read timed out")
+            } else {
+                (400u16, "INVALID_BODY", "Incomplete request body")
+            };
+            reply_json(request, status, json_error(code, msg));
+            mt.record_request("POST", status);
+            return None;
+        }
         if let Err(why) = signature
             .as_deref()
             .ok_or("missing signature")
@@ -324,10 +335,10 @@ pub(super) fn try_handle(
             }
         }
         let uri = url.to_string();
-        match request.upgrade_detached("websocket", response) {
-            Ok(stream) => {
+        match request.upgrade_async("websocket", response) {
+            Ok(upgrade) => {
                 crate::shard_ws::serve_upgraded(
-                    stream,
+                    upgrade,
                     guard,
                     uri,
                     headers,
@@ -336,9 +347,8 @@ pub(super) fn try_handle(
                 );
                 mt.record_request("GET", 101);
             }
-            // TLS terminated by pylon itself, or a Unix socket: the
-            // socket cannot leave tiny_http. Terminate TLS at a proxy,
-            // or connect to the shard port.
+            // HTTP/2 or non-upgrade connection: cannot perform HTTP/1.1 101
+            // upgrade on this connection.
             Err(request) => {
                 respond_json(
                         request,

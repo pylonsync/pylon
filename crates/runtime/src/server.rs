@@ -36,7 +36,9 @@ pub(crate) use auth_stores::create_pg_auth_tables;
 pub(crate) use client_ip::{client_ip_from, client_ip_headers, trust_proxy_hops_from_env};
 pub(crate) use cluster_wiring::build_persistent_change_log;
 pub(crate) use http_security::upload_max_bytes;
-pub(crate) use limits::{SseBody, StreamingBody};
+#[cfg(test)]
+pub(crate) use limits::SseBody;
+pub(crate) use limits::StreamingBody;
 pub(crate) use studio::{
     drop_operator_identity, is_studio_request, lift_operator, studio_access, studio_cookie_name,
 };

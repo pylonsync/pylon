@@ -46,7 +46,10 @@ serde_json = "1.0.157"
 similar = "2"
 url = "2"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
-tiny_http = "0.12"
+http = "1"
+http-body = "1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 postgres = { version = "0.19", features = ["with-serde_json-1", "with-chrono-0_4"] }
 tokio-postgres = { version = "0.7" }
 # Pure-Rust TLS — no OpenSSL dep, builds cleanly on musl + arm64 cross
@@ -68,7 +71,7 @@ tungstenite = "0.24"
 # Async runtime for the shard WebSocket server: thousands of mostly idle
 # game connections on a few worker threads instead of one thread each.
 # tokio-tungstenite must stay on the same minor as `tungstenite` above.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Loro — Rust-native CRDT library used as Pylon's local-first substrate.
@@ -125,16 +128,6 @@ samael = { version = "0.0.20", default-features = false, features = ["xmlsec"] }
 #     back i32 on one and u32 on the other.
 [patch.crates-io]
 samael = { path = "vendor/samael" }
-# Vendored to add `Request::upgrade_split` — the stock `upgrade()` fuses
-# the connection's reader/writer halves into one opaque Box<dyn ReadWrite>,
-# which makes concurrent read + broadcast-write on a multiplexed WebSocket
-# impossible (the per-client writer thread needs its own write half).
-# The vendored copy also flushes a chunked (unknown-length) body after every
-# read, so a streamed SSR page reaches the browser boundary by boundary
-# (upstream buffers 8 KB first). Drop when upstream exposes the split
-# halves and flushes chunked bodies. (tiny_http is MIT/Apache-2.0;
-# license files retained in vendor/tiny_http.)
-tiny_http = { path = "vendor/tiny_http" }
 
 [workspace.lints.rust]
 unused_crate_dependencies = "warn"

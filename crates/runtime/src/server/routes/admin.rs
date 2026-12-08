@@ -316,50 +316,49 @@ pub(super) fn try_handle(
         let log = Arc::clone(cl);
         let stream_runtime = Arc::clone(runtime);
         let stream_metrics = Arc::clone(mt);
-        let mut body = SseBody::for_request(request, false);
+        let headers = vec![
+            Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
+            Header::from_bytes("Cache-Control", "no-store").unwrap(),
+            Header::from_bytes("X-Accel-Buffering", "no").unwrap(),
+            Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+            Header::from_bytes("X-Frame-Options", "DENY").unwrap(),
+            Header::from_bytes("Referrer-Policy", "strict-origin-when-cross-origin").unwrap(),
+        ];
+        // No Access-Control-Allow-Origin: another origin cannot read the stream.
+        let Ok(mut body) = request.into_streaming_response(
+            crate::http_transport::StatusCode(200),
+            headers,
+            None,
+            false,
+        ) else {
+            stream_metrics.record_request("GET", 200);
+            return None;
+        };
         let spawned = std::thread::Builder::new()
             .name("pylon-studio-changes".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let _slot = slot;
-                // No Access-Control-Allow-Origin: another origin cannot
-                // read the stream.
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                         Content-Type: text/event-stream\r\n\
-                         Cache-Control: no-store\r\n\
-                         {}\
-                         X-Accel-Buffering: no\r\n\
-                         X-Content-Type-Options: nosniff\r\n\
-                         X-Frame-Options: DENY\r\n\
-                         Referrer-Policy: strict-origin-when-cross-origin\r\n\
-                         \r\n",
-                    body.head_headers()
+                crate::studio_changes::run(
+                    &log,
+                    stream_runtime.manifest(),
+                    resume_after,
+                    || {
+                        dev_admin_open
+                            || verify_admin_credentials(
+                                stream_bearer.as_deref(),
+                                stream_cookies.as_deref(),
+                                stream_admin_token.as_deref(),
+                                &stream_cookie_config,
+                                &stream_sessions,
+                                &stream_accounts,
+                                stream_runtime.as_ref(),
+                            )
+                            .is_some()
+                    },
+                    |bytes| body.send(bytes),
                 );
-                if body.write_head(&head).is_ok() {
-                    crate::studio_changes::run(
-                        &log,
-                        stream_runtime.manifest(),
-                        resume_after,
-                        || {
-                            dev_admin_open
-                                || verify_admin_credentials(
-                                    stream_bearer.as_deref(),
-                                    stream_cookies.as_deref(),
-                                    stream_admin_token.as_deref(),
-                                    &stream_cookie_config,
-                                    &stream_sessions,
-                                    &stream_accounts,
-                                    stream_runtime.as_ref(),
-                                )
-                                .is_some()
-                        },
-                        |bytes| body.send(bytes),
-                    );
-                    // The terminal chunk ends the response, so the
-                    // browser sees the end and reconnects.
-                    let _ = body.finish();
-                }
+                let _ = body.finish();
                 stream_metrics.record_request("GET", 200);
             });
         if spawned.is_err() {

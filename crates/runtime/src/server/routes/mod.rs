@@ -601,21 +601,45 @@ fn read_request_body(
         }
     }
 
-    let mut body = String::new();
+    let mut raw_body = Vec::new();
     if !matches!(
         method,
         Method::Get | Method::Head | Method::Options | Method::Delete
     ) {
         use std::io::Read;
         let mut limited = request.as_reader().take((max_body_size as u64) + 1);
-        let _ = limited.read_to_string(&mut body);
+        if let Err(err) = limited.read_to_end(&mut raw_body) {
+            let (status, code, msg) = if err.kind() == std::io::ErrorKind::TimedOut {
+                (408u16, "REQUEST_TIMEOUT", "Request body read timed out")
+            } else {
+                (400u16, "INVALID_BODY", "Incomplete request body")
+            };
+            let err_body = json_error(code, msg);
+            let response = with_security_headers(
+                Response::from_string(&err_body)
+                    .with_status_code(status)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "Access-Control-Allow-Origin",
+                            cors_origin.as_bytes().to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let _ = request.respond(response);
+            mt.record_request(method.as_str(), status);
+            return None;
+        }
     }
     // Stamp bytes_in for the shipper's per-request rollup. The
     // central dispatch loop is the only path that reads the body,
     // so this is the single right place to capture its size.
-    crate::metrics::set_current_request_bytes(body.len());
+    crate::metrics::set_current_request_bytes(raw_body.len());
 
-    if body.len() > max_body_size {
+    // Check the byte cap BEFORE decoding UTF-8 so a valid UTF-8 payload whose
+    // `max_body_size + 1` slice cuts mid-codepoint returns 413, not 400.
+    if raw_body.len() > max_body_size {
         let err_body = json_error(
             "PAYLOAD_TOO_LARGE",
             &format!(
@@ -639,6 +663,28 @@ fn read_request_body(
         mt.record_request(method.as_str(), 413);
         return None;
     }
+
+    let body = match String::from_utf8(raw_body) {
+        Ok(s) => s,
+        Err(_) => {
+            let err_body = json_error("INVALID_BODY", "Request body is not valid UTF-8");
+            let response = with_security_headers(
+                Response::from_string(&err_body)
+                    .with_status_code(400u16)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "Access-Control-Allow-Origin",
+                            cors_origin.as_bytes().to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let _ = request.respond(response);
+            mt.record_request(method.as_str(), 400);
+            return None;
+        }
+    };
 
     // (auth_token + auth_ctx were resolved above, before the fast paths.)
 
