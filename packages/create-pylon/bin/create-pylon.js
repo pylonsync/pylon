@@ -842,44 +842,74 @@ function writeBundledPylonSkill() {
 	return true;
 }
 
+const DESIGN_SKILLS_SOURCE = existsSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"))
+	? JSON.parse(readFileSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"), "utf8"))
+	: null;
+const DESIGN_LICENSE_NAME = "LICENSE.emilkowalski-skills";
+
 function writeBundledDesignSkills() {
-	if (!existsSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"))) return false;
-	const { skills } = JSON.parse(
-		readFileSync(join(BUNDLED_DESIGN_SKILLS, "SOURCE.json"), "utf8"),
-	);
-	for (const name of skills) writeBundledSkill(name, join(BUNDLED_DESIGN_SKILLS, name));
-	// The skills are MIT; the license travels with the copy.
-	copyFileSync(
-		join(BUNDLED_DESIGN_SKILLS, "LICENSE"),
-		join(root, ".agents", "skills", "LICENSE.emilkowalski-skills"),
-	);
+	if (!DESIGN_SKILLS_SOURCE) return false;
+	for (const name of DESIGN_SKILLS_SOURCE.skills) {
+		writeBundledSkill(name, join(BUNDLED_DESIGN_SKILLS, name));
+	}
 	return true;
 }
 
-/** Install one repo's skills: the CLI on a TTY, else the bundled copy, else the CLI with no prompts. */
-async function installSkills(repo, cliArgs, writeBundled) {
-	if (stdin.isTTY && (await runSkillsCli(repo, cliArgs))) return true;
-	if (writeBundled()) return true;
-	if (stdin.isTTY) return false;
-	return runSkillsCli(repo, [
-		...cliArgs,
-		"-y",
-		...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
-	]);
+/**
+ * Directories in the project that hold an installed copy of `skill`: the
+ * skills CLI and the bundled copy both write `.<agent>/skills/<name>/SKILL.md`.
+ */
+function skillDirsHolding(skill) {
+	const dirs = [];
+	for (const entry of readdirSync(root, { withFileTypes: true })) {
+		if (!entry.isDirectory() || !entry.name.startsWith(".")) continue;
+		const skills = join(root, entry.name, "skills");
+		if (existsSync(join(skills, skill, "SKILL.md"))) dirs.push(skills);
+	}
+	return dirs;
+}
+
+/**
+ * Install one repo's skills and report whether `probe` is in the project
+ * afterwards. On a TTY the skills CLI asks which agents to install to, and a
+ * user who cancels gets nothing; the bundled copy is only for when the CLI
+ * fails. Without a TTY the bundled copy comes first, then the CLI with no
+ * prompts.
+ */
+async function installSkills(repo, cliArgs, writeBundled, probe) {
+	if (stdin.isTTY) {
+		if (await runSkillsCli(repo, cliArgs)) return skillDirsHolding(probe).length > 0;
+		writeBundled();
+	} else if (!writeBundled()) {
+		await runSkillsCli(repo, [
+			...cliArgs,
+			"-y",
+			...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
+		]);
+	}
+	return skillDirsHolding(probe).length > 0;
 }
 
 let skillInstalled = false;
 let designSkillsInstalled = false;
 if (flags.skill) {
 	console.log("\nAdding the Pylon skill to your coding agent...");
-	skillInstalled = await installSkills(SKILL_REPO, [], writeBundledPylonSkill);
+	skillInstalled = await installSkills(SKILL_REPO, [], writeBundledPylonSkill, "pylon");
 	if (!skillInstalled) console.warn("\nThe Pylon skill was not added.");
 	console.log("\nAdding the design skills to your coding agent...");
 	designSkillsInstalled = await installSkills(
 		DESIGN_SKILL_REPO,
 		["--skill", "*"],
 		writeBundledDesignSkills,
+		"break-ui",
 	);
+	if (designSkillsInstalled && DESIGN_SKILLS_SOURCE) {
+		// The skills are MIT. The CLI copies only the skill folders, so the
+		// license is written next to every copy, whichever path installed it.
+		for (const dir of skillDirsHolding("break-ui")) {
+			copyFileSync(join(BUNDLED_DESIGN_SKILLS, "LICENSE"), join(dir, DESIGN_LICENSE_NAME));
+		}
+	}
 	if (!designSkillsInstalled) console.warn("\nThe design skills were not added.");
 }
 

@@ -16,11 +16,11 @@ import { spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
-	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -57,12 +57,19 @@ git(["fetch", "-q", "--depth", "1", "origin", ref], work);
 git(["checkout", "-q", "FETCH_HEAD"], work);
 const commit = git(["rev-parse", "HEAD"], work);
 
+// lstat, not stat: a link in the fetched repo could point outside it, and
+// following it would copy local files into the published package.
 function files(dir) {
 	const out = [];
 	for (const name of readdirSync(dir)) {
 		const path = join(dir, name);
-		if (statSync(path).isDirectory()) out.push(...files(path));
-		else out.push(path);
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink()) {
+			console.error(`design-skills: ${path} is a symbolic link. Refusing to copy it.`);
+			process.exit(1);
+		}
+		if (stat.isDirectory()) out.push(...files(path));
+		else if (stat.isFile()) out.push(path);
 	}
 	return out;
 }

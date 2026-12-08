@@ -82,6 +82,10 @@ test("all template Git rules protect local credentials", () => {
 			["apps/api/.env.production", 0],
 			["apps/api/.env.example", 1],
 			["apps/api/.env.production.example", 1],
+			// The fix-layout-shift script saves a signed-in session here.
+			["auth.json", 0],
+			["apps/api/auth.json", 0],
+			["out/layout-shift/before/report.md", 0],
 		];
 		for (const [path, status] of paths) {
 			const result = spawnSync(
@@ -507,17 +511,104 @@ test("--no-skill adds no skill", () => {
 
 // Templates put no colored text on a tinted background (pastel avatars,
 // tinted status chips, tinted error boxes). A chip is neutral; a dot or a
-// border carries the color. The check reads every class string and flags one
-// that has, with no variant prefix, a tinted background (a 50-200 shade, an
-// opacity, or a -soft token in a hue or a status color) and a colored text.
+// border carries the color. The check flags a tinted background (a 50-200
+// shade, an opacity, a -soft token, or a non-gray hex) and a colored text on
+// one element, with no variant prefix. It reads each string literal and each
+// class expression (`className={...}`, `cn(...)`, `clsx(...)`) as one set of
+// classes, so classes split across arguments are caught too.
 const HUES = "red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const STATUS = "brand|primary|accent|success|warning|warn|danger|destructive|error|info|ok|signal|stage-[a-z]+";
 const TINTED_BG = new RegExp(
-	`^bg-(?:(?:${HUES})-(?:50|100|200)(?:/\\d+)?|(?:${HUES})-\\d{3}/[\\d.\\[\\]]+|(?:${STATUS})(?:-soft|-subtle|-tint)?/[\\d.\\[\\]]+|(?:${STATUS})-(?:soft|subtle|tint)|\\[#[0-9a-fA-F]{6}\\])$`,
+	`^bg-(?:(?:${HUES})-(?:50|100|200)(?:/\\d+)?|(?:${HUES})-\\d{3}/[\\d.\\[\\]]+|(?:${STATUS})(?:-soft|-subtle|-tint)?/[\\d.\\[\\]]+|(?:${STATUS})-(?:soft|subtle|tint))$`,
 );
+const HEX_BG = /^bg-\[#([0-9a-fA-F]{6})\]$/;
 const COLORED_TEXT = new RegExp(
-	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
+	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[#[0-9a-fA-F]{6}\\]|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
 );
+
+function isTintedBg(cls) {
+	if (TINTED_BG.test(cls)) return true;
+	const hex = HEX_BG.exec(cls);
+	if (!hex) return false;
+	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(hex[1].slice(i, i + 2), 16));
+	return Math.max(r, g, b) - Math.min(r, g, b) >= 16; // gray hex is neutral
+}
+
+function isColoredText(cls) {
+	if (!COLORED_TEXT.test(cls)) return false;
+	const hex = /^text-\[#([0-9a-fA-F]{6})\]$/.exec(cls);
+	if (!hex) return true;
+	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(hex[1].slice(i, i + 2), 16));
+	return Math.max(r, g, b) - Math.min(r, g, b) >= 16;
+}
+
+/** String literals in `src` from `from`, with their offsets. Stops at `end`. */
+function stringLiterals(src, from = 0, end = src.length) {
+	const out = [];
+	for (let i = from; i < end; i++) {
+		const q = src[i];
+		if (q === "/" && src[i + 1] === "/") {
+			while (i < end && src[i] !== "\n") i++;
+		} else if (q === "/" && src[i + 1] === "*") {
+			i = src.indexOf("*/", i + 2);
+			if (i < 0) break;
+			i++;
+		} else if (q === '"' || q === "'" || q === "`") {
+			let j = i + 1;
+			while (j < end && src[j] !== q) j += src[j] === "\\" ? 2 : 1;
+			out.push({ at: i, text: src.slice(i + 1, j) });
+			i = j;
+		}
+	}
+	return out;
+}
+
+/** Offset of the bracket that closes the one at `open`, skipping strings and comments. */
+function closingBracket(src, open) {
+	const pairs = { "(": ")", "{": "}" };
+	const stack = [pairs[src[open]]];
+	for (let i = open + 1; i < src.length; i++) {
+		const c = src[i];
+		if (c === '"' || c === "'" || c === "`") {
+			let j = i + 1;
+			while (j < src.length && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
+			i = j;
+		} else if (c === "/" && src[i + 1] === "/") {
+			while (i < src.length && src[i] !== "\n") i++;
+		} else if (c === "(" || c === "{") {
+			stack.push(pairs[c]);
+		} else if (c === stack[stack.length - 1]) {
+			stack.pop();
+			if (stack.length === 0) return i;
+		}
+	}
+	return -1;
+}
+
+/** Each set of classes that land on one element: `[offset, classes[]]`. */
+function classSets(src) {
+	// Quotes and `${}` split classes too: a template literal can hold nested strings.
+	const split = (text) => text.split(/[\s"'`{}$]+/);
+	const sets = stringLiterals(src).map(({ at, text }) => [at, split(text)]);
+	for (const m of src.matchAll(/className=\{|\b(?:cn|clsx)\(/g)) {
+		const open = m.index + m[0].length - 1;
+		const close = closingBracket(src, open);
+		if (close < 0) continue;
+		const classes = stringLiterals(src, open + 1, close).flatMap(({ text }) => split(text));
+		sets.push([m.index, classes]);
+	}
+	return sets;
+}
+
+function tintedChips(src) {
+	const found = [];
+	for (const [at, classes] of classSets(src)) {
+		const bg = classes.find(isTintedBg);
+		const text = classes.find(isColoredText);
+		if (bg && text) found.push({ line: src.slice(0, at).split("\n").length, bg, text });
+	}
+	return found;
+}
 
 function sourceFiles(dir) {
 	const out = [];
@@ -534,34 +625,39 @@ test("no template puts colored text on a tinted background", () => {
 	const templates = resolve(HERE, "..", "templates");
 	const found = [];
 	for (const file of sourceFiles(templates)) {
-		const lines = readFileSync(file, "utf8").split("\n");
-		lines.forEach((line, i) => {
-			for (const [literal] of line.matchAll(/"[^"]*"|`[^`]*`|'[^']*'/g)) {
-				const classes = literal.slice(1, -1).split(/\s+/);
-				const bg = classes.find((c) => TINTED_BG.test(c));
-				const text = classes.find((c) => COLORED_TEXT.test(c));
-				if (bg && text) found.push(`${file.slice(templates.length + 1)}:${i + 1} ${bg} ${text}`);
-			}
-		});
+		for (const { line, bg, text } of tintedChips(readFileSync(file, "utf8"))) {
+			found.push(`${file.slice(templates.length + 1)}:${line} ${bg} ${text}`);
+		}
 	}
-	assert.deepEqual(found, []);
+	assert.deepEqual([...new Set(found)], []);
 });
 
 test("the tinted-chip check catches the patterns it is for", () => {
-	for (const [bg, text] of [
-		["bg-violet-100", "text-violet-700"],
-		["bg-indigo-500/15", "text-indigo-500"],
-		["bg-destructive/10", "text-destructive"],
-		["bg-brand-soft", "text-brand"],
-		["bg-success/14", "text-success-foreground"],
-		["bg-[#e0e7ff]", "text-indigo-800"],
-		["bg-stage-proposal/12", "text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]"],
+	for (const src of [
+		`<span className="bg-violet-100 text-violet-700" />`,
+		`const TONES = ["bg-indigo-500/15 text-indigo-500"];`,
+		`<p className="bg-destructive/10 text-destructive" />`,
+		`<i className="bg-brand-soft text-brand" />`,
+		`<b className="bg-success/14 text-success-foreground" />`,
+		`<b className="bg-[#e0e7ff] text-indigo-800" />`,
+		`const S = { pending: "bg-stage-proposal/12 text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]" };`,
+		// Split across arguments of one class expression.
+		`<span className={cn("rounded px-2", "bg-red-100", ok && "text-red-700")} />`,
+		`<span className={\`px-2 \${on ? "bg-amber-50" : ""} text-amber-800\`} />`,
 	]) {
-		assert.ok(TINTED_BG.test(bg), bg);
-		assert.ok(COLORED_TEXT.test(text), text);
+		assert.equal(tintedChips(src).length > 0, true, src);
 	}
-	for (const neutral of ["bg-zinc-100", "bg-muted", "bg-foreground/[0.06]", "bg-white", "bg-primary"]) {
-		assert.ok(!TINTED_BG.test(neutral), neutral);
+	for (const src of [
+		`<span className="bg-zinc-100 text-zinc-600" />`,
+		`<span className="bg-muted text-muted-foreground" />`,
+		`<span className="bg-foreground/[0.06] text-foreground/80" />`,
+		`<p className="border border-red-200 bg-white text-red-700" />`,
+		`<p className="bg-[#ffffff] text-red-700" />`,
+		`<p className="bg-[#f4f4f5] text-red-700" />`,
+		`<b className="bg-primary text-primary-foreground" />`,
+		`<span className={cn("bg-muted", dot)}><span className="bg-green-500" /></span>`,
+	]) {
+		assert.deepEqual(tintedChips(src), [], src);
 	}
 });
 
