@@ -1279,6 +1279,24 @@ function hostOf(value: string): string {
   }
 }
 
+/** The request hosts a configured value trusts. A full URL with no explicit
+ *  port trusts its host both bare and with the scheme's default port
+ *  (`docs.example.com`, `docs.example.com:443`); browsers send either.
+ *  Mirrors `configured_hosts` in crates/runtime/src/frontend.rs. */
+function configuredHosts(value: string): string[] {
+  const host = hostOf(value);
+  if (!host) return [];
+  const t = value.trim();
+  if (!t.includes("://")) return [host];
+  try {
+    const u = new URL(t);
+    const port = u.port ? "" : u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "";
+    return port ? [`${host}:${port}`, host] : [host];
+  } catch {
+    return [host];
+  }
+}
+
 /** Pure origin resolution (exported for tests).
  *
  *  SECURITY: the request `Host` (and `X-Forwarded-Proto`) is attacker-
@@ -1304,8 +1322,7 @@ export function resolveOrigin(opts: {
   if (host) {
     const allow = new Set<string>();
     const add = (v: string) => {
-      const h = hostOf(v);
-      if (h) allow.add(h);
+      for (const h of configuredHosts(v)) allow.add(h);
     };
     add(opts.publicUrl || "");
     add(opts.canonicalHost || "");

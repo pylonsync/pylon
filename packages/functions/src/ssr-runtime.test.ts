@@ -59,6 +59,20 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     expect(
       resolveOrigin({ host: "docs.example.com", trustedHostsCsv: "https://docs.example.com:443/x" }),
     ).toBe("https://docs.example.com");
+    expect(
+      resolveOrigin({ host: "docs.example.com:443", trustedHostsCsv: "https://docs.example.com:443/x" }),
+    ).toBe("https://docs.example.com:443");
+    // A request Host is compared as sent: user info is not stripped.
+    expect(
+      resolveOrigin({
+        host: "evil@docs.example.com",
+        trustedHostsCsv: "https://docs.example.com",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://app.example.com");
+    expect(
+      resolveOrigin({ host: "docs.example.com:8443", trustedHostsCsv: "https://docs.example.com", publicUrl: "https://app.example.com" }),
+    ).toBe("https://app.example.com");
     // An allowlisted loopback host is still untrusted in production.
     expect(
       resolveOrigin({ host: "localhost:4321", publicUrl, trustedHostsCsv: "localhost:4321" }),

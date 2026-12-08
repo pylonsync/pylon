@@ -3432,6 +3432,25 @@ fn respond_markdown(
 /// Lowercase `host[:port]` from a bare host or a full URL; `""` when empty.
 /// Mirrors `hostOf()` in ssr-runtime.ts so the Rust cache key agrees with the
 /// origin the TS render bakes into og:image / canonical URLs.
+/// The request hosts a configured value trusts. A full URL with no explicit
+/// port trusts its host both bare and with the scheme's default port
+/// (`docs.example.com`, `docs.example.com:443`); browsers send either.
+/// Mirrors `configuredHosts` in packages/functions/src/ssr-runtime.ts.
+fn configured_hosts(value: &str) -> Vec<String> {
+    let host = host_of(value);
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let default_port = url::Url::parse(value.trim())
+        .ok()
+        .filter(|u| u.port().is_none())
+        .and_then(|u| u.port_or_known_default());
+    match default_port {
+        Some(port) => vec![format!("{host}:{port}"), host],
+        None => vec![host],
+    }
+}
+
 fn host_of(value: &str) -> String {
     let t = value.trim();
     if t.is_empty() {
@@ -3488,7 +3507,11 @@ fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
 /// [`ssr_cache_host_bucket`] with the dev-mode flag passed in, so tests do not
 /// have to change `PYLON_DEV_MODE`.
 fn ssr_cache_host_bucket_in(request_host: Option<&str>, dev_mode: bool) -> String {
-    let host = host_of(request_host.unwrap_or(""));
+    // The request Host is compared as sent (trimmed, lowercased), like
+    // `resolveOrigin`. It never goes through the URL parser: that would
+    // accept values that are not an HTTP authority (`user@host`) and map
+    // them to an allowlisted host.
+    let host = request_host.unwrap_or("").trim().to_ascii_lowercase();
     if host.is_empty() {
         return String::new();
     }
@@ -3496,12 +3519,7 @@ fn ssr_cache_host_bucket_in(request_host: Option<&str>, dev_mode: bool) -> Strin
         return if dev_mode { host } else { String::new() };
     }
     let mut allow: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut add = |v: &str| {
-        let h = host_of(v);
-        if !h.is_empty() {
-            allow.insert(h);
-        }
-    };
+    let mut add = |v: &str| allow.extend(configured_hosts(v));
     if let Ok(v) = std::env::var("PYLON_PUBLIC_URL") {
         add(&v);
     }
@@ -8336,6 +8354,15 @@ mod tests {
             ssr_cache_host_bucket(Some("docs.example.com")),
             "docs.example.com"
         );
+        assert_eq!(
+            ssr_cache_host_bucket(Some("docs.example.com:443")),
+            "docs.example.com:443"
+        );
+        // A request Host is never URL-parsed: user info does not reach the
+        // allowlisted host.
+        assert_eq!(ssr_cache_host_bucket(Some("evil@docs.example.com")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("https://docs.example.com")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("docs.example.com:8443")), "");
         std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
         assert_eq!(
             host_of("HTTPS://Docs.Example.com:8443/base"),
