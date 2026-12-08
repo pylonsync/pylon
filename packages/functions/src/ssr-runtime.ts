@@ -32,7 +32,8 @@ declare const Bun: {
  * EventSource then 404-retried `/_pylon/dev/live` forever).
  */
 export function isDevMode(): boolean {
-  const v = process.env.PYLON_DEV_MODE;
+  // Trimmed like dev_access::env_flag in Rust, so both runtimes agree.
+  const v = process.env.PYLON_DEV_MODE?.trim();
   return v === "1" || v?.toLowerCase() === "true";
 }
 
@@ -1309,8 +1310,11 @@ export function resolveOrigin(opts: {
     add(opts.publicUrl || "");
     add(opts.canonicalHost || "");
     for (const x of (opts.trustedHostsCsv || "").split(",")) add(x);
-    const isLoopback = opts.devMode === true && isLoopbackHost(host);
-    if (isLoopback || allow.has(host)) {
+    // A loopback host is trusted in dev mode only, even when it is
+    // allowlisted, so it lands in the same cache bucket as on the Rust side.
+    const loopback = isLoopbackHost(host);
+    const isLoopback = loopback && opts.devMode === true;
+    if (isLoopback || (!loopback && allow.has(host))) {
       // Off-loopback (prod) we ALWAYS use https and never honor the request's
       // X-Forwarded-Proto. The SSR cache is keyed only by host (not proto), so
       // honoring a client-supplied `http` would poison the cached canonical/OG

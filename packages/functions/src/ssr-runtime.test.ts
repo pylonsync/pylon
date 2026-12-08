@@ -55,6 +55,10 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     // In production a loopback Host is untrusted like any other.
     expect(resolveOrigin({ host: "localhost:4321", publicUrl })).toBe("https://www.notbehind.com");
     expect(resolveOrigin({ host: "127.0.0.1:4321" })).toBe("");
+    // An allowlisted loopback host is still untrusted in production.
+    expect(
+      resolveOrigin({ host: "localhost:4321", publicUrl, trustedHostsCsv: "localhost:4321" }),
+    ).toBe("https://www.notbehind.com");
     // Attacker downgrade attempt on an untrusted host is ignored (falls back).
     expect(
       resolveOrigin({ host: "evil.com", forwardedProto: "http", publicUrl }),

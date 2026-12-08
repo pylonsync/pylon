@@ -3278,32 +3278,42 @@ fn serve_via_ssr_rpc(
     Ok(())
 }
 
-/// Absolute URL for `path`, from the request's forwarding headers. Used only
-/// for the markdown frontmatter, so a missing/odd Host degrades to a
-/// path-relative value rather than failing the response.
+/// Absolute URL for `path` for the markdown frontmatter, from the trusted
+/// origin (see [`trusted_origin`]). With no trusted origin it is the path
+/// alone. The markdown entry is cached per host bucket, so the URL must never
+/// come from a Host the bucket does not trust.
 fn absolute_url(headers: &std::collections::HashMap<String, String>, path: &str) -> String {
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .map(|h| h.trim())
-        .filter(|h| !h.is_empty());
-    let host = match host {
-        Some(h) => h,
-        None => return path.to_string(),
-    };
-    // Behind a proxy the client's scheme is the forwarded one; direct-to-Pylon
-    // in dev is plain HTTP on localhost.
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .map(|p| p.split(',').next().unwrap_or("https").trim().to_string())
-        .unwrap_or_else(|| {
-            if is_loopback_host(&host.to_ascii_lowercase()) {
-                "http".to_string()
-            } else {
-                "https".to_string()
-            }
-        });
-    format!("{scheme}://{host}{path}")
+    match trusted_origin(headers) {
+        Some(origin) => format!("{origin}{path}"),
+        None => path.to_string(),
+    }
+}
+
+/// The absolute origin a render may bake into its output. Mirrors
+/// `resolveOrigin` in packages/functions/src/ssr-runtime.ts: the request host
+/// when the cache bucket trusts it (https, except a dev loopback host, which
+/// may be http), else `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as
+/// https, else none. `X-Forwarded-Host` is never read: it is client input.
+fn trusted_origin(headers: &std::collections::HashMap<String, String>) -> Option<String> {
+    let bucket = ssr_cache_host_bucket(headers.get("host").map(String::as_str));
+    if !bucket.is_empty() {
+        let scheme = if is_loopback_host(&bucket)
+            && headers.get("x-forwarded-proto").map(|p| p.trim()) != Some("https")
+        {
+            "http"
+        } else {
+            "https"
+        };
+        return Some(format!("{scheme}://{bucket}"));
+    }
+    if let Ok(url) = std::env::var("PYLON_PUBLIC_URL") {
+        let url = url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    let canon = host_of(&std::env::var("PYLON_CANONICAL_HOST").unwrap_or_default());
+    (!canon.is_empty()).then(|| format!("https://{canon}"))
 }
 
 /// Buffer a finished render, convert it to markdown, and send it.
@@ -3462,12 +3472,18 @@ fn is_loopback_host(host: &str) -> bool {
 /// MUST stay in sync with `resolveOrigin`'s allowlist in
 /// packages/functions/src/ssr-runtime.ts (same env vars + loopback rule).
 fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
+    ssr_cache_host_bucket_in(request_host, is_dev_mode())
+}
+
+/// [`ssr_cache_host_bucket`] with the dev-mode flag passed in, so tests do not
+/// have to change `PYLON_DEV_MODE`.
+fn ssr_cache_host_bucket_in(request_host: Option<&str>, dev_mode: bool) -> String {
     let host = host_of(request_host.unwrap_or(""));
     if host.is_empty() {
         return String::new();
     }
     if is_loopback_host(&host) {
-        return if is_dev_mode() { host } else { String::new() };
+        return if dev_mode { host } else { String::new() };
     }
     let mut allow: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut add = |v: &str| {
@@ -8017,17 +8033,20 @@ mod tests {
             )),
             "session presence still separates nav entries"
         );
-        // In dev mode loopback hosts each get their own bucket (untrusted public
-        // hosts deliberately collapse to one, so a Host sprayer can't multiply
-        // entries — see ssr_cache_host_bucket). Drives global env; CI runs
-        // --test-threads=1.
-        std::env::set_var("PYLON_DEV_MODE", "1");
+        // Two trusted hosts get distinct nav entries (untrusted public hosts
+        // deliberately collapse to one, so a Host sprayer can't multiply
+        // entries — see ssr_cache_host_bucket). The host pair is set by hand
+        // so the test does not depend on env.
+        let with_host = |host: &str| {
+            let mut vary = ssr_cache_vary(None, true, false);
+            vary[0].1 = host.to_string();
+            vary
+        };
         assert_ne!(
-            key(&ssr_cache_vary(Some("127.0.0.1"), true, false)),
-            key(&ssr_cache_vary(Some("localhost"), true, false)),
+            key(&with_host("127.0.0.1")),
+            key(&with_host("localhost")),
             "host still separates nav entries"
         );
-        std::env::remove_var("PYLON_DEV_MODE");
     }
 
     #[test]
@@ -8259,26 +8278,20 @@ mod tests {
             ssr_cache_host_bucket(Some("WWW.Example.COM")),
             "www.example.com"
         );
-        // Loopback is trusted in dev mode only.
-        std::env::set_var("PYLON_DEV_MODE", "1");
+        // Loopback is trusted in dev mode only, even when it is allowlisted.
         assert_eq!(
-            ssr_cache_host_bucket(Some("localhost:4321")),
+            ssr_cache_host_bucket_in(Some("localhost:4321"), true),
             "localhost:4321"
         );
         assert_eq!(
-            ssr_cache_host_bucket(Some("127.0.0.1:4321")),
+            ssr_cache_host_bucket_in(Some("127.0.0.1:4321"), true),
             "127.0.0.1:4321"
         );
-        for prod in [None, Some("0"), Some("false")] {
-            match prod {
-                Some(v) => std::env::set_var("PYLON_DEV_MODE", v),
-                None => std::env::remove_var("PYLON_DEV_MODE"),
-            }
-            assert_eq!(ssr_cache_host_bucket(Some("localhost:4321")), "");
-            assert_eq!(ssr_cache_host_bucket(Some("127.0.0.1")), "");
-            assert_eq!(ssr_cache_host_bucket(Some("[::1]:4321")), "");
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, localhost:4321");
+        for host in ["localhost:4321", "127.0.0.1", "[::1]:4321"] {
+            assert_eq!(ssr_cache_host_bucket_in(Some(host), false), "", "{host}");
         }
-        std::env::remove_var("PYLON_DEV_MODE");
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
 
         // UNtrusted / spoofed / absent hosts ALL collapse to the "" bucket —
         // they render identical canonical-origin URLs (so sharing is correct)
@@ -8287,6 +8300,34 @@ mod tests {
         assert_eq!(ssr_cache_host_bucket(Some("attacker.example.net")), "");
         assert_eq!(ssr_cache_host_bucket(None), "");
         assert_eq!(ssr_cache_host_bucket(Some("")), "");
+
+        // The markdown frontmatter URL comes from the same trusted origin: a
+        // trusted host is kept, anything else (an untrusted Host, a forged
+        // X-Forwarded-Host) falls back to PYLON_PUBLIC_URL.
+        let hdrs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert_eq!(
+            absolute_url(&hdrs(&[("host", "www.example.com")]), "/p"),
+            "https://www.example.com/p"
+        );
+        assert_eq!(
+            absolute_url(&hdrs(&[("host", "evil.com")]), "/p"),
+            "https://public.example.com:8443/base/p"
+        );
+        assert_eq!(
+            absolute_url(
+                &hdrs(&[
+                    ("host", "www.example.com"),
+                    ("x-forwarded-host", "evil.com")
+                ]),
+                "/p"
+            ),
+            "https://www.example.com/p"
+        );
 
         std::env::remove_var("PYLON_TRUSTED_HOSTS");
         std::env::remove_var("PYLON_CANONICAL_HOST");
