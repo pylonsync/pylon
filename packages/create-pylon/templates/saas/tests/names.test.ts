@@ -47,6 +47,17 @@ test("names longer than the UI limit are cut", () => {
 });
 
 test("initials do not depend on the runtime locale", () => {
-  // Turkish locale rules would give "İ" for "i"; server and browser must agree.
-  expect(initials("ipek yılmaz")).toBe("IY");
+  // Bun and Node keep en-US casing whatever LANG says, but a browser set to
+  // Turkish upper-cases "i" to "İ". Make the default locale Turkish for this
+  // test: with toLocaleUpperCase() the server and that browser would disagree.
+  const original = String.prototype.toLocaleUpperCase;
+  String.prototype.toLocaleUpperCase = function (locales?: string | string[]) {
+    return original.call(this, locales ?? "tr-TR");
+  };
+  try {
+    expect("i".toLocaleUpperCase()).toBe("İ");
+    expect(initials("ipek yılmaz")).toBe("IY");
+  } finally {
+    String.prototype.toLocaleUpperCase = original;
+  }
 });
