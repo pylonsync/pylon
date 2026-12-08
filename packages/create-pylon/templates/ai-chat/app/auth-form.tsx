@@ -78,7 +78,7 @@ export function AuthForm({ next }: { next: string }) {
           />
         </label>
         {error ? (
-          <p className="rounded-xl bg-danger/8 px-3.5 py-2.5 text-[13px] leading-snug text-danger ring-1 ring-danger/15" role="alert">
+          <p className="rounded-xl bg-surface px-3.5 py-2.5 text-[13px] leading-snug text-danger ring-1 ring-danger/25" role="alert">
             {error}
           </p>
         ) : null}

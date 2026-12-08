@@ -99,7 +99,7 @@ export function AuthForm({
           />
         </div>
         {error ? (
-          <p className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] leading-snug text-destructive">
+          <p className="rounded-md border border-destructive/30 bg-background px-3 py-2 text-[12px] leading-snug text-destructive">
             {error}
           </p>
         ) : null}

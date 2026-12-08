@@ -28,7 +28,7 @@ export function SlaIndicator({
       title={breached ? "First response overdue" : "First response due"}
       className={cn(
         "tabular inline-flex items-center gap-1.5 rounded px-1.5 py-px text-[11.5px] font-medium whitespace-nowrap",
-        breached ? "bg-destructive/10 text-destructive" : "text-muted-foreground",
+        breached ? "text-destructive" : "text-muted-foreground",
         className,
       )}
     >

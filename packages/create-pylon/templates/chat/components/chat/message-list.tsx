@@ -136,7 +136,6 @@ export function MessageList({
             if (group.day !== null) previousDay = group.day;
             const author = members.get(group.authorId);
             const name = author?.name ?? "Someone";
-            const hue = author?.hue ?? 250;
             const isSelf = group.authorId === selfId;
             return (
               <React.Fragment key={group.key}>
@@ -148,7 +147,6 @@ export function MessageList({
                       message={m}
                       head={i === 0}
                       name={name}
-                      hue={hue}
                       isSelf={isSelf}
                       animate={animateNew && !knownIds.has(m.id)}
                       onDelete={onDelete}
@@ -209,13 +207,12 @@ interface MessageRowProps {
   message: ChatMessage;
   head: boolean;
   name: string;
-  hue: number;
   isSelf: boolean;
   animate: boolean;
   onDelete: (id: string) => void;
 }
 
-function MessageRow({ message, head, name, hue, isSelf, animate, onDelete }: MessageRowProps) {
+function MessageRow({ message, head, name, isSelf, animate, onDelete }: MessageRowProps) {
   const pending = !message.createdAt;
   return (
     <div
@@ -227,7 +224,7 @@ function MessageRow({ message, head, name, hue, isSelf, animate, onDelete }: Mes
     >
       <div className="w-9 shrink-0">
         {head ? (
-          <Avatar name={name} hue={hue} className="mt-0.5" />
+          <Avatar name={name} className="mt-0.5" />
         ) : message.createdAt ? (
           <time
             dateTime={message.createdAt}

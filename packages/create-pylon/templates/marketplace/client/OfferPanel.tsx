@@ -8,7 +8,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { percentOfAsk, suggestedOffers } from "../lib/catalog";
 import { LoginCard } from "./LoginCard";
 import { MarketProvider, useIdentity } from "./MarketProvider";
-import { avatarColor, initials, money, timeAgo, type Offer } from "./market";
+import { initials, money, timeAgo, type Offer } from "./market";
 
 interface Props {
   listingId: string;
@@ -70,8 +70,8 @@ function StatusTag({ status }: { status: Offer["status"] }) {
     <span
       className={cn(
         "rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize",
-        status === "pending" && "bg-signal/12 text-signal-foreground",
-        status === "accepted" && "bg-success/14 text-success-foreground",
+        status === "pending" && "bg-muted text-foreground",
+        status === "accepted" && "bg-muted text-foreground",
         status === "declined" && "bg-muted text-muted-foreground",
       )}
     >
@@ -85,10 +85,9 @@ function Avatar({ name, className }: { name: string; className?: string }) {
     <span
       aria-hidden="true"
       className={cn(
-        "grid size-9 shrink-0 place-items-center rounded-full text-xs font-semibold text-white",
+        "grid size-9 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--color-border)]",
         className,
       )}
-      style={{ background: avatarColor(name) }}
     >
       {initials(name)}
     </span>
@@ -186,7 +185,7 @@ function SellerView({ offers, price }: { offers: Offer[]; price: number }) {
       </div>
       <div aria-live="polite">
         {err ? (
-          <p className="mt-3 rounded-xl bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <p className="mt-3 rounded-xl border border-destructive/30 bg-background px-3 py-2 text-sm text-destructive">
             {err}
           </p>
         ) : null}
@@ -561,7 +560,7 @@ function BuyBox({
 
       <div aria-live="polite">
         {err ? (
-          <p className="mt-3 rounded-xl bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <p className="mt-3 rounded-xl border border-destructive/30 bg-background px-3 py-2 text-sm text-destructive">
             {err}
           </p>
         ) : null}

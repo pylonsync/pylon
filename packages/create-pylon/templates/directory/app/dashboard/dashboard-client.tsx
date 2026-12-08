@@ -76,7 +76,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
 
   if (denied) return <OwnerOnly email={userEmail} />;
   if (error) {
-    return <div className="border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-700">{error}</div>;
+    return <div className="border border-red-200 bg-white px-5 py-4 text-sm text-red-700">{error}</div>;
   }
   if (!submissions) return <Skeleton />;
 
@@ -156,8 +156,7 @@ function QueueItem({
     <li className="grid grid-cols-[36px_minmax(0,1fr)] gap-x-3 gap-y-3 border-b border-zinc-200 py-4 sm:grid-cols-[36px_minmax(0,1fr)_auto]">
       <span
         aria-hidden
-        className="flex size-9 items-center justify-center rounded-md font-mono text-[13px] font-semibold"
-        style={{ backgroundColor: m.bg, color: m.fg }}
+        className="flex size-9 items-center justify-center rounded-md bg-zinc-100 font-mono text-[13px] font-semibold text-zinc-600 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.04)]"
       >
         {m.letters}
       </span>

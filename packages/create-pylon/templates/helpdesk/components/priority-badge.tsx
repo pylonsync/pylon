@@ -74,14 +74,14 @@ export function PriorityBadge({
   );
 }
 
-const STATUS_STYLE: Record<string, string> = {
-  open: "bg-stage-qualified/10 text-stage-qualified",
-  pending: "bg-stage-proposal/12 text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]",
-  solved: "bg-stage-won/10 text-stage-won",
-  closed: "bg-foreground/[0.06] text-muted-foreground",
+const STATUS_DOT: Record<string, string> = {
+  open: "bg-stage-qualified",
+  pending: "bg-stage-proposal",
+  solved: "bg-stage-won",
+  closed: "bg-muted-foreground/50",
 };
 
-/** Status as an outlined chip — it's the field agents filter on most. */
+/** Status as a neutral chip with a colored dot. Agents filter on it most. */
 export function StatusBadge({
   status,
   className,
@@ -93,11 +93,12 @@ export function StatusBadge({
   return (
     <span
       className={cn(
-        "inline-flex h-5 items-center rounded px-1.5 text-[11.5px] font-medium whitespace-nowrap",
-        STATUS_STYLE[status] ?? "bg-foreground/[0.06] text-muted-foreground",
+        "inline-flex h-5 items-center gap-1.5 rounded bg-foreground/[0.06] px-1.5 text-[11.5px] font-medium whitespace-nowrap",
+        status === "closed" ? "text-muted-foreground" : "text-foreground/80",
         className,
       )}
     >
+      <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", STATUS_DOT[status] ?? "bg-muted-foreground/50")} />
       {meta?.label ?? status}
     </span>
   );

@@ -15,7 +15,6 @@ export interface ChatMember {
   id: string;
   userId: string;
   name: string;
-  hue: number;
 }
 
 export const MAX_MESSAGE_LENGTH = 4000;
@@ -54,10 +53,6 @@ export function guestName(userId: string): string {
   return `${adjective} ${animal}`;
 }
 
-/** Avatar hue (0–359) derived from the user id. */
-export function guestHue(userId: string): number {
-  return hashString(`hue:${userId}`) % 360;
-}
 
 /** Trims, collapses whitespace, and validates a display name. Returns null when invalid. */
 export function cleanName(raw: string): string | null {

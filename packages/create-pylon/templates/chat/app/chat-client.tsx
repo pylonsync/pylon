@@ -6,7 +6,6 @@ import { EnsureGuest, useAuth } from "@pylonsync/client";
 import { Menu, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
-  guestHue,
   guestName,
   sortMessages,
   typingLabel,
@@ -152,7 +151,7 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
 
   const memberFor = useCallback(
     (userId: string): ChatMember =>
-      members.get(userId) ?? { id: userId, userId, name: guestName(userId), hue: guestHue(userId) },
+      members.get(userId) ?? { id: userId, userId, name: guestName(userId) },
     [members],
   );
 
@@ -323,7 +322,8 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
             <p className="hidden truncate text-[12.5px] text-muted-foreground sm:block">{active.topic}</p>
           </div>
           {status === "reconnecting" || status === "offline" ? (
-            <span className="shrink-0 rounded-full bg-amber-100 px-2.5 py-1 text-[12px] font-medium text-amber-900">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border px-2.5 py-1 text-[12px] font-medium text-muted-foreground">
+              <span aria-hidden className="size-1.5 rounded-full bg-amber-500" />
               Reconnecting
             </span>
           ) : null}
@@ -371,7 +371,7 @@ function OnlineStack({ online }: { online: ChatMember[] }) {
     <div className="flex shrink-0 items-center gap-2 pl-2" aria-label={`${online.length} online`}>
       <div className="flex -space-x-1 [--avatar-ring:var(--background)]">
         {shown.map((m) => (
-          <Avatar key={m.userId} name={m.name} hue={m.hue} size="sm" className="rounded-full ring-2 ring-background" />
+          <Avatar key={m.userId} name={m.name} size="sm" className="rounded-full ring-2 ring-background" />
         ))}
       </div>
       <span className="flex items-center gap-1.5 text-[13px] text-muted-foreground tabular-nums">

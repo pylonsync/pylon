@@ -14,7 +14,7 @@ export function ProviderSetup({ compact = false }: { compact?: boolean }) {
     <div className="bezel">
       <div className={"bezel-core " + (compact ? "p-4" : "p-5 sm:p-6")}>
         <div className="flex items-start gap-3.5">
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-warn-soft text-warn">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-surface text-ink ring-1 ring-line">
             <KeyIcon size={18} />
           </span>
           <div className="min-w-0 flex-1">

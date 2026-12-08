@@ -220,8 +220,7 @@ function ToolMark({ name }: { name: string }) {
   return (
     <span
       aria-hidden
-      className="flex size-9 items-center justify-center rounded-md font-mono text-[13px] font-semibold tracking-tight"
-      style={{ backgroundColor: m.bg, color: m.fg }}
+      className="flex size-9 shrink-0 items-center justify-center rounded-md bg-zinc-100 font-mono text-[13px] font-semibold tracking-tight text-zinc-600 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.04)]"
     >
       {m.letters}
     </span>

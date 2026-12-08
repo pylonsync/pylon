@@ -89,7 +89,7 @@ export function LoginForm() {
           </span>
         </label>
       ) : null}
-      {error ? <p className="rounded-xl bg-destructive/10 px-3 py-2 text-[13px] text-destructive">{error}</p> : null}
+      {error ? <p className="rounded-xl border border-destructive/30 bg-background px-3 py-2 text-[13px] text-destructive">{error}</p> : null}
       <button
         type="submit"
         disabled={pending}

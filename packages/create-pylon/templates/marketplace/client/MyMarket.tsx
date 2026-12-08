@@ -52,8 +52,8 @@ function StatusTag({ status }: { status: string }) {
     <span
       className={cn(
         "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize",
-        status === "pending" && "bg-signal/12 text-signal-foreground",
-        (status === "accepted" || status === "sold") && "bg-success/14 text-success-foreground",
+        status === "pending" && "bg-muted text-foreground",
+        (status === "accepted" || status === "sold") && "bg-muted text-foreground",
         status === "declined" && "bg-muted text-muted-foreground",
         status === "active" && "bg-muted text-foreground",
       )}
