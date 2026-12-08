@@ -34,7 +34,8 @@ import {
 	writeFileSync,
 	renameSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout, exit, argv, cwd } from "node:process";
@@ -856,30 +857,59 @@ function writeBundledDesignSkills() {
 }
 
 /**
- * Directories in the project that hold an installed copy of `skill`: the
- * skills CLI and the bundled copy both write `.<agent>/skills/<name>/SKILL.md`.
+ * Skill directories that hold an installed copy of `skill`. The skills CLI
+ * and the bundled copy write `<agent dir>/…/skills/<name>/SKILL.md`, at most
+ * three levels into a dot directory (`.agents/skills`,
+ * `.tabnine/agent/skills`). A project install lands under the project; a
+ * global install, chosen in the CLI prompt, lands under the home directory.
  */
 function skillDirsHolding(skill) {
 	const dirs = [];
-	for (const entry of readdirSync(root, { withFileTypes: true })) {
-		if (!entry.isDirectory() || !entry.name.startsWith(".")) continue;
-		const skills = join(root, entry.name, "skills");
-		if (existsSync(join(skills, skill, "SKILL.md"))) dirs.push(skills);
+	const walk = (dir, depth) => {
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory() || entry.name === "node_modules" || entry.name === ".git") continue;
+			const path = join(dir, entry.name);
+			if (entry.name === "skills" && existsSync(join(path, skill, "SKILL.md"))) dirs.push(path);
+			else if (depth > 1) walk(path, depth - 1);
+		}
+	};
+	// The home directory is searched two levels deep: global installs sit at
+	// ~/.agents/skills or ~/.config/<agent>/skills, and deeper walks there
+	// would read large caches.
+	for (const [base, depth] of [[root, 3], [homedir(), 2]]) {
+		let entries;
+		try {
+			entries = readdirSync(base, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".git") {
+				walk(join(base, entry.name), depth);
+			}
+		}
 	}
 	return dirs;
 }
 
 /**
- * Install one repo's skills and report whether `probe` is in the project
- * afterwards. On a TTY the skills CLI asks which agents to install to, and a
- * user who cancels gets nothing; the bundled copy is only for when the CLI
- * fails. Without a TTY the bundled copy comes first, then the CLI with no
- * prompts.
+ * Install one repo's skills. Returns the skill directories this run put
+ * `probe` in: the ones in the project, and global ones that did not hold it
+ * before. An empty list means nothing was installed. On a TTY the skills CLI
+ * asks which agents to install to, and a user who cancels gets nothing; the
+ * bundled copy is only for when the CLI fails. Without a TTY the bundled copy
+ * comes first, then the CLI with no prompts.
  */
 async function installSkills(repo, cliArgs, writeBundled, probe) {
+	const before = new Set(skillDirsHolding(probe));
 	if (stdin.isTTY) {
-		if (await runSkillsCli(repo, cliArgs)) return skillDirsHolding(probe).length > 0;
-		writeBundled();
+		if (!(await runSkillsCli(repo, cliArgs))) writeBundled();
 	} else if (!writeBundled()) {
 		await runSkillsCli(repo, [
 			...cliArgs,
@@ -887,26 +917,29 @@ async function installSkills(repo, cliArgs, writeBundled, probe) {
 			...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
 		]);
 	}
-	return skillDirsHolding(probe).length > 0;
+	const inProject = (dir) => dir === root || dir.startsWith(root + sep);
+	return skillDirsHolding(probe).filter((dir) => inProject(dir) || !before.has(dir));
 }
 
 let skillInstalled = false;
 let designSkillsInstalled = false;
 if (flags.skill) {
 	console.log("\nAdding the Pylon skill to your coding agent...");
-	skillInstalled = await installSkills(SKILL_REPO, [], writeBundledPylonSkill, "pylon");
+	skillInstalled = (await installSkills(SKILL_REPO, [], writeBundledPylonSkill, "pylon")).length > 0;
 	if (!skillInstalled) console.warn("\nThe Pylon skill was not added.");
 	console.log("\nAdding the design skills to your coding agent...");
-	designSkillsInstalled = await installSkills(
+	const designDirs = await installSkills(
 		DESIGN_SKILL_REPO,
 		["--skill", "*"],
 		writeBundledDesignSkills,
 		"break-ui",
 	);
-	if (designSkillsInstalled && DESIGN_SKILLS_SOURCE) {
+	designSkillsInstalled = designDirs.length > 0;
+	if (DESIGN_SKILLS_SOURCE) {
 		// The skills are MIT. The CLI copies only the skill folders, so the
-		// license is written next to every copy, whichever path installed it.
-		for (const dir of skillDirsHolding("break-ui")) {
+		// license is written next to every copy this run made, whichever path
+		// installed it.
+		for (const dir of designDirs) {
 			copyFileSync(join(BUNDLED_DESIGN_SKILLS, "LICENSE"), join(dir, DESIGN_LICENSE_NAME));
 		}
 	}

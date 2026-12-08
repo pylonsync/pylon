@@ -20,6 +20,7 @@ import {
 	readFileSync,
 	readdirSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -513,100 +514,118 @@ test("--no-skill adds no skill", () => {
 // tinted status chips, tinted error boxes). A chip is neutral; a dot or a
 // border carries the color. The check flags a tinted background (a 50-200
 // shade, an opacity, a -soft token, or a non-gray hex) and a colored text on
-// one element, with no variant prefix. It reads each string literal and each
-// class expression (`className={...}`, `cn(...)`, `clsx(...)`) as one set of
-// classes, so classes split across arguments are caught too.
+// one element, with no variant prefix.
+//
+// It parses each file with the TypeScript compiler (installed at the repo
+// root). Every string is checked on its own (class maps like
+// `{ open: "bg-… text-…" }`). A `className` value or a `cn()` / `clsx()` call
+// is checked as each set of classes it can produce: independent arguments
+// combine, the two branches of a ternary stay apart.
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
+
 const HUES = "red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const STATUS = "brand|primary|accent|success|warning|warn|danger|destructive|error|info|ok|signal|stage-[a-z]+";
 const TINTED_BG = new RegExp(
 	`^bg-(?:(?:${HUES})-(?:50|100|200)(?:/\\d+)?|(?:${HUES})-\\d{3}/[\\d.\\[\\]]+|(?:${STATUS})(?:-soft|-subtle|-tint)?/[\\d.\\[\\]]+|(?:${STATUS})-(?:soft|subtle|tint))$`,
 );
-const HEX_BG = /^bg-\[#([0-9a-fA-F]{6})\]$/;
 const COLORED_TEXT = new RegExp(
-	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[#[0-9a-fA-F]{6}\\]|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
+	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
 );
+const HEX = (prefix) => new RegExp(`^${prefix}-\\[#([0-9a-fA-F]{6})\\](?:/[\\d.\\[\\]]+)?$`);
+const HEX_BG = HEX("bg");
+const HEX_TEXT = HEX("text");
 
-function isTintedBg(cls) {
-	if (TINTED_BG.test(cls)) return true;
-	const hex = HEX_BG.exec(cls);
-	if (!hex) return false;
-	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(hex[1].slice(i, i + 2), 16));
-	return Math.max(r, g, b) - Math.min(r, g, b) >= 16; // gray hex is neutral
-}
-
-function isColoredText(cls) {
-	if (!COLORED_TEXT.test(cls)) return false;
-	const hex = /^text-\[#([0-9a-fA-F]{6})\]$/.exec(cls);
-	if (!hex) return true;
-	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(hex[1].slice(i, i + 2), 16));
+/** A hex color whose channels differ by 16 or more; gray is neutral. */
+function chromaticHex(match) {
+	if (!match) return false;
+	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(match[1].slice(i, i + 2), 16));
 	return Math.max(r, g, b) - Math.min(r, g, b) >= 16;
 }
+const isTintedBg = (cls) => TINTED_BG.test(cls) || chromaticHex(HEX_BG.exec(cls));
+const isColoredText = (cls) => COLORED_TEXT.test(cls) || chromaticHex(HEX_TEXT.exec(cls));
 
-/** String literals in `src` from `from`, with their offsets. Stops at `end`. */
-function stringLiterals(src, from = 0, end = src.length) {
-	const out = [];
-	for (let i = from; i < end; i++) {
-		const q = src[i];
-		if (q === "/" && src[i + 1] === "/") {
-			while (i < end && src[i] !== "\n") i++;
-		} else if (q === "/" && src[i + 1] === "*") {
-			i = src.indexOf("*/", i + 2);
-			if (i < 0) break;
-			i++;
-		} else if (q === '"' || q === "'" || q === "`") {
-			let j = i + 1;
-			while (j < end && src[j] !== q) j += src[j] === "\\" ? 2 : 1;
-			out.push({ at: i, text: src.slice(i + 1, j) });
-			i = j;
-		}
+const MAX_SETS = 256;
+const words = (text) => text.split(/\s+/).filter(Boolean);
+/** Every combination of one set from each list. */
+function product(lists) {
+	let out = [[]];
+	for (const list of lists) {
+		const next = [];
+		for (const a of out) for (const b of list) if (next.length < MAX_SETS) next.push([...a, ...b]);
+		out = next;
 	}
 	return out;
 }
 
-/** Offset of the bracket that closes the one at `open`, skipping strings and comments. */
-function closingBracket(src, open) {
-	const pairs = { "(": ")", "{": "}" };
-	const stack = [pairs[src[open]]];
-	for (let i = open + 1; i < src.length; i++) {
-		const c = src[i];
-		if (c === '"' || c === "'" || c === "`") {
-			let j = i + 1;
-			while (j < src.length && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
-			i = j;
-		} else if (c === "/" && src[i + 1] === "/") {
-			while (i < src.length && src[i] !== "\n") i++;
-		} else if (c === "(" || c === "{") {
-			stack.push(pairs[c]);
-		} else if (c === stack[stack.length - 1]) {
-			stack.pop();
-			if (stack.length === 0) return i;
+/** The class sets an expression can produce. Unknown values add no classes. */
+function classSetsOf(node) {
+	if (!node) return [[]];
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [words(node.text)];
+	if (ts.isParenthesizedExpression(node) || ts.isJsxExpression(node) || ts.isAsExpression(node)) {
+		return classSetsOf(node.expression);
+	}
+	if (ts.isTemplateExpression(node)) {
+		// Literal parts and substitutions join into one string; a class can
+		// span a boundary only through string building, which templates avoid.
+		const parts = [[words(node.head.text)]];
+		for (const span of node.templateSpans) {
+			parts.push(classSetsOf(span.expression), [words(span.literal.text)]);
 		}
+		return product(parts);
 	}
-	return -1;
+	if (ts.isConditionalExpression(node)) {
+		return [...classSetsOf(node.whenTrue), ...classSetsOf(node.whenFalse)];
+	}
+	if (ts.isBinaryExpression(node)) {
+		const op = node.operatorToken.kind;
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return [...classSetsOf(node.right), []];
+		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+			return [...classSetsOf(node.left), ...classSetsOf(node.right)];
+		}
+		if (op === ts.SyntaxKind.PlusToken) return product([classSetsOf(node.left), classSetsOf(node.right)]);
+	}
+	if (ts.isArrayLiteralExpression(node)) return product(node.elements.map(classSetsOf));
+	if (ts.isObjectLiteralExpression(node)) {
+		// clsx({ "bg-x text-y": cond }): each key may or may not apply.
+		return product(
+			node.properties.filter(ts.isPropertyAssignment).map((p) => {
+				const key = ts.isStringLiteral(p.name) || ts.isIdentifier(p.name) ? p.name.text : "";
+				return [words(key), []];
+			}),
+		);
+	}
+	if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text)) {
+		return product(node.arguments.map(classSetsOf));
+	}
+	return [[]];
 }
 
-/** Each set of classes that land on one element: `[offset, classes[]]`. */
-function classSets(src) {
-	// Quotes and `${}` split classes too: a template literal can hold nested strings.
-	const split = (text) => text.split(/[\s"'`{}$]+/);
-	const sets = stringLiterals(src).map(({ at, text }) => [at, split(text)]);
-	for (const m of src.matchAll(/className=\{|\b(?:cn|clsx)\(/g)) {
-		const open = m.index + m[0].length - 1;
-		const close = closingBracket(src, open);
-		if (close < 0) continue;
-		const classes = stringLiterals(src, open + 1, close).flatMap(({ text }) => split(text));
-		sets.push([m.index, classes]);
-	}
-	return sets;
-}
-
-function tintedChips(src) {
+function tintedChips(src, fileName = "x.tsx") {
+	const file = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 	const found = [];
-	for (const [at, classes] of classSets(src)) {
-		const bg = classes.find(isTintedBg);
-		const text = classes.find(isColoredText);
-		if (bg && text) found.push({ line: src.slice(0, at).split("\n").length, bg, text });
-	}
+	const check = (node, sets) => {
+		for (const classes of sets) {
+			const bg = classes.find(isTintedBg);
+			const text = classes.find(isColoredText);
+			if (bg && text) {
+				const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+				found.push({ line, bg, text });
+				return;
+			}
+		}
+	};
+	const visit = (node) => {
+		if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+			check(node, [words(node.text)]);
+		} else if (ts.isJsxAttribute(node) && node.name.getText(file) === "className" && node.initializer) {
+			check(node, classSetsOf(node.initializer));
+		} else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text)) {
+			check(node, classSetsOf(node));
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(file);
 	return found;
 }
 
@@ -625,7 +644,7 @@ test("no template puts colored text on a tinted background", () => {
 	const templates = resolve(HERE, "..", "templates");
 	const found = [];
 	for (const file of sourceFiles(templates)) {
-		for (const { line, bg, text } of tintedChips(readFileSync(file, "utf8"))) {
+		for (const { line, bg, text } of tintedChips(readFileSync(file, "utf8"), file)) {
 			found.push(`${file.slice(templates.length + 1)}:${line} ${bg} ${text}`);
 		}
 	}
@@ -640,10 +659,15 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		`<i className="bg-brand-soft text-brand" />`,
 		`<b className="bg-success/14 text-success-foreground" />`,
 		`<b className="bg-[#e0e7ff] text-indigo-800" />`,
+		`<b className="bg-brand/20 text-[#f3b58c]" />`,
 		`const S = { pending: "bg-stage-proposal/12 text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]" };`,
-		// Split across arguments of one class expression.
+		// Split across the arguments of one class expression.
 		`<span className={cn("rounded px-2", "bg-red-100", ok && "text-red-700")} />`,
 		`<span className={\`px-2 \${on ? "bg-amber-50" : ""} text-amber-800\`} />`,
+		`<span className={"rounded " + (warn ? "bg-amber-50 text-amber-800" : "bg-white")} />`,
+		`<span className={clsx({ "bg-rose-100": a }, "text-rose-700")} />`,
+		// A URL in JSX text is text, not a comment.
+		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
 	]) {
 		assert.equal(tintedChips(src).length > 0, true, src);
 	}
@@ -654,8 +678,12 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		`<p className="border border-red-200 bg-white text-red-700" />`,
 		`<p className="bg-[#ffffff] text-red-700" />`,
 		`<p className="bg-[#f4f4f5] text-red-700" />`,
+		`<p className="bg-sky-100 text-[#ffffff]/80" />`,
 		`<b className="bg-primary text-primary-foreground" />`,
 		`<span className={cn("bg-muted", dot)}><span className="bg-green-500" /></span>`,
+		// The two branches of a ternary never apply together.
+		`<span className={ok ? "bg-red-100" : "text-red-700"} />`,
+		`<span className={cn(ok ? "bg-red-100 text-zinc-700" : "bg-white text-red-700")} />`,
 	]) {
 		assert.deepEqual(tintedChips(src), [], src);
 	}

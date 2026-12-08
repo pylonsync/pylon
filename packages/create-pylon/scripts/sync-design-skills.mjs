@@ -75,6 +75,12 @@ function files(dir) {
 }
 
 const upstreamSkills = join(work, "skills");
+const upstreamLicense = join(work, "LICENSE");
+// The roots are checked too: `files` only sees what is below skills/.
+if (!lstatSync(upstreamSkills).isDirectory() || !lstatSync(upstreamLicense).isFile()) {
+	console.error("design-skills: skills/ must be a directory and LICENSE a file, not links.");
+	process.exit(1);
+}
 const wanted = new Set();
 for (const path of files(upstreamSkills)) {
 	const rel = relative(upstreamSkills, path);
@@ -82,7 +88,7 @@ for (const path of files(upstreamSkills)) {
 	mkdirSync(dirname(join(DEST, rel)), { recursive: true });
 	copyFileSync(path, join(DEST, rel));
 }
-copyFileSync(join(work, "LICENSE"), join(DEST, "LICENSE"));
+copyFileSync(upstreamLicense, join(DEST, "LICENSE"));
 
 const skills = readdirSync(upstreamSkills).filter((name) =>
 	existsSync(join(upstreamSkills, name, "SKILL.md")),
