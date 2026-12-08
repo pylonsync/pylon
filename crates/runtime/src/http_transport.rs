@@ -437,29 +437,39 @@ impl Response<io::Empty> {
 }
 
 // ---------------------------------------------------------------------------
-// Connection write-progress tracker & Hyper response body
+// Connection flush tracker, abort signal & Hyper response body
 // ---------------------------------------------------------------------------
 
 struct WriteTracker {
-    bytes_written: AtomicU64,
+    /// Set whenever bytes are written to the underlying socket and cleared
+    /// once `poll_flush` completes, incrementing `flushes`.
+    wrote_since_flush: AtomicBool,
+    flushes: AtomicU64,
     waker: Mutex<Option<Waker>>,
 }
 
 impl WriteTracker {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            bytes_written: AtomicU64::new(0),
+            wrote_since_flush: AtomicBool::new(false),
+            flushes: AtomicU64::new(0),
             waker: Mutex::new(None),
         })
     }
 
-    fn progress(&self) -> u64 {
-        self.bytes_written.load(Ordering::Acquire)
+    fn flush_count(&self) -> u64 {
+        self.flushes.load(Ordering::Acquire)
     }
 
     fn record_write(&self, n: usize) {
         if n > 0 {
-            self.bytes_written.fetch_add(n as u64, Ordering::Release);
+            self.wrote_since_flush.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_flush(&self) {
+        if self.wrote_since_flush.swap(false, Ordering::AcqRel) {
+            self.flushes.fetch_add(1, Ordering::Release);
             if let Some(w) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 w.wake();
             }
@@ -500,7 +510,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = poll {
+            self.tracker.record_flush();
+        }
+        poll
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -508,9 +522,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
     }
 }
 
+/// Shared abort state between [`ResponseStream`] and [`TransportBody`].
+///
+/// Records the instant `abort()` was called so the fallback flush deadline
+/// runs from abort time rather than from when hyper finishes draining queued
+/// frames.
+struct AbortSignal {
+    aborted_at: Mutex<Option<std::time::Instant>>,
+}
+
+impl AbortSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            aborted_at: Mutex::new(None),
+        })
+    }
+
+    fn mark_aborted(&self) {
+        let mut guard = self.aborted_at.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(std::time::Instant::now());
+        }
+    }
+
+    fn aborted_at(&self) -> Option<std::time::Instant> {
+        *self.aborted_at.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn remaining_flush_budget(&self) -> Option<Duration> {
+        let at = self.aborted_at()?;
+        Some(STREAM_ABORT_FLUSH_TIMEOUT.saturating_sub(at.elapsed()))
+    }
+}
+
 struct PendingAbort {
     err: io::Error,
-    target_progress: u64,
+    target_flush: u64,
     deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
@@ -519,12 +566,12 @@ enum TransportBody {
     Full(Option<Bytes>),
     Stream {
         rx: tokio_mpsc::Receiver<Result<Bytes, io::Error>>,
-        aborted: Arc<AtomicBool>,
+        abort_signal: Arc<AbortSignal>,
         write_tracker: Option<Arc<WriteTracker>>,
         finished: bool,
         pending_abort: Option<PendingAbort>,
         delivered_since_pending: bool,
-        progress_at_last_frame: u64,
+        flush_at_last_frame: u64,
     },
 }
 
@@ -544,28 +591,41 @@ impl Body for TransportBody {
             },
             TransportBody::Stream {
                 rx,
-                aborted,
+                abort_signal,
                 write_tracker,
                 finished,
                 pending_abort,
                 delivered_since_pending,
-                progress_at_last_frame,
+                flush_at_last_frame,
             } => {
                 if *finished {
                     return Poll::Ready(None);
                 }
+                // If `abort()` was called and its flush budget has already
+                // elapsed (e.g. a stalled peer), abort immediately without
+                // draining more queued frames.
+                if let Some(rem) = abort_signal.remaining_flush_budget() {
+                    if rem.is_zero() {
+                        *finished = true;
+                        let err = pending_abort.take().map_or_else(
+                            || io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted"),
+                            |pa| pa.err,
+                        );
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
                 if let Some(mut pa) = pending_abort.take() {
-                    let progressed = write_tracker
+                    let flushed = write_tracker
                         .as_ref()
-                        .is_none_or(|t| t.progress() > pa.target_progress);
-                    if progressed || pa.deadline.as_mut().poll(cx).is_ready() {
+                        .is_none_or(|t| t.flush_count() > pa.target_flush);
+                    if flushed || pa.deadline.as_mut().poll(cx).is_ready() {
                         *finished = true;
                         return Poll::Ready(Some(Err(pa.err)));
                     }
                     if let Some(t) = write_tracker.as_ref() {
                         t.register_waker(cx.waker());
                         // Re-check after registering waker to avoid missed wakeups.
-                        if t.progress() > pa.target_progress {
+                        if t.flush_count() > pa.target_flush {
                             *finished = true;
                             return Poll::Ready(Some(Err(pa.err)));
                         }
@@ -580,27 +640,30 @@ impl Body for TransportBody {
                             Poll::Pending
                         } else {
                             *delivered_since_pending = true;
-                            *progress_at_last_frame =
-                                write_tracker.as_ref().map_or(0, |t| t.progress());
+                            *flush_at_last_frame =
+                                write_tracker.as_ref().map_or(0, |t| t.flush_count());
                             Poll::Ready(Some(Ok(Frame::data(bytes))))
                         }
                     }
                     Poll::Ready(Some(Err(err))) => {
-                        let need_flush = *delivered_since_pending
+                        let budget = abort_signal
+                            .remaining_flush_budget()
+                            .unwrap_or(STREAM_ABORT_FLUSH_TIMEOUT);
+                        let need_flush = !budget.is_zero()
+                            && *delivered_since_pending
                             && write_tracker
                                 .as_ref()
-                                .is_some_and(|t| t.progress() <= *progress_at_last_frame);
+                                .is_some_and(|t| t.flush_count() <= *flush_at_last_frame);
                         if need_flush {
                             *delivered_since_pending = false;
                             if let Some(t) = write_tracker.as_ref() {
                                 t.register_waker(cx.waker());
                             }
-                            let mut deadline =
-                                Box::pin(tokio::time::sleep(STREAM_ABORT_FLUSH_TIMEOUT));
+                            let mut deadline = Box::pin(tokio::time::sleep(budget));
                             let _ = deadline.as_mut().poll(cx);
                             *pending_abort = Some(PendingAbort {
                                 err,
-                                target_progress: *progress_at_last_frame,
+                                target_flush: *flush_at_last_frame,
                                 deadline,
                             });
                             Poll::Pending
@@ -610,24 +673,24 @@ impl Body for TransportBody {
                         }
                     }
                     Poll::Ready(None) => {
-                        if aborted.load(Ordering::Acquire) {
+                        if let Some(budget) = abort_signal.remaining_flush_budget() {
                             let err =
                                 io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted");
-                            let need_flush = *delivered_since_pending
+                            let need_flush = !budget.is_zero()
+                                && *delivered_since_pending
                                 && write_tracker
                                     .as_ref()
-                                    .is_some_and(|t| t.progress() <= *progress_at_last_frame);
+                                    .is_some_and(|t| t.flush_count() <= *flush_at_last_frame);
                             if need_flush {
                                 *delivered_since_pending = false;
                                 if let Some(t) = write_tracker.as_ref() {
                                     t.register_waker(cx.waker());
                                 }
-                                let mut deadline =
-                                    Box::pin(tokio::time::sleep(STREAM_ABORT_FLUSH_TIMEOUT));
+                                let mut deadline = Box::pin(tokio::time::sleep(budget));
                                 let _ = deadline.as_mut().poll(cx);
                                 *pending_abort = Some(PendingAbort {
                                     err,
-                                    target_progress: *progress_at_last_frame,
+                                    target_flush: *flush_at_last_frame,
                                     deadline,
                                 });
                                 Poll::Pending
@@ -677,7 +740,7 @@ impl Body for TransportBody {
 /// response without a terminal chunk (or sends `RST_STREAM` on HTTP/2).
 pub struct ResponseStream {
     tx: Option<tokio_mpsc::Sender<Result<Bytes, io::Error>>>,
-    aborted: Arc<AtomicBool>,
+    abort_signal: Arc<AbortSignal>,
 }
 
 impl ResponseStream {
@@ -706,7 +769,7 @@ impl ResponseStream {
     /// than a clean EOF (no HTTP/1.1 terminal chunk; HTTP/2 `RST_STREAM`).
     /// Non-blocking even when a stalled peer has filled the body channel.
     pub fn abort(mut self) {
-        self.aborted.store(true, Ordering::Release);
+        self.abort_signal.mark_aborted();
         if let Some(tx) = self.tx.take() {
             let err = io::Error::new(io::ErrorKind::ConnectionAborted, "stream aborted");
             let _ = tx.try_send(Err(err));
@@ -1154,16 +1217,16 @@ impl Request {
                     builder = builder.header(http::header::CONNECTION, "close");
                 }
                 let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(16);
-                let aborted = Arc::new(AtomicBool::new(false));
+                let abort_signal = AbortSignal::new();
                 let http_resp = builder
                     .body(TransportBody::Stream {
                         rx,
-                        aborted: Arc::clone(&aborted),
+                        abort_signal: Arc::clone(&abort_signal),
                         write_tracker: Some(Arc::clone(&responder.write_tracker)),
                         finished: false,
                         pending_abort: None,
                         delivered_since_pending: false,
-                        progress_at_last_frame: 0,
+                        flush_at_last_frame: 0,
                     })
                     .map_err(io::Error::other)?;
                 responder.tx.send(http_resp).map_err(|_| {
@@ -1181,7 +1244,7 @@ impl Request {
                     match response.reader.read(&mut chunk_buf[..max_read]) {
                         Ok(0) => {
                             if let Some(missing) = remaining.filter(|&r| r > 0) {
-                                aborted.store(true, Ordering::Release);
+                                abort_signal.mark_aborted();
                                 let err = io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     format!("response body truncated: {missing} bytes remaining"),
@@ -1208,7 +1271,7 @@ impl Request {
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            aborted.store(true, Ordering::Release);
+                            abort_signal.mark_aborted();
                             let _ = tx.try_send(Err(io::Error::new(e.kind(), e.to_string())));
                             return Err(e);
                         }
@@ -1230,12 +1293,12 @@ impl Request {
         close_connection: bool,
     ) -> io::Result<ResponseStream> {
         let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(32);
-        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_signal = AbortSignal::new();
         let inner = *self.0;
         let Some(responder) = inner.responder else {
             return Ok(ResponseStream {
                 tx: Some(tx),
-                aborted,
+                abort_signal,
             });
         };
         let status = http::StatusCode::from_u16(status_code.0)
@@ -1267,12 +1330,12 @@ impl Request {
         let http_resp = builder
             .body(TransportBody::Stream {
                 rx,
-                aborted: Arc::clone(&aborted),
+                abort_signal: Arc::clone(&abort_signal),
                 write_tracker: Some(Arc::clone(&responder.write_tracker)),
                 finished: false,
                 pending_abort: None,
                 delivered_since_pending: false,
-                progress_at_last_frame: 0,
+                flush_at_last_frame: 0,
             })
             .map_err(io::Error::other)?;
         responder
@@ -1281,7 +1344,7 @@ impl Request {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))?;
         Ok(ResponseStream {
             tx: Some(tx),
-            aborted,
+            abort_signal,
         })
     }
 

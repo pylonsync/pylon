@@ -156,11 +156,19 @@ fn aborted_stream_omits_terminal_chunk_so_client_sees_truncation() {
         Err(e) => panic!("aborted stream must close or reset promptly, got: {e}"),
     }
     let text = String::from_utf8_lossy(&raw);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text:?}");
-    assert!(text.contains("data: partial\n\n"), "{text:?}");
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("expected HTTP response headers and body, got: {text:?}"));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
     assert!(
-        !text.contains("0\r\n\r\n"),
-        "aborted stream must NOT emit a clean terminal chunk: {text:?}"
+        head.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "aborted HTTP/1.1 stream must use chunked transfer encoding: {head:?}"
+    );
+    assert!(body.contains("data: partial\n\n"), "{body:?}");
+    assert!(
+        !body.contains("0\r\n\r\n"),
+        "aborted stream must NOT emit a clean terminal chunk: {body:?}"
     );
 
     worker.join().unwrap();

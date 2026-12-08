@@ -503,7 +503,31 @@ pub(super) fn try_handle(
             use std::io::Read;
             let mut bytes: Vec<u8> = Vec::with_capacity(8192);
             let mut limited = request.as_reader().take((upload_max as u64) + 1);
-            let _ = limited.read_to_end(&mut bytes);
+            if let Err(read_err) = limited.read_to_end(&mut bytes) {
+                let (status, code, msg) = if read_err.kind() == std::io::ErrorKind::TimedOut {
+                    (408u16, "REQUEST_TIMEOUT", "Upload body read timed out")
+                } else {
+                    (400u16, "INVALID_BODY", "Incomplete upload body")
+                };
+                let err = json_error(code, msg);
+                let response = with_security_headers(
+                    Response::from_string(&err)
+                        .with_status_code(status)
+                        .with_header(
+                            Header::from_bytes("Content-Type", "application/json").unwrap(),
+                        )
+                        .with_header(
+                            Header::from_bytes(
+                                "Access-Control-Allow-Origin",
+                                cors_origin.as_bytes().to_vec(),
+                            )
+                            .unwrap(),
+                        ),
+                );
+                let _ = request.respond(response);
+                mt.record_request("PUT", status);
+                return None;
+            }
             if bytes.len() > upload_max {
                 let err = json_error(
                     "PAYLOAD_TOO_LARGE",
