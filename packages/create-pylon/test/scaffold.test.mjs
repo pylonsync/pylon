@@ -517,12 +517,16 @@ test("--no-skill adds no skill", () => {
 // one element, with no variant prefix.
 //
 // It parses each file with the TypeScript compiler (installed at the repo
-// root). Every string is checked on its own (class maps like
-// `{ open: "bg-… text-…" }`). A `className` value or a `cn()` / `clsx()` call
-// is checked as each set of classes it can produce: independent arguments
-// combine, the two branches of a ternary stay apart.
+// root) and works out every value a class expression can have: a ternary
+// gives both branches, `a && b` gives b or the falsy a, a template string is
+// built in full. cn() and clsx() run the real clsx and tailwind-merge, as the
+// templates' `cn` does, so a later class that overrides a color counts. A
+// value the check cannot know adds no class. Every string, className value
+// and cn()/clsx() call is checked.
 const require = createRequire(import.meta.url);
 const ts = require("typescript");
+const { clsx } = require("clsx");
+const { twMerge } = require("tailwind-merge");
 
 const HUES = "red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const STATUS = "brand|primary|accent|success|warning|warn|danger|destructive|error|info|ok|signal|stage-[a-z]+";
@@ -545,53 +549,119 @@ function chromaticHex(match) {
 const isTintedBg = (cls) => TINTED_BG.test(cls) || chromaticHex(HEX_BG.exec(cls));
 const isColoredText = (cls) => COLORED_TEXT.test(cls) || chromaticHex(HEX_TEXT.exec(cls));
 
-// A class set is reduced to its color state: the first tinted background
-// and the first colored text it holds, or null. There are at most four
-// distinct states, so every combination of a class expression's parts is
-// tracked without a cap.
-const NONE = { bg: null, text: null };
-// Marks a value the check cannot know. A class glued to one is dropped.
-const UNKNOWN = "\u0000";
+// A value the check cannot know. In a string it becomes UNKNOWN_TEXT, and a
+// class that holds it is dropped.
+const UNKNOWN = Symbol("unknown");
+const UNKNOWN_TEXT = "\u0000";
 function stateOf(text) {
-	const classes = text.split(/\s+/).filter((c) => c && !c.includes(UNKNOWN));
+	const classes = text.split(/\s+/).filter((c) => c && !c.includes(UNKNOWN_TEXT));
 	return { bg: classes.find(isTintedBg) ?? null, text: classes.find(isColoredText) ?? null };
 }
-const stateKey = (st) => `${st.bg !== null}${st.text !== null}`;
-function distinct(states) {
-	const seen = new Map();
-	for (const st of states) if (!seen.has(stateKey(st))) seen.set(stateKey(st), st);
-	return [...seen.values()];
-}
-/** The states of every combination that takes one state from each list. */
-function combine(lists) {
-	let out = [NONE];
-	for (const list of lists) {
-		out = distinct(out.flatMap((a) => list.map((b) => ({ bg: a.bg ?? b.bg, text: a.text ?? b.text }))));
-	}
-	return out;
-}
-
 
 const isClassCall = (node) =>
 	ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text);
 
-const MAX_TEMPLATE_STRINGS = 4096;
-/** Every `a + b` for a in `left`, b in `right`, deduplicated and bounded. */
-function joinAll(left, right, sep, node) {
-	const out = [...new Set(left.flatMap((a) => right.map((b) => (a && b ? a + sep + b : a + b))))];
-	if (out.length > MAX_TEMPLATE_STRINGS) {
-		throw new Error(`class string too complex for the color check: ${node.getText()}`);
-	}
-	return out;
+const MAX_VALUES = 4096;
+const valueKey = (v) =>
+	JSON.stringify(v, (_k, x) => (x === UNKNOWN ? "\u0000unknown" : x === undefined ? "\u0000undefined" : x));
+/** A deduplicated value list that fails the test past MAX_VALUES entries. */
+function valueSet(node) {
+	const seen = new Map();
+	return {
+		add(v) {
+			const k = valueKey(v);
+			if (seen.has(k)) return;
+			seen.set(k, v);
+			if (seen.size > MAX_VALUES) {
+				throw new Error(`class expression too complex for the color check: ${node.getText()}`);
+			}
+		},
+		values: () => [...seen.values()],
+	};
 }
+/** f applied to every combination of one value from each list. */
+function combine(lists, f, node) {
+	let partial = [[]];
+	for (const list of lists) {
+		const next = valueSet(node);
+		for (const p of partial) for (const v of list) next.add([...p, v]);
+		partial = next.values();
+	}
+	const out = valueSet(node);
+	for (const p of partial) out.add(f(p));
+	return out.values();
+}
+/**
+ * Folds one value from each list into an accumulator, step by step, keeping
+ * only distinct partial results: a string built from many substitutions
+ * stays as small as the number of different strings it can be.
+ */
+function fold(lists, init, step, node) {
+	let acc = [init];
+	for (const list of lists) {
+		const next = valueSet(node);
+		for (const a of acc) for (const v of list) next.add(step(a, v));
+		acc = next.values();
+	}
+	return acc;
+}
+const union = (node, ...lists) => {
+	const out = valueSet(node);
+	for (const list of lists) for (const v of list) out.add(v);
+	return out.values();
+};
 
-/** The string `value && …` inserts when `value` is falsy, if it is known. */
-function falsyString(node) {
-	while (ts.isParenthesizedExpression(node)) node = node.expression;
-	if (node.kind === ts.SyntaxKind.FalseKeyword) return "false";
-	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) return "false";
+/** A value as a template string inserts it. */
+function toText(v) {
+	if (v === UNKNOWN) return UNKNOWN_TEXT;
+	if (Array.isArray(v)) return v.map((x) => (x == null ? "" : toText(x))).join(",");
+	if (v !== null && typeof v === "object") return "[object Object]";
+	return String(v);
+}
+/** A value as clsx reads it: the unknown value becomes one unknown class. */
+function toClassInput(v) {
+	if (v === UNKNOWN) return UNKNOWN_TEXT;
+	if (Array.isArray(v)) return v.map(toClassInput);
+	return v;
+}
+/** The truthiness of a value, or null when it is not known. */
+const truthy = (v) => (v === UNKNOWN ? null : Boolean(v));
+
+/** Every value `node` can evaluate to, as far as the check can tell. */
+function valuesOf(node) {
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
+	if (ts.isNumericLiteral(node)) return [Number(node.text)];
+	if (node.kind === ts.SyntaxKind.TrueKeyword) return [true];
+	if (node.kind === ts.SyntaxKind.FalseKeyword) return [false];
+	if (node.kind === ts.SyntaxKind.NullKeyword) return [null];
+	if (ts.isIdentifier(node) && node.text === "undefined") return [undefined];
+	if (
+		ts.isParenthesizedExpression(node) ||
+		ts.isAsExpression(node) ||
+		ts.isNonNullExpression(node) ||
+		ts.isSatisfiesExpression(node) ||
+		ts.isJsxExpression(node)
+	) {
+		return node.expression ? valuesOf(node.expression) : [undefined];
+	}
+	if (ts.isConditionalExpression(node)) return union(node, valuesOf(node.whenTrue), valuesOf(node.whenFalse));
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+		return union(node, valuesOf(node.operand).map((v) => (truthy(v) === null ? UNKNOWN : !v)));
+	}
 	if (ts.isBinaryExpression(node)) {
 		const op = node.operatorToken.kind;
+		const logical = {
+			[ts.SyntaxKind.AmpersandAmpersandToken]: (v) => truthy(v) !== false,
+			[ts.SyntaxKind.BarBarToken]: (v) => truthy(v) !== true,
+			[ts.SyntaxKind.QuestionQuestionToken]: (v) => v == null || v === UNKNOWN,
+		}[op];
+		if (logical) {
+			// The left value when it decides the result, the right one otherwise.
+			const left = valuesOf(node.left);
+			const kept = left.filter((v) => v === UNKNOWN || !logical(v) || truthy(v) === null);
+			const right = left.some(logical) ? valuesOf(node.right) : [];
+			return union(node, kept, right);
+		}
 		if (
 			[
 				ts.SyntaxKind.LessThanToken,
@@ -606,98 +676,36 @@ function falsyString(node) {
 				ts.SyntaxKind.InKeyword,
 			].includes(op)
 		) {
-			return "false";
+			return [true, false];
 		}
-	}
-	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return "";
-	return UNKNOWN;
-}
-
-/** The class strings one cn()/clsx() argument adds. A falsy value adds none. */
-function classArgStrings(node) {
-	if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-		return [...stringsOf(node.right), ""];
-	}
-	if (ts.isObjectLiteralExpression(node)) {
-		let out = [""];
-		for (const p of node.properties.filter(ts.isPropertyAssignment)) {
-			const key = ts.isStringLiteral(p.name) || ts.isIdentifier(p.name) ? p.name.text : UNKNOWN;
-			out = joinAll(out, [key, ""], " ", node);
+		if (op === ts.SyntaxKind.PlusToken) {
+			return fold([valuesOf(node.left), valuesOf(node.right)], "", (a, v) => a + toText(v), node);
 		}
-		return out;
-	}
-	if (ts.isArrayLiteralExpression(node)) {
-		let out = [""];
-		for (const e of node.elements) out = joinAll(out, classArgStrings(e), " ", node);
-		return out;
-	}
-	return stringsOf(node);
-}
-
-/**
- * The strings an expression can produce, as JavaScript builds them. A class
- * can span a template substitution (`${on ? "hover:" : ""}text-red-700`), so
- * a whole string is built before it is split into classes. A value the check
- * cannot know is UNKNOWN.
- */
-function stringsOf(node) {
-	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
-	if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) return stringsOf(node.expression);
-	if (ts.isConditionalExpression(node)) return [...new Set([...stringsOf(node.whenTrue), ...stringsOf(node.whenFalse)])];
-	if (ts.isBinaryExpression(node)) {
-		const op = node.operatorToken.kind;
-		if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
-			return [...new Set([...stringsOf(node.right), falsyString(node.left)])];
-		}
-		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
-			return [...new Set([...stringsOf(node.left), ...stringsOf(node.right)])];
-		}
-		if (op === ts.SyntaxKind.PlusToken) return joinAll(stringsOf(node.left), stringsOf(node.right), "", node);
 	}
 	if (ts.isTemplateExpression(node)) {
-		let out = [node.head.text];
-		for (const span of node.templateSpans) {
-			out = joinAll(joinAll(out, stringsOf(span.expression), "", node), [span.literal.text], "", node);
+		const parts = [];
+		for (const span of node.templateSpans) parts.push(valuesOf(span.expression), [span.literal.text]);
+		return fold(parts, node.head.text, (a, v) => a + toText(v), node);
+	}
+	if (ts.isArrayLiteralExpression(node)) {
+		if (node.elements.some(ts.isSpreadElement)) return [UNKNOWN];
+		return combine(node.elements.map(valuesOf), (vs) => vs, node);
+	}
+	if (ts.isObjectLiteralExpression(node)) {
+		const props = node.properties;
+		if (!props.every((p) => ts.isPropertyAssignment(p) && (ts.isStringLiteral(p.name) || ts.isIdentifier(p.name)))) {
+			return [UNKNOWN];
 		}
-		return out;
+		// An unknown property value may be either truthy or falsy.
+		const lists = props.map((p) => valuesOf(p.initializer).flatMap((v) => (v === UNKNOWN ? [true, false] : [v])));
+		return combine(lists, (vs) => Object.fromEntries(props.map((p, i) => [p.name.text, vs[i]])), node);
 	}
 	if (isClassCall(node)) {
-		let out = [""];
-		for (const arg of node.arguments) out = joinAll(out, classArgStrings(arg), " ", node);
-		return out;
+		// clsx(a, b, c) is clsx(clsx(a, b), c), so the arguments fold.
+		const classes = fold(node.arguments.map(valuesOf), "", (a, v) => clsx(a, toClassInput(v)), node);
+		return node.expression.text === "cn" ? union(node, classes.map((c) => twMerge(c))) : classes;
 	}
 	return [UNKNOWN];
-}
-
-/** The color states an expression can produce. Unknown values add none. */
-function statesOf(node) {
-	if (!node) return [NONE];
-	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [stateOf(node.text)];
-	if (ts.isParenthesizedExpression(node) || ts.isJsxExpression(node) || ts.isAsExpression(node)) {
-		return statesOf(node.expression);
-	}
-	if (ts.isTemplateExpression(node)) return distinct(stringsOf(node).map(stateOf));
-	if (ts.isConditionalExpression(node)) return distinct([...statesOf(node.whenTrue), ...statesOf(node.whenFalse)]);
-	if (ts.isBinaryExpression(node)) {
-		const op = node.operatorToken.kind;
-		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return distinct([...statesOf(node.right), NONE]);
-		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
-			return distinct([...statesOf(node.left), ...statesOf(node.right)]);
-		}
-		if (op === ts.SyntaxKind.PlusToken) return combine([statesOf(node.left), statesOf(node.right)]);
-	}
-	if (ts.isArrayLiteralExpression(node)) return combine(node.elements.map((e) => statesOf(e)));
-	if (ts.isObjectLiteralExpression(node)) {
-		// clsx({ "bg-x text-y": cond }): each key may or may not apply.
-		return combine(
-			node.properties.filter(ts.isPropertyAssignment).map((p) => {
-				const key = ts.isStringLiteral(p.name) || ts.isIdentifier(p.name) ? p.name.text : "";
-				return [stateOf(key), NONE];
-			}),
-		);
-	}
-	if (isClassCall(node)) return combine(node.arguments.map((a) => statesOf(a)));
-	return [NONE];
 }
 
 function tintedChips(src, fileName = "x.tsx") {
@@ -706,25 +714,28 @@ function tintedChips(src, fileName = "x.tsx") {
 	const kind = fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
 	const file = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, kind);
 	const found = [];
-	const check = (node, states) => {
-		const hit = states.find((st) => st.bg !== null && st.text !== null);
-		if (hit) {
-			const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-			found.push({ line, bg: hit.bg, text: hit.text });
+	const check = (node, values) => {
+		for (const v of values) {
+			if (typeof v !== "string") continue;
+			const st = stateOf(v);
+			if (st.bg !== null && st.text !== null) {
+				const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+				found.push({ line, bg: st.bg, text: st.text });
+				return;
+			}
 		}
 	};
 	const visit = (node) => {
 		if (
 			ts.isStringLiteral(node) ||
 			ts.isNoSubstitutionTemplateLiteral(node) ||
-			ts.isTemplateExpression(node)
+			ts.isTemplateExpression(node) ||
+			isClassCall(node)
 		) {
 			// Every string on its own, class maps included.
-			check(node, statesOf(node));
+			check(node, valuesOf(node));
 		} else if (ts.isJsxAttribute(node) && node.name.getText(file) === "className" && node.initializer) {
-			check(node, statesOf(node.initializer));
-		} else if (isClassCall(node)) {
-			check(node, statesOf(node));
+			check(node, valuesOf(node.initializer));
 		}
 		ts.forEachChild(node, visit);
 	};
@@ -778,6 +789,8 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		// A class from a cn() call inside a substitution.
 		"const S = { open: `bg-red-100 ${cn(\"text-red-700\")}` };",
 		"const S = { open: `bg-red-100 ${\"text-\" + \"red-700\"}` };",
+		"const S = { open: `bg-red-100 ${clsx(active && [\"text-red-700\"])}` };",
+		'const S = { open: `bg-red-100 text-${(active ? "x" : "") && "dark:"}red-700` };',
 		// A URL in JSX text is text, not a comment.
 		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
 	]) {
@@ -806,6 +819,10 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		'const S = { open: `bg-red-100 text-${(x > 0) && "dark:"}red-700` };',
 		// Many substitutions with few distinct results stay under the limit.
 		"const S = `bg-red-100 ${a ? \"p\" : \"\"}${b ? \"p\" : \"\"}${c ? \"p\" : \"\"}${d ? \"p\" : \"\"}${e ? \"p\" : \"\"}${f ? \"p\" : \"\"}${g ? \"p\" : \"\"}${h ? \"p\" : \"\"}${i ? \"p\" : \"\"}${j ? \"p\" : \"\"}${k ? \"p\" : \"\"}${l ? \"p\" : \"\"}${m ? \"p\" : \"\"}`;",
+		// tailwind-merge in cn() drops the earlier text color.
+		'const S = { open: `bg-red-100 ${cn("text-red-700", "text-zinc-700")}` };',
+		// A property known to be false is never emitted.
+		'const S = { open: `bg-red-100 ${clsx({ "text-red-700": false })}` };',
 		// The two branches of a ternary never apply together.
 		`<span className={ok ? "bg-red-100" : "text-red-700"} />`,
 		`<span className={cn(ok ? "bg-red-100 text-zinc-700" : "bg-white text-red-700")} />`,
