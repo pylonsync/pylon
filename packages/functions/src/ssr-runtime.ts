@@ -1279,10 +1279,12 @@ function hostOf(value: string): string {
   }
 }
 
-/** The request hosts a configured value trusts. A full URL with no explicit
- *  port trusts its host both bare and with the scheme's default port
- *  (`docs.example.com`, `docs.example.com:443`); browsers send either.
- *  Mirrors `configured_hosts` in crates/runtime/src/frontend.rs. */
+/** The request hosts a configured value trusts. An `https:` URL on the
+ *  default port trusts its host both bare and as `host:443`; browsers send
+ *  either, and an off-loopback origin is always rendered as https. Any other
+ *  value trusts exactly its host: an `http:` URL does not add `:80`, which
+ *  would render as `https://host:80`. Mirrors `configured_hosts` in
+ *  crates/router/src/public_url.rs. */
 function configuredHosts(value: string): string[] {
   const host = hostOf(value);
   if (!host) return [];
@@ -1290,8 +1292,7 @@ function configuredHosts(value: string): string[] {
   if (!t.includes("://")) return [host];
   try {
     const u = new URL(t);
-    const port = u.port ? "" : u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "";
-    return port ? [`${host}:${port}`, host] : [host];
+    return u.protocol === "https:" && !u.port ? [`${host}:443`, host] : [host];
   } catch {
     return [host];
   }

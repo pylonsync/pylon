@@ -3314,7 +3314,7 @@ fn trusted_origin(
             return Some(url.to_string());
         }
     }
-    let canon = host_of(&std::env::var("PYLON_CANONICAL_HOST").unwrap_or_default());
+    let canon = configured_host(&std::env::var("PYLON_CANONICAL_HOST").unwrap_or_default());
     (!canon.is_empty()).then(|| format!("https://{canon}"))
 }
 
@@ -3432,45 +3432,7 @@ fn respond_markdown(
 /// Lowercase `host[:port]` from a bare host or a full URL; `""` when empty.
 /// Mirrors `hostOf()` in ssr-runtime.ts so the Rust cache key agrees with the
 /// origin the TS render bakes into og:image / canonical URLs.
-/// The request hosts a configured value trusts. A full URL with no explicit
-/// port trusts its host both bare and with the scheme's default port
-/// (`docs.example.com`, `docs.example.com:443`); browsers send either.
-/// Mirrors `configuredHosts` in packages/functions/src/ssr-runtime.ts.
-fn configured_hosts(value: &str) -> Vec<String> {
-    let host = host_of(value);
-    if host.is_empty() {
-        return Vec::new();
-    }
-    let default_port = url::Url::parse(value.trim())
-        .ok()
-        .filter(|u| u.port().is_none())
-        .and_then(|u| u.port_or_known_default());
-    match default_port {
-        Some(port) => vec![format!("{host}:{port}"), host],
-        None => vec![host],
-    }
-}
-
-fn host_of(value: &str) -> String {
-    let t = value.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    if !t.contains("://") {
-        return t.trim_matches('/').to_ascii_lowercase();
-    }
-    // A full URL goes through a URL parser, like `new URL(v).host` in
-    // `hostOf` (ssr-runtime.ts): the host is lowercased and a default port
-    // (443 for https, 80 for http) is dropped. Unparseable → "".
-    match url::Url::parse(t) {
-        Ok(u) => match (u.host_str(), u.port()) {
-            (Some(h), Some(p)) => format!("{h}:{p}").to_ascii_lowercase(),
-            (Some(h), None) => h.to_ascii_lowercase(),
-            (None, _) => String::new(),
-        },
-        Err(_) => String::new(),
-    }
-}
+use pylon_router::public_url::{configured_host, configured_hosts};
 
 /// Loopback host? Exact match; see [`pylon_router::public_url::is_loopback_host`].
 fn is_loopback_host(host: &str) -> bool {
@@ -8363,13 +8325,14 @@ mod tests {
         assert_eq!(ssr_cache_host_bucket(Some("evil@docs.example.com")), "");
         assert_eq!(ssr_cache_host_bucket(Some("https://docs.example.com")), "");
         assert_eq!(ssr_cache_host_bucket(Some("docs.example.com:8443")), "");
-        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
-        assert_eq!(
-            host_of("HTTPS://Docs.Example.com:8443/base"),
-            "docs.example.com:8443"
+        // Only an https URL adds its default port.
+        std::env::set_var(
+            "PYLON_TRUSTED_HOSTS",
+            "wss://ws.example.com, http://plain.example.com",
         );
-        assert_eq!(host_of("http://[::1]:80/"), "[::1]");
-        assert_eq!(host_of("https://"), "");
+        assert_eq!(ssr_cache_host_bucket(Some("ws.example.com:443")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("plain.example.com:80")), "");
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
         assert_eq!(ssr_cache_host_bucket(Some("evil.com")), "");
         assert_eq!(ssr_cache_host_bucket(Some("attacker.example.net")), "");
         assert_eq!(ssr_cache_host_bucket(None), "");
@@ -8410,6 +8373,19 @@ mod tests {
                 "/p"
             ),
             "https://www.example.com/p"
+        );
+
+        // An http public URL: `host:80` is not trusted, so the link keeps
+        // the configured http origin instead of becoming https://host:80.
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com");
+        std::env::remove_var("PYLON_TRUSTED_HOSTS");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:80")),
+                &hdrs(&[("host", "docs.example.com:80")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
         );
 
         std::env::remove_var("PYLON_TRUSTED_HOSTS");

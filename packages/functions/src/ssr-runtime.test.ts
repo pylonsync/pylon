@@ -62,6 +62,17 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     expect(
       resolveOrigin({ host: "docs.example.com:443", trustedHostsCsv: "https://docs.example.com:443/x" }),
     ).toBe("https://docs.example.com:443");
+    // Only an https URL adds its default port.
+    expect(
+      resolveOrigin({ host: "docs.example.com:80", publicUrl: "http://docs.example.com" }),
+    ).toBe("http://docs.example.com");
+    expect(
+      resolveOrigin({
+        host: "ws.example.com:443",
+        trustedHostsCsv: "wss://ws.example.com",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://app.example.com");
     // A request Host is compared as sent: user info is not stripped.
     expect(
       resolveOrigin({
