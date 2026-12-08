@@ -571,36 +571,99 @@ function combine(lists) {
 	return out;
 }
 
+
 const isClassCall = (node) =>
 	ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text);
 
 const MAX_TEMPLATE_STRINGS = 4096;
+/** Every `a + b` for a in `left`, b in `right`, deduplicated and bounded. */
+function joinAll(left, right, sep, node) {
+	const out = [...new Set(left.flatMap((a) => right.map((b) => (a && b ? a + sep + b : a + b))))];
+	if (out.length > MAX_TEMPLATE_STRINGS) {
+		throw new Error(`class string too complex for the color check: ${node.getText()}`);
+	}
+	return out;
+}
+
+/** The string `value && …` inserts when `value` is falsy, if it is known. */
+function falsyString(node) {
+	while (ts.isParenthesizedExpression(node)) node = node.expression;
+	if (node.kind === ts.SyntaxKind.FalseKeyword) return "false";
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) return "false";
+	if (ts.isBinaryExpression(node)) {
+		const op = node.operatorToken.kind;
+		if (
+			[
+				ts.SyntaxKind.LessThanToken,
+				ts.SyntaxKind.GreaterThanToken,
+				ts.SyntaxKind.LessThanEqualsToken,
+				ts.SyntaxKind.GreaterThanEqualsToken,
+				ts.SyntaxKind.EqualsEqualsToken,
+				ts.SyntaxKind.EqualsEqualsEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsEqualsToken,
+				ts.SyntaxKind.InstanceOfKeyword,
+				ts.SyntaxKind.InKeyword,
+			].includes(op)
+		) {
+			return "false";
+		}
+	}
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return "";
+	return UNKNOWN;
+}
+
+/** The class strings one cn()/clsx() argument adds. A falsy value adds none. */
+function classArgStrings(node) {
+	if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+		return [...stringsOf(node.right), ""];
+	}
+	if (ts.isObjectLiteralExpression(node)) {
+		let out = [""];
+		for (const p of node.properties.filter(ts.isPropertyAssignment)) {
+			const key = ts.isStringLiteral(p.name) || ts.isIdentifier(p.name) ? p.name.text : UNKNOWN;
+			out = joinAll(out, [key, ""], " ", node);
+		}
+		return out;
+	}
+	if (ts.isArrayLiteralExpression(node)) {
+		let out = [""];
+		for (const e of node.elements) out = joinAll(out, classArgStrings(e), " ", node);
+		return out;
+	}
+	return stringsOf(node);
+}
+
 /**
- * The strings a template string can produce, its substitutions filled in from
- * the strings they can be. A class can span a substitution
- * (`${on ? "hover:" : ""}text-red-700`), so the whole string is built before
- * it is split into classes.
+ * The strings an expression can produce, as JavaScript builds them. A class
+ * can span a template substitution (`${on ? "hover:" : ""}text-red-700`), so
+ * a whole string is built before it is split into classes. A value the check
+ * cannot know is UNKNOWN.
  */
 function stringsOf(node) {
 	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
 	if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) return stringsOf(node.expression);
-	if (ts.isConditionalExpression(node)) return [...stringsOf(node.whenTrue), ...stringsOf(node.whenFalse)];
+	if (ts.isConditionalExpression(node)) return [...new Set([...stringsOf(node.whenTrue), ...stringsOf(node.whenFalse)])];
 	if (ts.isBinaryExpression(node)) {
 		const op = node.operatorToken.kind;
-		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return [...stringsOf(node.right), ""];
-		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
-			return [...stringsOf(node.left), ...stringsOf(node.right)];
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+			return [...new Set([...stringsOf(node.right), falsyString(node.left)])];
 		}
+		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+			return [...new Set([...stringsOf(node.left), ...stringsOf(node.right)])];
+		}
+		if (op === ts.SyntaxKind.PlusToken) return joinAll(stringsOf(node.left), stringsOf(node.right), "", node);
 	}
 	if (ts.isTemplateExpression(node)) {
 		let out = [node.head.text];
 		for (const span of node.templateSpans) {
-			const values = [...new Set(stringsOf(span.expression))];
-			if (out.length * values.length > MAX_TEMPLATE_STRINGS) {
-				throw new Error(`template string too complex for the color check: ${node.getText()}`);
-			}
-			out = out.flatMap((a) => values.map((v) => a + v + span.literal.text));
+			out = joinAll(joinAll(out, stringsOf(span.expression), "", node), [span.literal.text], "", node);
 		}
+		return out;
+	}
+	if (isClassCall(node)) {
+		let out = [""];
+		for (const arg of node.arguments) out = joinAll(out, classArgStrings(arg), " ", node);
 		return out;
 	}
 	return [UNKNOWN];
@@ -712,6 +775,9 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		`<span className={cn(a ? "px-1" : "bg-red-100", b && "p1", c && "p2", d && "p3", e && "p4", f && "p5", g && "p6", h && "p7", i && "p8", "text-red-700")} />`,
 		// A substitution with spaces around it keeps the classes on each side.
 		"const S = { open: `bg-red-100 ${on ? \"ring-1\" : \"\"} text-red-700` };",
+		// A class from a cn() call inside a substitution.
+		"const S = { open: `bg-red-100 ${cn(\"text-red-700\")}` };",
+		"const S = { open: `bg-red-100 ${\"text-\" + \"red-700\"}` };",
 		// A URL in JSX text is text, not a comment.
 		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
 	]) {
@@ -736,6 +802,10 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		// A class glued to a substitution is a different class.
 		'const S = { open: `bg-red-100 ${active ? "hover:" : "focus:"}text-red-700` };',
 		"const S = { open: `bg-red-100 ${variant}text-red-700` };",
+		// A false `&&` inserts "false": text-falsered-700 or text-dark:red-700.
+		'const S = { open: `bg-red-100 text-${(x > 0) && "dark:"}red-700` };',
+		// Many substitutions with few distinct results stay under the limit.
+		"const S = `bg-red-100 ${a ? \"p\" : \"\"}${b ? \"p\" : \"\"}${c ? \"p\" : \"\"}${d ? \"p\" : \"\"}${e ? \"p\" : \"\"}${f ? \"p\" : \"\"}${g ? \"p\" : \"\"}${h ? \"p\" : \"\"}${i ? \"p\" : \"\"}${j ? \"p\" : \"\"}${k ? \"p\" : \"\"}${l ? \"p\" : \"\"}${m ? \"p\" : \"\"}`;",
 		// The two branches of a ternary never apply together.
 		`<span className={ok ? "bg-red-100" : "text-red-700"} />`,
 		`<span className={cn(ok ? "bg-red-100 text-zinc-700" : "bg-white text-red-700")} />`,
