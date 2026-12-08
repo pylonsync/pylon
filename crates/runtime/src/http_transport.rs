@@ -446,6 +446,10 @@ struct WriteTracker {
     wrote_since_flush: AtomicBool,
     flushes: AtomicU64,
     waker: Mutex<Option<Waker>>,
+    /// Set by an independent 250ms HTTP/1.x abort timer if hyper is stalled
+    /// waiting for socket write capacity and cannot reach `poll_frame`.
+    force_abort: AtomicBool,
+    io_waker: Mutex<Option<Waker>>,
 }
 
 impl WriteTracker {
@@ -454,6 +458,8 @@ impl WriteTracker {
             wrote_since_flush: AtomicBool::new(false),
             flushes: AtomicU64::new(0),
             waker: Mutex::new(None),
+            force_abort: AtomicBool::new(false),
+            io_waker: Mutex::new(None),
         })
     }
 
@@ -479,6 +485,29 @@ impl WriteTracker {
     fn register_waker(&self, waker: &Waker) {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker.clone());
     }
+
+    fn is_force_aborted(&self) -> bool {
+        self.force_abort.load(Ordering::Acquire)
+    }
+
+    fn register_io_waker(&self, waker: &Waker) {
+        *self.io_waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker.clone());
+    }
+
+    fn trigger_force_abort(&self) {
+        self.force_abort.store(true, Ordering::Release);
+        if let Some(w) = self
+            .io_waker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            w.wake();
+        }
+        if let Some(w) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            w.wake();
+        }
+    }
 }
 
 struct TrackedStream<S> {
@@ -502,17 +531,49 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.tracker.is_force_aborted() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "stream abort flush deadline exceeded",
+            )));
+        }
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = poll {
-            self.tracker.record_write(n);
+        match &poll {
+            Poll::Ready(Ok(n)) => self.tracker.record_write(*n),
+            Poll::Pending => {
+                self.tracker.register_io_waker(cx.waker());
+                if self.tracker.is_force_aborted() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "stream abort flush deadline exceeded",
+                    )));
+                }
+            }
+            _ => {}
         }
         poll
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.tracker.is_force_aborted() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "stream abort flush deadline exceeded",
+            )));
+        }
         let poll = Pin::new(&mut self.inner).poll_flush(cx);
-        if let Poll::Ready(Ok(())) = poll {
-            self.tracker.record_flush();
+        match &poll {
+            Poll::Ready(Ok(())) => self.tracker.record_flush(),
+            Poll::Pending => {
+                self.tracker.register_io_waker(cx.waker());
+                if self.tracker.is_force_aborted() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "stream abort flush deadline exceeded",
+                    )));
+                }
+            }
+            _ => {}
         }
         poll
     }
@@ -524,24 +585,55 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 
 /// Shared abort state between [`ResponseStream`] and [`TransportBody`].
 ///
-/// Records the instant `abort()` was called so the fallback flush deadline
-/// runs from abort time rather than from when hyper finishes draining queued
-/// frames.
+/// Records the instant `abort()` was called and, on HTTP/1.x connections,
+/// arms an independent Tokio timer so a stalled peer blocked in socket I/O
+/// still tears down within [`STREAM_ABORT_FLUSH_TIMEOUT`] even if hyper is
+/// not currently polling `poll_frame`. On HTTP/2, `http1_abort_hook` is `None`
+/// so aborting one stream never tears down sibling multiplexed streams.
 struct AbortSignal {
     aborted_at: Mutex<Option<std::time::Instant>>,
+    done: AtomicBool,
+    http1_abort_hook: Option<(tokio::runtime::Handle, Arc<WriteTracker>)>,
 }
 
 impl AbortSignal {
-    fn new() -> Arc<Self> {
+    fn new(http1_abort_hook: Option<(tokio::runtime::Handle, Arc<WriteTracker>)>) -> Arc<Self> {
         Arc::new(Self {
             aborted_at: Mutex::new(None),
+            done: AtomicBool::new(false),
+            http1_abort_hook,
         })
     }
 
-    fn mark_aborted(&self) {
-        let mut guard = self.aborted_at.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            *guard = Some(std::time::Instant::now());
+    fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn mark_aborted(self: &Arc<Self>) {
+        let should_arm = {
+            let mut guard = self.aborted_at.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if should_arm {
+            if let Some((rt, tracker)) = &self.http1_abort_hook {
+                let sig = Arc::clone(self);
+                let tracker = Arc::clone(tracker);
+                rt.spawn(async move {
+                    tokio::time::sleep(STREAM_ABORT_FLUSH_TIMEOUT).await;
+                    if !sig.is_done() {
+                        tracker.trigger_force_abort();
+                    }
+                });
+            }
         }
     }
 
@@ -726,6 +818,14 @@ impl Body for TransportBody {
             TransportBody::Full(Some(b)) => SizeHint::with_exact(b.len() as u64),
             TransportBody::Full(None) => SizeHint::with_exact(0),
             TransportBody::Stream { .. } => SizeHint::default(),
+        }
+    }
+}
+
+impl Drop for TransportBody {
+    fn drop(&mut self) {
+        if let TransportBody::Stream { abort_signal, .. } = self {
+            abort_signal.mark_done();
         }
     }
 }
@@ -1217,7 +1317,12 @@ impl Request {
                     builder = builder.header(http::header::CONNECTION, "close");
                 }
                 let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(16);
-                let abort_signal = AbortSignal::new();
+                let http1_hook = if inner.http_version < HTTPVersion(2, 0) {
+                    Some((responder.rt.clone(), Arc::clone(&responder.write_tracker)))
+                } else {
+                    None
+                };
+                let abort_signal = AbortSignal::new(http1_hook);
                 let http_resp = builder
                     .body(TransportBody::Stream {
                         rx,
@@ -1293,14 +1398,19 @@ impl Request {
         close_connection: bool,
     ) -> io::Result<ResponseStream> {
         let (tx, rx) = tokio_mpsc::channel::<Result<Bytes, io::Error>>(32);
-        let abort_signal = AbortSignal::new();
         let inner = *self.0;
         let Some(responder) = inner.responder else {
             return Ok(ResponseStream {
                 tx: Some(tx),
-                abort_signal,
+                abort_signal: AbortSignal::new(None),
             });
         };
+        let http1_hook = if inner.http_version < HTTPVersion(2, 0) {
+            Some((responder.rt.clone(), Arc::clone(&responder.write_tracker)))
+        } else {
+            None
+        };
+        let abort_signal = AbortSignal::new(http1_hook);
         let status = http::StatusCode::from_u16(status_code.0)
             .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = http::Response::builder().status(status);

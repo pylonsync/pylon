@@ -60,10 +60,33 @@ pub(super) fn try_handle(
         }
         use std::io::Read;
         let mut body_bytes = Vec::new();
-        let _ = request
+        if let Err(read_err) = request
             .as_reader()
             .take(64 * 1024)
-            .read_to_end(&mut body_bytes);
+            .read_to_end(&mut body_bytes)
+        {
+            let (status, code, msg) = if read_err.kind() == std::io::ErrorKind::TimedOut {
+                (408u16, "REQUEST_TIMEOUT", "Request body read timed out")
+            } else {
+                (400u16, "INVALID_BODY", "Incomplete request body")
+            };
+            let err = json_error(code, msg);
+            let response = with_security_headers(
+                Response::from_string(&err)
+                    .with_status_code(status)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "Access-Control-Allow-Origin",
+                            cors_origin.as_bytes().to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let _ = request.respond(response);
+            mt.record_request("POST", status);
+            return None;
+        }
         let body_str = String::from_utf8_lossy(&body_bytes);
         let v: serde_json::Value = match serde_json::from_str(&body_str) {
             Ok(v) => v,
@@ -266,10 +289,33 @@ pub(super) fn try_handle(
         }
         use std::io::Read;
         let mut body_bytes = Vec::new();
-        let _ = request
+        if let Err(read_err) = request
             .as_reader()
             .take(64 * 1024)
-            .read_to_end(&mut body_bytes);
+            .read_to_end(&mut body_bytes)
+        {
+            let (status, code, msg) = if read_err.kind() == std::io::ErrorKind::TimedOut {
+                (408u16, "REQUEST_TIMEOUT", "Request body read timed out")
+            } else {
+                (400u16, "INVALID_BODY", "Incomplete request body")
+            };
+            let err = json_error(code, msg);
+            let response = with_security_headers(
+                Response::from_string(&err)
+                    .with_status_code(status)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    .with_header(
+                        Header::from_bytes(
+                            "Access-Control-Allow-Origin",
+                            cors_origin.as_bytes().to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let _ = request.respond(response);
+            mt.record_request("POST", status);
+            return None;
+        }
         let body_str = String::from_utf8_lossy(&body_bytes);
         let v: serde_json::Value = match serde_json::from_str(&body_str) {
             Ok(v) => v,
