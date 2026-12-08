@@ -104,7 +104,7 @@ export function Board({
           <div className="min-w-0">
             <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-zinc-900">{project.name}</h1>
             {project.description ? (
-              <p className="mt-0.5 max-w-xl text-[13.5px] text-zinc-500">{project.description}</p>
+              <p className="mt-0.5 max-w-xl text-[13.5px] text-zinc-500 [overflow-wrap:anywhere]">{project.description}</p>
             ) : null}
           </div>
         </div>
@@ -219,7 +219,7 @@ function TaskCard({
           type="button"
           onClick={onOpen}
           className={
-            "min-w-0 flex-1 text-left text-[13px] leading-snug after:absolute after:inset-0 after:content-[''] " +
+            "min-w-0 flex-1 text-left text-[13px] leading-snug [overflow-wrap:anywhere] after:absolute after:inset-0 after:content-[''] " +
             (done ? "text-zinc-400" : "text-zinc-800")
           }
         >
