@@ -35,7 +35,7 @@ import {
 	renameSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout, exit, argv, cwd } from "node:process";
@@ -857,15 +857,14 @@ function writeBundledDesignSkills() {
 }
 
 /**
- * Skill directories that hold an installed copy of `skill`. The skills CLI
- * and the bundled copy write `<agent dir>/…/skills/<name>/SKILL.md`, at most
- * three levels into a dot directory (`.agents/skills`,
- * `.tabnine/agent/skills`). A project install lands under the project; a
- * global install, chosen in the CLI prompt, lands under the home directory.
+ * Skill directories under `base` that hold an installed copy of `skill`. The
+ * skills CLI and the bundled copy write `<agent dir>/…/skills/<name>/SKILL.md`
+ * inside a dot directory, at most `depth` levels in (`.agents/skills`,
+ * `.tabnine/agent/skills`).
  */
-function skillDirsHolding(skill) {
+function skillDirsHolding(skill, base, depth) {
 	const dirs = [];
-	const walk = (dir, depth) => {
+	const walk = (dir, left) => {
 		let entries;
 		try {
 			entries = readdirSync(dir, { withFileTypes: true });
@@ -876,49 +875,78 @@ function skillDirsHolding(skill) {
 			if (!entry.isDirectory() || entry.name === "node_modules" || entry.name === ".git") continue;
 			const path = join(dir, entry.name);
 			if (entry.name === "skills" && existsSync(join(path, skill, "SKILL.md"))) dirs.push(path);
-			else if (depth > 1) walk(path, depth - 1);
+			else if (left > 1) walk(path, left - 1);
 		}
 	};
-	// The home directory is searched two levels deep: global installs sit at
-	// ~/.agents/skills or ~/.config/<agent>/skills, and deeper walks there
-	// would read large caches.
-	for (const [base, depth] of [[root, 3], [homedir(), 2]]) {
-		let entries;
-		try {
-			entries = readdirSync(base, { withFileTypes: true });
-		} catch {
-			continue;
-		}
-		for (const entry of entries) {
-			if (entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".git") {
-				walk(join(base, entry.name), depth);
-			}
+	let entries;
+	try {
+		entries = readdirSync(base, { withFileTypes: true });
+	} catch {
+		return dirs;
+	}
+	for (const entry of entries) {
+		if (entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".git") {
+			walk(join(base, entry.name), depth);
 		}
 	}
 	return dirs;
 }
 
+const projectSkillDirs = (skill) => skillDirsHolding(skill, root, 3);
+// A global install, chosen in the CLI prompt, lands in the home directory:
+// ~/.agents/skills or ~/.config/<agent>/skills. Two levels keeps the walk out
+// of large caches.
+const globalSkillDirs = (skill) => skillDirsHolding(skill, homedir(), 2);
+
+/** Each global skill directory holding `skill`, with an id for its SKILL.md. */
+function globalSkillFiles(skill) {
+	const files = new Map();
+	for (const dir of globalSkillDirs(skill)) {
+		try {
+			const st = statSync(join(dir, skill, "SKILL.md"));
+			files.set(dir, `${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
+		} catch {
+			// Removed between the walk and the stat.
+		}
+	}
+	return files;
+}
+
 /**
- * Install one repo's skills. Returns the skill directories this run put
- * `probe` in: the ones in the project, and global ones that did not hold it
- * before. An empty list means nothing was installed. On a TTY the skills CLI
- * asks which agents to install to, and a user who cancels gets nothing; the
- * bundled copy is only for when the CLI fails. Without a TTY the bundled copy
- * comes first, then the CLI with no prompts.
+ * Install one repo's skills. Returns the skill directories this run wrote
+ * `probe` to; an empty list means nothing was installed. On a TTY the skills
+ * CLI asks which agents to install to, and a user who cancels gets nothing;
+ * the bundled copy is only for when the CLI fails. Without a TTY the bundled
+ * copy comes first, then the CLI with no prompts.
+ *
+ * The bundled copy writes only to the project. The CLI can also write to the
+ * home directory, so a CLI run counts each global copy that is new or whose
+ * SKILL.md changed, and not one that was already there untouched.
  */
 async function installSkills(repo, cliArgs, writeBundled, probe) {
-	const before = new Set(skillDirsHolding(probe));
+	const runCli = async (args) => {
+		const before = globalSkillFiles(probe);
+		const ok = await runSkillsCli(repo, args);
+		const written = [...globalSkillFiles(probe)]
+			.filter(([dir, id]) => before.get(dir) !== id)
+			.map(([dir]) => dir);
+		return { ok, written };
+	};
+	let global = [];
 	if (stdin.isTTY) {
-		if (!(await runSkillsCli(repo, cliArgs))) writeBundled();
+		const cli = await runCli(cliArgs);
+		global = cli.written;
+		if (!cli.ok) writeBundled();
 	} else if (!writeBundled()) {
-		await runSkillsCli(repo, [
-			...cliArgs,
-			"-y",
-			...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
-		]);
+		global = (
+			await runCli([
+				...cliArgs,
+				"-y",
+				...["claude-code", "codex", "cursor"].flatMap((agent) => ["-a", agent]),
+			])
+		).written;
 	}
-	const inProject = (dir) => dir === root || dir.startsWith(root + sep);
-	return skillDirsHolding(probe).filter((dir) => inProject(dir) || !before.has(dir));
+	return [...new Set([...projectSkillDirs(probe), ...global])];
 }
 
 let skillInstalled = false;

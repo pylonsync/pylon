@@ -545,83 +545,94 @@ function chromaticHex(match) {
 const isTintedBg = (cls) => TINTED_BG.test(cls) || chromaticHex(HEX_BG.exec(cls));
 const isColoredText = (cls) => COLORED_TEXT.test(cls) || chromaticHex(HEX_TEXT.exec(cls));
 
-const MAX_SETS = 256;
-const words = (text) => text.split(/\s+/).filter(Boolean);
-/** Every combination of one set from each list. */
-function product(lists) {
-	let out = [[]];
+// A class set is reduced to its color state: the first tinted background
+// and the first colored text it holds, or null. There are at most four
+// distinct states, so every combination of a class expression's parts is
+// tracked without a cap.
+const NONE = { bg: null, text: null };
+function stateOf(text) {
+	const classes = text.split(/\s+/).filter(Boolean);
+	return { bg: classes.find(isTintedBg) ?? null, text: classes.find(isColoredText) ?? null };
+}
+const stateKey = (st) => `${st.bg !== null}${st.text !== null}`;
+function distinct(states) {
+	const seen = new Map();
+	for (const st of states) if (!seen.has(stateKey(st))) seen.set(stateKey(st), st);
+	return [...seen.values()];
+}
+/** The states of every combination that takes one state from each list. */
+function combine(lists) {
+	let out = [NONE];
 	for (const list of lists) {
-		const next = [];
-		for (const a of out) for (const b of list) if (next.length < MAX_SETS) next.push([...a, ...b]);
-		out = next;
+		out = distinct(out.flatMap((a) => list.map((b) => ({ bg: a.bg ?? b.bg, text: a.text ?? b.text }))));
 	}
 	return out;
 }
 
-/** The class sets an expression can produce. Unknown values add no classes. */
-function classSetsOf(node) {
-	if (!node) return [[]];
-	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [words(node.text)];
+const isClassCall = (node) =>
+	ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text);
+
+/** The color states an expression can produce. Unknown values add none. */
+function statesOf(node) {
+	if (!node) return [NONE];
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [stateOf(node.text)];
 	if (ts.isParenthesizedExpression(node) || ts.isJsxExpression(node) || ts.isAsExpression(node)) {
-		return classSetsOf(node.expression);
+		return statesOf(node.expression);
 	}
 	if (ts.isTemplateExpression(node)) {
-		// Literal parts and substitutions join into one string; a class can
-		// span a boundary only through string building, which templates avoid.
-		const parts = [[words(node.head.text)]];
-		for (const span of node.templateSpans) {
-			parts.push(classSetsOf(span.expression), [words(span.literal.text)]);
-		}
-		return product(parts);
+		return combine([
+			[stateOf(node.head.text)],
+			...node.templateSpans.flatMap((span) => [statesOf(span.expression), [stateOf(span.literal.text)]]),
+		]);
 	}
-	if (ts.isConditionalExpression(node)) {
-		return [...classSetsOf(node.whenTrue), ...classSetsOf(node.whenFalse)];
-	}
+	if (ts.isConditionalExpression(node)) return distinct([...statesOf(node.whenTrue), ...statesOf(node.whenFalse)]);
 	if (ts.isBinaryExpression(node)) {
 		const op = node.operatorToken.kind;
-		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return [...classSetsOf(node.right), []];
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return distinct([...statesOf(node.right), NONE]);
 		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
-			return [...classSetsOf(node.left), ...classSetsOf(node.right)];
+			return distinct([...statesOf(node.left), ...statesOf(node.right)]);
 		}
-		if (op === ts.SyntaxKind.PlusToken) return product([classSetsOf(node.left), classSetsOf(node.right)]);
+		if (op === ts.SyntaxKind.PlusToken) return combine([statesOf(node.left), statesOf(node.right)]);
 	}
-	if (ts.isArrayLiteralExpression(node)) return product(node.elements.map(classSetsOf));
+	if (ts.isArrayLiteralExpression(node)) return combine(node.elements.map((e) => statesOf(e)));
 	if (ts.isObjectLiteralExpression(node)) {
 		// clsx({ "bg-x text-y": cond }): each key may or may not apply.
-		return product(
+		return combine(
 			node.properties.filter(ts.isPropertyAssignment).map((p) => {
 				const key = ts.isStringLiteral(p.name) || ts.isIdentifier(p.name) ? p.name.text : "";
-				return [words(key), []];
+				return [stateOf(key), NONE];
 			}),
 		);
 	}
-	if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text)) {
-		return product(node.arguments.map(classSetsOf));
-	}
-	return [[]];
+	if (isClassCall(node)) return combine(node.arguments.map((a) => statesOf(a)));
+	return [NONE];
 }
 
 function tintedChips(src, fileName = "x.tsx") {
-	const file = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+	// The extension picks the grammar: `<T>(x: T) => x` is a generic in .ts
+	// and an element in .tsx.
+	const kind = fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+	const file = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, kind);
 	const found = [];
-	const check = (node, sets) => {
-		for (const classes of sets) {
-			const bg = classes.find(isTintedBg);
-			const text = classes.find(isColoredText);
-			if (bg && text) {
-				const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-				found.push({ line, bg, text });
-				return;
-			}
+	const check = (node, states) => {
+		const hit = states.find((st) => st.bg !== null && st.text !== null);
+		if (hit) {
+			const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+			found.push({ line, bg: hit.bg, text: hit.text });
 		}
 	};
 	const visit = (node) => {
-		if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-			check(node, [words(node.text)]);
+		if (
+			ts.isStringLiteral(node) ||
+			ts.isNoSubstitutionTemplateLiteral(node) ||
+			ts.isTemplateExpression(node)
+		) {
+			// Every string on its own, class maps included.
+			check(node, statesOf(node));
 		} else if (ts.isJsxAttribute(node) && node.name.getText(file) === "className" && node.initializer) {
-			check(node, classSetsOf(node.initializer));
-		} else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text)) {
-			check(node, classSetsOf(node));
+			check(node, statesOf(node.initializer));
+		} else if (isClassCall(node)) {
+			check(node, statesOf(node));
 		}
 		ts.forEachChild(node, visit);
 	};
@@ -666,11 +677,21 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		`<span className={\`px-2 \${on ? "bg-amber-50" : ""} text-amber-800\`} />`,
 		`<span className={"rounded " + (warn ? "bg-amber-50 text-amber-800" : "bg-white")} />`,
 		`<span className={clsx({ "bg-rose-100": a }, "text-rose-700")} />`,
+		// A class map value with an interpolation.
+		"const S = { open: `bg-red-100 text-red-700 ${pad}` };",
+		// Nine binary arguments before the colored text: no combination is dropped.
+		`<span className={cn(a ? "px-1" : "bg-red-100", b && "p1", c && "p2", d && "p3", e && "p4", f && "p5", g && "p6", h && "p7", i && "p8", "text-red-700")} />`,
 		// A URL in JSX text is text, not a comment.
 		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
 	]) {
 		assert.equal(tintedChips(src).length > 0, true, src);
 	}
+	// In a .ts file `<T>(x: T) => x` is a generic, not an unclosed element that
+	// would swallow the rest of the file as JSX text.
+	assert.equal(
+		tintedChips('const id = <T,>(x: T) => x;\nconst id2 = <T>(x: T) => x;\nconst C = "bg-red-100 text-red-700";', "x.ts").length,
+		1,
+	);
 	for (const src of [
 		`<span className="bg-zinc-100 text-zinc-600" />`,
 		`<span className="bg-muted text-muted-foreground" />`,
