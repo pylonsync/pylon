@@ -84,7 +84,7 @@ mod sse_unauth_warning_tests {
 pub(super) const OPERATOR_BODY_MAX_BYTES: u64 = 64 * 1024;
 
 pub(super) fn read_operator_json(
-    request: &mut tiny_http::Request,
+    request: &mut crate::http_transport::Request,
 ) -> Result<serde_json::Value, (u16, String)> {
     let content_type = request
         .headers()
@@ -133,7 +133,7 @@ pub(super) enum AdminCredential {
     Cookie,
 }
 
-pub(super) fn admin_bearer(request: &tiny_http::Request) -> Option<&str> {
+pub(super) fn admin_bearer(request: &crate::http_transport::Request) -> Option<&str> {
     let value = request
         .headers()
         .iter()
@@ -145,7 +145,7 @@ pub(super) fn admin_bearer(request: &tiny_http::Request) -> Option<&str> {
 }
 
 pub(super) fn verify_admin_or_metrics_auth(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     admin_token: Option<&str>,
     cookie_config: &pylon_auth::CookieConfig,
     session_store: &pylon_auth::SessionStore,
@@ -170,7 +170,7 @@ pub(super) fn verify_admin_or_metrics_auth(
 }
 
 pub(super) fn verify_admin_auth(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     admin_token: Option<&str>,
     cookie_config: &pylon_auth::CookieConfig,
     session_store: &pylon_auth::SessionStore,
@@ -221,7 +221,7 @@ pub(super) fn verify_admin_credentials(
 }
 
 pub(super) fn verify_global_admin_or_metrics_auth(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     admin_token: Option<&str>,
     cookie_config: &pylon_auth::CookieConfig,
     session_store: &pylon_auth::SessionStore,
@@ -241,7 +241,7 @@ pub(super) fn verify_global_admin_or_metrics_auth(
 }
 
 pub(super) fn verify_global_admin_or_metrics_auth_with_tokens(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     admin_token: Option<&str>,
     metrics_token: Option<&str>,
     cookie_config: &pylon_auth::CookieConfig,
@@ -271,7 +271,7 @@ pub(super) fn verify_global_admin_or_metrics_auth_with_tokens(
 }
 
 pub(super) fn verify_global_admin_auth(
-    request: &tiny_http::Request,
+    request: &crate::http_transport::Request,
     admin_token: Option<&str>,
     cookie_config: &pylon_auth::CookieConfig,
     session_store: &pylon_auth::SessionStore,
@@ -355,9 +355,9 @@ pub(super) fn redact_admin_entity_row(
 #[cfg(test)]
 mod admin_entities_tests {
     use super::*;
+    use crate::http_transport::{Header, Method};
     use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
     use serde_json::json;
-    use tiny_http::{Header, Method};
 
     fn field(name: &str, field_type: &str) -> ManifestField {
         ManifestField {
@@ -430,9 +430,9 @@ mod admin_entities_tests {
         manifest
     }
 
-    fn request_with_header(name: &str, value: &str) -> tiny_http::Request {
-        tiny_http::Request::from(
-            tiny_http::TestRequest::new()
+    fn request_with_header(name: &str, value: &str) -> crate::http_transport::Request {
+        crate::http_transport::Request::from(
+            crate::http_transport::TestRequest::new()
                 .with_method(Method::Get)
                 .with_path("/admin/entities/Note")
                 .with_header(Header::from_bytes(name, value).unwrap()),

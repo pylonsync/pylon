@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::http_transport::{Header, Method, Response};
 use pylon_http::HttpMethod;
-use tiny_http::{Header, Method, Response};
 
 use crate::datastore::{
     CacheAdapter, EmailAdapter, PluginHooksAdapter, PubSubAdapter, RuntimeOpenApiGenerator,
@@ -16,8 +16,8 @@ pub(super) fn try_handle_test_reset(
     ctx: &ServerContext,
     meta: &RequestMeta,
     authed: &AuthedRequest,
-    request: tiny_http::Request,
-) -> Option<tiny_http::Request> {
+    request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
     let rt = &ctx.runtime;
     let mt = &ctx.metrics;
     let aud = &ctx.audit;
@@ -245,7 +245,7 @@ pub(super) fn handle_studio_and_router(
     meta: &RequestMeta,
     authed: &AuthedRequest,
     body: &str,
-    request: tiny_http::Request,
+    request: crate::http_transport::Request,
 ) {
     let dispatch_peer_ip_str = &meta.dispatch_peer_ip_str;
     let rt = &ctx.runtime;

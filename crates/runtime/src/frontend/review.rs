@@ -22,10 +22,10 @@
 //! The contract: stack0-apps `apps/board/docs/review-notes.md`.
 
 use super::respond;
+use crate::http_transport::{Header, Method, Request, Response};
 use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tiny_http::{Header, Method, Request, Response};
 
 pub(crate) const LOADER_PATH: &str = "/_pylon/review-loader.js";
 pub(crate) const TOOLBAR_PATH: &str = "/_pylon/review.js";
@@ -106,7 +106,7 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
     request
         .headers()
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str())
 }
 

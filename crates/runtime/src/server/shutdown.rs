@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tiny_http::Server;
+use crate::http_transport::Server;
 
 /// Global shutdown flag. Set via `request_shutdown()` to trigger graceful exit.
 pub(super) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -163,7 +163,7 @@ mod shutdown_tests {
     }
 }
 
-/// Global handle to the *current* `tiny_http::Server` so `request_shutdown()`
+/// Global handle to the *current* `crate::http_transport::Server` so `request_shutdown()`
 /// can call `unblock()` without holding a reference — and so the request loop
 /// can swap in a freshly-built server after a recv() give-up (see
 /// `build_http_server` / the recv loop below) without losing the shutdown wire.
@@ -185,7 +185,7 @@ pub(super) fn set_server_handle(srv: &Arc<Server>) {
     }
 }
 
-/// Build a `tiny_http::Server` bound dual-stack (`[::]:port`), falling back to
+/// Build a `crate::http_transport::Server` bound dual-stack (`[::]:port`), falling back to
 /// v4-only (`0.0.0.0:port`) when IPv6 sockets aren't available. Shared by the
 /// initial boot and the recv-loop rebuild path so both bind identically.
 pub(super) fn build_http_server(
@@ -208,14 +208,7 @@ pub(super) fn build_http_server(
     // 127.0.0.1 and ::1 as two listeners feeding one server.
     let listeners = crate::listen::bind_listeners(port, scope)
         .map_err(|e| format!("Failed to start server: {e}"))?;
-    let server = Server::from_listeners(
-        listeners
-            .into_iter()
-            .map(tiny_http::Listener::from)
-            .collect(),
-        None,
-    )
-    .map_err(|e| format!("Failed to start server: {e}"))?;
+    let server = Server::from_listeners(listeners)?;
     Ok(Arc::new(server))
 }
 
@@ -261,10 +254,10 @@ pub(super) fn rebuild_with_retry(
 #[cfg(test)]
 mod http_listener_rebuild_tests {
     use super::build_http_server;
+    use crate::http_transport::Response;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
     use std::time::Duration;
-    use tiny_http::Response;
 
     /// #346: when tiny_http gives up its accept loop under a connection-reset
     /// storm and drops its listener, the recv loop rebuilds a fresh `Server` on

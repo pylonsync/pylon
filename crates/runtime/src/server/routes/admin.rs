@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tiny_http::{Header, Method, Response};
+use crate::http_transport::{Header, Method, Response};
 
 use crate::server::context::{RequestMeta, ServerContext};
 use crate::server::*;
@@ -11,8 +11,8 @@ use crate::server::*;
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
-    mut request: tiny_http::Request,
-) -> Option<tiny_http::Request> {
+    mut request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
     let rt = &ctx.runtime;
     let runtime = &ctx.runtime;
     let session_store = &ctx.session_store;
@@ -247,7 +247,7 @@ pub(super) fn try_handle(
             request
                 .headers()
                 .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
                 .map(|h| h.value.as_str().to_string())
         };
         let origin = header("Origin");

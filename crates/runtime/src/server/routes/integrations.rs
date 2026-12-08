@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::http_transport::{Header, Method, Response};
 use pylon_plugin::builtin::ai_proxy::{AiMessage, AiProxyPlugin};
-use tiny_http::{Header, Method, Response};
 
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
@@ -13,8 +13,8 @@ pub(super) fn try_handle(
     meta: &RequestMeta,
     authed: &AuthedRequest,
     body: &str,
-    request: tiny_http::Request,
-) -> Option<tiny_http::Request> {
+    request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
     let runtime = &ctx.runtime;
     let mt = &ctx.metrics;
     let ai_rate_limiter = &ctx.ai_rate_limiter;
@@ -37,7 +37,7 @@ pub(super) fn try_handle(
     // Only app connections (owner "app"); a user's connections are
     // theirs alone. Responses never carry a token or a key.
     if url == "/_pylon/connections" || url.starts_with("/_pylon/connections/") {
-        let reply = |request: tiny_http::Request, status: u16, body: String| {
+        let reply = |request: crate::http_transport::Request, status: u16, body: String| {
             let _ = request.respond(with_security_headers(
                 Response::from_string(body)
                     .with_status_code(status)
@@ -870,7 +870,7 @@ pub(super) fn try_handle(
         });
 
         let response = with_security_headers(Response::new(
-            tiny_http::StatusCode(200),
+            crate::http_transport::StatusCode(200),
             vec![
                 Header::from_bytes("Content-Type", "text/event-stream").unwrap(),
                 Header::from_bytes("Cache-Control", "no-cache").unwrap(),

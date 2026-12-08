@@ -2,9 +2,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::http_transport::{Header, Response};
 use pylon_plugin::PluginRegistry;
 use pylon_policy::PolicyEngine;
-use tiny_http::{Header, Response};
 
 use crate::datastore::{LocalFileOps, WsSseNotifier};
 use crate::jobs::{JobQueue, JobResult, Worker};

@@ -21,8 +21,8 @@
 //! not depend on who is signed in; see [`OFFLINE_SHELL_RESPONSE_HEADER`].
 
 use super::{content_type_for, open_static_file, respond, respond_static_reader};
+use crate::http_transport::{Header, Request, Response};
 use std::path::{Path, PathBuf};
-use tiny_http::{Header, Request, Response};
 
 /// Request header the service worker sends when it fetches a route's HTML
 /// to keep for offline use.
@@ -191,7 +191,6 @@ pub(crate) fn is_offline_shell_request(request: &Request) -> bool {
     request.headers().iter().any(|h| {
         h.field
             .as_str()
-            .as_str()
             .eq_ignore_ascii_case(OFFLINE_SHELL_REQUEST_HEADER)
             && h.value.as_str().trim() == "1"
     })
@@ -224,7 +223,7 @@ mod tests {
     /// Run one GET through `try_handle` and return (status, headers, body).
     fn get_via_try_handle(cfg: super::super::FrontendConfig, path: &str) -> (u16, String, Vec<u8>) {
         use std::io::{Read, Write};
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let worker = std::thread::spawn(move || {
             let request = server
@@ -313,7 +312,7 @@ mod tests {
         let file = br#"{"version":"0123456789abcdef","builtAt":"2026-10-22T10:00:00.000Z","install":"fedcba9876543210"}"#;
         std::fs::write(outdir.path().join(BUILD_VERSION_FILE), file).unwrap();
         let outdir_path = outdir.path().to_path_buf();
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let worker = std::thread::spawn(move || {
             for dir in [Some(outdir_path), None] {
@@ -395,7 +394,7 @@ mod tests {
         let outdir = tempfile::tempdir().unwrap();
         std::fs::write(outdir.path().join(SERVICE_WORKER_FILE), b"self.x = 1;\n").unwrap();
         let outdir_path = outdir.path().to_path_buf();
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let worker = std::thread::spawn(move || {
             for dir in [Some(outdir_path), None] {

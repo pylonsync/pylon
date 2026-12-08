@@ -5,12 +5,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::http_transport::Method;
 use pylon_auth::SessionStore;
 use pylon_plugin::builtin::cache::CachePlugin;
 use pylon_plugin::PluginRegistry;
 use pylon_policy::PolicyEngine;
 use pylon_sync::ChangeLog;
-use tiny_http::Method;
 
 use crate::datastore::LocalFileOps;
 use crate::jobs::JobQueue;

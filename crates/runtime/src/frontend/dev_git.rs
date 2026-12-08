@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
+use crate::http_transport::{Header, Method, Request, Response};
 use serde::Deserialize;
-use tiny_http::{Header, Method, Request, Response};
 
 /// One git operation at a time. Two concurrent commits in one work tree race
 /// on the index lock.

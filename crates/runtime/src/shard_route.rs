@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use tiny_http::{Header, Request, Response};
+use crate::http_transport::{Header, Request, Response};
 
 use crate::shard_cluster::{self, FORWARDED_HEADER};
 
@@ -168,7 +168,7 @@ fn passed_headers(request: &Request) -> Vec<(String, String)> {
         .headers()
         .iter()
         .filter(|h| {
-            let f = h.field.as_str().as_str();
+            let f = h.field.as_str();
             !(f.eq_ignore_ascii_case("host")
                 || f.eq_ignore_ascii_case("content-length")
                 || f.eq_ignore_ascii_case("transfer-encoding")
@@ -659,9 +659,9 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let version = if http_1_1 {
-            tiny_http::HTTPVersion(1, 1)
+            crate::http_transport::HTTPVersion(1, 1)
         } else {
-            tiny_http::HTTPVersion(1, 0)
+            crate::http_transport::HTTPVersion(1, 0)
         };
         let mut out = Vec::new();
         relay_stream(
@@ -707,7 +707,7 @@ mod tests {
             200,
             &headers,
             std::io::BufReader::new(&b"9\r\ndata: a\n\n\r\n1f\r\ndata: tru"[..]),
-            crate::server::SseBody::new(&mut out, &tiny_http::HTTPVersion(1, 1)),
+            crate::server::SseBody::new(&mut out, &crate::http_transport::HTTPVersion(1, 1)),
         );
         assert_eq!(end, RelayEnd::Truncated);
         let out = String::from_utf8(out).unwrap();

@@ -24,6 +24,7 @@ pub mod entity_writer;
 pub mod file_urls;
 pub mod fn_calls;
 pub mod frontend;
+pub mod http_transport;
 pub mod image_optim;
 mod io_runtime;
 pub mod ip_limit;
