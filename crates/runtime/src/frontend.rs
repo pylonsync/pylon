@@ -2865,16 +2865,14 @@ fn serve_via_ssr_rpc(
         .get("x-pylon-nav")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let cache_vary = ssr_cache_vary(
-        headers_map.get("host").map(String::as_str),
-        nav,
-        md.is_some(),
-    );
     // `props.host`: the SAME value as the cache key's host dimension, so a
     // page that renders per host (a platform app serving each customer's
     // custom domain) can never share a cache entry across hosts, and an
-    // untrusted or forged `Host` reads as "".
+    // untrusted or forged `Host` reads as "". Resolved once: the trusted set
+    // can change mid-request (a tenant domain refresh), and the cache keys,
+    // the prop and the markdown URL must all use the same answer.
     let page_host = ssr_cache_host_bucket(headers_map.get("host").map(String::as_str));
+    let cache_vary = ssr_cache_vary_for(page_host.clone(), nav, md.is_some());
 
     let params_json =
         serde_json::to_value(&matched.params).unwrap_or_else(|_| serde_json::json!({}));
@@ -2897,12 +2895,8 @@ fn serve_via_ssr_rpc(
     let session_present = auth.user_id.is_some();
     // Bucket cache key — host + session presence. A render emitting the
     // `x-pylon-bucket` proof is stored here; the read path keys the same way.
-    let bucket_vary = ssr_cache_bucket_vary(
-        headers_map.get("host").map(String::as_str),
-        session_present,
-        nav,
-        md.is_some(),
-    );
+    let bucket_vary =
+        ssr_cache_bucket_vary_for(page_host.clone(), session_present, nav, md.is_some());
 
     // Cold-start robustness: the Rust HTTP listener accepts connections the
     // moment it binds, but the Bun runner that executes this render boots
@@ -2976,8 +2970,9 @@ fn serve_via_ssr_rpc(
     // Absolute URL of the page, for the markdown frontmatter — captured before
     // `headers_map` moves into the render thread. A page that sets its own
     // `<link rel="canonical">` overrides this during conversion.
-    let absolute_page_url: Option<String> =
-        md.as_ref().map(|_| absolute_url(&headers_map, &path_only));
+    let absolute_page_url: Option<String> = md
+        .as_ref()
+        .map(|_| absolute_url(&page_host, &headers_map, &path_only));
 
     let fn_ops_for_render = std::sync::Arc::clone(&fn_ops);
     let component_owned = component.clone();
@@ -3282,22 +3277,29 @@ fn serve_via_ssr_rpc(
 /// origin (see [`trusted_origin`]). With no trusted origin it is the path
 /// alone. The markdown entry is cached per host bucket, so the URL must never
 /// come from a Host the bucket does not trust.
-fn absolute_url(headers: &std::collections::HashMap<String, String>, path: &str) -> String {
-    match trusted_origin(headers) {
+fn absolute_url(
+    bucket: &str,
+    headers: &std::collections::HashMap<String, String>,
+    path: &str,
+) -> String {
+    match trusted_origin(bucket, headers) {
         Some(origin) => format!("{origin}{path}"),
         None => path.to_string(),
     }
 }
 
-/// The absolute origin a render may bake into its output. Mirrors
-/// `resolveOrigin` in packages/functions/src/ssr-runtime.ts: the request host
-/// when the cache bucket trusts it (https, except a dev loopback host, which
-/// may be http), else `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as
-/// https, else none. `X-Forwarded-Host` is never read: it is client input.
-fn trusted_origin(headers: &std::collections::HashMap<String, String>) -> Option<String> {
-    let bucket = ssr_cache_host_bucket(headers.get("host").map(String::as_str));
+/// The absolute origin a render may bake into its output, for the request's
+/// host `bucket` (see [`ssr_cache_host_bucket`]). Mirrors `resolveOrigin` in
+/// packages/functions/src/ssr-runtime.ts: the bucket host when it is trusted
+/// (https, except a dev loopback host, which may be http), else
+/// `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as https, else none.
+/// `X-Forwarded-Host` is never read: it is client input.
+fn trusted_origin(
+    bucket: &str,
+    headers: &std::collections::HashMap<String, String>,
+) -> Option<String> {
     if !bucket.is_empty() {
-        let scheme = if is_loopback_host(&bucket)
+        let scheme = if is_loopback_host(bucket)
             && headers.get("x-forwarded-proto").map(|p| p.trim()) != Some("https")
         {
             "http"
@@ -3435,12 +3437,20 @@ fn host_of(value: &str) -> String {
     if t.is_empty() {
         return String::new();
     }
-    let host = match t.find("://") {
-        // scheme://host/path… → take the authority up to the next '/'.
-        Some(i) => t[i + 3..].split('/').next().unwrap_or("").to_string(),
-        None => t.trim_matches('/').to_string(),
-    };
-    host.to_ascii_lowercase()
+    if !t.contains("://") {
+        return t.trim_matches('/').to_ascii_lowercase();
+    }
+    // A full URL goes through a URL parser, like `new URL(v).host` in
+    // `hostOf` (ssr-runtime.ts): the host is lowercased and a default port
+    // (443 for https, 80 for http) is dropped. Unparseable → "".
+    match url::Url::parse(t) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}").to_ascii_lowercase(),
+            (Some(h), None) => h.to_ascii_lowercase(),
+            (None, _) => String::new(),
+        },
+        Err(_) => String::new(),
+    }
 }
 
 /// Loopback host? Exact match; see [`pylon_router::public_url::is_loopback_host`].
@@ -3628,8 +3638,13 @@ fn ssr_prefetch_shed_response(cors_origin: &str) -> Response<std::io::Cursor<Vec
 /// the other is expected: a navigation rendering a raw JSON blob, or a
 /// crawler being handed a payload instead of a page.
 fn ssr_cache_vary(request_host: Option<&str>, nav: bool, markdown: bool) -> Vec<(String, String)> {
+    ssr_cache_vary_for(ssr_cache_host_bucket(request_host), nav, markdown)
+}
+
+/// [`ssr_cache_vary`] for a host bucket already resolved for this request.
+fn ssr_cache_vary_for(bucket: String, nav: bool, markdown: bool) -> Vec<(String, String)> {
     let mut vary = vec![
-        ("host".to_string(), ssr_cache_host_bucket(request_host)),
+        ("host".to_string(), bucket),
         ("nav".to_string(), if nav { "1" } else { "0" }.to_string()),
     ];
     // Same reasoning as `nav`: the markdown representation is a different
@@ -3654,8 +3669,23 @@ fn ssr_cache_bucket_vary(
     nav: bool,
     markdown: bool,
 ) -> Vec<(String, String)> {
+    ssr_cache_bucket_vary_for(
+        ssr_cache_host_bucket(request_host),
+        session_present,
+        nav,
+        markdown,
+    )
+}
+
+/// [`ssr_cache_bucket_vary`] for a host bucket already resolved for this request.
+fn ssr_cache_bucket_vary_for(
+    bucket: String,
+    session_present: bool,
+    nav: bool,
+    markdown: bool,
+) -> Vec<(String, String)> {
     let mut vary = vec![
-        ("host".to_string(), ssr_cache_host_bucket(request_host)),
+        ("host".to_string(), bucket),
         (
             "sess".to_string(),
             if session_present { "1" } else { "0" }.to_string(),
@@ -8296,6 +8326,23 @@ mod tests {
         // UNtrusted / spoofed / absent hosts ALL collapse to the "" bucket —
         // they render identical canonical-origin URLs (so sharing is correct)
         // and an attacker spraying distinct Host values can't multiply entries.
+        // A configured URL is parsed: the default https port is dropped, as
+        // `new URL(v).host` does in resolveOrigin.
+        std::env::set_var(
+            "PYLON_TRUSTED_HOSTS",
+            "www.example.com, apex.example.com, https://docs.example.com:443/x",
+        );
+        assert_eq!(
+            ssr_cache_host_bucket(Some("docs.example.com")),
+            "docs.example.com"
+        );
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
+        assert_eq!(
+            host_of("HTTPS://Docs.Example.com:8443/base"),
+            "docs.example.com:8443"
+        );
+        assert_eq!(host_of("http://[::1]:80/"), "[::1]");
+        assert_eq!(host_of("https://"), "");
         assert_eq!(ssr_cache_host_bucket(Some("evil.com")), "");
         assert_eq!(ssr_cache_host_bucket(Some("attacker.example.net")), "");
         assert_eq!(ssr_cache_host_bucket(None), "");
@@ -8311,15 +8358,24 @@ mod tests {
                 .collect::<std::collections::HashMap<_, _>>()
         };
         assert_eq!(
-            absolute_url(&hdrs(&[("host", "www.example.com")]), "/p"),
+            absolute_url(
+                &ssr_cache_host_bucket(Some("www.example.com")),
+                &hdrs(&[("host", "www.example.com")]),
+                "/p"
+            ),
             "https://www.example.com/p"
         );
         assert_eq!(
-            absolute_url(&hdrs(&[("host", "evil.com")]), "/p"),
+            absolute_url(
+                &ssr_cache_host_bucket(Some("evil.com")),
+                &hdrs(&[("host", "evil.com")]),
+                "/p"
+            ),
             "https://public.example.com:8443/base/p"
         );
         assert_eq!(
             absolute_url(
+                &ssr_cache_host_bucket(Some("www.example.com")),
                 &hdrs(&[
                     ("host", "www.example.com"),
                     ("x-forwarded-host", "evil.com")

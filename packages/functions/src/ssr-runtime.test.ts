@@ -55,6 +55,10 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     // In production a loopback Host is untrusted like any other.
     expect(resolveOrigin({ host: "localhost:4321", publicUrl })).toBe("https://www.notbehind.com");
     expect(resolveOrigin({ host: "127.0.0.1:4321" })).toBe("");
+    // A configured URL drops its default port, as host_of does in Rust.
+    expect(
+      resolveOrigin({ host: "docs.example.com", trustedHostsCsv: "https://docs.example.com:443/x" }),
+    ).toBe("https://docs.example.com");
     // An allowlisted loopback host is still untrusted in production.
     expect(
       resolveOrigin({ host: "localhost:4321", publicUrl, trustedHostsCsv: "localhost:4321" }),
