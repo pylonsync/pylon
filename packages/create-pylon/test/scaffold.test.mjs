@@ -550,8 +550,10 @@ const isColoredText = (cls) => COLORED_TEXT.test(cls) || chromaticHex(HEX_TEXT.e
 // distinct states, so every combination of a class expression's parts is
 // tracked without a cap.
 const NONE = { bg: null, text: null };
+// Marks a value the check cannot know. A class glued to one is dropped.
+const UNKNOWN = "\u0000";
 function stateOf(text) {
-	const classes = text.split(/\s+/).filter(Boolean);
+	const classes = text.split(/\s+/).filter((c) => c && !c.includes(UNKNOWN));
 	return { bg: classes.find(isTintedBg) ?? null, text: classes.find(isColoredText) ?? null };
 }
 const stateKey = (st) => `${st.bg !== null}${st.text !== null}`;
@@ -572,6 +574,38 @@ function combine(lists) {
 const isClassCall = (node) =>
 	ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text);
 
+const MAX_TEMPLATE_STRINGS = 4096;
+/**
+ * The strings a template string can produce, its substitutions filled in from
+ * the strings they can be. A class can span a substitution
+ * (`${on ? "hover:" : ""}text-red-700`), so the whole string is built before
+ * it is split into classes.
+ */
+function stringsOf(node) {
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
+	if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) return stringsOf(node.expression);
+	if (ts.isConditionalExpression(node)) return [...stringsOf(node.whenTrue), ...stringsOf(node.whenFalse)];
+	if (ts.isBinaryExpression(node)) {
+		const op = node.operatorToken.kind;
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) return [...stringsOf(node.right), ""];
+		if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+			return [...stringsOf(node.left), ...stringsOf(node.right)];
+		}
+	}
+	if (ts.isTemplateExpression(node)) {
+		let out = [node.head.text];
+		for (const span of node.templateSpans) {
+			const values = [...new Set(stringsOf(span.expression))];
+			if (out.length * values.length > MAX_TEMPLATE_STRINGS) {
+				throw new Error(`template string too complex for the color check: ${node.getText()}`);
+			}
+			out = out.flatMap((a) => values.map((v) => a + v + span.literal.text));
+		}
+		return out;
+	}
+	return [UNKNOWN];
+}
+
 /** The color states an expression can produce. Unknown values add none. */
 function statesOf(node) {
 	if (!node) return [NONE];
@@ -579,12 +613,7 @@ function statesOf(node) {
 	if (ts.isParenthesizedExpression(node) || ts.isJsxExpression(node) || ts.isAsExpression(node)) {
 		return statesOf(node.expression);
 	}
-	if (ts.isTemplateExpression(node)) {
-		return combine([
-			[stateOf(node.head.text)],
-			...node.templateSpans.flatMap((span) => [statesOf(span.expression), [stateOf(span.literal.text)]]),
-		]);
-	}
+	if (ts.isTemplateExpression(node)) return distinct(stringsOf(node).map(stateOf));
 	if (ts.isConditionalExpression(node)) return distinct([...statesOf(node.whenTrue), ...statesOf(node.whenFalse)]);
 	if (ts.isBinaryExpression(node)) {
 		const op = node.operatorToken.kind;
@@ -681,6 +710,8 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		"const S = { open: `bg-red-100 text-red-700 ${pad}` };",
 		// Nine binary arguments before the colored text: no combination is dropped.
 		`<span className={cn(a ? "px-1" : "bg-red-100", b && "p1", c && "p2", d && "p3", e && "p4", f && "p5", g && "p6", h && "p7", i && "p8", "text-red-700")} />`,
+		// A substitution with spaces around it keeps the classes on each side.
+		"const S = { open: `bg-red-100 ${on ? \"ring-1\" : \"\"} text-red-700` };",
 		// A URL in JSX text is text, not a comment.
 		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
 	]) {
@@ -702,6 +733,9 @@ test("the tinted-chip check catches the patterns it is for", () => {
 		`<p className="bg-sky-100 text-[#ffffff]/80" />`,
 		`<b className="bg-primary text-primary-foreground" />`,
 		`<span className={cn("bg-muted", dot)}><span className="bg-green-500" /></span>`,
+		// A class glued to a substitution is a different class.
+		'const S = { open: `bg-red-100 ${active ? "hover:" : "focus:"}text-red-700` };',
+		"const S = { open: `bg-red-100 ${variant}text-red-700` };",
 		// The two branches of a ternary never apply together.
 		`<span className={ok ? "bg-red-100" : "text-red-700"} />`,
 		`<span className={cn(ok ? "bg-red-100 text-zinc-700" : "bg-white text-red-700")} />`,

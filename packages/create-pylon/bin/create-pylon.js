@@ -26,9 +26,11 @@ import {
 	copyFileSync,
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	readdirSync,
+	readlinkSync,
 	statSync,
 	symlinkSync,
 	writeFileSync,
@@ -898,13 +900,21 @@ const projectSkillDirs = (skill) => skillDirsHolding(skill, root, 3);
 // of large caches.
 const globalSkillDirs = (skill) => skillDirsHolding(skill, homedir(), 2);
 
-/** Each global skill directory holding `skill`, with an id for its SKILL.md. */
+/**
+ * Each global skill directory holding `skill`, with an id that changes when
+ * an install writes it. A linked skill (two agents sharing one copy) is
+ * identified by the link itself, so updating the shared target does not mark
+ * every agent that links to it; a copied skill by its SKILL.md.
+ */
 function globalSkillFiles(skill) {
 	const files = new Map();
 	for (const dir of globalSkillDirs(skill)) {
 		try {
-			const st = statSync(join(dir, skill, "SKILL.md"));
-			files.set(dir, `${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
+			const entry = join(dir, skill);
+			const link = lstatSync(entry);
+			const st = link.isSymbolicLink() ? link : statSync(join(entry, "SKILL.md"));
+			const target = link.isSymbolicLink() ? readlinkSync(entry) : "";
+			files.set(dir, `${target}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}`);
 		} catch {
 			// Removed between the walk and the stat.
 		}
