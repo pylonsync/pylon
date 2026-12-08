@@ -13,6 +13,7 @@ use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// HTTP status code (e.g. `200`, `404`).
@@ -35,10 +36,26 @@ impl From<i32> for StatusCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HTTPVersion(pub u8, pub u8);
 
-impl From<tiny_http::HTTPVersion> for HTTPVersion {
-    fn from(v: tiny_http::HTTPVersion) -> Self {
-        Self(v.0, v.1)
-    }
+/// Returns true iff `b` is a valid HTTP token character (`tchar`, RFC 9110 §5.6.2).
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// HTTP request method.
@@ -99,7 +116,11 @@ impl Method {
             Method::Trace => tiny_http::Method::Trace,
             Method::Patch => tiny_http::Method::Patch,
             Method::NonStandard(s) => {
-                tiny_http::Method::from_str(s).unwrap_or(tiny_http::Method::Get)
+                assert!(
+                    !s.is_empty() && s.bytes().all(is_http_tchar),
+                    "invalid HTTP extension method: {s:?}"
+                );
+                tiny_http::Method::from_str(s).expect("validated ASCII HTTP token method")
             }
         }
     }
@@ -118,11 +139,7 @@ pub struct HeaderField(String);
 impl HeaderField {
     pub fn from_bytes<B: AsRef<[u8]>>(bytes: B) -> Result<Self, ()> {
         let raw = bytes.as_ref();
-        if raw.is_empty()
-            || !raw
-                .iter()
-                .all(|&b| b.is_ascii() && b > 0x20 && b != 0x7f && b != b':')
-        {
+        if raw.is_empty() || !raw.iter().all(|&b| is_http_tchar(b)) {
             return Err(());
         }
         let s = std::str::from_utf8(raw).map_err(|_| ())?;
@@ -376,20 +393,21 @@ impl Response<io::Empty> {
 pub struct Request {
     inner: tiny_http::Request,
     method: Method,
-    headers: Vec<Header>,
+    /// Materialized lazily on the first `.headers()` call so rejected or
+    /// rate-limited requests never copy header strings before admission.
+    headers: OnceLock<Vec<Header>>,
     http_version: HTTPVersion,
 }
 
 impl Request {
     fn from_tiny(inner: tiny_http::Request) -> Self {
         let method = Method::from_tiny(inner.method());
-        let headers = inner.headers().iter().map(Header::from_tiny).collect();
         let v = inner.http_version();
         let http_version = HTTPVersion(v.0, v.1);
         Self {
             inner,
             method,
-            headers,
+            headers: OnceLock::new(),
             http_version,
         }
     }
@@ -403,14 +421,17 @@ impl Request {
     }
 
     pub fn headers(&self) -> &[Header] {
-        &self.headers
+        self.headers
+            .get_or_init(|| self.inner.headers().iter().map(Header::from_tiny).collect())
+            .as_slice()
     }
 
     /// Case-insensitive lookup for the first header matching `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
+        self.inner
+            .headers()
             .iter()
-            .find(|h| h.field.equiv(name))
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
     }
 
@@ -620,14 +641,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_rejects_crlf_and_nul_injection() {
-        assert!(Header::from_bytes("X-Test", "ok").is_ok());
+    fn header_rejects_crlf_nul_and_non_token_names() {
+        assert!(Header::from_bytes("X-Test_1", "ok").is_ok());
         assert!(Header::from_bytes("X-Test", "bad\r\nSet-Cookie: evil=1").is_err());
         assert!(Header::from_bytes("X-Test", "bad\nline").is_err());
         assert!(Header::from_bytes("X-Test", "bad\0nul").is_err());
         assert!(Header::from_bytes("Bad Name", "ok").is_err());
         assert!(Header::from_bytes("", "ok").is_err());
         assert!(Header::from_bytes("X:Bad", "ok").is_err());
+        assert!(Header::from_bytes("X/Test", "ok").is_err());
+        assert!(Header::from_bytes("X(Bad)", "ok").is_err());
+    }
+
+    #[test]
+    fn test_request_preserves_valid_extension_method() {
+        let req = Request::from(
+            TestRequest::new()
+                .with_method(Method::NonStandard("PROPFIND".to_string()))
+                .with_path("/dav"),
+        );
+        assert_eq!(req.method(), &Method::NonStandard("PROPFIND".to_string()));
+        assert_eq!(req.method().as_str(), "PROPFIND");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid HTTP extension method")]
+    fn test_request_rejects_non_ascii_extension_method() {
+        let _ = TestRequest::new().with_method(Method::NonStandard("GËT".to_string()));
     }
 
     #[test]
