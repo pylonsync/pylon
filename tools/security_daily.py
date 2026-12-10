@@ -4,7 +4,7 @@
 Usage:
     security_daily.py <results-dir> <previous-findings.json or ""> <out-dir>
 
-<results-dir> holds whatever the workflow produced (missing files are fine):
+<results-dir> holds scanner output. The OSV report is required:
     trivy-<key>.json      trivy sbom/image --format json (one per SBOM)
     osv.json              osv-scanner --format json
     ai-review.md          the AI review of the last day's commits
@@ -27,6 +27,8 @@ are counted as actionable; the rest are listed as "no fix yet".
 import json
 import os
 import sys
+
+from osv_report import read_results
 
 ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
 
@@ -88,11 +90,10 @@ def osv_fixed(vuln, name):
 
 
 def from_osv(path):
-    data = load(path)
+    with open(path) as report:
+        results = read_results(report)
     out = []
-    if not data:
-        return out
-    for result in data.get("results", []):
+    for result in results:
         source = result.get("source", {}).get("path", "?").split("/", 3)[-1]
         for pkg in result.get("packages", []):
             name = pkg["package"]["name"]
@@ -171,7 +172,14 @@ def main():
         path = os.path.join(results, name)
         if name.startswith("trivy-") and name.endswith(".json"):
             findings += from_trivy(path, meta.get("labels", {}))
-    findings += from_osv(os.path.join(results, "osv.json"))
+    checks = meta.get("checks", {})
+    osv_check = "OSV lockfile scan"
+    if checks.get(osv_check) != "failed":
+        try:
+            findings += from_osv(os.path.join(results, "osv.json"))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            checks[osv_check] = "failed"
+    incomplete = checks.get(osv_check) == "failed"
     findings = [f for f in dedupe(findings) if f["severity"] in ("CRITICAL", "HIGH", "MEDIUM")]
 
     previous = load(previous_path) if previous_path else None
@@ -202,7 +210,8 @@ def main():
 
     md = [f"# Security check, {date} ({repo})", ""]
     md.append(f"Scanned: {', '.join(meta.get('images', [])) or 'lockfiles only'}.")
-    checks = meta.get("checks", {})
+    if incomplete:
+        md.append("Coverage is incomplete. OSV lockfile scan results are unavailable.")
     if checks:
         md.append("Checks: " + ", ".join(f"{k} {v}" for k, v in checks.items()) + ".")
     md.append(f"Findings (medium and up): {len(findings)}. High or critical with a fix: {len(fixable)}.")
@@ -269,7 +278,7 @@ def main():
         slack += "\n".join(f"- {r}" for r in behind_rollout[:30])
     with open(os.path.join(out_dir, "slack.txt"), "w") as f:
         f.write(slack + "\n")
-    return 0
+    return 2 if incomplete else 0
 
 
 if __name__ == "__main__":
