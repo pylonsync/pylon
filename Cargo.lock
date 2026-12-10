@@ -150,12 +150,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ccd462b64c3c72f1be8305905a85d85403d768e8690c9b8bd3b9009a5761679"
 
 [[package]]
-name = "ascii"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -213,6 +207,12 @@ checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
 dependencies = [
  "critical-section",
 ]
+
+[[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
@@ -487,12 +487,6 @@ dependencies = [
  "wasm-bindgen",
  "windows-link",
 ]
-
-[[package]]
-name = "chunked_transfer"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "clang-sys"
@@ -1597,6 +1591,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hash32"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1803,6 +1816,41 @@ dependencies = [
  "subtle",
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "hyper"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "futures-channel",
+ "futures-core",
+ "h2",
+ "http",
+ "http-body",
+ "httparse",
+ "httpdate",
+ "itoa",
+ "pin-project-lite",
+ "smallvec",
+ "tokio",
+]
+
+[[package]]
+name = "hyper-util"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "hyper",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -3333,7 +3381,7 @@ checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
 
 [[package]]
 name = "pylon-action"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3341,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-auth"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3369,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-cli"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "dotenvy",
@@ -3413,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-cluster"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "pylon-auth",
@@ -3429,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-crdt"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "flate2",
  "loro",
@@ -3442,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-functions"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "pylon-http",
@@ -3454,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-http"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3462,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-kernel"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "js-sys",
  "serde",
@@ -3472,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-migrate"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde",
@@ -3481,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-observability"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "serde",
  "serde_json",
@@ -3490,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-plugin"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "argon2",
  "hashlink 0.10.0",
@@ -3506,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-policy"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "chrono",
  "pylon-auth",
@@ -3516,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-query"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3524,7 +3572,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-realtime"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -3541,11 +3589,11 @@ dependencies = [
 
 [[package]]
 name = "pylon-replication"
-version = "0.22.86"
+version = "0.22.88"
 
 [[package]]
 name = "pylon-router"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "pylon-auth",
@@ -3564,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-runtime"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -3576,6 +3624,10 @@ dependencies = [
  "hashlink 0.10.0",
  "hmac 0.12.1",
  "htmd",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
  "image",
  "libc",
  "markup5ever_rcdom",
@@ -3608,8 +3660,9 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "tempfile",
- "tiny_http",
  "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
  "tokio-tungstenite",
  "tracing",
  "tungstenite",
@@ -3623,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-schema"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
 ]
@@ -3640,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-shard-guest"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-replication",
  "rmp-serde",
@@ -3650,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-staticgen"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3658,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-storage"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "bytes",
  "chrono",
@@ -3676,6 +3729,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
  "ureq",
@@ -3683,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-studio-api"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3691,7 +3745,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-sync"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "serde",
  "serde_json",
@@ -3699,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-workers"
-version = "0.22.86"
+version = "0.22.88"
 dependencies = [
  "async-trait",
  "futures",
@@ -4539,9 +4593,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5009,17 +5063,6 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
-]
-
-[[package]]
-name = "tiny_http"
-version = "0.12.0"
-dependencies = [
- "ascii",
- "chunked_transfer",
- "httpdate",
- "libc",
- "log",
 ]
 
 [[package]]

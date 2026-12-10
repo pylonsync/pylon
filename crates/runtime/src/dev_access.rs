@@ -125,8 +125,11 @@ pub fn shortcuts_allowed(
 
 /// [`shortcuts_allowed`] for a live request, reading dev mode and
 /// `PYLON_DEV_TRUST_REMOTE` from the environment.
-pub fn request_shortcuts_allowed(request: &tiny_http::Request) -> bool {
-    fn header<'a>(request: &'a tiny_http::Request, name: &'static str) -> Option<&'a str> {
+pub fn request_shortcuts_allowed(request: &crate::http_transport::Request) -> bool {
+    fn header<'a>(
+        request: &'a crate::http_transport::Request,
+        name: &'static str,
+    ) -> Option<&'a str> {
         request
             .headers()
             .iter()

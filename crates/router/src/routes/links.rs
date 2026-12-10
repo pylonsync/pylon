@@ -32,6 +32,7 @@ pub(crate) fn handle(
         let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let relation = data.get("relation").and_then(|v| v.as_str()).unwrap_or("");
         let target_id = data.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+        let _row_guard = ctx.change_log.lock_row_push(entity, id);
         let mctx = MutationCtx::from_router(ctx);
         return Some(
             match apply_mutation(
@@ -73,6 +74,7 @@ pub(crate) fn handle(
         let entity = data.get("entity").and_then(|v| v.as_str()).unwrap_or("");
         let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let relation = data.get("relation").and_then(|v| v.as_str()).unwrap_or("");
+        let _row_guard = ctx.change_log.lock_row_push(entity, id);
         let mctx = MutationCtx::from_router(ctx);
         return Some(
             match apply_mutation(

@@ -2085,6 +2085,50 @@ export function buildDevHudChunk(devInfo: Record<string, unknown>): string {
 }
 
 /**
+ * The review-notes loader, injected before `</body>` when the control plane
+ * sets `PYLON_CLOUD_REVIEW` (the URL review notes are forwarded to; a
+ * protected key). A same-origin external script, not inline, so an app whose
+ * Content-Security-Policy allows only `script-src 'self'` still runs it. The
+ * loader is a few hundred bytes and does nothing unless the tab carries a
+ * review pass; the toolbar itself loads only then
+ * (`crates/runtime/src/frontend/review.rs`, `src/review/`).
+ *
+ * Returns "" when the flag is unset or not an https URL (http is accepted
+ * only for a loopback host, for local testing).
+ */
+export function buildCloudReviewChunk(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return reviewTargetUrl(env.PYLON_CLOUD_REVIEW) ? '<script src="/_pylon/review-loader.js" async></script>' : "";
+}
+
+/** `PYLON_CLOUD_REVIEW` when it is a usable target: https, or http on a loopback host. */
+export function reviewTargetUrl(value: string | undefined): string | null {
+  const raw = value?.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "https:") return url.toString();
+    if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return url.toString();
+  } catch {
+    // Not a URL.
+  }
+  return null;
+}
+
+/**
+ * What the platform adds before `</body>` on a full-page render: the
+ * free-tier badge and the review loader. A design render (an isolated
+ * component preview) gets neither. A nav render sends data, not a document,
+ * and does not call this; a fragment has no `</body>`, so
+ * `streamWithHeadInjection` adds nothing to it.
+ */
+export function buildCloudBodyChunk(designRender = false, env: Record<string, string | undefined> = process.env): string {
+  if (designRender) return "";
+  return buildCloudBadgeChunk(env) + buildCloudReviewChunk(env);
+}
+
+/**
  * The free-tier attribution badge, injected before `</body>` when the control
  * plane sets `PYLON_CLOUD_BADGE` (it does so only for hobby-plan projects, and
  * the key is protected so an app cannot unset it for itself).
@@ -2637,7 +2681,7 @@ async function renderBoundaryToClient(
     stream.getReader(),
     headBlob,
     sendChunk,
-    design ? "" : buildCloudBadgeChunk(),
+    buildCloudBodyChunk(!!design),
     replacedHeadTags.size > 0
       ? (head) => dropReplacedHeadTags(head, replacedHeadTags)
       : undefined,
@@ -4202,7 +4246,7 @@ export async function handleRenderRoute(
         stream.getReader(),
         headBlob,
         sendChunk,
-        designRender ? "" : buildCloudBadgeChunk(),
+        buildCloudBodyChunk(designRender),
         replacedHeadTags.size > 0
           ? (head) => dropReplacedHeadTags(head, replacedHeadTags)
           : undefined,

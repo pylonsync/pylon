@@ -68,13 +68,16 @@ jobs:
       - run: cargo install --locked cargo-audit cargo-deny
 
       - name: SBOMs and scans
+        id: scans
         run: |
           set -euo pipefail
           mkdir -p results
           version="$(npm view @pylonsync/cli version)"
           bash tools/scan-daily-images.sh "ghcr.io/pylonsync/pylon:$version" "ghcr.io/pylonsync/pylon-builder:$version"
+          complete="$(jq 'length == 2 and all(.[]; . == "passed")' results/image-checks.json)"
+          echo "complete=$complete" >> "$GITHUB_OUTPUT"
           # Exit 1 means findings; the report decides what matters.
-          python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ] || exit $?
+          python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ]
           audit=passed; cargo audit >/dev/null 2>&1 || audit=failed
           deny=passed; cargo deny check >/dev/null 2>&1 || deny=failed
           ignores=passed; bash tools/check-security-ignores.sh || ignores=failed
@@ -116,13 +119,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          prev="$(gh run list --workflow security-daily.yml --status success --limit 10 \
-            --json databaseId --jq '.[].databaseId' | grep -v "^${GITHUB_RUN_ID}$" | head -1 || true)"
-          if [[ -n "$prev" ]] && gh run download "$prev" -n security-findings -D previous 2>/dev/null; then
-            echo "PREVIOUS=previous/findings.json" >> "$GITHUB_ENV"
-          else
-            echo "PREVIOUS=" >> "$GITHUB_ENV"
-          fi
+          runs="$(gh run list --workflow security-daily.yml --branch "$GITHUB_REF_NAME" --status completed --limit 30 \
+            --json databaseId --jq '.[].databaseId')"
+          previous=""
+          for run in $runs; do
+            [[ "$run" != "$GITHUB_RUN_ID" ]] || continue
+            dir="previous/$run"
+            if gh run download "$run" -n security-findings -D "$dir" &&
+              jq -e 'type == "array" and all(.[]; [.where, .package, .version, .id] | all(type == "string"))' "$dir/findings.json" >/dev/null; then
+              previous="$dir/findings.json"
+              break
+            fi
+          done
+          echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
 
       - name: Report
         run: |
@@ -130,6 +139,7 @@ jobs:
           cat out/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.scans.outputs.complete == 'true'
         with:
           name: security-findings
           path: out/findings.json
@@ -147,4 +157,5 @@ jobs:
             | curl -fsS -X POST -H 'content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"
 
       - name: Require complete image scans
-        run: jq -e 'all(.[]; . == "passed")' results/image-checks.json
+        if: steps.scans.outputs.complete != 'true'
+        run: exit 1

@@ -14,20 +14,20 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-pylon-kernel = { path = "../core", version = "0.22.86" }  # x-release-please-version
-pylon-http = { path = "../http", version = "0.22.86" }  # x-release-please-version
-pylon-router = { path = "../router", version = "0.22.86" }  # x-release-please-version
-pylon-auth = { path = "../auth", version = "0.22.86" }  # x-release-please-version
-pylon-policy = { path = "../policy", version = "0.22.86" }  # x-release-please-version
-pylon-plugin = { path = "../plugin", version = "0.22.86" }  # x-release-please-version
-pylon-sync = { path = "../sync", version = "0.22.86" }  # x-release-please-version
-pylon-studio-api = { path = "../studio_api", version = "0.22.86" }  # x-release-please-version
-pylon-storage = { path = "../storage", version = "0.22.86", features = ["postgres-live"] }  # x-release-please-version
-pylon-crdt = { path = "../crdt", version = "0.22.86" }  # x-release-please-version
-pylon-functions = { path = "../functions", version = "0.22.86" }  # x-release-please-version
-pylon-migrate = { path = "../migrate", version = "0.22.86" }  # x-release-please-version
-pylon-observability = { path = "../observability", version = "0.22.86" }  # x-release-please-version
-pylon-realtime = { path = "../realtime", version = "0.22.86", features = ["msgpack"] }  # x-release-please-version
+pylon-kernel = { path = "../core", version = "0.22.88" }  # x-release-please-version
+pylon-http = { path = "../http", version = "0.22.88" }  # x-release-please-version
+pylon-router = { path = "../router", version = "0.22.88" }  # x-release-please-version
+pylon-auth = { path = "../auth", version = "0.22.88" }  # x-release-please-version
+pylon-policy = { path = "../policy", version = "0.22.88" }  # x-release-please-version
+pylon-plugin = { path = "../plugin", version = "0.22.88" }  # x-release-please-version
+pylon-sync = { path = "../sync", version = "0.22.88" }  # x-release-please-version
+pylon-studio-api = { path = "../studio_api", version = "0.22.88" }  # x-release-please-version
+pylon-storage = { path = "../storage", version = "0.22.88", features = ["postgres-live"] }  # x-release-please-version
+pylon-crdt = { path = "../crdt", version = "0.22.88" }  # x-release-please-version
+pylon-functions = { path = "../functions", version = "0.22.88" }  # x-release-please-version
+pylon-migrate = { path = "../migrate", version = "0.22.88" }  # x-release-please-version
+pylon-observability = { path = "../observability", version = "0.22.88" }  # x-release-please-version
+pylon-realtime = { path = "../realtime", version = "0.22.88", features = ["msgpack"] }  # x-release-please-version
 # Runs shard logic an app ships as a WebAssembly module (shard_wasm.rs).
 # Cranelift compiles the module once at boot; epoch interruption bounds each
 # tick. No WASI, component model, GC, or threads: a shard module gets memory
@@ -37,8 +37,10 @@ wasmtime = { version = "51.0.1", default-features = false, features = ["cranelif
 # `redis-bus` feature pulls the Redis impl so operators running
 # horizontally-scaled deploys can enable PYLON_CLUSTER_BUS=redis://...
 # without a separate build.
-pylon-cluster = { path = "../cluster", version = "0.22.86", features = ["redis-bus", "relay-bus"] }  # x-release-please-version
+pylon-cluster = { path = "../cluster", version = "0.22.88", features = ["redis-bus", "relay-bus"] }  # x-release-please-version
 postgres = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
 # The BytesMut buffer postgres' ToSql writes into (the shard directory's values).
 bytes = "1"
 rusqlite = { workspace = true }
@@ -46,7 +48,10 @@ hashlink = "0.10"
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tiny_http = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 tungstenite = { workspace = true }
 tokio = { workspace = true }
 wtransport = { workspace = true }
@@ -59,8 +64,8 @@ tracing = { workspace = true }
 # runtime by the absence of PYLON_TINYBIRD_TOKEN env, not at compile).
 ureq = { workspace = true }
 # WebSocket handshake on the multiplexed HTTP port: sha1 + base64
-# compute Sec-WebSocket-Accept ourselves so tiny_http can hijack the
-# socket without going back through tungstenite's accept path.
+# compute Sec-WebSocket-Accept for the 101 Switching Protocols upgrade
+# response before handing the upgraded stream to tungstenite.
 sha1 = { workspace = true }
 base64 = { workspace = true }
 # AEAD (ChaCha20-Poly1305) for field.encrypted() at-rest encryption.

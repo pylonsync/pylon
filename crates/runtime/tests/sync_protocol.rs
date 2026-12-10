@@ -933,12 +933,13 @@ fn snapshot_pull_bounds_rows_scanned_for_sparse_policy() {
         sync: true,
         ..Default::default()
     });
-    // Data-dependent per-row policy: not statically deniable, so the entity is
+    // Data-dependent per-row policy that cannot be pushed down to SQL (`len`):
+    // not statically deniable and not SQL-translatable, so the entity is
     // scanned and filtered row-by-row — the path that scanned unboundedly.
     manifest.policies.push(ManifestPolicy {
         name: "shared_owner_read".into(),
         entity: Some("Shared".into()),
-        allow_read: Some("auth.userId == data.ownerId".into()),
+        allow_read: Some("len(data.ownerId) == 99".into()),
         ..Default::default()
     });
 

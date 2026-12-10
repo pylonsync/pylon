@@ -1978,6 +1978,38 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
         }
     }
 
+    // Push down `allowRead` predicates (e.g. `auth.tenantId == data.orgId`,
+    // `auth.userId == data.userId`, `exists(...)`) into SQL BEFORE `ORDER BY` /
+    // `LIMIT` / `OFFSET` so multi-tenant pagination never returns empty pages
+    // or scans other tenants' rows. Per-row `row_visible()` still runs below as
+    // defense-in-depth for any unpushable sub-predicates.
+    let read_filter = ctx
+        .policy_engine
+        .effective_read_filter(entity, ctx.auth_ctx, false);
+
+    if matches!(
+        read_filter,
+        Some(pylon_kernel::row_filter::RowFilter::Nothing)
+    ) {
+        let mut response = if paginated {
+            let p = page.unwrap_or(1);
+            let pp = per_page.unwrap_or(25);
+            serde_json::json!({
+                "total": Some(0usize),
+                "page": p,
+                "per_page": pp,
+            })
+        } else {
+            serde_json::json!({
+                "count": 0usize,
+                "offset": offset,
+                "limit": limit,
+            })
+        };
+        response["data"] = serde_json::Value::Array(Vec::new());
+        return (200, response.to_string());
+    }
+
     // ---- Total count (paginated mode only) ---------------------------
     let total = if paginated {
         let mut count_filter = filter.clone();
@@ -1993,8 +2025,11 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
         ) {
             store.count_filtered(entity, &count_filter).ok()
         } else {
-            store
-                .query_filtered(entity, &count_filter)
+            let rows_res = match &read_filter {
+                Some(rf) => store.query_filtered_with_row_filter(entity, &count_filter, rf),
+                None => store.query_filtered(entity, &count_filter),
+            };
+            rows_res
                 .ok()
                 .map(|rows| rows.iter().filter(|row| row_visible(row)).count())
         }
@@ -2012,7 +2047,11 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
     let filter = serde_json::Value::Object(filter);
 
     // ---- Execute -----------------------------------------------------
-    let rows_result = store.query_filtered(entity, &filter);
+    let run_query = |f: &serde_json::Value| match &read_filter {
+        Some(rf) => store.query_filtered_with_row_filter(entity, f, rf),
+        None => store.query_filtered(entity, f),
+    };
+    let rows_result = run_query(&filter);
     let rows = match rows_result {
         Ok(r) => r,
         Err(e) => {
@@ -2023,7 +2062,7 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
                 if let Some(obj) = retry.as_object_mut() {
                     obj.remove("$search");
                 }
-                match store.query_filtered(entity, &retry) {
+                match run_query(&retry) {
                     Ok(r) => r,
                     Err(e) => return (400, json_error(&e.code, &e.message)),
                 }
@@ -2223,7 +2262,9 @@ pub(crate) fn handle_update(
     // Route entry already ran `check_entity_update`. The pipeline runs it
     // again against the row it loads itself, so a concurrent write
     // between the route check and the store update can't slip a row
-    // past the rule.
+    // past the rule. Take the row-push lock so a guarded `/api/sync/push`
+    // checking `base_seq` on the same row cannot race this REST update.
+    let _row_guard = ctx.change_log.lock_row_push(entity, id);
     let mctx = mutate::MutationCtx::from_router(ctx);
     match mutate::apply_mutation(
         &mctx,
@@ -2250,7 +2291,9 @@ pub(crate) fn handle_delete(ctx: &RouterContext, entity: &str, id: &str) -> (u16
     // Route entry already ran `check_entity_delete`. The pipeline runs it
     // again against the row it loads itself (same reason as
     // `handle_update`), then handles the pre-delete snapshot, plugin
-    // hooks, broadcast, and after-hook.
+    // hooks, broadcast, and after-hook. Take the row-push lock so a
+    // guarded `/api/sync/push` cannot race this REST delete.
+    let _row_guard = ctx.change_log.lock_row_push(entity, id);
     let mctx = mutate::MutationCtx::from_router(ctx);
     match mutate::apply_mutation(&mctx, mutate::MutationOp::Delete { entity, row_id: id }) {
         Ok(outcome) => {
@@ -10566,6 +10609,19 @@ mod privileged_user_write_tests {
             assert_eq!(parsed["results"][0]["status"], "error");
             assert_eq!(parsed["results"][0]["error"]["code"], "NOT_FOUND");
 
+            // Entity REST & cursor endpoints for `_`-prefixed framework entities
+            // must also reject tenant-scoped admins.
+            for path in [
+                "/api/entities/_Connection",
+                "/api/entities/_Connection/cursor",
+            ] {
+                let (status, resp, _) = route(ctx, HttpMethod::Get, path, "", None);
+                assert_eq!(
+                    status, 404,
+                    "tenant-scoped admin must get 404 on {path}, got {status}: {resp}"
+                );
+            }
+
             // CRDT push to internal `_`-prefixed entity must reject tenant-scoped admins.
             let deps = routes::crdt::CrdtApplyDeps {
                 store: ctx.store,
@@ -10620,6 +10676,1024 @@ mod privileged_user_write_tests {
                     "global admin must succeed on {method:?} {path}, got {status}: {resp}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn allow_read_pushdown_reaches_list_query_and_sync_pull() {
+        use pylon_kernel::row_filter::{CompareAs, CompareOp, RowFilter};
+        use std::sync::Mutex;
+
+        struct SpyRowFilterStore {
+            manifest: AppManifest,
+            rows: Vec<serde_json::Value>,
+            query_row_filters: Mutex<Vec<RowFilter>>,
+            list_after_row_filters: Mutex<Vec<RowFilter>>,
+        }
+
+        impl DataStore for SpyRowFilterStore {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
+                unimplemented!()
+            }
+            fn get_by_id(&self, _: &str, _: &str) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn list(&self, _: &str) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self.rows.clone())
+            }
+            fn list_after(
+                &self,
+                _: &str,
+                after: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| after.is_none_or(|a| r["id"].as_str().unwrap_or("") > a))
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn list_after_filtered(
+                &self,
+                _: &str,
+                after: Option<&str>,
+                limit: usize,
+                filter: &RowFilter,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                self.list_after_row_filters
+                    .lock()
+                    .unwrap()
+                    .push(filter.clone());
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| match filter {
+                        RowFilter::Compare {
+                            column,
+                            op: CompareOp::Eq,
+                            value,
+                            ..
+                        } => r.get(column) == Some(value),
+                        _ => true,
+                    })
+                    .filter(|r| after.is_none_or(|a| r["id"].as_str().unwrap_or("") > a))
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn update(&self, _: &str, _: &str, _: &serde_json::Value) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn lookup(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<serde_json::Value>, DataError> {
+                Ok(None)
+            }
+            fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                Ok(false)
+            }
+            fn query_filtered(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                Ok(self.rows.clone())
+            }
+            fn query_filtered_with_row_filter(
+                &self,
+                _: &str,
+                filter: &serde_json::Value,
+                row_filter: &RowFilter,
+            ) -> Result<Vec<serde_json::Value>, DataError> {
+                self.query_row_filters
+                    .lock()
+                    .unwrap()
+                    .push(row_filter.clone());
+                let limit = filter.get("$limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                let offset = filter.get("$offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                Ok(self
+                    .rows
+                    .iter()
+                    .filter(|r| match row_filter {
+                        RowFilter::Compare {
+                            column,
+                            op: CompareOp::Eq,
+                            value,
+                            ..
+                        } => r.get(column) == Some(value),
+                        _ => true,
+                    })
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn query_graph(&self, _: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+                Ok(serde_json::json!([]))
+            }
+            fn aggregate(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, DataError> {
+                Ok(serde_json::json!({}))
+            }
+            fn transact(
+                &self,
+                _: &[serde_json::Value],
+            ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+                Ok((true, vec![]))
+            }
+        }
+
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "pushdown-router".into(),
+            version: "0.1.0".into(),
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Task".into(),
+                fields: vec![pylon_kernel::ManifestField {
+                    name: "orgId".into(),
+                    field_type: "string".into(),
+                    optional: false,
+                    unique: false,
+                    crdt: None,
+                    server_only: false,
+                    readonly: false,
+                    default: None,
+                    enum_values: None,
+                    encrypted: false,
+                    sync_omit: false,
+                    max_length: None,
+                }],
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "task-read".into(),
+                entity: Some("Task".into()),
+                action: None,
+                allow: String::new(),
+                allow_read: Some("auth.tenantId == data.orgId".into()),
+                allow_write: None,
+                allow_insert: None,
+                allow_update: None,
+                allow_delete: None,
+            }],
+            ..Default::default()
+        };
+
+        let store = SpyRowFilterStore {
+            manifest: manifest.clone(),
+            rows: vec![
+                serde_json::json!({"id": "01", "orgId": "org_other"}),
+                serde_json::json!({"id": "02", "orgId": "org_other"}),
+                serde_json::json!({"id": "03", "orgId": "org_me"}),
+                serde_json::json!({"id": "04", "orgId": "org_me"}),
+            ],
+            query_row_filters: Mutex::new(Vec::new()),
+            list_after_row_filters: Mutex::new(Vec::new()),
+        };
+
+        let policy_engine = PolicyEngine::from_manifest(&manifest);
+        let auth_ctx = AuthContext::user("u1".into()).with_tenant("org_me".into());
+        let expected_rf = RowFilter::Compare {
+            column: "orgId".into(),
+            op: CompareOp::Eq,
+            value: serde_json::json!("org_me"),
+            compare_as: CompareAs::Text,
+        };
+
+        with_ctx(false, &auth_ctx, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy_engine,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            // 1. GET /api/entities/Task?page=1&per_page=1 pushes RowFilter before pagination.
+            let (status, body, _) = route(
+                &ctx,
+                HttpMethod::Get,
+                "/api/entities/Task?page=1&per_page=1",
+                "",
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["total"], 2);
+            assert_eq!(parsed["data"].as_array().unwrap().len(), 1);
+            assert_eq!(parsed["data"][0]["id"], "03");
+
+            // 2. POST /api/query/Task pushes RowFilter before $limit.
+            let (status, body, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/query/Task",
+                r#"{"$limit":1}"#,
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "03");
+
+            // 3. GET /api/sync/pull snapshot pushes allowRead RowFilter into list_after_filtered.
+            let (status, body, _) =
+                route(&ctx, HttpMethod::Get, "/api/sync/pull?since=0", "", None);
+            assert_eq!(status, 200, "{body}");
+            let pull: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let changes = pull["changes"].as_array().unwrap();
+            assert_eq!(changes.len(), 2);
+            assert!(changes.iter().all(|c| c["data"]["orgId"] == "org_me"));
+        });
+
+        let query_rfs = store.query_row_filters.lock().unwrap();
+        assert!(
+            query_rfs.len() >= 3,
+            "expected pushed query filters: {query_rfs:?}"
+        );
+        assert!(query_rfs.iter().all(|rf| rf == &expected_rf));
+
+        let sync_rfs = store.list_after_row_filters.lock().unwrap();
+        assert!(!sync_rfs.is_empty(), "expected pushed sync pull filter");
+        assert!(sync_rfs.iter().all(|rf| rf == &expected_rf));
+    }
+
+    #[test]
+    fn sync_push_base_seq_detects_conflicts_and_strips_server_only_fields() {
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "conflict-test".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Note".into(),
+                fields: vec![
+                    field("title", "string"),
+                    ManifestField {
+                        server_only: true,
+                        ..field("secretNote", "string")
+                    },
+                ],
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "note_open".into(),
+                entity: Some("Note".into()),
+                allow: "true".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // 1. Insert n1 -> seq 1
+            let insert_body = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-ins",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "insert",
+                    "data": { "id": "n1", "title": "v1", "secretNote": "classified" }
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &insert_body, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let seq1 = v["results"][0]["seq"].as_u64().expect("seq1");
+
+            // 2. Concurrent update lands -> seq 2
+            let update_body = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-srv-upd",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v2-server" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &update_body, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            let seq2 = v["results"][0]["seq"].as_u64().expect("seq2");
+            assert!(seq2 > seq1);
+
+            // 3. Stale offline update with base_seq = seq1 -> CONFLICT + projected server_row
+            let stale_upd = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-stale-upd",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v2-offline-stale" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &stale_upd, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["applied"], 0);
+            assert_eq!(v["results"][0]["status"], "error", "{resp}");
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(v["results"][0]["server_seq"], seq2, "{resp}");
+            assert_eq!(
+                v["results"][0]["server_row"]["title"], "v2-server",
+                "{resp}"
+            );
+            assert!(
+                v["results"][0]["server_row"].get("secretNote").is_none(),
+                "serverOnly field must be stripped from conflict server_row: {resp}"
+            );
+            // Store must remain untouched.
+            let stored = store.get_by_id("Note", "n1").unwrap().unwrap();
+            assert_eq!(stored["title"], "v2-server");
+            // Failed op_id must be forgotten so a resolved retry is not deduped.
+            assert!(!ctx.change_log.has_seen_op_id("op-stale-upd"));
+
+            // 4. Stale delete with base_seq = seq1 -> CONFLICT, row preserved
+            let stale_del = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-stale-del",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "delete",
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &stale_del, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert!(store.get_by_id("Note", "n1").unwrap().is_some());
+
+            // 5. Resolved retry with base_seq = seq2 succeeds
+            let resolved = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-resolved",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v3-merged" },
+                    "base_seq": seq2
+                }]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &resolved, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n1").unwrap().unwrap()["title"],
+                "v3-merged"
+            );
+
+            // 6. Legacy update omitting base_seq still applies (LWW backwards compat)
+            let legacy = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-legacy-lww",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "title": "v4-lww" }
+                }]
+            })
+            .to_string();
+            let (status, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &legacy, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n1").unwrap().unwrap()["title"],
+                "v4-lww"
+            );
+        });
+    }
+
+    #[test]
+    fn sync_push_base_seq_same_batch_sequential_ops_do_not_self_conflict() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Seed one initial event so cursor starts at seq 1.
+            let seed = serde_json::json!({
+                "changes": [{
+                    "op_id": "op-seed",
+                    "entity": "Note",
+                    "row_id": "n0",
+                    "kind": "insert",
+                    "data": { "id": "n0", "title": "seed" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed, None);
+            let seq1 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Offline client creates n_off and edits it twice while cursor is still seq1.
+            let batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "b1",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "insert",
+                        "data": { "id": "n_off", "title": "draft-1" }
+                    },
+                    {
+                        "op_id": "b2",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-2" },
+                        "base_seq": seq1
+                    },
+                    {
+                        "op_id": "b3",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-3" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &batch, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["applied"], 3, "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n_off").unwrap().unwrap()["title"],
+                "draft-3"
+            );
+
+            // Full batch retry scenario (connection dropped after commit before
+            // client read reply, then client retries with a 4th queued edit b4):
+            // b1, b2, b3 all replay and exclude their own seqs so b4 applies
+            // cleanly without self-conflicting.
+            let retry_batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "b1",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "insert",
+                        "data": { "id": "n_off", "title": "draft-1" }
+                    },
+                    {
+                        "op_id": "b2",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-2" },
+                        "base_seq": seq1
+                    },
+                    {
+                        "op_id": "b3",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-3" },
+                        "base_seq": seq1
+                    },
+                    {
+                        "op_id": "b4",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "draft-4" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) =
+                route(&ctx, HttpMethod::Post, "/api/sync/push", &retry_batch, None);
+            assert_eq!(status, 200, "{resp}");
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][1]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][2]["status"], "replayed", "{resp}");
+            assert_eq!(v["results"][3]["status"], "applied", "{resp}");
+            assert_eq!(
+                store.get_by_id("Note", "n_off").unwrap().unwrap()["title"],
+                "draft-4"
+            );
+
+            // Ephemeral backend without conflict history (e.g. Workers D1):
+            // guarded writes fail explicitly with CONFLICT_DETECTION_UNSUPPORTED,
+            // while unguarded writes continue to apply normally.
+            let ephemeral_log = pylon_sync::ChangeLog::new().without_conflict_history();
+            let ephemeral_ctx = RouterContext {
+                change_log: &ephemeral_log,
+                ..ctx
+            };
+            let guarded_on_ephemeral = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "eph-guarded",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "blocked" },
+                        "base_seq": 0
+                    },
+                    {
+                        "op_id": "eph-unguarded",
+                        "entity": "Note",
+                        "row_id": "n_off",
+                        "kind": "update",
+                        "data": { "title": "allowed-lww" }
+                    }
+                ]
+            })
+            .to_string();
+            let (status, resp, _) = route(
+                &ephemeral_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &guarded_on_ephemeral,
+                None,
+            );
+            assert_eq!(status, 200, "{resp}");
+            let ev: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(ev["results"][0]["status"], "error", "{resp}");
+            assert_eq!(
+                ev["results"][0]["error"]["code"], "CONFLICT_DETECTION_UNSUPPORTED",
+                "{resp}"
+            );
+            assert_eq!(ev["results"][1]["status"], "applied", "{resp}");
+        });
+    }
+
+    #[test]
+    fn sync_push_base_seq_does_not_leak_conflict_to_unauthorized_caller() {
+        let manifest = AppManifest {
+            manifest_version: MANIFEST_VERSION,
+            name: "conflict-auth-test".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Note".into(),
+                fields: vec![field("userId", "string"), field("title", "string")],
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "owner_only".into(),
+                entity: Some("Note".into()),
+                allow: "false".into(),
+                allow_read: Some("auth.userId == data.userId".into()),
+                allow_insert: Some("auth.userId == data.userId".into()),
+                allow_update: Some("auth.userId == data.userId".into()),
+                allow_delete: Some("auth.userId == data.userId".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let bob = AuthContext::authenticated("bob".into());
+        let alice = AuthContext::authenticated("alice".into());
+
+        with_ctx(false, &bob, |base| {
+            let bob_ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+            let alice_ctx = RouterContext {
+                auth_ctx: &alice,
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Bob creates and updates bob_n1 (seq 1 -> seq 2).
+            let ins = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-1",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "insert",
+                    "data": { "id": "bob_n1", "userId": "bob", "title": "private-1" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &ins, None);
+            let seq1 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let upd = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-2",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "private-2" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &upd, None);
+            let seq2 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Alice probes bob_n1 with stale base_seq -> MUST get POLICY_DENIED,
+            // never CONFLICT / server_seq / server_row.
+            let probe = serde_json::json!({
+                "changes": [{
+                    "op_id": "alice-probe-1",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "hacked" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&alice_ctx, HttpMethod::Post, "/api/sync/push", &probe, None);
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "POLICY_DENIED", "{resp}");
+            assert!(v["results"][0].get("server_seq").is_none(), "{resp}");
+            assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+
+            // Bob deletes bob_n1 (seq 3).
+            let del = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-3",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "delete",
+                    "base_seq": seq2
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&bob_ctx, HttpMethod::Post, "/api/sync/push", &del, None);
+            let seq3 = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            // Alice probes deleted bob_n1 -> NOT_FOUND (never leaks seq3).
+            let probe2 = serde_json::json!({
+                "changes": [{
+                    "op_id": "alice-probe-2",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "hacked" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &alice_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &probe2,
+                None,
+            );
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "NOT_FOUND", "{resp}");
+            assert!(v["results"][0].get("server_seq").is_none(), "{resp}");
+
+            // Bob's stale offline device targeting his own deleted row DOES get CONFLICT at seq3.
+            let bob_stale = serde_json::json!({
+                "changes": [{
+                    "op_id": "bob-stale-after-del",
+                    "entity": "Note",
+                    "row_id": "bob_n1",
+                    "kind": "update",
+                    "data": { "title": "late-edit" },
+                    "base_seq": seq1
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &bob_ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &bob_stale,
+                None,
+            );
+            let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(v["results"][0]["server_seq"], seq3, "{resp}");
+            assert!(v["results"][0].get("server_row").is_none(), "{resp}");
+        });
+    }
+
+    #[test]
+    fn sync_push_unguarded_update_and_mismatched_replay_cannot_bypass_conflict_check() {
+        let manifest = user_and_note_manifest();
+        let store = MemRowStore::new(manifest.clone());
+        let policy = PolicyEngine::from_manifest(&manifest);
+        let auth = AuthContext::authenticated("u1".into());
+
+        with_ctx(false, &auth, |base| {
+            let ctx = RouterContext {
+                store: &store,
+                policy_engine: &policy,
+                response_headers: RefCell::new(Vec::new()),
+                ..*base
+            };
+
+            // Seed Note/n1 (seq 1) and Note/n2 (seq 2), then another writer edits n1 (seq 3).
+            let seed = serde_json::json!({
+                "changes": [
+                    { "op_id": "s1", "entity": "Note", "row_id": "n1", "kind": "insert", "data": { "id": "n1", "name": "v1" } },
+                    { "op_id": "s2", "entity": "Note", "row_id": "n2", "kind": "insert", "data": { "id": "n2", "name": "v1" } }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed, None);
+            let sv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let seq1 = sv["results"][0]["seq"].as_u64().unwrap();
+
+            let external = serde_json::json!({
+                "changes": [{
+                    "op_id": "ext-1",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "name": "external-v2" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &external, None);
+            let ext_seq = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(ext_seq > seq1);
+
+            // 1. An unguarded update in a batch MUST NOT let a following guarded
+            //    update with stale base_seq=seq1 bypass the external edit!
+            let mixed_batch = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "ung-1",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "update",
+                        "data": { "name": "unguarded-edit" }
+                    },
+                    {
+                        "op_id": "grd-1",
+                        "entity": "Note",
+                        "row_id": "n1",
+                        "kind": "update",
+                        "data": { "name": "stale-guarded" },
+                        "base_seq": seq1
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &mixed_batch, None);
+            let mv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(mv["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(mv["results"][1]["status"], "error", "{resp}");
+            assert_eq!(mv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2. Mismatched replay identity on the SAME row MUST NOT credit a
+            //    verified span: insert Note/n3 at A, externally update n3 at E,
+            //    apply a guarded update at base_seq=E (commits at S with op_id),
+            //    then in one batch replay that op_id with base_seq=A followed by
+            //    a stale guarded update with base_seq=A. Without replay identity
+            //    matching, the replay would credit A→S and hide E!
+            let seed_n3 = serde_json::json!({
+                "changes": [{
+                    "op_id": "n3-ins",
+                    "entity": "Note",
+                    "row_id": "n3",
+                    "kind": "insert",
+                    "data": { "id": "n3", "name": "v1" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n3, None);
+            let seq_a = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let ext_n3 = serde_json::json!({
+                "changes": [{
+                    "op_id": "n3-ext",
+                    "entity": "Note",
+                    "row_id": "n3",
+                    "kind": "update",
+                    "data": { "name": "v2-external" }
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &ext_n3, None);
+            let seq_e = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(seq_e > seq_a);
+
+            let legit_n3 = serde_json::json!({
+                "changes": [{
+                    "op_id": "n3-legit-guarded",
+                    "entity": "Note",
+                    "row_id": "n3",
+                    "kind": "update",
+                    "data": { "name": "v3-legit" },
+                    "base_seq": seq_e
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &legit_n3, None);
+            let seq_s = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+            assert!(seq_s > seq_e);
+
+            let spoofed_replay = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "n3-legit-guarded",
+                        "entity": "Note",
+                        "row_id": "n3",
+                        "kind": "update",
+                        "data": { "name": "v3-legit" },
+                        "base_seq": seq_a
+                    },
+                    {
+                        "op_id": "n3-stale-after-spoof",
+                        "entity": "Note",
+                        "row_id": "n3",
+                        "kind": "update",
+                        "data": { "name": "stale-after-spoof" },
+                        "base_seq": seq_a
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &spoofed_replay,
+                None,
+            );
+            let rv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(rv["results"][0]["status"], "replayed", "{resp}");
+            assert_eq!(rv["results"][1]["status"], "error", "{resp}");
+            assert_eq!(rv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2b. An insert carrying a stale `base_seq` (after delete) MUST NOT
+            //     credit a verified span for a subsequent guarded update on that row.
+            let seed_n4 = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "n4-ins-1",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "insert",
+                        "data": { "id": "n4", "name": "first" }
+                    },
+                    {
+                        "op_id": "n4-ext-upd",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "update",
+                        "data": { "name": "edited" }
+                    },
+                    {
+                        "op_id": "n4-del",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "delete"
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &seed_n4, None);
+            let n4_base = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["results"][0]
+                ["seq"]
+                .as_u64()
+                .unwrap();
+
+            let insert_then_stale_update = serde_json::json!({
+                "changes": [
+                    {
+                        "op_id": "n4-recreate",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "insert",
+                        "data": { "id": "n4", "name": "recreated" },
+                        "base_seq": n4_base
+                    },
+                    {
+                        "op_id": "n4-stale-upd",
+                        "entity": "Note",
+                        "row_id": "n4",
+                        "kind": "update",
+                        "data": { "name": "after-recreate" },
+                        "base_seq": n4_base
+                    }
+                ]
+            })
+            .to_string();
+            let (_, resp, _) = route(
+                &ctx,
+                HttpMethod::Post,
+                "/api/sync/push",
+                &insert_then_stale_update,
+                None,
+            );
+            let iv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(iv["results"][0]["status"], "applied", "{resp}");
+            assert_eq!(iv["results"][1]["status"], "error", "{resp}");
+            assert_eq!(iv["results"][1]["error"]["code"], "CONFLICT", "{resp}");
+
+            // 2c. Delta pull with a mismatched `epoch=` query param MUST return
+            //     410 RESYNC_REQUIRED instead of honoring a stale numeric cursor.
+            let (delta_status, delta_body, _) = route(
+                &ctx,
+                HttpMethod::Get,
+                &format!("/api/sync/pull?since={seq1}&epoch=ep_stale_lifetime"),
+                "",
+                None,
+            );
+            assert_eq!(delta_status, 410, "{delta_body}");
+            let dv: serde_json::Value = serde_json::from_str(&delta_body).unwrap();
+            assert_eq!(dv["error"]["code"], "RESYNC_REQUIRED", "{delta_body}");
+
+            // 3. Mismatched base_epoch returns CONFLICT with resync_required: true.
+            let bad_epoch = serde_json::json!({
+                "changes": [{
+                    "op_id": "ep-1",
+                    "entity": "Note",
+                    "row_id": "n1",
+                    "kind": "update",
+                    "data": { "name": "wrong-epoch" },
+                    "base_seq": ctx.change_log.current_seq(),
+                    "base_epoch": "ep_stale_previous_boot"
+                }]
+            })
+            .to_string();
+            let (_, resp, _) = route(&ctx, HttpMethod::Post, "/api/sync/push", &bad_epoch, None);
+            let ev: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(ev["results"][0]["error"]["code"], "CONFLICT", "{resp}");
+            assert_eq!(ev["results"][0]["resync_required"], true, "{resp}");
         });
     }
 }

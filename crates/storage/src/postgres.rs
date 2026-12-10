@@ -1047,8 +1047,53 @@ pub mod live {
     /// public OS trust store wouldn't have the cert. `sslrootcert=system`
     /// (or absent) still uses the OS trust store via rustls-native-certs.
     pub fn connect_pg(url: &str) -> Result<postgres::Client, String> {
+        connect_pg_inner(url, None)
+    }
+
+    /// Like [`connect_pg`], additionally enabling TCP keepalives so a silently
+    /// blackholed connection (e.g. a long-lived `LISTEN` socket or stalled
+    /// heartbeat) fails within a bounded deadline instead of waiting on the OS
+    /// default keepalive timer.
+    pub fn connect_pg_with_keepalives(
+        url: &str,
+        idle: std::time::Duration,
+        interval: std::time::Duration,
+        retries: u32,
+    ) -> Result<postgres::Client, String> {
+        connect_pg_inner(url, Some((idle, interval, retries)))
+    }
+
+    /// Build a [`tokio_postgres::Config`] plus optional rustls TLS connector
+    /// using the exact same SSL/CA/timeout parsing as [`connect_pg`], allowing
+    /// async callers (such as `PgBus`) to establish cancellable connections
+    /// under `tokio::time::timeout`.
+    pub fn pg_connect_config_with_keepalives(
+        url: &str,
+        idle: std::time::Duration,
+        interval: std::time::Duration,
+        retries: u32,
+    ) -> Result<
+        (
+            tokio_postgres::Config,
+            Option<tokio_postgres_rustls::MakeRustlsConnect>,
+        ),
+        String,
+    > {
+        build_pg_config_and_tls(url, Some((idle, interval, retries)))
+    }
+
+    fn build_pg_config_and_tls(
+        url: &str,
+        keepalives: Option<(std::time::Duration, std::time::Duration, u32)>,
+    ) -> Result<
+        (
+            tokio_postgres::Config,
+            Option<tokio_postgres_rustls::MakeRustlsConnect>,
+        ),
+        String,
+    > {
         let (cleaned, ssl) = parse_pg_url_ssl(url);
-        let mut config: postgres::Config = cleaned
+        let mut config: tokio_postgres::Config = cleaned
             .parse()
             .map_err(|e| format!("PG connect: {}", error_chain(&e)))?;
         // Without a connect timeout, a database host that drops packets
@@ -1057,7 +1102,19 @@ pub mod live {
         if config.get_connect_timeout().is_none() {
             config.connect_timeout(connect_timeout_from_env());
         }
+        if let Some((idle, interval, retries)) = keepalives {
+            config
+                .keepalives(true)
+                .keepalives_idle(idle)
+                .keepalives_interval(interval)
+                .keepalives_retries(retries);
+        }
         if ssl.use_tls {
+            // Whenever TLS is enabled (including `sslrootcert=system` without an
+            // explicit `sslmode`), require TLS rather than letting the driver's
+            // default `Prefer` mode silently downgrade to plaintext if a peer
+            // refuses SSL (CWE-319).
+            config.ssl_mode(tokio_postgres::config::SslMode::Require);
             let mut roots = rustls::RootCertStore::empty();
             if let Some(path) = ssl.ca_path.as_deref() {
                 // Explicit CA file — replace native roots with this
@@ -1103,6 +1160,19 @@ pub mod live {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+            Ok((config, Some(tls)))
+        } else {
+            Ok((config, None))
+        }
+    }
+
+    fn connect_pg_inner(
+        url: &str,
+        keepalives: Option<(std::time::Duration, std::time::Duration, u32)>,
+    ) -> Result<postgres::Client, String> {
+        let (async_cfg, tls_opt) = build_pg_config_and_tls(url, keepalives)?;
+        let config = postgres::Config::from(async_cfg);
+        if let Some(tls) = tls_opt {
             config
                 .connect(tls)
                 .map_err(|e| format!("PG connect: {}", error_chain(&e)))
@@ -1247,7 +1317,38 @@ pub mod live {
     ///
     /// Anything we don't understand is dropped from the URL silently
     /// (defense against future libpq additions confusing the parser).
+    /// Percent-decode a PostgreSQL URL query component (`%XX` bytes, matching
+    /// `tokio-postgres`'s `percent_encoding::percent_decode_str` handling).
+    fn percent_decode_url_component(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     pub fn parse_pg_url_ssl(url: &str) -> (String, PgUrlSsl) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SslModeIntent {
+            Unset,
+            Disable,
+            Prefer,
+            Require,
+        }
+
         let (base, query) = match url.find('?') {
             Some(idx) => (&url[..idx], &url[idx + 1..]),
             None => {
@@ -1261,59 +1362,66 @@ pub mod live {
             }
         };
 
-        let mut use_tls = false;
-        let mut ca_path: Option<String> = None;
+        let mut mode_intent = SslModeIntent::Unset;
+        let mut saw_sslrootcert = false;
+        let mut raw_ca_path: Option<String> = None;
         let mut kept: Vec<String> = Vec::new();
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
             }
-            let (k, v) = match pair.find('=') {
+            let (raw_k, raw_v) = match pair.find('=') {
                 Some(i) => (&pair[..i], &pair[i + 1..]),
                 None => (pair, ""),
             };
-            match k {
-                "sslmode" => match v.to_ascii_lowercase().as_str() {
-                    "disable" | "allow" => {
-                        // Caller said "no TLS" — pass through to the
-                        // postgres crate, which knows `disable`.
-                        kept.push("sslmode=disable".to_string());
+            let k = percent_decode_url_component(raw_k);
+            match k.as_str() {
+                "sslmode" => {
+                    let v = percent_decode_url_component(raw_v);
+                    match v.to_ascii_lowercase().as_str() {
+                        "disable" | "allow" => {
+                            // Track final `sslmode` independently from `sslrootcert` so
+                            // a single `disable` keeps TLS off (and skips CA reads),
+                            // while a subsequent TLS mode still retains `sslrootcert`.
+                            mode_intent = SslModeIntent::Disable;
+                            kept.push("sslmode=disable".to_string());
+                        }
+                        "prefer" => {
+                            // Postgres crate's default; let it through.
+                            mode_intent = SslModeIntent::Prefer;
+                            kept.push("sslmode=prefer".to_string());
+                        }
+                        "require" | "verify-ca" | "verify-full" | "" => {
+                            // All the "use TLS" modes. Rust crate only
+                            // accepts `require`; verify-* would be
+                            // rejected. Normalize to `require` and let
+                            // our TLS connector handle cert verification.
+                            mode_intent = SslModeIntent::Require;
+                            kept.push("sslmode=require".to_string());
+                        }
+                        other => {
+                            tracing::warn!(
+                                "[pg] unknown sslmode='{other}' — defaulting to require + TLS"
+                            );
+                            mode_intent = SslModeIntent::Require;
+                            kept.push("sslmode=require".to_string());
+                        }
                     }
-                    "prefer" => {
-                        // Postgres crate's default; let it through.
-                        kept.push("sslmode=prefer".to_string());
-                    }
-                    "require" | "verify-ca" | "verify-full" | "" => {
-                        // All the "use TLS" modes. Rust crate only
-                        // accepts `require`; verify-* would be
-                        // rejected. Normalize to `require` and let
-                        // our TLS connector handle cert verification.
-                        use_tls = true;
-                        kept.push("sslmode=require".to_string());
-                    }
-                    other => {
-                        tracing::warn!(
-                            "[pg] unknown sslmode='{other}' — defaulting to require + TLS"
-                        );
-                        use_tls = true;
-                        kept.push("sslmode=require".to_string());
-                    }
-                },
+                }
                 "sslrootcert" => {
+                    saw_sslrootcert = true;
+                    let v = percent_decode_url_component(raw_v);
                     if v.is_empty() || v == "system" {
                         // Use the OS trust store. Matches libpq when
                         // `sslrootcert` is unset.
+                        raw_ca_path = None;
                     } else {
-                        // Explicit CA file — captured here, loaded
-                        // by connect_pg at connect time. Decoding
-                        // the URL would be over-engineered (the
-                        // path is filesystem-local, not URL-encoded
-                        // in practice). Strip from the cleaned URL
-                        // because the postgres crate would error on
-                        // it.
-                        ca_path = Some(v.to_string());
+                        // Explicit CA file — captured here, loaded by
+                        // `build_pg_config_and_tls` at connect time. Strip
+                        // from the cleaned URL because the postgres crate
+                        // rejects it.
+                        raw_ca_path = Some(v);
                     }
-                    use_tls = true;
                 }
                 _ => {
                     // Forward everything else (search_path, application_name,
@@ -1323,6 +1431,18 @@ pub mod live {
                 }
             }
         }
+
+        let (use_tls, ca_path) = match mode_intent {
+            SslModeIntent::Disable => (false, None),
+            SslModeIntent::Require => (true, raw_ca_path),
+            SslModeIntent::Unset | SslModeIntent::Prefer => {
+                if saw_sslrootcert {
+                    (true, raw_ca_path)
+                } else {
+                    (false, None)
+                }
+            }
+        };
 
         let cleaned = if kept.is_empty() {
             base.to_string()
@@ -1432,6 +1552,141 @@ pub mod live {
             assert!(ssl.use_tls);
             assert_eq!(ssl.ca_path.as_deref(), Some("/etc/pylon/ca.pem"));
             assert_eq!(cleaned, "postgres://h/db?sslmode=require");
+        }
+
+        #[test]
+        fn explicit_sslmode_disable_takes_precedence_over_sslrootcert() {
+            for url in [
+                "postgres://h/db?sslmode=disable&sslrootcert=system",
+                "postgres://h/db?sslrootcert=system&sslmode=disable",
+                "postgres://h/db?sslmode=disable&sslrootcert=/etc/pylon/ca.pem",
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&sslmode=disable",
+                "postgres://h/db?%73slmode=disable&sslrootcert=system",
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&%73slmode=%64isable",
+            ] {
+                let (cleaned, ssl) = parse_pg_url_ssl(url);
+                assert!(!ssl.use_tls, "disable must win for {url}");
+                assert!(ssl.ca_path.is_none(), "disable must drop ca_path for {url}");
+                assert_eq!(cleaned, "postgres://h/db?sslmode=disable");
+                let (cfg, tls) = super::pg_connect_config_with_keepalives(
+                    url,
+                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(2),
+                    3,
+                )
+                .expect("config must parse");
+                assert_eq!(
+                    cfg.get_ssl_mode(),
+                    tokio_postgres::config::SslMode::Disable,
+                    "disable mode must survive build_pg_config_and_tls for {url}"
+                );
+                assert!(tls.is_none());
+            }
+        }
+
+        #[test]
+        fn tls_mode_after_disable_retains_sslrootcert_in_either_order() {
+            for url in [
+                "postgres://h/db?sslrootcert=/etc/pylon/ca.pem&sslmode=disable&sslmode=verify-full",
+                "postgres://h/db?sslmode=disable&sslrootcert=/etc/pylon/ca.pem&sslmode=verify-full",
+                "postgres://h/db?sslmode=disable&sslmode=verify-full&sslrootcert=/etc/pylon/ca.pem",
+            ] {
+                let (cleaned, ssl) = parse_pg_url_ssl(url);
+                assert!(ssl.use_tls, "later TLS mode must enable TLS for {url}");
+                assert_eq!(
+                    ssl.ca_path.as_deref(),
+                    Some("/etc/pylon/ca.pem"),
+                    "CA path must be retained for {url}"
+                );
+                assert_eq!(cleaned, "postgres://h/db?sslmode=disable&sslmode=require");
+            }
+        }
+
+        #[test]
+        fn sslrootcert_system_without_sslmode_requires_tls_and_fails_on_refusal() {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::time::{Duration, Instant};
+
+            // Postgres v3 SSLRequest packet: length=8, code=80877103 (0x04d2162f).
+            const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+
+            // Mock Postgres server with a bounded accept wait that verifies the
+            // SSLRequest, replies `'N'` (TLS refused), and requires clean EOF
+            // without any plaintext Startup fallback.
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || -> Result<(), String> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Err("timed out waiting for client dial".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(format!("accept failed: {e}")),
+                    }
+                };
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("set blocking: {e}"))?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|e| format!("set read timeout: {e}"))?;
+                let mut req = [0u8; 8];
+                stream
+                    .read_exact(&mut req)
+                    .map_err(|e| format!("did not receive SSLRequest: {e}"))?;
+                if req != PG_SSL_REQUEST {
+                    return Err(format!("unexpected initial packet: {req:?}"));
+                }
+                stream
+                    .write_all(b"N")
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| format!("failed to send TLS refusal: {e}"))?;
+                let mut extra = [0u8; 4];
+                match stream.read(&mut extra) {
+                    Ok(0) => Ok(()),
+                    Ok(n) => Err(format!(
+                        "client fell back to plaintext after TLS refusal ({n} bytes: {:?})",
+                        &extra[..n]
+                    )),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("unexpected read error after refusal: {e}")),
+                }
+            });
+
+            let url = format!("postgres://u:p@127.0.0.1:{port}/db?sslrootcert=system");
+            let (cfg, tls) = super::pg_connect_config_with_keepalives(
+                &url,
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+                3,
+            )
+            .expect("config must parse");
+            assert_eq!(cfg.get_ssl_mode(), tokio_postgres::config::SslMode::Require);
+            assert!(tls.is_some());
+
+            let _err = super::connect_pg(&url)
+                .err()
+                .expect("peer TLS refusal must fail");
+            server
+                .join()
+                .expect("mock server thread panicked")
+                .expect("mock server must observe valid SSLRequest refusal and clean close");
         }
     }
 
@@ -1929,6 +2184,31 @@ pub mod live {
             valid_columns: &[String],
             count: bool,
         ) -> Result<(String, Vec<JsonParam>), StorageError> {
+            Self::build_filtered_sql_with_extra(
+                entity,
+                filter,
+                valid_columns,
+                count,
+                false,
+                |_, _| None,
+            )
+        }
+
+        /// Variant of [`Self::build_filtered_sql`] that aliases the main table
+        /// as `t` when `alias_t` is true and invokes `extra_where(first_param,
+        /// &mut params)` to append a store-side `RowFilter` SQL predicate to
+        /// the `WHERE` clause before `ORDER BY` / `LIMIT` / `OFFSET`.
+        pub(crate) fn build_filtered_sql_with_extra<F>(
+            entity: &str,
+            filter: &serde_json::Value,
+            valid_columns: &[String],
+            count: bool,
+            alias_t: bool,
+            extra_where: F,
+        ) -> Result<(String, Vec<JsonParam>), StorageError>
+        where
+            F: FnOnce(usize, &mut Vec<JsonParam>) -> Option<String>,
+        {
             let empty = serde_json::Map::new();
             let obj = filter.as_object().unwrap_or(&empty);
 
@@ -1942,11 +2222,16 @@ pub mod live {
                     })
                 }
             };
+            let col_ref = |col: &str| -> String {
+                if alias_t {
+                    format!("t.{}", quote_ident(col))
+                } else {
+                    quote_ident(col)
+                }
+            };
 
             let mut where_clauses: Vec<String> = Vec::new();
             let mut order_clause = String::new();
-            let mut limit_clause = String::new();
-            let mut offset_clause = String::new();
             // Captured raw, then bounded before the SQL is built (see
             // query_max_limit): clamp a client $limit and default a missing
             // one to the cap so an uncapped SELECT can't scan a whole table
@@ -1961,34 +2246,20 @@ pub mod live {
             for (key, val) in obj {
                 match key.as_str() {
                     "$search" => {
-                        // PG full-text via the entity's `_fts_<entity>`
-                        // shadow table: `id IN (SELECT entity_id FROM
-                        // _fts_<E> WHERE tsv @@ plainto_tsquery(...))`.
-                        // Mirrors the SQLite path that joins the FTS5
-                        // virtual table; the join here is a subquery so
-                        // it composes with arbitrary other predicates
-                        // (`$gt`, `$in`, etc.) in the same WHERE.
                         let raw = match val {
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        // Bind as a normal text param so all the
-                        // existing placeholder-numbering and binding
-                        // logic applies. The SQL uses the placeholder
-                        // inside `plainto_tsquery('english', $N)`.
-                        // Positioning logic mirrors the `$in` arm: the
-                        // value will land at `planned.len()+1` because
-                        // the materialization pass below pushes one
-                        // param per planned item in order.
                         let placeholder_n = planned.len() + 1;
+                        let id_ref = if alias_t {
+                            "t.id".to_string()
+                        } else {
+                            format!("{}.id", quote_ident(entity))
+                        };
                         where_clauses.push(format!(
-                            "{}.id IN (SELECT entity_id FROM \"_fts_{entity}\" \
+                            "{id_ref} IN (SELECT entity_id FROM \"_fts_{entity}\" \
                                        WHERE tsv @@ plainto_tsquery('english', ${placeholder_n}))",
-                            quote_ident(entity),
                         ));
-                        // Reuse the IN-style sentinel so the
-                        // materialization pass below pushes the param
-                        // without re-emitting a where_clause for it.
                         planned.push((
                             format!("__search_{}", planned.len()),
                             "__INLINE__".into(),
@@ -2004,7 +2275,7 @@ pub mod live {
                                     "desc" | "DESC" => "DESC",
                                     _ => "ASC",
                                 };
-                                parts.push(format!("{} {d}", quote_ident(col)));
+                                parts.push(format!("{} {d}", col_ref(col)));
                             }
                             if !parts.is_empty() {
                                 order_clause = format!(" ORDER BY {}", parts.join(", "));
@@ -2027,10 +2298,8 @@ pub mod live {
                             serde_json::Value::Object(ops) => {
                                 for (op, v) in ops {
                                     match op.as_str() {
-                                        // `{ $not: null }` is "has a value".
-                                        // SQL's `!= NULL` is never true.
                                         "$not" if v.is_null() => where_clauses
-                                            .push(format!("{} IS NOT NULL", quote_ident(field))),
+                                            .push(format!("{} IS NOT NULL", col_ref(field))),
                                         "$not" => planned.push((
                                             field.into(),
                                             "!=".into(),
@@ -2053,16 +2322,6 @@ pub mod live {
                                             value_to_pg(v),
                                         )),
                                         "$like" => {
-                                            // Wrap in `%...%` to match the
-                                            // SQLite path's substring
-                                            // semantics. Pre-fix divergence:
-                                            // SQLite wrapped, PG forwarded
-                                            // literally — `{name: {$like: "ann"}}`
-                                            // matched "Joanne" on SQLite but
-                                            // nothing on PG. Caller-supplied
-                                            // wildcards inside the value still
-                                            // work (`%j_n%` etc.) because we
-                                            // only add wraps, never strip.
                                             let raw = match v {
                                                 serde_json::Value::String(s) => s.clone(),
                                                 other => other.to_string(),
@@ -2076,16 +2335,6 @@ pub mod live {
                                         "$in" => {
                                             if let Some(arr) = v.as_array() {
                                                 if arr.is_empty() {
-                                                    // `field IN ()` is invalid
-                                                    // SQL on PG (and on SQLite
-                                                    // too, technically — its
-                                                    // path also short-circuits).
-                                                    // An empty $in matches
-                                                    // nothing; emit a guaranteed-
-                                                    // false predicate so the
-                                                    // parser doesn't choke and
-                                                    // the result set comes back
-                                                    // empty.
                                                     where_clauses.push("FALSE".into());
                                                 } else {
                                                     let placeholders: Vec<String> = (0..arr.len())
@@ -2095,7 +2344,7 @@ pub mod live {
                                                         .collect();
                                                     where_clauses.push(format!(
                                                         "{} IN ({})",
-                                                        quote_ident(field),
+                                                        col_ref(field),
                                                         placeholders.join(", "),
                                                     ));
                                                     for x in arr {
@@ -2112,10 +2361,8 @@ pub mod live {
                                     }
                                 }
                             }
-                            // `{ field: null }` is "has no value". SQL's
-                            // `= NULL` is never true.
                             serde_json::Value::Null => {
-                                where_clauses.push(format!("{} IS NULL", quote_ident(field)))
+                                where_clauses.push(format!("{} IS NULL", col_ref(field)))
                             }
                             _ => planned.push((field.into(), "=".into(), value_to_pg(val))),
                         }
@@ -2127,12 +2374,17 @@ pub mod live {
             let mut params: Vec<JsonParam> = Vec::with_capacity(planned.len());
             for (field, op, v) in &planned {
                 if op == "__INLINE__" {
-                    // Already emitted via the IN-clause path; just push the value.
                     params.push(v.clone());
                 } else {
                     let placeholder = format!("${}", params.len() + 1);
-                    where_clauses.push(format!("{} {} {}", quote_ident(field), op, placeholder));
+                    where_clauses.push(format!("{} {} {}", col_ref(field), op, placeholder));
                     params.push(v.clone());
+                }
+            }
+
+            if let Some(extra) = extra_where(params.len() + 1, &mut params) {
+                if extra != "TRUE" {
+                    where_clauses.push(format!("({extra})"));
                 }
             }
 
@@ -2141,34 +2393,29 @@ pub mod live {
             } else {
                 format!(" WHERE {}", where_clauses.join(" AND "))
             };
+            let from_sql = if alias_t {
+                format!("{} t", quote_ident(entity))
+            } else {
+                quote_ident(entity)
+            };
             if count {
-                let sql = format!("SELECT COUNT(*) FROM {}{}", quote_ident(entity), where_sql);
+                let sql = format!("SELECT COUNT(*) FROM {from_sql}{where_sql}");
                 return Ok((sql, params));
             }
-            // Default deterministic order when the caller didn't pass
-            // `$order` — matches the SQLite path. Without this,
-            // identical queries return rows in different orders across
-            // backends, which makes paginated APIs flaky.
             let final_order = if order_clause.is_empty() {
-                format!(" ORDER BY {}", quote_ident("id"))
+                format!(" ORDER BY {}", col_ref("id"))
             } else {
                 order_clause
             };
-            // Bound the result set: clamp a client $limit and default a
-            // missing one to the cap.
             let effective_limit = pylon_kernel::util::effective_query_limit(client_limit);
-            limit_clause = format!(" LIMIT {effective_limit}");
-            offset_clause = match client_offset {
+            let limit_clause = format!(" LIMIT {effective_limit}");
+            let offset_clause = match client_offset {
                 Some(off) => format!(" OFFSET {off}"),
                 None => String::new(),
             };
+            let select_cols = if alias_t { "t.*" } else { "*" };
             let sql = format!(
-                "SELECT * FROM {}{}{}{}{}",
-                quote_ident(entity),
-                where_sql,
-                final_order,
-                limit_clause,
-                offset_clause,
+                "SELECT {select_cols} FROM {from_sql}{where_sql}{final_order}{limit_clause}{offset_clause}"
             );
 
             Ok((sql, params))
@@ -3604,5 +3851,46 @@ mod tests {
             explicit_sql.contains("LIMIT 5"),
             "explicit $limit should be preserved: {explicit_sql}"
         );
+    }
+
+    #[cfg(feature = "postgres-live")]
+    #[test]
+    fn build_filtered_sql_with_extra_aliases_table_and_appends_row_filter() {
+        let cols = vec!["orgId".to_string(), "status".to_string()];
+        let filter = serde_json::json!({
+            "status": "open",
+            "$search": "urgent",
+            "$order": { "status": "desc" },
+            "$limit": 10,
+            "$offset": 5,
+        });
+        let (sql, params) = live::LivePostgresAdapter::build_filtered_sql_with_extra(
+            "Task",
+            &filter,
+            &cols,
+            false,
+            true,
+            |first_param, params| {
+                params.push(JsonParam::Text("org_me".into()));
+                Some(format!("t.\"orgId\" = ${first_param}"))
+            },
+        )
+        .unwrap();
+
+        assert!(
+            sql.starts_with("SELECT t.* FROM \"Task\" t WHERE "),
+            "expected aliased SELECT: {sql}"
+        );
+        assert!(
+            sql.contains("t.id IN (SELECT entity_id FROM \"_fts_Task\""),
+            "expected aliased $search id ref: {sql}"
+        );
+        assert!(
+            sql.contains("(t.\"orgId\" = $3)"),
+            "expected pushed row filter with next param index: {sql}"
+        );
+        assert!(sql.contains("ORDER BY t.\"status\" DESC"), "{sql}");
+        assert!(sql.contains("LIMIT 10 OFFSET 5"), "{sql}");
+        assert_eq!(params.len(), 3);
     }
 }

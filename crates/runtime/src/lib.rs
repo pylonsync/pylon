@@ -24,6 +24,7 @@ pub mod entity_writer;
 pub mod file_urls;
 pub mod fn_calls;
 pub mod frontend;
+pub mod http_transport;
 pub mod image_optim;
 mod io_runtime;
 pub mod ip_limit;
@@ -68,6 +69,7 @@ pub mod openapi;
 pub mod org_sso_backend;
 pub mod passkey_backend;
 pub mod pg_boot_guard;
+pub mod pg_bus;
 pub mod pg_job_store;
 pub mod pg_loro_store;
 pub mod pg_workflow_store;
@@ -4653,6 +4655,27 @@ impl Runtime {
         entity: &str,
         filter: &serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, RuntimeError> {
+        self.query_filtered_inner(entity, filter, None)
+    }
+
+    /// [`Runtime::query_filtered`], pushing down an additional `RowFilter`
+    /// predicate (e.g. compiled from `allowRead` / `syncScope` policies) into
+    /// the SQL `WHERE` clause before `ORDER BY` / `LIMIT` / `OFFSET`.
+    pub fn query_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<Vec<serde_json::Value>, RuntimeError> {
+        self.query_filtered_inner(entity, filter, Some(row_filter))
+    }
+
+    fn query_filtered_inner(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: Option<&pylon_kernel::row_filter::RowFilter>,
+    ) -> Result<Vec<serde_json::Value>, RuntimeError> {
         // `$search` reads the FTS index; while it is being built it would
         // miss rows.
         if filter.get("$search").is_some() {
@@ -4661,8 +4684,13 @@ impl Runtime {
             }
         }
         if let Some(pg) = self.pg_backend() {
-            let mut rows = pylon_http::DataStore::query_filtered(&pg.store, entity, filter)
-                .map_err(data_err_to_runtime)?;
+            let mut rows = match row_filter {
+                Some(rf) => pylon_http::DataStore::query_filtered_with_row_filter(
+                    &pg.store, entity, filter, rf,
+                ),
+                None => pylon_http::DataStore::query_filtered(&pg.store, entity, filter),
+            }
+            .map_err(data_err_to_runtime)?;
             // Decrypt `field.encrypted()` columns, same as get_by_id/list/lookup
             // — a server-side ctx.db.query() must see plaintext, not ciphertext.
             for r in rows.iter_mut() {
@@ -4674,7 +4702,14 @@ impl Runtime {
         let conn = self.lock_read_conn()?;
 
         let fields = ent.fields.as_slice();
-        let (sql, values) = build_filtered_query_sql(entity, ent, filter)?;
+        let (sql, values) = build_filtered_sql_with_row_filter(
+            entity,
+            ent,
+            filter,
+            false,
+            row_filter,
+            &self.entities,
+        )?;
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|v| v.as_ref()).collect();
 
@@ -4709,12 +4744,44 @@ impl Runtime {
         entity: &str,
         filter: &serde_json::Value,
     ) -> Result<usize, RuntimeError> {
+        self.count_filtered_inner(entity, filter, None)
+    }
+
+    /// [`Runtime::count_filtered`], pushing down an additional `RowFilter`
+    /// predicate into the SQL `WHERE` clause.
+    pub fn count_filtered_with_row_filter(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: &pylon_kernel::row_filter::RowFilter,
+    ) -> Result<usize, RuntimeError> {
+        self.count_filtered_inner(entity, filter, Some(row_filter))
+    }
+
+    fn count_filtered_inner(
+        &self,
+        entity: &str,
+        filter: &serde_json::Value,
+        row_filter: Option<&pylon_kernel::row_filter::RowFilter>,
+    ) -> Result<usize, RuntimeError> {
         if let Some(pg) = self.pg_backend() {
-            return pylon_http::DataStore::count_filtered(&pg.store, entity, filter)
-                .map_err(data_err_to_runtime);
+            return match row_filter {
+                Some(rf) => pylon_http::DataStore::count_filtered_with_row_filter(
+                    &pg.store, entity, filter, rf,
+                ),
+                None => pylon_http::DataStore::count_filtered(&pg.store, entity, filter),
+            }
+            .map_err(data_err_to_runtime);
         }
         let definition = self.require_entity(entity)?;
-        let (sql, values) = build_filtered_query_sql(entity, definition, filter)?;
+        let (sql, values) = build_filtered_sql_with_row_filter(
+            entity,
+            definition,
+            filter,
+            false,
+            row_filter,
+            &self.entities,
+        )?;
         let params: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|value| value.as_ref()).collect();
         let conn = self.lock_read_conn()?;
@@ -6756,8 +6823,28 @@ fn build_filtered_sql(
     filter: &serde_json::Value,
     count: bool,
 ) -> Result<(String, Vec<Box<dyn rusqlite::types::ToSql>>), RuntimeError> {
+    let empty_entities = HashMap::new();
+    build_filtered_sql_with_row_filter(entity, ent, filter, count, None, &empty_entities)
+}
+
+fn build_filtered_sql_with_row_filter(
+    entity: &str,
+    ent: &ManifestEntity,
+    filter: &serde_json::Value,
+    count: bool,
+    row_filter: Option<&pylon_kernel::row_filter::RowFilter>,
+    entities: &HashMap<String, ManifestEntity>,
+) -> Result<(String, Vec<Box<dyn rusqlite::types::ToSql>>), RuntimeError> {
     let empty = serde_json::Map::new();
     let obj = filter.as_object().unwrap_or(&empty);
+    let alias_t = row_filter.is_some();
+    let col_ref = |col: &str| -> String {
+        if alias_t {
+            format!("t.{}", quote_ident(col))
+        } else {
+            quote_ident(col)
+        }
+    };
 
     let mut where_clauses = Vec::new();
     let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -6782,7 +6869,7 @@ fn build_filtered_sql(
                             "desc" | "DESC" => "DESC",
                             _ => "ASC",
                         };
-                        parts.push(format!("{} {d}", quote_ident(col)));
+                        parts.push(format!("{} {d}", col_ref(col)));
                     }
                     if !parts.is_empty() {
                         order_clause = format!(" ORDER BY {}", parts.join(", "));
@@ -6803,10 +6890,14 @@ fn build_filtered_sql(
                 if let Some(q) = val.as_str() {
                     // Join against the entity's FTS5 virtual table.
                     let fts = format!("{}_fts", entity);
+                    let rowid_ref = if alias_t {
+                        "t.rowid".to_string()
+                    } else {
+                        format!("{}.rowid", quote_ident(entity))
+                    };
                     join_clause = format!(
-                        " JOIN {fts} ON {ent}.rowid = {fts}.rowid",
+                        " JOIN {fts} ON {rowid_ref} = {fts}.rowid",
                         fts = quote_ident(&fts),
-                        ent = quote_ident(entity),
                     );
                     where_clauses.push(format!("{} MATCH ?{idx}", quote_ident(&fts)));
                     values.push(Box::new(q.to_string()));
@@ -6816,13 +6907,8 @@ fn build_filtered_sql(
             }
             _ => {
                 validate_column_name(key, ent)?;
-                let quoted_key = quote_ident(key);
+                let quoted_key = col_ref(key);
 
-                // A json-typed column filtered with a plain object
-                // (no $-operators) is a WHOLE-VALUE equality match
-                // on the serialized form — otherwise the object
-                // would be misread as an operator map and silently
-                // match everything.
                 if entity_field_is_json(ent, key)
                     && val
                         .as_object()
@@ -6834,8 +6920,6 @@ fn build_filtered_sql(
                 } else if let Some(op_obj) = val.as_object() {
                     for (op, op_val) in op_obj {
                         match op.as_str() {
-                            // `{ $not: null }` is "has a value". SQL's
-                            // `!= NULL` is never true.
                             "$not" if op_val.is_null() => {
                                 where_clauses.push(format!("{quoted_key} IS NOT NULL"));
                             }
@@ -6873,14 +6957,6 @@ fn build_filtered_sql(
                             "$in" => {
                                 if let Some(arr) = op_val.as_array() {
                                     if arr.is_empty() {
-                                        // Empty $in matches nothing.
-                                        // Previously SQLite SKIPPED the
-                                        // predicate (returning ALL rows)
-                                        // while PG short-circuited to
-                                        // FALSE — a real cross-backend
-                                        // drift bug codex caught. Both
-                                        // now emit `0` (false) so empty
-                                        // $in returns an empty set.
                                         where_clauses.push("0".into());
                                     } else {
                                         let placeholders: Vec<String> = arr
@@ -6903,15 +6979,23 @@ fn build_filtered_sql(
                         }
                     }
                 } else if val.is_null() {
-                    // `{ field: null }` is "has no value". SQL's `= NULL`
-                    // is never true.
                     where_clauses.push(format!("{quoted_key} IS NULL"));
                 } else {
-                    // Simple equality.
                     where_clauses.push(format!("{quoted_key} = ?{idx}"));
                     values.push(json_to_sql_typed(ent, key, val));
                     idx += 1;
                 }
+            }
+        }
+    }
+
+    if let Some(rf) = row_filter {
+        let mut rf_values = Vec::new();
+        let rendered = sqlite_row_filter::render(entity, rf, entities, idx, &mut rf_values);
+        if rendered.sql != "TRUE" {
+            where_clauses.push(format!("({})", rendered.sql));
+            for v in rf_values {
+                values.push(Box::new(v));
             }
         }
     }
@@ -6921,42 +7005,39 @@ fn build_filtered_sql(
     } else {
         format!(" WHERE {}", where_clauses.join(" AND "))
     };
+    let from_sql = if alias_t {
+        format!("{} t", quote_ident(entity))
+    } else {
+        quote_ident(entity)
+    };
 
     if count {
-        let sql = format!(
-            "SELECT COUNT(*) FROM {}{}{}",
-            quote_ident(entity),
-            join_clause,
-            where_sql
-        );
+        let sql = format!("SELECT COUNT(*) FROM {from_sql}{join_clause}{where_sql}");
         return Ok((sql, values));
     }
 
     if order_clause.is_empty() {
         order_clause = if fts_order {
-            // FTS joins default-order by bm25 relevance.
             " ORDER BY bm25(".to_string() + &quote_ident(&format!("{}_fts", entity)) + ")"
+        } else if alias_t {
+            " ORDER BY t.\"id\"".to_string()
         } else {
             format!(" ORDER BY {}.\"id\"", quote_ident(entity))
         };
     }
 
-    // Bound the result set: clamp a client $limit and default a missing
-    // one to the cap, so `{}` can't stream the whole table into memory.
     let effective_limit = pylon_kernel::util::effective_query_limit(client_limit);
     let limit_clause = match client_offset {
         Some(off) => format!(" LIMIT {effective_limit} OFFSET {off}"),
         None => format!(" LIMIT {effective_limit}"),
     };
-    let select_prefix = format!("{}.*", quote_ident(entity));
+    let select_prefix = if alias_t {
+        "t.*".to_string()
+    } else {
+        format!("{}.*", quote_ident(entity))
+    };
     let sql = format!(
-        "SELECT {} FROM {}{}{}{}{}",
-        select_prefix,
-        quote_ident(entity),
-        join_clause,
-        where_sql,
-        order_clause,
-        limit_clause
+        "SELECT {select_prefix} FROM {from_sql}{join_clause}{where_sql}{order_clause}{limit_clause}"
     );
     Ok((sql, values))
 }
@@ -11428,5 +11509,128 @@ mod exists_matching_tests {
         assert!(!rt
             .exists_matching("OrgSecret", &serde_json::json!({"orgId": "org_missing"}))
             .unwrap());
+    }
+
+    #[test]
+    fn query_filtered_with_row_filter_pushes_down_before_limit_and_offset() {
+        use pylon_kernel::row_filter::{CompareAs, CompareOp, RowFilter};
+
+        let manifest = AppManifest {
+            manifest_version: 1,
+            name: "row-filter-pushdown".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Task".into(),
+                fields: vec![
+                    ManifestField {
+                        name: "orgId".into(),
+                        field_type: "string".into(),
+                        optional: false,
+                        unique: false,
+                        crdt: None,
+                        server_only: false,
+                        readonly: false,
+                        default: None,
+                        enum_values: None,
+                        encrypted: false,
+                        sync_omit: false,
+                        max_length: None,
+                    },
+                    ManifestField {
+                        name: "status".into(),
+                        field_type: "string".into(),
+                        optional: false,
+                        unique: false,
+                        crdt: None,
+                        server_only: false,
+                        readonly: false,
+                        default: None,
+                        enum_values: None,
+                        encrypted: false,
+                        sync_omit: false,
+                        max_length: None,
+                    },
+                    ManifestField {
+                        name: "seq".into(),
+                        field_type: "int".into(),
+                        optional: false,
+                        unique: false,
+                        crdt: None,
+                        server_only: false,
+                        readonly: false,
+                        default: None,
+                        enum_values: None,
+                        encrypted: false,
+                        sync_omit: false,
+                        max_length: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            policies: vec![],
+            ..Default::default()
+        };
+
+        let rt = Runtime::in_memory(manifest).unwrap();
+        // Insert 10 rows for org_other with earlier seq/ids, followed by 5 rows for org_me.
+        for i in 0..10 {
+            rt.insert(
+                "Task",
+                &serde_json::json!({"orgId": "org_other", "status": "open", "seq": i}),
+            )
+            .unwrap();
+        }
+        for i in 0..5 {
+            rt.insert(
+                "Task",
+                &serde_json::json!({
+                    "orgId": "org_me",
+                    "status": if i == 4 { "closed" } else { "open" },
+                    "seq": 100 + i
+                }),
+            )
+            .unwrap();
+        }
+
+        let tenant_filter = RowFilter::Compare {
+            column: "orgId".into(),
+            op: CompareOp::Eq,
+            value: serde_json::json!("org_me"),
+            compare_as: CompareAs::Text,
+        };
+
+        // Without pushdown, $limit: 2 would return only org_other rows (0 visible).
+        // With pushdown, orgId = 'org_me' runs BEFORE ORDER BY / LIMIT / OFFSET.
+        let page = rt
+            .query_filtered_with_row_filter(
+                "Task",
+                &serde_json::json!({
+                    "status": "open",
+                    "$order": { "seq": "asc" },
+                    "$limit": 2,
+                    "$offset": 1
+                }),
+                &tenant_filter,
+            )
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0]["orgId"], "org_me");
+        assert_eq!(page[0]["seq"], 101);
+        assert_eq!(page[1]["orgId"], "org_me");
+        assert_eq!(page[1]["seq"], 102);
+
+        let total = rt
+            .count_filtered_with_row_filter(
+                "Task",
+                &serde_json::json!({ "status": "open" }),
+                &tenant_filter,
+            )
+            .unwrap();
+        assert_eq!(total, 4);
+
+        let empty = rt
+            .query_filtered_with_row_filter("Task", &serde_json::json!({}), &RowFilter::Nothing)
+            .unwrap();
+        assert!(empty.is_empty());
     }
 }

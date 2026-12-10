@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::http_transport::{Header, Request, Response};
 use sha2::{Digest, Sha256};
-use tiny_http::{Header, Request, Response};
 
 /// Allowed output formats. AVIF encodes are 5-20x slower than WebP,
 /// but the on-disk transform cache means each variant encodes once
@@ -888,7 +888,7 @@ fn flatten_to_rgb(img: &image::DynamicImage) -> Vec<u8> {
 fn default_format(headers: &[Header], cfg: &ImageConfig) -> OutFormat {
     let accept = headers
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("accept"))
+        .find(|h| h.field.as_str().eq_ignore_ascii_case("accept"))
         .map(|h| h.value.as_str().to_string())
         .unwrap_or_default();
     // Prefer AVIF when the browser EXPLICITLY accepts it (never on an
@@ -1115,7 +1115,7 @@ fn respond_image(request: Request, bytes: &[u8], mime: &str, transformed: bool, 
         ("public, max-age=60", "no-store")
     };
     let response = Response::new(
-        tiny_http::StatusCode(200),
+        crate::http_transport::StatusCode(200),
         Vec::new(),
         Cursor::new(bytes),
         Some(bytes.len()),
@@ -1438,7 +1438,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = image::DynamicImage::new_rgb8(32, 16);
         source.save(dir.path().join("source.png")).unwrap();
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let server = crate::http_transport::Server::http("127.0.0.1:0").unwrap();
         let address = server.server_addr().to_ip().unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {

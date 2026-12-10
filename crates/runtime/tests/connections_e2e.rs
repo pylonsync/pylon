@@ -129,8 +129,8 @@ fn entity_rest_blocks_underscore_entity_for_non_admin() {
     let src =
         std::fs::read_to_string("../router/src/routes/entities.rs").expect("read entities.rs");
     assert!(
-        src.contains("entity_name.starts_with('_') && !ctx.auth_ctx.is_admin"),
-        "entities.rs must gate underscore-prefix entities to admin"
+        src.contains("entity_name.starts_with('_') && !ctx.auth_ctx.is_unscoped_admin()"),
+        "entities.rs must gate underscore-prefix entities to unscoped admin"
     );
 }
 

@@ -39,6 +39,8 @@ export class LocalStore {
   private globalListeners = new Set<() => void>();
   private versions = new Map<string, number>();
   private rowVersions = new Map<string, Map<string, number>>();
+  /** Highest server seq applied to `(entity, id)` via `applyChange` or conflict convergence. */
+  private rowSeqs = new Map<string, Map<string, number>>();
   private revision = 0;
   private resetVersion = 0;
 
@@ -64,6 +66,23 @@ export class LocalStore {
       versions.set(id, revision);
     } else {
       this.rowVersions.get(entity)?.delete(id);
+    }
+  }
+
+  /** Highest server seq observed for `(entity, id)`, if any. */
+  rowSeq(entity: string, id: string): number | undefined {
+    return this.rowSeqs.get(entity)?.get(id);
+  }
+
+  private recordRowSeq(entity: string, id: string, seq: number): void {
+    let map = this.rowSeqs.get(entity);
+    if (!map) {
+      map = new Map();
+      this.rowSeqs.set(entity, map);
+    }
+    const existing = map.get(id);
+    if (existing === undefined || seq > existing) {
+      map.set(id, seq);
     }
   }
 
@@ -217,6 +236,7 @@ export class LocalStore {
         this.recordTombstone(change.entity, change.row_id, change.seq);
         break;
     }
+    this.recordRowSeq(change.entity, change.row_id, change.seq);
     this.touch(change.entity, change.row_id);
   }
 
@@ -451,6 +471,37 @@ export class LocalStore {
     this.notify(entity);
   }
 
+  /**
+   * Converge a row to a conflict's `server_row` ONLY when no strictly newer
+   * live server event (`existingSeq > serverSeq`) or server tombstone has
+   * already landed for this row. Always clears the rejected op's optimistic
+   * delete fence. Returns `true` when the snapshot was applied.
+   */
+  applyConflictSnapshot(
+    entity: string,
+    id: string,
+    serverRow: Row | null,
+    serverSeq?: number,
+  ): boolean {
+    this.optimisticTombstones.get(entity)?.delete(id);
+    const existingSeq = this.rowSeqs.get(entity)?.get(id);
+    if (
+      serverSeq !== undefined &&
+      existingSeq !== undefined &&
+      existingSeq > serverSeq
+    ) {
+      return false;
+    }
+    if (this.isTombstoned(entity, id, serverSeq)) {
+      return false;
+    }
+    this.restoreRow(entity, id, serverRow);
+    if (serverSeq !== undefined) {
+      this.recordRowSeq(entity, id, serverSeq);
+    }
+    return true;
+  }
+
   /** Apply an optimistic delete. Block any incoming insert/update
    *  for this id until the server's authoritative delete arrives. */
   optimisticDelete(entity: string, id: string): void {
@@ -552,6 +603,7 @@ export class LocalStore {
     this.resetVersion = ++this.revision;
     this.versions.clear();
     this.rowVersions.clear();
+    this.rowSeqs.clear();
     this.tables.clear();
     this.tombstones.clear();
     this.optimisticTombstones.clear();
