@@ -50,3 +50,22 @@ class DependencyReportTest(unittest.TestCase):
                     [sys.executable, gate], input=report, text=True, capture_output=True
                 )
                 self.assertEqual(result.returncode == 0, success)
+
+    def test_partial_report_preserves_independent_results(self):
+        script = Path(__file__).with_name("security_daily.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "out"
+            (root / "runtime-watch.json").write_text('{"behind":["update runtime"]}')
+            (root / "trivy-test.json").write_text(
+                '{"Results":[{"Vulnerabilities":[{"VulnerabilityID":"example",'
+                '"Severity":"HIGH","PkgName":"sample"}]}]}'
+            )
+            result = subprocess.run([sys.executable, script, root, "", out])
+            self.assertEqual(result.returncode, 2)
+            for name in ("report.md", "slack.txt"):
+                message = (out / name).read_text()
+                self.assertIn("OSV lockfile scan", message)
+                self.assertIn("update runtime", message)
+                self.assertIn("sample", message)
+            self.assertIn("example", (out / "findings.json").read_text())

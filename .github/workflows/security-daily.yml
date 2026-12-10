@@ -81,16 +81,17 @@ jobs:
             images="$images $image"
           done
           # Exit 1 means findings; the report decides what matters.
-          python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ]
+          osv=passed
+          python3 tools/scan-lockfiles.py > results/osv.json || { [[ $? -eq 1 ]] || osv=failed; }
           audit=passed; cargo audit >/dev/null 2>&1 || audit=failed
           deny=passed; cargo deny check >/dev/null 2>&1 || deny=failed
           ignores=passed; bash tools/check-security-ignores.sh || ignores=failed
           jq -n --arg date "$(date -u +%F)" --arg repo "$GITHUB_REPOSITORY" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --arg images "$images" --arg audit "$audit" --arg deny "$deny" --arg ignores "$ignores" \
+            --arg osv "$osv" --arg images "$images" --arg audit "$audit" --arg deny "$deny" --arg ignores "$ignores" \
             '{date: $date, repo: $repo, run_url: $run,
               images: ($images | split(" ") | map(select(. != ""))),
-              checks: {"cargo audit": $audit, "cargo deny": $deny, "ignore review dates": $ignores}}' \
+              checks: {"OSV lockfile scan": $osv, "cargo audit": $audit, "cargo deny": $deny, "ignore review dates": $ignores}}' \
             > results/meta.json
 
       - name: Runtime watch
@@ -138,13 +139,20 @@ jobs:
           echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
 
       - name: Report
+        id: report
         run: |
-          python3 tools/security_daily.py results "$PREVIOUS" out
+          status=0
+          python3 tools/security_daily.py results "$PREVIOUS" out || status=$?
+          case "$status" in
+            0) echo "artifact=security-findings" >> "$GITHUB_OUTPUT" ;;
+            2) echo "artifact=security-findings-partial" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
           cat out/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: security-findings
+          name: ${{ steps.report.outputs.artifact }}
           path: out/findings.json
           retention-days: 30
 
@@ -158,3 +166,7 @@ jobs:
           fi
           jq -n --rawfile text out/slack.txt '{text: $text}' \
             | curl -fsS -X POST -H 'content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"
+
+      - name: Fail on incomplete lockfile coverage
+        if: steps.report.outputs.artifact == 'security-findings-partial'
+        run: exit 1
