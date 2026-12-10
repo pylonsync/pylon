@@ -7,8 +7,9 @@ exists. Lower severities and advisories with no fix are printed only.
 Ignores come from osv-scanner.toml, which osv-scanner applies itself.
 """
 
-import json
 import sys
+
+from osv_report import read_results
 
 
 def fixed_versions(vuln, name):
@@ -22,9 +23,8 @@ def fixed_versions(vuln, name):
 
 
 def main():
-    data = json.load(sys.stdin)
     failed = False
-    for result in data.get("results", []):
+    for result in read_results(sys.stdin):
         source = result.get("source", {}).get("path", "?")
         for pkg in result.get("packages", []):
             name = pkg["package"]["name"]

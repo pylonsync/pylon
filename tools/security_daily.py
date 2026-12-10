@@ -4,7 +4,7 @@
 Usage:
     security_daily.py <results-dir> <previous-findings.json or ""> <out-dir>
 
-<results-dir> holds whatever the workflow produced (missing files are fine):
+<results-dir> holds scanner output. The OSV report is required:
     trivy-<key>.json      trivy sbom/image --format json (one per SBOM)
     osv.json              osv-scanner --format json
     ai-review.md          the AI review of the last day's commits
@@ -27,6 +27,8 @@ are counted as actionable; the rest are listed as "no fix yet".
 import json
 import os
 import sys
+
+from osv_report import read_results
 
 ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
 
@@ -88,11 +90,10 @@ def osv_fixed(vuln, name):
 
 
 def from_osv(path):
-    data = load(path)
+    with open(path) as report:
+        results = read_results(report)
     out = []
-    if not data:
-        return out
-    for result in data.get("results", []):
+    for result in results:
         source = result.get("source", {}).get("path", "?").split("/", 3)[-1]
         for pkg in result.get("packages", []):
             name = pkg["package"]["name"]
