@@ -68,18 +68,14 @@ jobs:
       - run: cargo install --locked cargo-audit cargo-deny
 
       - name: SBOMs and scans
+        id: scans
         run: |
           set -euo pipefail
           mkdir -p results
           version="$(npm view @pylonsync/cli version)"
-          images=""
-          for image in "ghcr.io/pylonsync/pylon:$version" "ghcr.io/pylonsync/pylon-builder:$version"; do
-            name="$(echo "$image" | tr '/:' '__')"
-            syft scan "registry:$image" -q -o "cyclonedx-json=sbom-$name.json"
-            trivy sbom -q --format json --severity MEDIUM,HIGH,CRITICAL \
-              --ignorefile .trivyignore.yaml "sbom-$name.json" > "results/trivy-$name.json"
-            images="$images $image"
-          done
+          bash tools/scan-daily-images.sh "ghcr.io/pylonsync/pylon:$version" "ghcr.io/pylonsync/pylon-builder:$version"
+          complete="$(jq 'length == 2 and all(.[]; . == "passed")' results/image-checks.json)"
+          echo "complete=$complete" >> "$GITHUB_OUTPUT"
           # Exit 1 means findings; the report decides what matters.
           python3 tools/scan-lockfiles.py > results/osv.json || [ $? -eq 1 ]
           audit=passed; cargo audit >/dev/null 2>&1 || audit=failed
@@ -87,10 +83,10 @@ jobs:
           ignores=passed; bash tools/check-security-ignores.sh || ignores=failed
           jq -n --arg date "$(date -u +%F)" --arg repo "$GITHUB_REPOSITORY" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            --arg images "$images" --arg audit "$audit" --arg deny "$deny" --arg ignores "$ignores" \
+            --slurpfile images results/image-checks.json --arg audit "$audit" --arg deny "$deny" --arg ignores "$ignores" \
             '{date: $date, repo: $repo, run_url: $run,
-              images: ($images | split(" ") | map(select(. != ""))),
-              checks: {"cargo audit": $audit, "cargo deny": $deny, "ignore review dates": $ignores}}' \
+              images: ($images[0] | to_entries | map(select(.value == "passed").key)),
+              checks: ($images[0] + {"cargo audit": $audit, "cargo deny": $deny, "ignore review dates": $ignores})}' \
             > results/meta.json
 
       - name: Runtime watch
@@ -143,6 +139,7 @@ jobs:
           cat out/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.scans.outputs.complete == 'true'
         with:
           name: security-findings
           path: out/findings.json
@@ -158,3 +155,7 @@ jobs:
           fi
           jq -n --rawfile text out/slack.txt '{text: $text}' \
             | curl -fsS -X POST -H 'content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"
+
+      - name: Require complete image scans
+        if: steps.scans.outputs.complete != 'true'
+        run: exit 1
