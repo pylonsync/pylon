@@ -35,6 +35,7 @@ fn field(name: &str, readonly: bool) -> ManifestField {
         encrypted: false,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     }
 }
 

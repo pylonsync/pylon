@@ -27,6 +27,7 @@ fn field(name: &str, ft: &str, default: Option<serde_json::Value>) -> ManifestFi
         encrypted: false,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     }
 }
 

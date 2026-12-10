@@ -615,10 +615,17 @@ pub(super) fn try_handle(
                     || h.value.as_str().contains("application/openmetrics-text"))
         });
         let memory = crate::memory::snapshot();
+        // Filesystem of the SQLite file. None on Postgres and in-memory.
+        let disk = rt
+            .db_path()
+            .and_then(|p| crate::disk::usage(std::path::Path::new(&p)));
         let (body, content_type) = if prefers_prometheus {
             let mut text = mt.prometheus();
             if let Some(m) = &memory {
                 text.push_str(&m.prometheus());
+            }
+            if let Some(d) = &disk {
+                text.push_str(&d.prometheus());
             }
             text.push_str(&crate::shard_metrics::prometheus_opt(&shards_ref));
             (text, "text/plain; version=0.0.4")
@@ -656,6 +663,9 @@ pub(super) fn try_handle(
                 );
                 if let Some(m) = &memory {
                     obj.insert("memory".to_string(), m.to_json());
+                }
+                if let Some(d) = &disk {
+                    obj.insert("disk".to_string(), d.to_json());
                 }
                 if let Some(reg) = &shards_ref {
                     obj.insert(
