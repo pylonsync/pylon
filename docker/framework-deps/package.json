@@ -7,7 +7,7 @@
     "@resvg/resvg-wasm": "2.6.2",
     "clsx": "2.1.1",
     "loro-crdt": "1.20.0",
-    "satori": "0.33.5"
+    "satori": "0.64.3"
   },
   "overrides": {
     "fflate": "0.8.3"
