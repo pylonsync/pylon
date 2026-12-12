@@ -19,6 +19,7 @@ pub mod datastore;
 pub mod db_copy;
 pub mod dev_access;
 pub mod dev_diagnostics;
+pub mod disk;
 pub mod encryption;
 pub mod entity_writer;
 pub mod file_urls;
@@ -1020,6 +1021,10 @@ struct SqliteBackend {
     /// read pool — the LoroDoc just produces the projected JSON that gets
     /// materialized into SQLite columns on every write.
     crdt: crate::loro_store::LoroStore,
+    /// Path of the database file. `None` for in-memory databases. Kept
+    /// here so callers such as `/metrics` do not lock `write_conn` to
+    /// read it.
+    path: Option<String>,
 }
 
 /// Postgres-backed entity store. Wraps `PostgresDataStore` from
@@ -1650,35 +1655,70 @@ impl Runtime {
         result.ok()
     }
 
-    /// Prune `pylon_change_log` to at most `retain` events.
-    pub fn pg_change_log_prune(&self, retain: u64) -> Result<u64, RuntimeError> {
+    /// Prune `pylon_change_log` to the newest events that fit both
+    /// bounds in `retain`. Same semantics as
+    /// [`Runtime::sqlite_change_log_prune`]. One statement: the CTE finds
+    /// the cutoff with a running `SUM` over `seq DESC` (reading at most
+    /// `retain.events + 1` rows) and the DELETE runs in the same
+    /// statement. A row's size is its stored size: `pg_column_size` of
+    /// the JSONB columns (after TOAST compression) plus `entity`,
+    /// `row_id`, and `kind`, the same columns the SQLite prune counts.
+    pub fn pg_change_log_prune(
+        &self,
+        retain: change_log_persister::RetainBounds,
+    ) -> Result<change_log_persister::PruneOutcome, RuntimeError> {
         let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return Ok(0);
+            return Ok(Default::default());
         };
+        let (max_events, max_bytes, scan) = retain.sql_params();
         pg.store
             .with_client(|c| {
                 let row = c
-                    .query_one("SELECT MAX(seq) FROM pylon_change_log", &[])
-                    .map_err(|e| pylon_http::DataError {
-                        code: "PG_CHANGE_LOG_PRUNE_QUERY_FAILED".into(),
-                        message: e.to_string(),
-                    })?;
-                let max_seq: Option<i64> = row.get(0);
-                let max_seq = match max_seq {
-                    Some(m) => m,
-                    None => return Ok(0u64),
-                };
-                let cutoff = max_seq.saturating_sub(retain as i64);
-                if cutoff <= 0 {
-                    return Ok(0u64);
-                }
-                let n = c
-                    .execute("DELETE FROM pylon_change_log WHERE seq <= $1", &[&cutoff])
+                    .query_one(
+                        "WITH recent AS ( \
+                             SELECT seq, \
+                                    SUM(size) OVER (ORDER BY seq DESC ROWS UNBOUNDED PRECEDING) AS running, \
+                                    ROW_NUMBER() OVER (ORDER BY seq DESC) AS rn \
+                             FROM ( \
+                                 SELECT seq, \
+                                        COALESCE(pg_column_size(data), 0) \
+                                        + COALESCE(pg_column_size(prev_data), 0) \
+                                        + octet_length(entity) + octet_length(row_id) \
+                                        + octet_length(kind) AS size \
+                                 FROM pylon_change_log ORDER BY seq DESC LIMIT $3 \
+                             ) newest \
+                         ), \
+                         marked AS ( \
+                             SELECT seq, running, \
+                                    (rn > $1 OR (rn > 1 AND running > $2)) AS dropped \
+                             FROM recent \
+                         ), \
+                         cut AS ( \
+                             SELECT MAX(seq) FILTER (WHERE dropped) AS cutoff, \
+                                    COUNT(*) FILTER (WHERE NOT dropped) AS kept_events, \
+                                    COALESCE(MAX(running) FILTER (WHERE NOT dropped), 0)::BIGINT AS kept_bytes \
+                             FROM marked \
+                         ), \
+                         deleted AS ( \
+                             DELETE FROM pylon_change_log \
+                             WHERE seq <= (SELECT cutoff FROM cut) \
+                             RETURNING 1 \
+                         ) \
+                         SELECT (SELECT COUNT(*) FROM deleted), kept_events, kept_bytes FROM cut",
+                        &[&max_events, &max_bytes, &scan],
+                    )
                     .map_err(|e| pylon_http::DataError {
                         code: "PG_CHANGE_LOG_PRUNE_FAILED".into(),
                         message: e.to_string(),
                     })?;
-                Ok(n)
+                let deleted: i64 = row.get(0);
+                let kept_events: i64 = row.get(1);
+                let kept_bytes: i64 = row.get(2);
+                Ok(change_log_persister::PruneOutcome {
+                    deleted: deleted.max(0) as u64,
+                    kept_events: kept_events.max(0) as u64,
+                    kept_bytes: kept_bytes.max(0) as u64,
+                })
             })
             .map_err(data_err_to_runtime)
     }
@@ -1858,47 +1898,106 @@ impl Runtime {
         Ok(())
     }
 
-    /// Prune `_pylon_change_log` to at most `retain` events. Returns
-    /// the number of rows deleted. Idempotent (returns 0 when the
-    /// table is already at or below the retention bound). Runs from
-    /// the persister thread on a low-frequency tick, so the
-    /// `write_conn` acquisition queues behind active mutations
-    /// rather than racing them.
+    /// Prune `_pylon_change_log` to the newest events that fit both
+    /// bounds in `retain`: at most `retain.events` events, and at most
+    /// `retain.bytes` bytes of stored event data. Whichever bound deletes
+    /// more wins. The newest event is always kept, even when it alone is
+    /// over the byte bound. Runs from the persister thread on a
+    /// low-frequency tick.
     ///
-    /// Semantics: the most-recent `retain` events are kept. A client
-    /// whose cursor falls behind that window will see `ResyncRequired`
-    /// from `/api/sync/pull` (existing behavior — the in-memory ring
-    /// + persisted log are the storage for delta deliverability, and
-    /// past the retention window the client must rehydrate from
-    /// entity snapshots). Sizing `retain` trades disk for acceptable
-    /// client-disconnect window.
-    pub fn sqlite_change_log_prune(&self, retain: u64) -> Result<usize, RuntimeError> {
+    /// A row's size is the stored length of `data` and `prev_data` plus
+    /// `entity`, `row_id`, and `kind`. `length()` of a column reads the
+    /// size from the record header, so the scan does not read the
+    /// payloads. `timestamp` is left out on purpose: it is stored after
+    /// the payloads, and reading it walks their overflow pages (measured:
+    /// 40x slower on 200 KB rows).
+    ///
+    /// The cutoff is found on a read connection (a WAL snapshot), so the
+    /// scan does not block mutations. Only the `DELETE` takes
+    /// `write_conn`. Events committed after the snapshot have higher
+    /// seqs than the cutoff and are never deleted by this tick.
+    ///
+    /// Semantics: a client whose cursor falls behind the kept window
+    /// gets `ResyncRequired` from `/api/sync/pull` and rehydrates from
+    /// entity snapshots. Larger bounds trade disk for a longer
+    /// disconnect window.
+    pub fn sqlite_change_log_prune(
+        &self,
+        retain: change_log_persister::RetainBounds,
+    ) -> Result<change_log_persister::PruneOutcome, RuntimeError> {
+        let (max_events, max_bytes, scan) = retain.sql_params();
+        let (cutoff, kept_events, kept_bytes): (Option<i64>, i64, i64) = {
+            let conn = self.lock_read_conn()?;
+            conn.query_row(
+                "WITH recent AS ( \
+                     SELECT seq, \
+                            SUM(size) OVER (ORDER BY seq DESC ROWS UNBOUNDED PRECEDING) AS running, \
+                            ROW_NUMBER() OVER (ORDER BY seq DESC) AS rn \
+                     FROM ( \
+                         SELECT seq, \
+                                COALESCE(length(data), 0) + COALESCE(length(prev_data), 0) \
+                                + length(entity) + length(row_id) + length(kind) AS size \
+                         FROM _pylon_change_log ORDER BY seq DESC LIMIT ?3 \
+                     ) \
+                 ), \
+                 marked AS ( \
+                     SELECT seq, running, (rn > ?1 OR (rn > 1 AND running > ?2)) AS dropped \
+                     FROM recent \
+                 ) \
+                 SELECT MAX(CASE WHEN dropped THEN seq END), \
+                        COALESCE(SUM(CASE WHEN dropped THEN 0 ELSE 1 END), 0), \
+                        COALESCE(MAX(CASE WHEN dropped THEN NULL ELSE running END), 0) \
+                 FROM marked",
+                rusqlite::params![max_events, max_bytes, scan],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| RuntimeError {
+                code: "SQLITE_CHANGE_LOG_PRUNE_FAILED".into(),
+                message: format!("find cutoff: {e}"),
+            })?
+        };
+        let mut outcome = change_log_persister::PruneOutcome {
+            deleted: 0,
+            kept_events: kept_events.max(0) as u64,
+            kept_bytes: kept_bytes.max(0) as u64,
+        };
+        let Some(cutoff) = cutoff else {
+            return Ok(outcome);
+        };
         let sb = self.sqlite_backend()?;
         let conn = sb.write_conn.lock().map_err(|e| RuntimeError {
             code: "SQLITE_LOCK_FAILED".into(),
             message: format!("write_conn lock poisoned: {e}"),
         })?;
-        let max_seq: Option<i64> = conn
-            .query_row("SELECT MAX(seq) FROM _pylon_change_log", [], |row| {
-                row.get(0)
-            })
-            .ok();
-        let max_seq = match max_seq {
-            Some(m) => m,
-            None => return Ok(0),
+        let deleted = conn
+            .execute(
+                "DELETE FROM _pylon_change_log WHERE seq <= ?1",
+                rusqlite::params![cutoff],
+            )
+            .map_err(|e| RuntimeError {
+                code: "SQLITE_CHANGE_LOG_PRUNE_FAILED".into(),
+                message: format!("DELETE: {e}"),
+            })?;
+        outcome.deleted = deleted as u64;
+        Ok(outcome)
+    }
+
+    /// Page counts of the SQLite database file: `(file_bytes,
+    /// free_bytes)`. `free_bytes` is space inside the file that pruned
+    /// or deleted rows left behind. SQLite reuses it for new writes, but
+    /// the file does not shrink without `VACUUM`. `None` for Postgres.
+    pub fn sqlite_page_usage(&self) -> Option<(u64, u64)> {
+        let conn = self.lock_read_conn().ok()?;
+        let pragma = |name: &str| -> Option<u64> {
+            conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|v| v.max(0) as u64)
         };
-        let cutoff = max_seq.saturating_sub(retain as i64);
-        if cutoff <= 0 {
-            return Ok(0);
-        }
-        conn.execute(
-            "DELETE FROM _pylon_change_log WHERE seq <= ?1",
-            rusqlite::params![cutoff],
-        )
-        .map_err(|e| RuntimeError {
-            code: "SQLITE_CHANGE_LOG_PRUNE_FAILED".into(),
-            message: format!("DELETE: {e}"),
-        })
+        let page_size = pragma("page_size")?;
+        Some((
+            pragma("page_count")? * page_size,
+            pragma("freelist_count")? * page_size,
+        ))
     }
 
     /// Return `true` when `_pylon_change_log` already has at least
@@ -2026,12 +2125,10 @@ impl Runtime {
         if self.is_in_memory {
             return None;
         }
-        let sb = match &self.backend {
-            RuntimeBackend::Sqlite(sb) => sb,
-            RuntimeBackend::Postgres(_) => return None,
-        };
-        let conn = sb.write_conn.lock().ok()?;
-        conn.path().filter(|p| !p.is_empty()).map(String::from)
+        match &self.backend {
+            RuntimeBackend::Sqlite(sb) => sb.path.clone(),
+            RuntimeBackend::Postgres(_) => None,
+        }
     }
 
     /// The shared Postgres connection pool, when this runtime is
@@ -2396,6 +2493,7 @@ impl Runtime {
                 write_conn: Mutex::new(conn),
                 read_pool,
                 crdt: crate::loro_store::LoroStore::new(),
+                path: db_path,
             }),
             manifest: Arc::new(manifest),
             entities,

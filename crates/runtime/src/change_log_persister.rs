@@ -26,6 +26,7 @@
 //! chat-volume workloads this never trips; if it does, the operator
 //! bumps the channel bound or the runtime configures a wider one.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
@@ -70,15 +71,84 @@ const BATCH_LIMIT: usize = 256;
 /// (`BATCH_LIMIT`) and `Flush` barriers skip this window entirely.
 const COALESCE_WINDOW: Duration = Duration::from_millis(2);
 
-/// Default retention for the persisted change log. Bounds disk
-/// growth — the log is append-only and grows linearly with
-/// mutation rate. 100k events at typical row sizes is ~10MB.
-/// Override via `PYLON_CHANGE_LOG_RETAIN`.
+/// Default event-count bound for the persisted change log.
+/// Override via `PYLON_CHANGE_LOG_RETAIN`. The count alone does not
+/// bound disk use: each event stores the full row before and after the
+/// write, so 100k events of 25 KB rows take about 2.4 GB.
 const DEFAULT_RETAIN: u64 = 100_000;
 
+/// Default byte bound for the persisted change log: 256 MiB of stored
+/// event data. Override via `PYLON_CHANGE_LOG_RETAIN_BYTES`.
+const DEFAULT_RETAIN_BYTES: u64 = 256 * 1024 * 1024;
+
 /// How often the prune timer ticks. 5 minutes balances bounded
-/// growth between ticks against not over-running write_conn.
+/// growth between ticks against not over-running write_conn. The first
+/// tick runs on the worker's first batch after boot.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How much of the persisted change log a prune keeps. A prune keeps the
+/// newest events that fit both bounds, so whichever bound deletes more
+/// wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainBounds {
+    /// Most events to keep (`PYLON_CHANGE_LOG_RETAIN`).
+    pub events: u64,
+    /// Most bytes of stored event data to keep
+    /// (`PYLON_CHANGE_LOG_RETAIN_BYTES`).
+    pub bytes: u64,
+}
+
+impl Default for RetainBounds {
+    fn default() -> Self {
+        Self {
+            events: DEFAULT_RETAIN,
+            bytes: DEFAULT_RETAIN_BYTES,
+        }
+    }
+}
+
+impl RetainBounds {
+    /// Read the bounds from the environment. A missing or unparsable
+    /// value uses the default.
+    pub fn from_env() -> Self {
+        Self::parse(
+            std::env::var("PYLON_CHANGE_LOG_RETAIN").ok().as_deref(),
+            std::env::var("PYLON_CHANGE_LOG_RETAIN_BYTES")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(events: Option<&str>, bytes: Option<&str>) -> Self {
+        let read = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
+        let defaults = Self::default();
+        Self {
+            events: read(events).unwrap_or(defaults.events),
+            bytes: read(bytes).unwrap_or(defaults.bytes),
+        }
+    }
+
+    /// `(events, bytes, scan_limit)` as SQL integers. `scan_limit` is
+    /// `events + 1`: the prune query reads at most that many of the
+    /// newest rows, because the row after the first `events` rows is
+    /// always deleted, and every older row with it.
+    pub(crate) fn sql_params(&self) -> (i64, i64, i64) {
+        let clamp = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let events = clamp(self.events);
+        (events, clamp(self.bytes), events.saturating_add(1))
+    }
+}
+
+/// Result of one prune.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PruneOutcome {
+    /// Rows deleted by this prune.
+    pub deleted: u64,
+    /// Events left in the persisted log.
+    pub kept_events: u64,
+    /// Bytes of stored event data left in the persisted log.
+    pub kept_bytes: u64,
+}
 
 /// Observability counters exposed on [`PersisterMetrics`]. Updated
 /// inline; queryable via `Persister::metrics()` for tests + the
@@ -101,6 +171,11 @@ pub struct PersisterMetrics {
     pub prunes_failed: AtomicU64,
     /// Rows deleted across all prunes.
     pub rows_pruned: AtomicU64,
+    /// Events in the persisted log after the last prune.
+    pub log_events: AtomicU64,
+    /// Bytes of stored event data in the persisted log after the last
+    /// prune.
+    pub log_bytes: AtomicU64,
 }
 
 impl PersisterMetrics {
@@ -113,6 +188,8 @@ impl PersisterMetrics {
             prunes_ok: self.prunes_ok.load(Ordering::Relaxed),
             prunes_failed: self.prunes_failed.load(Ordering::Relaxed),
             rows_pruned: self.rows_pruned.load(Ordering::Relaxed),
+            log_events: self.log_events.load(Ordering::Relaxed),
+            log_bytes: self.log_bytes.load(Ordering::Relaxed),
         }
     }
 }
@@ -127,6 +204,8 @@ pub struct PersisterMetricsSnapshot {
     pub prunes_ok: u64,
     pub prunes_failed: u64,
     pub rows_pruned: u64,
+    pub log_events: u64,
+    pub log_bytes: u64,
 }
 
 /// Backend-specific persist + prune surface. Both the SQLite path
@@ -135,8 +214,19 @@ pub struct PersisterMetricsSnapshot {
 /// `pg_change_log_*` directly.
 pub trait ChangeLogBackend: Send + Sync + 'static {
     fn persist_batch(&self, events: &[ChangeEvent]) -> Result<(), String>;
-    fn prune(&self, retain: u64) -> Result<usize, String>;
+    fn prune(&self, retain: RetainBounds) -> Result<PruneOutcome, String>;
     fn name(&self) -> &'static str;
+    /// The local database file, when there is one. The worker checks
+    /// free space on its filesystem after each prune. `None` for
+    /// Postgres and in-memory databases.
+    fn local_db_path(&self) -> Option<PathBuf> {
+        None
+    }
+    /// `(file_bytes, free_bytes)` of the local database file. See
+    /// [`Runtime::sqlite_page_usage`].
+    fn db_page_usage(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// SQLite backend impl. Backed by `Runtime::sqlite_change_log_*`.
@@ -150,13 +240,19 @@ impl ChangeLogBackend for SqliteBackend {
             .sqlite_change_log_persist_batch(events)
             .map_err(|e| e.message)
     }
-    fn prune(&self, retain: u64) -> Result<usize, String> {
+    fn prune(&self, retain: RetainBounds) -> Result<PruneOutcome, String> {
         self.runtime
             .sqlite_change_log_prune(retain)
             .map_err(|e| e.message)
     }
     fn name(&self) -> &'static str {
         "sqlite"
+    }
+    fn local_db_path(&self) -> Option<PathBuf> {
+        self.runtime.db_path().map(PathBuf::from)
+    }
+    fn db_page_usage(&self) -> Option<(u64, u64)> {
+        self.runtime.sqlite_page_usage()
     }
 }
 
@@ -171,10 +267,9 @@ impl ChangeLogBackend for PgBackend {
             .pg_change_log_persist_batch(events)
             .map_err(|e| e.message)
     }
-    fn prune(&self, retain: u64) -> Result<usize, String> {
+    fn prune(&self, retain: RetainBounds) -> Result<PruneOutcome, String> {
         self.runtime
             .pg_change_log_prune(retain)
-            .map(|n| n as usize)
             .map_err(|e| e.message)
     }
     fn name(&self) -> &'static str {
@@ -204,10 +299,7 @@ impl ChangeLogPersister {
         let (tx, rx) = sync_channel::<WorkerMsg>(CHANNEL_BOUND);
         let metrics = Arc::new(PersisterMetrics::default());
         let metrics_for_worker = Arc::clone(&metrics);
-        let retain = std::env::var("PYLON_CHANGE_LOG_RETAIN")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_RETAIN);
+        let retain = RetainBounds::from_env();
         let backend_name = backend.name();
         thread::Builder::new()
             .name(format!("pylon-change-log-persister-{}", backend_name))
@@ -292,9 +384,11 @@ fn worker(
     backend: Arc<dyn ChangeLogBackend>,
     rx: std::sync::mpsc::Receiver<WorkerMsg>,
     metrics: Arc<PersisterMetrics>,
-    retain: u64,
+    retain: RetainBounds,
 ) {
-    let mut last_prune_at = Instant::now();
+    // `None` until the first prune, so a log that grew past its bounds
+    // before a restart is pruned on the first batch after boot.
+    let mut last_prune_at: Option<Instant> = None;
     loop {
         let first = match rx.recv() {
             Ok(m) => m,
@@ -379,34 +473,57 @@ fn worker(
             let _ = ack.send(());
         }
 
-        if last_prune_at.elapsed() >= PRUNE_INTERVAL {
-            last_prune_at = Instant::now();
-            match backend.prune(retain) {
-                Ok(rows) => {
-                    metrics.prunes_ok.fetch_add(1, Ordering::Relaxed);
-                    metrics
-                        .rows_pruned
-                        .fetch_add(rows as u64, Ordering::Relaxed);
-                    if rows > 0 {
-                        tracing::info!(
-                            rows = rows,
-                            retain = retain,
-                            backend = backend.name(),
-                            "[change_log] pruned"
-                        );
-                    }
-                }
-                Err(e) => {
-                    metrics.prunes_failed.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        error = %e,
-                        backend = backend.name(),
-                        "[change_log] prune failed"
-                    );
-                }
-            }
+        if last_prune_at.is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL) {
+            last_prune_at = Some(Instant::now());
+            prune_tick(backend.as_ref(), &metrics, retain);
         }
     }
+}
+
+/// One prune, then a free-space check on the database's filesystem.
+fn prune_tick(backend: &dyn ChangeLogBackend, metrics: &PersisterMetrics, retain: RetainBounds) {
+    let outcome = match backend.prune(retain) {
+        Ok(outcome) => {
+            metrics.prunes_ok.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .rows_pruned
+                .fetch_add(outcome.deleted, Ordering::Relaxed);
+            metrics
+                .log_events
+                .store(outcome.kept_events, Ordering::Relaxed);
+            metrics
+                .log_bytes
+                .store(outcome.kept_bytes, Ordering::Relaxed);
+            if outcome.deleted > 0 {
+                tracing::info!(
+                    rows = outcome.deleted,
+                    kept_events = outcome.kept_events,
+                    kept_bytes = outcome.kept_bytes,
+                    retain_events = retain.events,
+                    retain_bytes = retain.bytes,
+                    backend = backend.name(),
+                    "[change_log] pruned"
+                );
+            }
+            Some(outcome)
+        }
+        Err(e) => {
+            metrics.prunes_failed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                error = %e,
+                backend = backend.name(),
+                "[change_log] prune failed"
+            );
+            None
+        }
+    };
+    let Some(path) = backend.local_db_path() else {
+        return;
+    };
+    let Some(usage) = crate::disk::usage(&path) else {
+        return;
+    };
+    crate::disk::log_if_full(&usage, outcome.as_ref(), backend.db_page_usage());
 }
 
 #[cfg(test)]
@@ -442,8 +559,8 @@ mod tests {
                 .fetch_add(events.len() as u64, Ordering::SeqCst);
             Ok(())
         }
-        fn prune(&self, _retain: u64) -> Result<usize, String> {
-            Ok(0)
+        fn prune(&self, _retain: RetainBounds) -> Result<PruneOutcome, String> {
+            Ok(PruneOutcome::default())
         }
         fn name(&self) -> &'static str {
             "counting"
@@ -572,5 +689,70 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "expected 5 sequential flush barriers to complete in < 100ms, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn retain_bounds_parse_with_defaults() {
+        let d = RetainBounds::parse(None, None);
+        assert_eq!(d.events, 100_000);
+        assert_eq!(d.bytes, 256 * 1024 * 1024);
+        let set = RetainBounds::parse(Some("500"), Some(" 1048576 "));
+        assert_eq!(set.events, 500);
+        assert_eq!(set.bytes, 1_048_576);
+        assert_eq!(RetainBounds::parse(Some("lots"), Some("-1")), d);
+        assert_eq!(
+            RetainBounds {
+                events: u64::MAX,
+                bytes: 7
+            }
+            .sql_params(),
+            (i64::MAX, 7, i64::MAX)
+        );
+        assert_eq!(set.sql_params(), (500, 1_048_576, 501));
+    }
+
+    /// Records the bounds each prune was called with and reports a fixed
+    /// outcome.
+    struct PruneRecorder {
+        calls: std::sync::Mutex<Vec<RetainBounds>>,
+    }
+    impl ChangeLogBackend for PruneRecorder {
+        fn persist_batch(&self, _events: &[ChangeEvent]) -> Result<(), String> {
+            Ok(())
+        }
+        fn prune(&self, retain: RetainBounds) -> Result<PruneOutcome, String> {
+            self.calls.lock().unwrap().push(retain);
+            Ok(PruneOutcome {
+                deleted: 3,
+                kept_events: 7,
+                kept_bytes: 700,
+            })
+        }
+        fn name(&self) -> &'static str {
+            "recorder"
+        }
+    }
+
+    /// The first batch after boot prunes, so a log that outgrew its
+    /// bounds before a restart does not wait for the 5-minute timer.
+    /// The kept size lands in the metrics.
+    #[test]
+    fn first_batch_after_boot_prunes() {
+        let backend = Arc::new(PruneRecorder {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let p = ChangeLogPersister::spawn(Arc::clone(&backend) as Arc<dyn ChangeLogBackend>);
+        p.enqueue(ev(1));
+        assert!(p.flush(Duration::from_secs(5)));
+        // The prune runs after the first flush is acked; a second barrier
+        // waits for that iteration to finish.
+        assert!(p.flush(Duration::from_secs(5)));
+        let calls = backend.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![RetainBounds::from_env()]);
+        let m = p.metrics();
+        assert_eq!(m.prunes_ok, 1);
+        assert_eq!(m.rows_pruned, 3);
+        assert_eq!(m.log_events, 7);
+        assert_eq!(m.log_bytes, 700);
     }
 }
