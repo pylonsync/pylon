@@ -28,10 +28,24 @@ class AsyncStorageQueue implements MutationQueuePersistence {
   private tail: Promise<void> = Promise.resolve();
   private loaded = false;
 
-  constructor(private readonly key: string) {}
+  private discardPending = false;
+  private readonly discardKey: string;
+
+  constructor(private readonly key: string) {
+    this.discardKey = key + ":discard";
+  }
+
+  private async finishDiscard(): Promise<void> {
+    await AsyncStorage.removeItem(this.key);
+    await AsyncStorage.removeItem(this.discardKey);
+    this.discardPending = false;
+  }
 
   async loadAll(): Promise<PendingMutation[]> {
     await this.tail;
+    this.loaded = false;
+    this.discardPending = (await AsyncStorage.getItem(this.discardKey)) !== null;
+    if (this.discardPending) await this.finishDiscard();
     const raw = await AsyncStorage.getItem(this.key);
     const entries = raw === null ? [] : JSON.parse(raw);
     if (!Array.isArray(entries) || entries.some((entry) =>
@@ -52,9 +66,18 @@ class AsyncStorageQueue implements MutationQueuePersistence {
     if (!this.loaded) throw new Error("Cannot save an unread mutation queue");
     const queued = entries.filter((entry) => entry.status !== "applied");
     const data = queued.length ? JSON.stringify(queued) : null;
-    const write = this.tail.then(() =>
-      data === null ? AsyncStorage.removeItem(this.key) : AsyncStorage.setItem(this.key, data),
-    );
+    const write = this.tail.then(async () => {
+      if (this.discardPending) await this.finishDiscard();
+      if (data !== null) return AsyncStorage.setItem(this.key, data);
+      try {
+        await AsyncStorage.removeItem(this.key);
+      } catch {
+        // A reset must survive a failed delete. Record the discard separately
+        // and retry before the next load or save can use the old queue.
+        await AsyncStorage.setItem(this.discardKey, "1");
+        this.discardPending = true;
+      }
+    });
     this.tail = write.catch(() => {});
     return write;
   }

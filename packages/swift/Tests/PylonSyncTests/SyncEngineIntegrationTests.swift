@@ -143,29 +143,63 @@ final class SyncEngineIntegrationTests: XCTestCase {
         XCTAssertEqual(serverRows["Todo"]?.count, 1)
     }
 
-    func testColdPullAcceptsSnapshotRowsAtSequenceZero() async throws {
+    private func zeroSequenceEngine(disk: SQLitePersistence? = nil) async -> SyncEngine {
         let base = URL(string: "http://test.invalid")!
         let transport = MockTransport { request in
+            if request.url?.path == "/api/auth/me" {
+                return (200, Data(#"{"user_id":"u1","tenant_id":null,"is_admin":false,"roles":[]}"#.utf8))
+            }
+            if request.url?.path == "/api/sync/push" { return (503, Data("{}".utf8)) }
             guard request.url?.path == "/api/sync/pull" else { return (404, Data()) }
             let page = request.url?.query?.contains("snapshot_after=next") == true ? "b" : "a"
             var response: [String: Any] = [
                 "snapshot": true, "cursor": ["last_seq": 0], "has_more": page == "a",
                 "changes": [[
                     "seq": 0, "entity": "Todo", "row_id": page, "kind": "insert",
-                    "timestamp": "", "data": ["title": page]
+                    "timestamp": "", "data": ["id": page, "title": page]
                 ]]
             ]
             if page == "a" { response["snapshot_after"] = "next" }
             return (200, try JSONSerialization.data(withJSONObject: response))
         }
         let client = PylonClient(config: PylonClientConfig(baseURL: base), storage: MemoryStorage(), transport: transport)
-        let engine = await SyncEngine(config: SyncEngineConfig(baseURL: base, transport: .poll), client: client)
+        return await SyncEngine(
+            config: SyncEngineConfig(baseURL: base, transport: .poll),
+            client: client,
+            persistence: disk
+        )
+    }
+
+    func testColdPullAcceptsSnapshotRowsAtSequenceZero() async throws {
+        let engine = await zeroSequenceEngine()
         await engine.pull()
         let store = await engine.store
         XCTAssertEqual(store.get("Todo", id: "a")?["title"]?.stringValue, "a")
         XCTAssertEqual(store.get("Todo", id: "b")?["title"]?.stringValue, "b")
         let cursor = await engine.currentCursor()
         XCTAssertEqual(cursor.last_seq, 0)
+    }
+
+    func testRepeatedSnapshotKeepsPendingWrites() async throws {
+        let disk = try SQLitePersistence(path: ":memory:")
+        let engine = await zeroSequenceEngine(disk: disk)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        let store = await engine.store
+        try await engine.update("Todo", id: "a", ["title": "draft"])
+        try await engine.delete("Todo", id: "b")
+        XCTAssertEqual(store.get("Todo", id: "a")?["title"]?.stringValue, "draft")
+        XCTAssertNil(store.get("Todo", id: "b"))
+        // Simulate the completed disk write from optimisticDelete.
+        try await disk.persist(ChangeEvent(seq: 0, entity: "Todo", row_id: "b", kind: .delete))
+        await engine.pull()
+        let pending = await engine.mutations.pending()
+        XCTAssertEqual(pending.count, 2)
+        XCTAssertEqual(store.get("Todo", id: "a")?["title"]?.stringValue, "draft")
+        XCTAssertNil(store.get("Todo", id: "b"))
+        let rows = try await disk.loadAllRows()
+        XCTAssertEqual(rows["Todo"]?.compactMap { $0["id"]?.stringValue }, ["a"])
+        await engine.stop()
     }
 
     func testPullAdvancesCursor() async throws {

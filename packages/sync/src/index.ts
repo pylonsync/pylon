@@ -2447,6 +2447,7 @@ export class SyncEngine {
     opts: { wipeMutations?: boolean },
   ): Promise<void> {
     const wipeMutations = opts.wipeMutations === true;
+    let queueReset: Promise<void> | undefined;
     this.cursor = { last_seq: 0 };
     this.logEpoch = null;
     // The replica is about to be wiped and will re-pull from 0 (org switch,
@@ -2480,10 +2481,9 @@ export class SyncEngine {
       // backend). persistence.clear() deliberately leaves MUTATIONS_STORE
       // alone for the 410 path, so this is the only site that drops them.
       this.mutations.clearAll();
-      // Keep clearing the replica even if the adapter reported a disk error.
-      if (this.persistence?.mutationQueue) {
-        await this.mutations.whenSaved().catch(() => {});
-      }
+      // Clear cached rows even if the queue reset fails. Report the failure
+      // after both the local replica and the follower tabs receive the reset.
+      if (this.persistence?.mutationQueue) queueReset = this.mutations.whenSaved();
     }
     // The cache is now empty. The next pull will start from 0 and
     // return a full snapshot — that's a true cold start, so the
@@ -2520,6 +2520,7 @@ export class SyncEngine {
     if (this.isMultiTabLeader) {
       this.broadcastToTabs({ type: "reset", wipeMutations });
     }
+    if (queueReset) await queueReset;
   }
 
   /**
@@ -4902,7 +4903,7 @@ export class SyncEngine {
       // Only a still-pending operation depends on the disk write for success.
       if (this.persistence?.mutationQueue) {
         try {
-          await this.mutations.whenSaved();
+          await this.mutations.whenSaved(opId);
         } catch (error) {
           if (this.mutations.get(opId)?.status === "pending") throw error;
         }

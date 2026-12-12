@@ -624,20 +624,27 @@ export class MutationQueue {
   }
 
   private lastSave: Promise<void> = Promise.resolve();
+  private lastSnapshot: Promise<void> = this.lastSave;
+  private readonly deltaSaves = new Map<string, Promise<void>>();
 
-  /** Wait for the most recent queue write. Backends must preserve write order. */
-  whenSaved(): Promise<void> {
-    return this.lastSave;
+  /** An unrelated delta cannot confirm a write. A full save covers every entry. */
+  whenSaved(opId?: string): Promise<void> {
+    return opId === undefined ? this.lastSave : this.deltaSaves.get(opId) ?? this.lastSnapshot;
   }
 
   private flush(upserts?: PendingMutation[], removedIds: string[] = []): void {
     if (!this.persistence) return;
     // Copy mutable status/owner fields before handing data to an async backend.
-    const write = upserts && this.persistence.saveChanges
-      ? this.persistence.saveChanges(upserts.map((m) => ({ ...m })), removedIds)
-      : this.persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
-    this.lastSave = write;
-    write.catch((err) => {
+    if (upserts && this.persistence.saveChanges) {
+      this.lastSave = this.persistence.saveChanges(upserts.map((m) => ({ ...m })), removedIds);
+      for (const entry of upserts) this.deltaSaves.set(entry.id, this.lastSave);
+      for (const id of removedIds) this.deltaSaves.delete(id);
+    } else {
+      this.lastSave = this.persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
+      this.lastSnapshot = this.lastSave;
+      this.deltaSaves.clear();
+    }
+    this.lastSave.catch((err) => {
       console.warn("[sync] mutation-queue persist failed:", err);
     });
   }

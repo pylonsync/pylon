@@ -2,17 +2,22 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { SyncEngine } from "@pylonsync/sync";
 
 let full = false;
+let rejectDiscard = false;
 const disk = new Map<string, string>();
 mock.module("@react-native-async-storage/async-storage", () => ({
   default: {
     getAllKeys: async () => [...disk.keys()],
     getItem: async (key: string) => disk.get(key) ?? null,
     setItem: async (key: string, value: string) => {
+      if (rejectDiscard && key.endsWith(":discard")) throw new Error("discard failed");
       if (full && key.endsWith(":mutations")) throw new Error("storage full");
       await Bun.sleep(5);
       disk.set(key, value);
     },
-    removeItem: async (key: string) => { disk.delete(key); },
+    removeItem: async (key: string) => {
+      if (full && key.endsWith(":mutations")) throw new Error("remove failed");
+      disk.delete(key);
+    },
   },
 }));
 const { AsyncStorageReplicaPersistence } = await import("./replica-persistence");
@@ -23,6 +28,7 @@ afterEach(() => {
   engine?.stop();
   globalThis.fetch = original;
   full = false;
+  rejectDiscard = false;
   disk.clear();
 });
 
@@ -119,5 +125,34 @@ test("an acknowledged write leaves no pending copy on restart", async () => {
 
   const replayed = await start("u1");
   expect(replayed).toEqual([]);
+  expect(engine.outbox().pending).toEqual([]);
+});
+
+test("an account reset records a discard if queue deletion fails", async () => {
+  await start("u1");
+  await engine.insert("Note", { title: "discard" });
+  full = true;
+  await engine.resetReplica({ wipeMutations: true });
+  engine.stop();
+  full = false;
+  const pushes = await start("u1");
+  await engine.push();
+  expect(pushes).toEqual([]);
+  expect(engine.outbox().pending).toEqual([]);
+});
+
+test("a reset reports failure if storage cannot delete or record the discard", async () => {
+  await start("u1");
+  const id = await engine.insert("Note", { title: "discard" });
+  full = true;
+  rejectDiscard = true;
+  await expect(engine.resetReplica({ wipeMutations: true })).rejects.toThrow("discard failed");
+  expect(engine.store.get("Note", id)).toBeNull();
+  full = false;
+  rejectDiscard = false;
+  await engine.resetReplica({ wipeMutations: true });
+  engine.stop();
+  const pushes = await start("u1");
+  expect(pushes).toEqual([]);
   expect(engine.outbox().pending).toEqual([]);
 });

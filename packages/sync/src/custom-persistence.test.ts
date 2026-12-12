@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   SyncEngine,
+  type PendingMutation,
   type ReplicaPersistence,
   type Row,
   type SyncCursor,
@@ -180,4 +181,33 @@ test("a failed snapshot deletion keeps the last durable cursor for restart", asy
   expect(pulls).toEqual(["4", "4"]);
   expect(mem.entities.get("Workout")?.has("old")).toBe(false);
   expect(mem.cursor.last_seq).toBe(9);
+});
+
+test("a successful queue delta cannot hide a prior failed save", async () => {
+  const written: string[] = [];
+  const mem = Object.assign(new MemoryPersistence(), {
+    mutationQueue: {
+      async loadAll() { return []; },
+      async saveAll() {},
+      async saveChanges(entries: PendingMutation[]) {
+        if (entries[0].change.data?.title === "a") throw new Error("write a failed");
+        written.push(String(entries[0].change.data?.title));
+      },
+    },
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/auth/me") return Response.json({ user_id: "u1" });
+    if (path === "/api/sync/push") throw new TypeError("offline");
+    return Response.json({ changes: [], cursor: { last_seq: 1 }, has_more: false });
+  }) as typeof fetch;
+  engine = new SyncEngine({ persistence: mem, transport: "poll", multiTab: false, baseUrl: "http://test.invalid" });
+  await engine.start();
+  const results = await Promise.allSettled([
+    engine.insert("Note", { title: "a" }),
+    engine.insert("Note", { title: "b" }),
+  ]);
+  expect(written).toEqual(["b"]);
+  expect(results[0]).toMatchObject({ status: "rejected", reason: new Error("write a failed") });
+  expect(results[1].status).toBe("fulfilled");
 });
