@@ -34,11 +34,11 @@ pub use routes::crdt::{apply_crdt_update, CrdtApplied, CrdtApplyDeps, CrdtApplyE
 pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuthGate};
 pub use routes::rooms::{check_room_access, row_room, RoomDenied};
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use logged_write::{
-    broadcast_events, insert_with_event, transact_logged, update_with_event, write_logged,
-    StoreResolver, TransactError,
+    broadcast_events, transact_logged, write_logged, ChangeRecorder, RecordingStore, StoreResolver,
+    TransactError,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use org_resync::{resync_federated_orgs, OrgResync, ResyncError};
 
 // ---------------------------------------------------------------------------
@@ -2726,24 +2726,8 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
 /// subscribers need it to decide delivery. `Ok(false)` when the row is
 /// already gone.
 fn purge_row(ctx: &RouterContext, entity: &str, id: &str) -> Result<bool, DataError> {
-    let (deleted, events) = write_logged(ctx.store, ctx.change_log, |tx| {
-        let snapshot = tx.get_by_id(entity, id)?;
-        if !tx.delete(entity, id)? {
-            return Ok::<_, DataError>((false, Vec::new()));
-        }
-        let event = pylon_sync::ChangeRecord::Delete { snapshot }.into_event(entity, id);
-        Ok((true, vec![event]))
-    })?;
-    for event in &events {
-        broadcast_change(
-            ctx.notifier,
-            event.seq,
-            entity,
-            id,
-            event.kind.clone(),
-            event.data.as_ref(),
-        );
-    }
+    let (deleted, events) = write_logged(ctx.store, ctx.change_log, |tx| tx.delete(entity, id))?;
+    broadcast_events(ctx.notifier, ctx.store, &events);
     Ok(deleted)
 }
 
@@ -3974,15 +3958,18 @@ mod auth_gate_tests {
     // without wiring up a real runtime.
     // -----------------------------------------------------------------------
 
-    struct StubDataStore {
+    pub(crate) struct StubDataStore {
         manifest: AppManifest,
         user_row: Option<serde_json::Value>,
+        /// Whether the row an insert writes (`stub-id`) reads back.
+        inserts_readable: bool,
     }
     impl StubDataStore {
         fn empty(manifest: AppManifest) -> Self {
             Self {
                 manifest,
                 user_row: None,
+                inserts_readable: true,
             }
         }
 
@@ -3990,6 +3977,15 @@ mod auth_gate_tests {
             Self {
                 manifest,
                 user_row: Some(user_row),
+                inserts_readable: true,
+            }
+        }
+
+        /// A store whose inserted row cannot be read back.
+        pub(crate) fn unreadable_inserts(manifest: AppManifest) -> Self {
+            Self {
+                inserts_readable: false,
+                ..Self::empty(manifest)
             }
         }
     }
@@ -4009,6 +4005,9 @@ mod auth_gate_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            if id == "stub-id" && self.inserts_readable {
+                return Ok(Some(serde_json::json!({ "id": "stub-id" })));
+            }
             let user_entity = &self.manifest.auth.user.entity;
             Ok(self.user_row.as_ref().and_then(|row| {
                 (entity == user_entity
@@ -9491,42 +9490,55 @@ mod consolidation_tests {
         assert_eq!(snapshot["ownerId"], "u1");
     }
 
-    /// Insert and Update events that the pipeline emits MUST carry
-    /// the full post-write row (insert/update) or pre-delete snapshot
-    /// (delete), not just the caller's partial payload. With the
-    /// StubDataStore, `get_by_id` returns None so the pipeline takes
-    /// the "reread missed" branch and emits seq=0 — but the after-
-    /// hook still fires with the hook_data fallback. This pins the
-    /// pipeline's after-hook-on-missing-reread contract.
+    /// An insert whose row cannot be read back fails: its change event
+    /// cannot carry the row as stored, and a write is never committed
+    /// without its event. No hook runs after it and nothing is broadcast.
     #[test]
-    fn insert_fires_after_hook_with_payload_when_reread_misses() {
+    fn insert_whose_row_cannot_be_read_back_fails() {
+        struct CapturingNotifier {
+            events: std::sync::Mutex<Vec<pylon_sync::ChangeEvent>>,
+        }
+        impl ChangeNotifier for CapturingNotifier {
+            fn notify(&self, event: &pylon_sync::ChangeEvent) {
+                self.events.lock().unwrap().push(event.clone());
+            }
+            fn notify_presence(&self, _: &str) {}
+        }
         let hooks = PipelineHooks::new();
         let admin = AuthContext::admin();
-        with_ctx_hooks(true, &admin, &hooks, |ctx| {
-            let mctx = MutationCtx::from_router(ctx);
-            let outcome = apply_mutation(
-                &mctx,
-                MutationOp::Insert {
-                    entity: "Post",
-                    data: &serde_json::json!({"title": "Hello"}),
-                },
-            )
-            .expect("insert succeeds for admin");
-            // StubDataStore mints id="stub-id" + returns None on
-            // get_by_id, so post_row stays None and seq stays 0.
-            assert_eq!(outcome.row_id, "stub-id");
-            assert!(outcome.row.is_none());
-        });
+        let store = auth_gate_tests::StubDataStore::unreadable_inserts(empty_manifest());
+        let policy_engine = PolicyEngine::from_manifest(store.manifest());
+        let change_log = ChangeLog::new();
+        let notifier = CapturingNotifier {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let mctx = MutationCtx {
+            store: &store,
+            change_log: &change_log,
+            notifier: &notifier,
+            policy: &policy_engine,
+            plugin_hooks: &hooks,
+            auth: &admin,
+            bypass_policy: false,
+        };
+        let err = apply_mutation(
+            &mctx,
+            MutationOp::Insert {
+                entity: "Post",
+                data: &serde_json::json!({"title": "Hello"}),
+            },
+        )
+        .err()
+        .expect("the insert must fail");
         assert!(
-            hooks
-                .before_insert
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= 1,
+            matches!(&err, crate::mutate::MutationError::Store { code, .. } if code == "ROW_MISSING_AFTER_WRITE"),
+            "{err:?}"
         );
-        assert!(
-            hooks.after_insert.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "after_insert must fire from the hook_data fallback when reread misses",
+        assert_eq!(
+            hooks.after_insert.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
+        assert!(notifier.events.lock().unwrap().is_empty());
     }
 
     /// `/api/sync/push` partial-failure batch maps per-op results

@@ -116,8 +116,7 @@ impl LifecycleHarness {
             |tx| -> Result<_, pylon_http::DataError> {
                 let stored_id = tx.insert(entity, &row)?;
                 assert_eq!(stored_id, id, "explicit id should round-trip");
-                let event = ChangeRecord::Insert { row: row.clone() }.into_event(entity, id);
-                Ok(((), vec![event]))
+                Ok(())
             },
         )
         .expect("logged insert");

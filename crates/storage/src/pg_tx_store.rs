@@ -1341,22 +1341,36 @@ impl<'a> DataStore for PgTxStore<'a> {
     }
 
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
+        self.delete_returning(entity, id)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Locks as an update does (the row's CRDT doc, then the row) before
+    /// reading the row and deleting it with its search and CRDT records.
+    fn delete_returning(
+        &self,
+        entity: &str,
+        id: &str,
+    ) -> Result<(bool, Option<serde_json::Value>), DataError> {
         let manifest = self.manifest;
-        if self.entity_is_crdt(entity) {
-            let hook = self
-                .crdt_hook
-                .as_ref()
-                .expect("entity_is_crdt implies hook present")
-                .clone();
-            let deleted = self.with_tx(|tx| -> Result<bool, DataError> {
+        let crdt = self
+            .crdt_hook
+            .clone()
+            .filter(|_| self.entity_is_crdt(entity));
+        let result = self.with_tx(|tx| {
+            if crdt.is_some() {
+                lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            }
+            let before = tx_lock_row(tx, entity, id)?;
+            if let Some(hook) = &crdt {
                 hook.before_delete(tx, entity, id)?;
-                tx_delete(tx, manifest, entity, id)
-            })?;
+            }
+            Ok((tx_delete(tx, manifest, entity, id)?, before))
+        })?;
+        if crdt.is_some() {
             self.record_crdt_touched(entity, id);
-            Ok(deleted)
-        } else {
-            self.with_tx(|tx| tx_delete(tx, manifest, entity, id))
         }
+        Ok(result)
     }
 
     fn lookup(

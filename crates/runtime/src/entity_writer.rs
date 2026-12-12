@@ -8,7 +8,7 @@ use pylon_http::DataStore;
 use pylon_policy::PolicyEngine;
 use pylon_router::mutate::{self, MutationCtx, MutationError, MutationOp};
 use pylon_router::ChangeNotifier;
-use pylon_sync::{ChangeLog, ChangeRecord};
+use pylon_sync::ChangeLog;
 
 use crate::datastore::PluginHooksAdapter;
 use crate::Runtime;
@@ -110,7 +110,6 @@ impl EntityWriter {
                         fence.shard, fence.epoch
                     )));
                 }
-                let prev = tx.get_by_id(entity, id)?;
                 // Plugins run as on the entity API.
                 let hooked = crate::datastore::HookEnforcingDataStore::new(
                     tx,
@@ -120,33 +119,9 @@ impl EntityWriter {
                 if !hooked.update(entity, id, fields)? {
                     return Err(WriteError::Refused("no such row".into()));
                 }
-                let events = match tx.get_by_id(entity, id)? {
-                    Some(row)
-                        if !pylon_router::update_is_noop(
-                            tx.manifest(),
-                            entity,
-                            prev.as_ref(),
-                            &row,
-                        ) =>
-                    {
-                        vec![ChangeRecord::Update { row, prev }.into_event(entity, id)]
-                    }
-                    _ => Vec::new(),
-                };
-                Ok(((), events))
+                Ok(())
             })?;
-        for ev in &events {
-            pylon_router::broadcast_change_with_crdt(
-                self.notifier.as_ref(),
-                self.runtime.as_ref(),
-                ev.seq,
-                &ev.entity,
-                &ev.row_id,
-                ev.kind.clone(),
-                ev.data.as_ref(),
-                ev.prev_data.as_ref(),
-            );
-        }
+        pylon_router::broadcast_events(self.notifier.as_ref(), self.runtime.as_ref(), &events);
         Ok(())
     }
 

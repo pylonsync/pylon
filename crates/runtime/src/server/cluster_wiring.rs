@@ -230,10 +230,7 @@ mod change_log_wiring_tests {
             rt.as_ref(),
             &change_log,
             |tx| -> Result<_, pylon_http::DataError> {
-                let id = tx.insert("T", &serde_json::json!({ "x": "1" }))?;
-                let row = tx.get_by_id("T", &id)?.expect("the inserted row");
-                let event = pylon_sync::ChangeRecord::Insert { row }.into_event("T", &id);
-                Ok(((), vec![event]))
+                tx.insert("T", &serde_json::json!({ "x": "1" }))
             },
         )
         .unwrap();

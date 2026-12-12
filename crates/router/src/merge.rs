@@ -111,19 +111,15 @@ pub fn transfer_user_ownership(
         let moved = crate::write_logged(store, change_log, |tx| {
             let rows = tx.query_filtered(&entity, &json!({ &field: from_user_id }))?;
             let patch = json!({ &field: to_user_id });
-            let mut events = Vec::new();
             let mut moved = 0usize;
             for id in rows.iter().filter_map(|row| row.get("id")?.as_str()) {
-                let (updated, event) =
-                    crate::update_with_event(tx, &entity, id, |tx| tx.update(&entity, id, &patch))?;
-                moved += usize::from(updated);
-                events.extend(event);
+                moved += usize::from(tx.update(&entity, id, &patch)?);
             }
-            Ok::<_, pylon_http::DataError>((moved, events))
+            Ok::<_, pylon_http::DataError>(moved)
         });
         match moved {
             Ok((moved, events)) => {
-                crate::broadcast_events(notifier, &events);
+                crate::broadcast_events(notifier, store, &events);
                 if moved > 0 {
                     result.rows_updated += moved;
                     result.touched.push((entity, field, moved));

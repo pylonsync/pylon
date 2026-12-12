@@ -216,8 +216,8 @@ pub trait DataStore: Send + Sync {
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError>;
 
-    /// Insert a row; returns its id and the row as stored (`None` when it
-    /// could not be read back). The default reads the row after the
+    /// Insert a row; returns its id and the row as stored (`None` when no
+    /// row has the id after the insert). The default reads the row after the
     /// insert; a store that can return it from the insert itself overrides
     /// this.
     fn insert_returning(
@@ -226,7 +226,7 @@ pub trait DataStore: Send + Sync {
         data: &serde_json::Value,
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let id = self.insert(entity, data)?;
-        let row = self.get_by_id(entity, &id).ok().flatten();
+        let row = self.get_by_id(entity, &id)?;
         Ok((id, row))
     }
 
@@ -240,12 +240,25 @@ pub trait DataStore: Send + Sync {
         id: &str,
         data: &serde_json::Value,
     ) -> Result<Option<UpdatedRow>, DataError> {
-        let before = self.get_by_id(entity, id).ok().flatten();
+        let before = self.get_by_id(entity, id)?;
         if !self.update(entity, id, data)? {
             return Ok(None);
         }
-        let after = self.get_by_id(entity, id).ok().flatten();
+        let after = self.get_by_id(entity, id)?;
         Ok(Some(UpdatedRow { before, after }))
+    }
+
+    /// Delete a row; returns whether a row was deleted and the row as
+    /// stored before the delete. The default reads the row, then deletes
+    /// it; a store that can lock the row first overrides this, so a
+    /// concurrent write cannot change the row in between.
+    fn delete_returning(
+        &self,
+        entity: &str,
+        id: &str,
+    ) -> Result<(bool, Option<serde_json::Value>), DataError> {
+        let before = self.get_by_id(entity, id)?;
+        Ok((self.delete(entity, id)?, before))
     }
 
     /// Insert rows of one entity, in order; returns their ids. The
@@ -497,6 +510,18 @@ pub trait DataStore: Send + Sync {
         Err(DataError {
             code: "NOT_SUPPORTED".into(),
             message: "this store has no write transactions".into(),
+        })
+    }
+
+    /// The change events of this transaction's entity writes so far, and
+    /// clears them. Each write method of a transaction store records its
+    /// event as it writes. An error means a write's event could not be
+    /// built (a failed read after the write): the transaction must not
+    /// commit, even when the caller handled the write's own error.
+    fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "only a transaction store records change events".into(),
         })
     }
 

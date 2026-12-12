@@ -6,7 +6,7 @@
 use crate::{
     chrono_now_iso, json_error, json_error_safe, parse_json, require_global_admin, RouterContext,
 };
-use pylon_http::{DataError, HttpMethod};
+use pylon_http::HttpMethod;
 
 pub(crate) fn handle(
     ctx: &RouterContext,
@@ -121,12 +121,11 @@ pub(crate) fn handle(
                 // each imported row reaches the change log and live
                 // subscribers.
                 let logged = crate::write_logged(ctx.store, ctx.change_log, |tx| {
-                    let (_, event) = crate::insert_with_event(tx, entity_name, &data)?;
-                    Ok::<_, DataError>(((), vec![event]))
+                    tx.insert(entity_name, &data)
                 });
                 match logged {
-                    Ok(((), events)) => {
-                        crate::broadcast_events(ctx.notifier, &events);
+                    Ok((_, events)) => {
+                        crate::broadcast_events(ctx.notifier, ctx.store, &events);
                         inserted += 1;
                     }
                     Err(_) => failed += 1,

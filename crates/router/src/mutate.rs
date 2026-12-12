@@ -10,14 +10,15 @@
 //! 2. policy check (action-specific: insert / update / delete)
 //! 3. plugin `before_*` hook (can deny or mutate the payload)
 //! 4. store mutation
-//! 5. post-write reread (full row for insert/update; pre-delete
-//!    snapshot is captured at step 1 for delete)
-//! 6. typed change-log append via [`ChangeRecord`]
-//! 7. JSON + CRDT broadcast (skipped when reread missed)
+//! 5. post-write reread, for the response and the `after_*` hook
+//! 6. COMMIT, with the change events the transaction store recorded
+//!    (see [`crate::ChangeRecorder`])
+//! 7. JSON + CRDT broadcast
 //! 8. plugin `after_*` hook
 //!
-//! Callers receive a [`MutationOutcome`] carrying the assigned seq,
-//! the full row (None when the reread missed), and the change kind.
+//! Callers receive a [`MutationOutcome`] carrying the assigned seq
+//! (0 when the write logged nothing, such as an update that left the
+//! row as it was), the full row, and the change kind.
 //! Per-op envelopes (`/api/sync/push`, `/api/batch`) map this
 //! directly to their wire shape.
 
@@ -25,7 +26,7 @@ use crate::{broadcast_change_with_crdt, ChangeNotifier, PluginHookOps, RouterCon
 use pylon_auth::AuthContext;
 use pylon_http::DataStore;
 use pylon_policy::{PolicyEngine, PolicyResult};
-use pylon_sync::{ChangeEvent, ChangeKind, ChangeLog, ChangeRecord};
+use pylon_sync::{ChangeKind, ChangeLog};
 
 /// One mutation the pipeline knows how to apply. Carries everything
 /// the pipeline needs — no further request parsing happens inside.
@@ -199,10 +200,7 @@ impl<'a> MutationCtx<'a> {
 /// depending on which step failed.
 pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutcome, MutationError> {
     let (written, events) = crate::write_logged(ctx.store, ctx.change_log, |tx| {
-        let tx_ctx = MutationCtx { store: tx, ..*ctx };
-        let written = write_one(&tx_ctx, op)?;
-        let events = written.event.clone().into_iter().collect();
-        Ok::<_, MutationError>((written, events))
+        write_one(&MutationCtx { store: tx, ..*ctx }, op)
     })?;
     let Written {
         entity,
@@ -236,7 +234,25 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
         }
     };
 
-    let Some(event) = events.into_iter().next() else {
+    // A `before_*` hook may write other rows: every event is broadcast,
+    // and the outcome takes this row's.
+    for event in &events {
+        broadcast_change_with_crdt(
+            ctx.notifier,
+            ctx.store,
+            event.seq,
+            &event.entity,
+            &event.row_id,
+            event.kind.clone(),
+            event.data.as_ref(),
+            event.prev_data.as_ref(),
+        );
+    }
+    let Some(event) = events
+        .into_iter()
+        .rev()
+        .find(|e| e.entity == entity && e.row_id == row_id)
+    else {
         // No event: an update that changed nothing, or an insert/update
         // whose reread missed (a concurrent delete fires its own event).
         // The write succeeded, so the after-hook still fires. `seq: 0`
@@ -256,16 +272,6 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
             kind,
         });
     };
-    broadcast_change_with_crdt(
-        ctx.notifier,
-        ctx.store,
-        event.seq,
-        &entity,
-        &row_id,
-        event.kind.clone(),
-        event.data.as_ref(),
-        event.prev_data.as_ref(),
-    );
     after_hooks();
     Ok(MutationOutcome {
         seq: event.seq,
@@ -282,13 +288,10 @@ struct Written {
     kind: ChangeKind,
     post_row: Option<serde_json::Value>,
     after_fallback: Option<serde_json::Value>,
-    /// The unnumbered change event. `None` for an update that changed
-    /// nothing and for an insert/update whose reread missed.
-    event: Option<ChangeEvent>,
 }
 
-/// Pre-read, policy gate, `before_*` hook, write, reread, and the change
-/// event, all through `ctx.store`: the write transaction.
+/// Pre-read, policy gate, `before_*` hook, write, and reread, all through
+/// `ctx.store`: the write transaction, which records the change event.
 fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError> {
     let entity = op.entity().to_string();
     let kind = op.change_kind();
@@ -431,7 +434,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                     code: e.code,
                     message: e.message,
                 })?;
-            let post = reread(ctx.store, ent, &id);
+            let post = reread(ctx.store, ent, &id)?;
             (id, post, Some(hook_data))
         }
         MutationOp::Update {
@@ -452,7 +455,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
             }
             match ctx.store.update(ent, row_id, &hook_data) {
                 Ok(true) => {
-                    let post = reread(ctx.store, ent, row_id);
+                    let post = reread(ctx.store, ent, row_id)?;
                     (row_id.to_string(), post, Some(hook_data))
                 }
                 Ok(false) => return Err(MutationError::NotFound),
@@ -512,7 +515,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
             }
             match ctx.store.link(ent, row_id, relation, target_id) {
                 Ok(true) => {
-                    let post = reread(ctx.store, ent, row_id);
+                    let post = reread(ctx.store, ent, row_id)?;
                     (row_id.to_string(), post, Some(hook_data))
                 }
                 Ok(false) => return Err(MutationError::NotFound),
@@ -544,7 +547,7 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
             }
             match ctx.store.unlink(ent, row_id, relation) {
                 Ok(true) => {
-                    let post = reread(ctx.store, ent, row_id);
+                    let post = reread(ctx.store, ent, row_id)?;
                     (row_id.to_string(), post, Some(hook_data))
                 }
                 Ok(false) => return Err(MutationError::NotFound),
@@ -558,59 +561,12 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
         }
     };
 
-    // Typed change-log append. Insert/Update need the post_row;
-    // Delete needs the pre-delete snapshot. When post_row is None for
-    // insert/update (concurrent delete), skip both append and
-    // broadcast — the concurrent delete fires its own event.
-    //
-    // Update events carry `prev_data` so the per-subscriber broadcast
-    // filter can synthesize a Delete tombstone for clients whose
-    // read policy passed pre-update but denies post-update (e.g.
-    // ownership transferred away). Without this, those subscribers
-    // would silently lose visibility of the update and keep the
-    // stale row in their local replica.
-    // No-op suppression: an update that left the row identical has
-    // nothing to replicate — skip the change-log append and the
-    // broadcast (see `update_is_noop`). The write itself succeeded, so
-    // the after_update hook still fires and the caller still gets the
-    // row back; `seq: 0` matches the concurrent-delete path's "no event
-    // was logged" convention (a 0 seq never advances client cursors).
-    if matches!(kind, ChangeKind::Update) {
-        if let Some(post) = post_row.as_ref() {
-            if crate::update_is_noop(ctx.store.manifest(), &entity, pre_row.as_ref(), post) {
-                return Ok(Written {
-                    entity,
-                    row_id,
-                    kind,
-                    post_row,
-                    after_fallback,
-                    event: None,
-                });
-            }
-        }
-    }
-
-    let record: Option<ChangeRecord> = match kind {
-        ChangeKind::Insert => post_row
-            .as_ref()
-            .map(|r| ChangeRecord::Insert { row: r.clone() }),
-        ChangeKind::Update => post_row.as_ref().map(|r| ChangeRecord::Update {
-            row: r.clone(),
-            prev: pre_row.clone(),
-        }),
-        ChangeKind::Delete => Some(ChangeRecord::Delete {
-            snapshot: post_row.clone(),
-        }),
-    };
-
-    let event = record.map(|record| record.into_event(&entity, &row_id));
     Ok(Written {
         entity,
         row_id,
         kind,
         post_row,
         after_fallback,
-        event,
     })
 }
 
@@ -629,33 +585,21 @@ fn relation_field(store: &dyn DataStore, entity: &str, relation: &str) -> Option
         .map(|r| r.field.clone())
 }
 
-/// Re-read a row after a successful insert/update. The three
-/// outcomes flatten to `Option`:
-///
-/// - `Ok(Some(row))` → full row available; broadcast it.
-/// - `Ok(None)`      → row was concurrently deleted between our
-///                     write and the reread. Skip the broadcast.
-/// - `Err(_)`        → read-side outage. Skip the broadcast rather
-///                     than falling back to the caller's partial
-///                     payload (which would trip the per-tenant
-///                     policy filter on every subscriber).
-fn reread(store: &dyn DataStore, entity: &str, id: &str) -> Option<serde_json::Value> {
-    match store.get_by_id(entity, id) {
-        Ok(Some(row)) => Some(row),
-        Ok(None) => {
-            tracing::warn!(
-                "[mutate] post-write reread returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::warn!(
-                "[mutate] post-write reread failed for {entity}/{id} ({}): skipping broadcast",
-                e.message
-            );
-            None
-        }
-    }
+/// Re-read a row after a successful insert/update, for the response and
+/// the `after_*` hook. `None` when the row is gone (a `before_*` hook's
+/// own write, say); a failed read fails the write, as the store's event
+/// capture would.
+fn reread(
+    store: &dyn DataStore,
+    entity: &str,
+    id: &str,
+) -> Result<Option<serde_json::Value>, MutationError> {
+    store
+        .get_by_id(entity, id)
+        .map_err(|e| MutationError::Store {
+            code: e.code,
+            message: e.message,
+        })
 }
 
 /// Map a [`MutationError`] to a (status, error code, message) triple
