@@ -3941,6 +3941,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "tenantId".into(),
@@ -3955,6 +3956,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 ..Default::default()
@@ -4013,6 +4015,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         let manifest = pylon_kernel::AppManifest {
             manifest_version: pylon_kernel::MANIFEST_VERSION,

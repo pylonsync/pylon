@@ -508,6 +508,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 

@@ -322,6 +322,7 @@ mod change_log_wiring_tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 indexes: vec![],
                 relations: vec![],
