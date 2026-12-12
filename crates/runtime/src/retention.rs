@@ -493,6 +493,10 @@ mod tests {
         );
     }
 
+    /// The Postgres tests drop and recreate the same tables; they run
+    /// one at a time.
+    static PG_TABLES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sqlite_sweep_handles_ties_and_the_cutoff_second() {
         tie_and_boundary(Arc::new(crate::Runtime::in_memory(manifest()).unwrap()));
@@ -504,6 +508,7 @@ mod tests {
             eprintln!("skipping: PYLON_TEST_PG_URL not set");
             return;
         };
+        let _tables = PG_TABLES.lock().unwrap_or_else(|e| e.into_inner());
         let m = manifest();
         let mut adapter =
             pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
@@ -529,6 +534,7 @@ mod tests {
             eprintln!("skipping: PYLON_TEST_PG_URL not set");
             return;
         };
+        let _tables = PG_TABLES.lock().unwrap_or_else(|e| e.into_inner());
         let m = manifest();
         let mut adapter =
             pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();

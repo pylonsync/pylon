@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::change_log_persister::PruneOutcome;
+use crate::change_log_pruner::PruneOutcome;
 
 /// Used share of the filesystem above which the check logs a warning.
 pub const WARN_RATIO: f64 = 0.80;

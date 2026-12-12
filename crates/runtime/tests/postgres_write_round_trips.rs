@@ -248,6 +248,7 @@ fn a_write_costs_a_fixed_number_of_statements_per_row() {
              DROP TABLE IF EXISTS _pylon_crdt_updates CASCADE;
              DROP TABLE IF EXISTS _pylon_audit_events CASCADE;
              DROP TABLE IF EXISTS pylon_change_log CASCADE;
+             DROP TABLE IF EXISTS pylon_change_head CASCADE;
              DROP SEQUENCE IF EXISTS pylon_change_seq;",
         )
         .unwrap();
@@ -301,8 +302,17 @@ fn a_write_costs_a_fixed_number_of_statements_per_row() {
         wire.counts()
     };
     let once_per_mutation = |counts: &Counts| {
-        // The change-log seqs and the audit rows.
-        assert_eq!(counts.run_matching("pylon_change_seq"), 1, "{counts:#?}");
+        // The change-log numbers, its rows, and the audit rows.
+        assert_eq!(
+            counts.run_matching("UPDATE pylon_change_head"),
+            1,
+            "{counts:#?}"
+        );
+        assert_eq!(
+            counts.run_matching("INSERT INTO pylon_change_log"),
+            1,
+            "{counts:#?}"
+        );
         assert_eq!(
             counts.run_matching("INSERT INTO _pylon_audit_events"),
             1,

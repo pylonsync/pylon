@@ -239,11 +239,14 @@ pub fn apply_crdt_update(
             Ok(())
         }
     };
-    let snapshot = match deps
+    // The merge, the materialized row, and the JSON change event for
+    // non-CRDT subscribers commit in one transaction.
+    let prepare = |events: &mut [pylon_sync::ChangeEvent]| deps.change_log.prepare(events);
+    let (snapshot, events) = match deps
         .store
-        .crdt_apply_update(entity, row_id, update, &authorize)
+        .crdt_apply_update_logged(entity, row_id, update, &authorize, &prepare)
     {
-        Ok(snapshot) => snapshot,
+        Ok(done) => done,
         Err(e) => {
             if e.code == "POLICY_DENIED" {
                 tracing::warn!("[policy] crdt push {entity}/{row_id} denied: {}", e.message);
@@ -261,51 +264,21 @@ pub fn apply_crdt_update(
     };
     deps.plugin_hooks
         .after_update(entity, row_id, &hook_data, auth);
-    // Fetch the post-merge row so the broadcast can run per-
-    // subscriber policy re-checks against it. None → entity-
-    // level only (graceful degradation for row-level rules).
-    let row_after = deps.store.get_by_id(entity, row_id).ok().flatten();
-    // Conservative high-water seq for the revocation
-    // tombstone (CRDT route doesn't have an
-    // event-specific seq in scope yet — the JSON change
-    // event below will get its own seq). The client also
-    // fires a catch-up pull on receipt, so being
-    // slightly behind the JSON event seq is harmless.
-    let revocation_seq = deps.change_log.current_seq();
-    deps.notifier.notify_crdt(
-        entity,
-        row_id,
-        &snapshot,
-        row_after.as_ref(),
-        revocation_seq,
-    );
-    // ALSO emit a JSON change event so non-CRDT subscribers
-    // (the regular `db.useQuery` path, `/api/sync/pull`
-    // callers) observe the materialized-column projection
-    // that `crdt_apply_update` writes. Without this, normal
-    // JSON sync clients see only the binary CRDT frame
-    // (which they don't decode) and miss the projected
-    // fields the SQL row now reflects.
-    //
-    // Documented exception to the "all writes go through
-    // `apply_mutation`" invariant: the CRDT path already
-    // ran the policy gate + plugin before_update hook
-    // above, and `notify_crdt` did the binary broadcast.
-    // What's left is JSON-only notification of the
-    // materialized row to non-CRDT subscribers — handled
-    // here with the typed `ChangeRecord::Update`.
-    let change_seq = row_after.map(|row| {
-        let event = deps.change_log.record(
-            entity,
-            row_id,
-            pylon_sync::ChangeRecord::Update {
-                row,
-                // The pre-merge row, so visibility-flip subscribers on the
-                // JSON sync path get a synthesized Delete tombstone instead
-                // of being silently dropped.
-                prev: existing_row.clone(),
-            },
-        );
+    let events = deps.change_log.publish(events);
+    let event = events.first();
+    // The merged row, so the broadcast can re-check each subscriber's
+    // row-level read rule.
+    let row_after = event.and_then(|e| e.data.as_ref());
+    // The revocation tombstone's number is just below the JSON event's,
+    // so a client that moves its cursor to it still pulls the event.
+    let revocation_seq = event.map_or_else(|| deps.change_log.current_seq(), |e| e.seq - 1);
+    deps.notifier
+        .notify_crdt(entity, row_id, &snapshot, row_after, revocation_seq);
+    // Non-CRDT subscribers (`db.useQuery`, `/api/sync/pull`) read the
+    // materialized columns from the JSON event; they don't decode the
+    // binary frame. The policy gate and the plugin `before_update` hook
+    // ran above.
+    let change_seq = event.map(|event| {
         crate::broadcast_change_event(
             deps.notifier,
             event.seq,

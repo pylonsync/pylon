@@ -6,8 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use pylon_storage::change_log::{pg_append, pg_bootstrap, Head, LogEntry};
+use pylon_storage::change_log::{pg_append, pg_bootstrap, Head};
 use pylon_storage::pg_exec::CachedTransaction;
+use pylon_sync::{ChangeEvent, ChangeKind};
 
 fn connect(schema: &str) -> Option<postgres::Client> {
     let url = std::env::var("TEST_POSTGRES_URL").ok()?;
@@ -21,12 +22,6 @@ fn connect(schema: &str) -> Option<postgres::Client> {
 }
 
 fn fresh_schema(client: &mut postgres::Client, legacy_high: u64) -> Head {
-    client
-        .batch_execute(
-            "CREATE TABLE pylon_change_log (seq BIGINT PRIMARY KEY, entity TEXT NOT NULL, \
-             row_id TEXT NOT NULL, kind TEXT NOT NULL, data JSONB, prev_data JSONB, ts TEXT NOT NULL)",
-        )
-        .unwrap();
     pg_bootstrap(client, legacy_high).unwrap()
 }
 
@@ -40,15 +35,23 @@ fn schema_name() -> String {
     )
 }
 
-fn entry(row_id: &str) -> LogEntry<'_> {
-    LogEntry {
-        entity: "Todo",
-        row_id,
-        kind: "insert",
-        data: None,
+fn event(row_id: &str) -> ChangeEvent {
+    ChangeEvent {
+        seq: 0,
+        entity: "Todo".into(),
+        row_id: row_id.into(),
+        kind: ChangeKind::Insert,
+        data: Some(serde_json::json!({ "id": row_id })),
         prev_data: None,
-        timestamp: "1Z",
+        timestamp: "1Z".into(),
     }
+}
+
+/// Number and log `rows` in `tx`. Returns their numbers.
+fn append(tx: &mut CachedTransaction<'_>, rows: &[&str]) -> Vec<u64> {
+    let mut events: Vec<ChangeEvent> = rows.iter().map(|r| event(r)).collect();
+    pg_append(tx, &mut events).unwrap();
+    events.iter().map(|e| e.seq).collect()
 }
 
 fn logged(client: &mut postgres::Client) -> Vec<(i64, String)> {
@@ -76,17 +79,17 @@ fn numbers_continue_from_the_old_allocator_and_skip_nothing_on_rollback() {
 
     {
         let mut tx = CachedTransaction::new(client.transaction().unwrap());
-        assert_eq!(pg_append(&mut tx, &[entry("a"), entry("b")]).unwrap(), 13);
+        assert_eq!(append(&mut tx, &["a", "b"]), vec![13, 14]);
         tx.commit().unwrap();
     }
     {
         let mut tx = CachedTransaction::new(client.transaction().unwrap());
-        pg_append(&mut tx, &[entry("rolled-back")]).unwrap();
+        append(&mut tx, &["rolled-back"]);
         // Dropped without commit.
     }
     {
         let mut tx = CachedTransaction::new(client.transaction().unwrap());
-        assert_eq!(pg_append(&mut tx, &[entry("c")]).unwrap(), 15);
+        assert_eq!(append(&mut tx, &["c"]), vec![15]);
         tx.commit().unwrap();
     }
     assert_eq!(
@@ -112,13 +115,13 @@ fn a_later_writer_waits_for_the_earlier_commit() {
     let mut second = connect(&schema).unwrap();
 
     let mut tx = CachedTransaction::new(first.transaction().unwrap());
-    assert_eq!(pg_append(&mut tx, &[entry("first")]).unwrap(), 1);
+    assert_eq!(append(&mut tx, &["first"]), vec![1]);
 
     let hold = Duration::from_millis(300);
     let waiter = std::thread::spawn(move || {
         let started = Instant::now();
         let mut tx = CachedTransaction::new(second.transaction().unwrap());
-        let seq = pg_append(&mut tx, &[entry("second")]).unwrap();
+        let seq = append(&mut tx, &["second"])[0];
         tx.commit().unwrap();
         (seq, started.elapsed())
     });

@@ -2650,3 +2650,85 @@ fn pg_buffered_tx_canonicalizes_datetimes() {
         "2026-05-01T00:00:00.000Z"
     );
 }
+
+/// A `json` field keeps its JSON type through the transaction store (the
+/// path entity API writes, actions and function mutations take): the
+/// string "42" stays a string, and JSON null stays JSON null. Plain and
+/// CRDT entities, one row and many.
+#[test]
+fn json_scalars_keep_their_type_through_the_transaction_store() {
+    use pylon_http::DataStore;
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let entity = |name: &str, crdt: bool| ManifestEntity {
+        name: name.into(),
+        fields: vec![ManifestField {
+            name: "meta".into(),
+            field_type: "json".into(),
+            optional: true,
+            ..Default::default()
+        }],
+        crdt,
+        sync: true,
+        ..Default::default()
+    };
+    let manifest = AppManifest {
+        entities: vec![entity("JsonPlain", false), entity("JsonCrdt", true)],
+        ..empty_manifest()
+    };
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for t in ["JsonPlain", "JsonCrdt"] {
+        adapter
+            .exec_raw(&format!("DROP TABLE IF EXISTS \"{t}\" CASCADE"))
+            .unwrap();
+    }
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = Runtime::open_postgres(&url, manifest).unwrap();
+
+    let values = [
+        serde_json::json!("42"),
+        serde_json::json!("true"),
+        serde_json::json!("null"),
+        serde_json::Value::Null,
+        serde_json::json!({"a": [1, "2"]}),
+    ];
+    for name in ["JsonPlain", "JsonCrdt"] {
+        for value in &values {
+            let meta = serde_json::json!({ "meta": value });
+            let mut ids = Vec::new();
+            rt.in_transaction(&mut |tx| {
+                ids = vec![tx.insert(name, &meta)?];
+                ids.extend(tx.insert_many(name, &[meta.clone(), meta.clone()])?);
+                Ok(())
+            })
+            .unwrap();
+            for id in &ids {
+                let row = rt.get_by_id(name, id).unwrap().unwrap();
+                assert_eq!(&row["meta"], value, "{name} insert of {value}");
+            }
+            // Update every row to the value, from a different one.
+            rt.in_transaction(&mut |tx| {
+                for id in &ids {
+                    tx.update(name, id, &serde_json::json!({ "meta": "other" }))?;
+                }
+                tx.update(name, &ids[0], &meta)?;
+                let rows: Vec<_> = ids[1..]
+                    .iter()
+                    .map(|id| pylon_http::RowUpdate {
+                        id: id.clone(),
+                        data: meta.clone(),
+                    })
+                    .collect();
+                tx.update_many(name, &rows)?;
+                Ok(())
+            })
+            .unwrap();
+            for id in &ids {
+                let row = rt.get_by_id(name, id).unwrap().unwrap();
+                assert_eq!(&row["meta"], value, "{name} update of {value}");
+            }
+        }
+    }
+}

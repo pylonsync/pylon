@@ -7,7 +7,7 @@ pub mod app_auth_ops;
 pub mod audit_backend;
 pub mod cache_handlers;
 pub mod cache_server;
-pub mod change_log_persister;
+pub mod change_log_pruner;
 pub mod change_log_store;
 pub mod compress;
 pub mod config;
@@ -85,7 +85,6 @@ pub mod resp_server;
 pub mod rooms;
 pub mod saml_backend;
 pub mod scheduler;
-pub mod seq_allocator;
 pub mod server;
 pub mod session_backend;
 pub mod session_handoff_backend;
@@ -1091,79 +1090,6 @@ fn resolve_crdt_fields(ent: &ManifestEntity) -> Result<Vec<pylon_crdt::CrdtField
     Ok(out)
 }
 
-// Conservative encoded-size bounds keep PostgreSQL batch buffers small.
-// Stop counting once a single event reaches the budget; that event runs alone.
-fn pg_change_batch_len(events: &[pylon_sync::ChangeEvent]) -> usize {
-    const BYTE_BUDGET: usize = 1024 * 1024;
-    fn json_bytes(value: &serde_json::Value, budget: usize) -> usize {
-        use serde_json::Value;
-        if budget == 0 {
-            return 0;
-        }
-        match value {
-            Value::Null | Value::Bool(_) => 5.min(budget),
-            Value::Number(_) => 32.min(budget),
-            Value::String(value) => value.len().saturating_mul(6).saturating_add(2).min(budget),
-            Value::Array(values) => {
-                let mut bytes = 2.min(budget);
-                for value in values {
-                    bytes = bytes.saturating_add(1).min(budget);
-                    bytes += json_bytes(value, budget - bytes);
-                    if bytes == budget {
-                        break;
-                    }
-                }
-                bytes
-            }
-            Value::Object(values) => {
-                let mut bytes = 2.min(budget);
-                for (key, value) in values {
-                    bytes = bytes
-                        .saturating_add(key.len().saturating_mul(6).saturating_add(4))
-                        .min(budget);
-                    bytes += json_bytes(value, budget - bytes);
-                    if bytes == budget {
-                        break;
-                    }
-                }
-                bytes
-            }
-        }
-    }
-    let mut bytes = 0usize;
-    let mut count = 0;
-    for event in events.iter().take(256) {
-        let mut size = 128usize
-            .saturating_add(event.entity.len())
-            .saturating_add(event.row_id.len())
-            .saturating_add(event.timestamp.len())
-            .min(BYTE_BUDGET);
-        for value in [&event.data, &event.prev_data].into_iter().flatten() {
-            size += json_bytes(value, BYTE_BUDGET - size);
-        }
-        if count > 0 && bytes.saturating_add(size) > BYTE_BUDGET {
-            break;
-        }
-        count += 1;
-        bytes += size;
-        if bytes >= BYTE_BUDGET {
-            break;
-        }
-    }
-    count
-}
-
-/// Map a `pylon_sync::ChangeKind` to the string form persisted in
-/// `_pylon_change_log.kind`. The strings are stable wire format —
-/// don't rename them without a migration.
-fn change_kind_to_str(kind: pylon_sync::ChangeKind) -> &'static str {
-    match kind {
-        pylon_sync::ChangeKind::Insert => "insert",
-        pylon_sync::ChangeKind::Update => "update",
-        pylon_sync::ChangeKind::Delete => "delete",
-    }
-}
-
 fn change_kind_from_str(s: &str) -> Option<pylon_sync::ChangeKind> {
     match s {
         "insert" => Some(pylon_sync::ChangeKind::Insert),
@@ -1352,6 +1278,9 @@ impl Runtime {
             connection_manager: std::sync::OnceLock::new(),
             search_builds: Mutex::new(std::collections::HashSet::new()),
         };
+        // Every write logs its change in its own transaction, so the log
+        // and its head must exist before the first write.
+        rt.bootstrap_change_log()?;
         rt.reconcile_search_indexes_on_open();
         Ok(rt)
     }
@@ -1370,201 +1299,67 @@ impl Runtime {
         self.is_in_memory
     }
 
-    /// Bootstrap a globally-monotonic change-log SEQUENCE on Postgres.
-    /// Idempotent — `CREATE SEQUENCE IF NOT EXISTS` runs once per
-    /// process boot. Returns `Ok(())` on SQLite (no-op) so callers
-    /// don't have to branch on backend.
+    /// Create the durable change log and its head row if they are missing,
+    /// and return the head. Idempotent: opening the runtime calls it, and
+    /// the boot wiring calls it again to read the head.
     ///
-    /// Cluster mode: every instance shares this single sequence so
-    /// `append`'s `nextval` returns globally-unique, monotonically-
-    /// increasing seqs. Without it, instance A and instance B can
-    /// independently emit seq=5, and clients drop one as a duplicate
-    /// of the other (codex P1).
-    pub fn bootstrap_global_change_seq(&self) -> Result<(), RuntimeError> {
-        let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return Ok(());
-        };
-        pg.store
-            .with_client(|c| {
-                c.execute(
-                    "CREATE SEQUENCE IF NOT EXISTS pylon_change_seq START 1",
-                    &[],
-                )
-                .map_err(|e| pylon_http::DataError {
-                    code: "PG_SEQUENCE_BOOTSTRAP_FAILED".into(),
-                    message: format!("CREATE SEQUENCE pylon_change_seq: {e}"),
-                })?;
-                Ok::<(), pylon_http::DataError>(())
-            })
-            .map_err(data_err_to_runtime)
-    }
-
-    /// Mint the next `n` global change-log seqs, ascending, in one
-    /// statement. Postgres-only — SQLite returns `None` and callers
-    /// should fall back to the local atomic counter.
-    pub fn next_global_change_seqs(&self, n: usize) -> Option<Vec<u64>> {
-        let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return None;
-        };
-        pg.store
-            .with_client(|c| {
-                let rows = c
-                    .query(
-                        "SELECT nextval('pylon_change_seq') FROM generate_series(1, $1::bigint)",
-                        &[&(n as i64)],
-                    )
-                    .map_err(|e| pylon_http::DataError {
-                        code: "PG_SEQUENCE_NEXTVAL_FAILED".into(),
-                        message: e.to_string(),
-                    })?;
-                let mut seqs: Vec<u64> = rows.iter().map(|r| r.get::<_, i64>(0) as u64).collect();
-                seqs.sort_unstable();
-                Ok::<Vec<u64>, pylon_http::DataError>(seqs)
-            })
-            .ok()
-    }
-
-    /// Snapshot the current SEQUENCE value (without minting a new one)
-    /// so the change-log's local seq counter starts at the correct
-    /// position after process restart. Postgres-only.
-    pub fn current_global_change_seq(&self) -> Option<u64> {
-        let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return None;
-        };
-        pg.store
-            .with_client(|c| {
-                let row = c
-                    .query_one("SELECT last_value, is_called FROM pylon_change_seq", &[])
-                    .map_err(|e| pylon_http::DataError {
-                        code: "PG_SEQUENCE_LASTVAL_FAILED".into(),
-                        message: e.to_string(),
-                    })?;
-                let last_value: i64 = row.get(0);
-                let is_called: bool = row.get(1);
-                // A fresh sequence reports `last_value=1, is_called=false`
-                // meaning "next nextval() returns 1". Normalize to 0 so
-                // the change-log doesn't claim seq=1 prematurely.
-                let v = if is_called { last_value } else { 0 };
-                Ok::<u64, pylon_http::DataError>(v as u64)
-            })
-            .ok()
-    }
-
-    /// Create the `pylon_change_log` table in Postgres if it doesn't
-    /// exist. Postgres analog of `bootstrap_sqlite_change_log`.
-    /// Idempotent. Called once at boot for Pg-backed runtimes.
-    pub fn bootstrap_pg_change_log(&self) -> Result<(), RuntimeError> {
-        let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return Ok(());
-        };
-        pg.store
-            .with_client(|c| {
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS pylon_change_log (\
-                     seq BIGINT PRIMARY KEY,\
-                     entity TEXT NOT NULL,\
-                     row_id TEXT NOT NULL,\
-                     kind TEXT NOT NULL,\
-                     data JSONB,\
-                     prev_data JSONB,\
-                     ts TEXT NOT NULL\
-                     )",
-                    &[],
-                )
-                .map_err(|e| pylon_http::DataError {
-                    code: "PG_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
-                    message: format!("CREATE TABLE pylon_change_log: {e}"),
-                })?;
-                c.execute(
-                    "CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
-                     ON pylon_change_log(entity, seq)",
-                    &[],
-                )
-                .map_err(|e| pylon_http::DataError {
-                    code: "PG_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
-                    message: format!("CREATE INDEX: {e}"),
-                })?;
-                Ok::<(), pylon_http::DataError>(())
-            })
-            .map_err(data_err_to_runtime)
-    }
-
-    /// Persist a batch of events to `pylon_change_log`. Postgres
-    /// analog of `sqlite_change_log_persist_batch`. Uses a single
-    /// transaction with bounded multi-row INSERT statements.
-    pub fn pg_change_log_persist_batch(
-        &self,
-        events: &[pylon_sync::ChangeEvent],
-    ) -> Result<(), RuntimeError> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return Ok(());
-        };
-        pg.store
-            .with_client(|c| {
-                let mut tx = c.transaction().map_err(|e| pylon_http::DataError {
-                    code: "PG_CHANGE_LOG_TX_BEGIN_FAILED".into(),
-                    message: e.to_string(),
-                })?;
-                // Keep parameter count and temporary buffers bounded. Each chunk
-                // uses one INSERT instead of one database round trip per event.
-                let mut remaining = events;
-                while !remaining.is_empty() {
-                    let (chunk, rest) = remaining.split_at(pg_change_batch_len(remaining));
-                    remaining = rest;
-                    let mut sql = String::from(
-                        "INSERT INTO pylon_change_log \
-                         (seq, entity, row_id, kind, data, prev_data, ts) VALUES ",
-                    );
-                    for index in 0..chunk.len() {
-                        if index > 0 {
-                            sql.push(',');
+    /// A new head starts at the highest number the previous allocator
+    /// used: `_pylon_change_seq` on SQLite, the `pylon_change_seq` sequence
+    /// on Postgres. That number becomes the gap floor (see
+    /// [`pylon_storage::change_log::Head`]), so cursors from before the
+    /// upgrade stay valid.
+    pub fn bootstrap_change_log(&self) -> Result<pylon_storage::change_log::Head, RuntimeError> {
+        if let Some(pg) = self.pg_backend() {
+            return pg
+                .store
+                .with_client(|c| -> Result<_, pylon_http::DataError> {
+                    // Two statements: Postgres resolves a relation when it
+                    // plans the query, so one that names a missing
+                    // sequence fails even in a branch that never runs.
+                    let read_legacy = |c: &mut postgres::Client| -> Result<i64, postgres::Error> {
+                        let has_sequence: bool = c
+                            .query_one("SELECT to_regclass('pylon_change_seq') IS NOT NULL", &[])?
+                            .get(0);
+                        if !has_sequence {
+                            return Ok(0);
                         }
-                        let base = index * 7;
-                        sql.push_str(&format!(
-                            "(${},${},${},${},${},${},${})",
-                            base + 1,
-                            base + 2,
-                            base + 3,
-                            base + 4,
-                            base + 5,
-                            base + 6,
-                            base + 7,
-                        ));
-                    }
-                    sql.push_str(" ON CONFLICT (seq) DO NOTHING");
-                    let seqs: Vec<i64> = chunk.iter().map(|event| event.seq as i64).collect();
-                    let kinds: Vec<&str> = chunk
-                        .iter()
-                        .map(|event| change_kind_to_str(event.kind.clone()))
-                        .collect();
-                    let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> =
-                        Vec::with_capacity(chunk.len() * 7);
-                    for (index, event) in chunk.iter().enumerate() {
-                        params.extend_from_slice(&[
-                            &seqs[index],
-                            &event.entity,
-                            &event.row_id,
-                            &kinds[index],
-                            &event.data,
-                            &event.prev_data,
-                            &event.timestamp,
-                        ]);
-                    }
-                    tx.execute(sql.as_str(), &params)
-                        .map_err(|e| pylon_http::DataError {
-                            code: "PG_CHANGE_LOG_INSERT_FAILED".into(),
-                            message: format!("INSERT batch starting seq={}: {e}", chunk[0].seq),
-                        })?;
-                }
-                tx.commit().map_err(|e| pylon_http::DataError {
-                    code: "PG_CHANGE_LOG_COMMIT_FAILED".into(),
-                    message: e.to_string(),
-                })?;
-                Ok::<(), pylon_http::DataError>(())
-            })
+                        Ok(c.query_one(
+                            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
+                             FROM pylon_change_seq",
+                            &[],
+                        )?
+                        .get(0))
+                    };
+                    let legacy = read_legacy(c).map_err(|e| pylon_http::DataError {
+                        code: "PG_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
+                        message: format!("read pylon_change_seq: {e}"),
+                    })?;
+                    pylon_storage::change_log::pg_bootstrap(c, legacy.max(0) as u64)
+                })
+                .map_err(data_err_to_runtime);
+        }
+        let conn = self.lock_conn_pub()?;
+        let read_legacy = || -> rusqlite::Result<i64> {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = '_pylon_change_seq')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(0);
+            }
+            conn.query_row(
+                "SELECT COALESCE((SELECT value FROM _pylon_change_seq WHERE id = 1), 0)",
+                [],
+                |row| row.get(0),
+            )
+        };
+        let legacy = read_legacy().map_err(|e| RuntimeError {
+            code: "SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
+            message: format!("read _pylon_change_seq: {e}"),
+        })?;
+        pylon_storage::change_log::sqlite_bootstrap(&conn, legacy.max(0) as u64)
             .map_err(data_err_to_runtime)
     }
 
@@ -1665,8 +1460,8 @@ impl Runtime {
     /// `row_id`, and `kind`, the same columns the SQLite prune counts.
     pub fn pg_change_log_prune(
         &self,
-        retain: change_log_persister::RetainBounds,
-    ) -> Result<change_log_persister::PruneOutcome, RuntimeError> {
+        retain: change_log_pruner::RetainBounds,
+    ) -> Result<change_log_pruner::PruneOutcome, RuntimeError> {
         let RuntimeBackend::Postgres(pg) = &self.backend else {
             return Ok(Default::default());
         };
@@ -1714,7 +1509,7 @@ impl Runtime {
                 let deleted: i64 = row.get(0);
                 let kept_events: i64 = row.get(1);
                 let kept_bytes: i64 = row.get(2);
-                Ok(change_log_persister::PruneOutcome {
+                Ok(change_log_pruner::PruneOutcome {
                     deleted: deleted.max(0) as u64,
                     kept_events: kept_events.max(0) as u64,
                     kept_bytes: kept_bytes.max(0) as u64,
@@ -1744,160 +1539,6 @@ impl Runtime {
             .unwrap_or(false)
     }
 
-    /// SQLite analog of `bootstrap_global_change_seq`. Creates a
-    /// `_pylon_change_seq` row whose single `value` column carries the
-    /// highest seq the server has ever minted. Without this, every
-    /// process restart resets the in-memory seq counter to 0 + seeds it
-    /// to ~N (the current entity count). Any client whose cursor is
-    /// ahead of the new seed range gets a permanent 410 RESYNC_REQUIRED
-    /// from `crates/sync/src/lib.rs:568` because `cursor.last_seq >
-    /// current_seq`. The 410 forces the client through reset → re-pull,
-    /// which is visible UI churn on every deploy. Persisting the seq
-    /// across restarts eliminates the case.
-    pub fn bootstrap_sqlite_change_seq(&self) -> Result<(), RuntimeError> {
-        let sb = self.sqlite_backend()?;
-        let conn = sb.write_conn.lock().map_err(|e| RuntimeError {
-            code: "SQLITE_LOCK_FAILED".into(),
-            message: format!("write_conn lock poisoned: {e}"),
-        })?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS _pylon_change_seq (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)",
-            [],
-        )
-        .map_err(|e| RuntimeError {
-            code: "SQLITE_SEQUENCE_BOOTSTRAP_FAILED".into(),
-            message: format!("CREATE TABLE _pylon_change_seq: {e}"),
-        })?;
-        conn.execute(
-            "INSERT OR IGNORE INTO _pylon_change_seq (id, value) VALUES (1, 0)",
-            [],
-        )
-        .map_err(|e| RuntimeError {
-            code: "SQLITE_SEQUENCE_BOOTSTRAP_FAILED".into(),
-            message: format!("seed _pylon_change_seq: {e}"),
-        })?;
-        Ok(())
-    }
-
-    /// Snapshot the persisted seq value without minting a new one. Used
-    /// at boot to align the in-memory ChangeLog counter so seed events
-    /// resume from the last persisted seq instead of restarting at 0.
-    pub fn current_sqlite_change_seq(&self) -> Option<u64> {
-        let sb = self.sqlite_backend().ok()?;
-        let conn = sb.write_conn.lock().ok()?;
-        let v: i64 = conn
-            .query_row(
-                "SELECT value FROM _pylon_change_seq WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .ok()?;
-        Some(v as u64)
-    }
-
-    /// Create the `_pylon_change_log` table if it doesn't exist.
-    /// Called once at boot for SQLite deployments to enable
-    /// persistent change-log replay across restarts. Idempotent.
-    pub fn bootstrap_sqlite_change_log(&self) -> Result<(), RuntimeError> {
-        let sb = self.sqlite_backend()?;
-        let conn = sb.write_conn.lock().map_err(|e| RuntimeError {
-            code: "SQLITE_LOCK_FAILED".into(),
-            message: format!("write_conn lock poisoned: {e}"),
-        })?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS _pylon_change_log (\
-             seq INTEGER PRIMARY KEY,\
-             entity TEXT NOT NULL,\
-             row_id TEXT NOT NULL,\
-             kind TEXT NOT NULL,\
-             data BLOB,\
-             prev_data BLOB,\
-             timestamp TEXT NOT NULL\
-             )",
-            [],
-        )
-        .map_err(|e| RuntimeError {
-            code: "SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
-            message: format!("CREATE TABLE _pylon_change_log: {e}"),
-        })?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS _pylon_change_log_entity_seq \
-             ON _pylon_change_log(entity, seq)",
-            [],
-        )
-        .map_err(|e| RuntimeError {
-            code: "SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
-            message: format!("CREATE INDEX _pylon_change_log_entity_seq: {e}"),
-        })?;
-        Ok(())
-    }
-
-    /// Persist a batch of change events to `_pylon_change_log` in a
-    /// single SQLite transaction. Called from the background
-    /// `ChangeLogPersister` worker, NOT from the mutation hot path —
-    /// the hot path already holds `write_conn` for its own BEGIN/
-    /// COMMIT, and trying to re-acquire here would deadlock
-    /// (`std::sync::Mutex` is not reentrant — same shape as the
-    /// v0.3.218 seq-persistence regression). The persister thread
-    /// queues behind any active mutation tx, gets the lock when
-    /// it's free, runs the batched INSERT, releases.
-    pub fn sqlite_change_log_persist_batch(
-        &self,
-        events: &[pylon_sync::ChangeEvent],
-    ) -> Result<(), RuntimeError> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let sb = self.sqlite_backend()?;
-        let mut conn = sb.write_conn.lock().map_err(|e| RuntimeError {
-            code: "SQLITE_LOCK_FAILED".into(),
-            message: format!("write_conn lock poisoned: {e}"),
-        })?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| RuntimeError {
-                code: "SQLITE_CHANGE_LOG_TX_BEGIN_FAILED".into(),
-                message: format!("BEGIN: {e}"),
-            })?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO _pylon_change_log \
-                     (seq, entity, row_id, kind, data, prev_data, timestamp) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .map_err(|e| RuntimeError {
-                    code: "SQLITE_CHANGE_LOG_PREPARE_FAILED".into(),
-                    message: format!("prepare INSERT: {e}"),
-                })?;
-            for event in events {
-                let data_blob = event.data.as_ref().and_then(|v| serde_json::to_vec(v).ok());
-                let prev_blob = event
-                    .prev_data
-                    .as_ref()
-                    .and_then(|v| serde_json::to_vec(v).ok());
-                stmt.execute(rusqlite::params![
-                    event.seq as i64,
-                    event.entity,
-                    event.row_id,
-                    change_kind_to_str(event.kind.clone()),
-                    data_blob,
-                    prev_blob,
-                    event.timestamp,
-                ])
-                .map_err(|e| RuntimeError {
-                    code: "SQLITE_CHANGE_LOG_INSERT_FAILED".into(),
-                    message: format!("INSERT seq={}: {e}", event.seq),
-                })?;
-            }
-        }
-        tx.commit().map_err(|e| RuntimeError {
-            code: "SQLITE_CHANGE_LOG_COMMIT_FAILED".into(),
-            message: format!("COMMIT: {e}"),
-        })?;
-        Ok(())
-    }
-
     /// Prune `_pylon_change_log` to the newest events that fit both
     /// bounds in `retain`: at most `retain.events` events, and at most
     /// `retain.bytes` bytes of stored event data. Whichever bound deletes
@@ -1923,8 +1564,8 @@ impl Runtime {
     /// disconnect window.
     pub fn sqlite_change_log_prune(
         &self,
-        retain: change_log_persister::RetainBounds,
-    ) -> Result<change_log_persister::PruneOutcome, RuntimeError> {
+        retain: change_log_pruner::RetainBounds,
+    ) -> Result<change_log_pruner::PruneOutcome, RuntimeError> {
         let (max_events, max_bytes, scan) = retain.sql_params();
         let (cutoff, kept_events, kept_bytes): (Option<i64>, i64, i64) = {
             let conn = self.lock_read_conn()?;
@@ -1956,7 +1597,7 @@ impl Runtime {
                 message: format!("find cutoff: {e}"),
             })?
         };
-        let mut outcome = change_log_persister::PruneOutcome {
+        let mut outcome = change_log_pruner::PruneOutcome {
             deleted: 0,
             kept_events: kept_events.max(0) as u64,
             kept_bytes: kept_bytes.max(0) as u64,
@@ -2077,43 +1718,6 @@ impl Runtime {
             )
             .ok()?;
         Some(rows.flatten().flatten().collect())
-    }
-
-    /// Reserve a chunk of `amount` seqs atomically — bumps the persisted
-    /// high-water mark by `amount` and returns the new value. The
-    /// caller treats the returned value as the upper bound of a
-    /// reservation: seqs in `(returned - amount, returned]` are now
-    /// safe to issue from in-memory state without further disk
-    /// writes.
-    ///
-    /// This is the boot-time + background-thread persistence path.
-    /// CRITICALLY: it does NOT run inside the mutation hot path —
-    /// `change_log.append` returns from an in-memory atomic without
-    /// ever touching SQLite. The bg thread holds its own
-    /// write_conn lock long enough to do this one UPDATE and
-    /// nothing else, so even on heavy mutation load there's no
-    /// recursive-mutex deadlock (the bg thread just waits in line
-    /// behind active mutation txs and gets its turn).
-    ///
-    /// Returns `None` on storage error; the SqliteSeqAllocator
-    /// keeps using its existing reservation in that case (the next
-    /// retry will eventually catch up).
-    pub fn reserve_sqlite_change_seq(&self, amount: u64) -> Option<u64> {
-        let sb = self.sqlite_backend().ok()?;
-        let conn = sb.write_conn.lock().ok()?;
-        conn.execute(
-            "UPDATE _pylon_change_seq SET value = value + ? WHERE id = 1",
-            rusqlite::params![amount as i64],
-        )
-        .ok()?;
-        let v: i64 = conn
-            .query_row(
-                "SELECT value FROM _pylon_change_seq WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .ok()?;
-        Some(v as u64)
     }
 
     /// Filesystem path to the SQLite database, if this runtime is file-backed.
@@ -2507,6 +2111,9 @@ impl Runtime {
             connection_manager: std::sync::OnceLock::new(),
             search_builds: Mutex::new(std::collections::HashSet::new()),
         };
+        // Every write logs its change in its own transaction, so the log
+        // and its head must exist before the first write.
+        rt.bootstrap_change_log()?;
         rt.reconcile_search_indexes_on_open();
         Ok(rt)
     }
@@ -5152,6 +4759,7 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     /// Insert using an already-locked connection (for transactions).
+    /// Fills static field defaults as [`Runtime::insert`] does.
     pub fn insert_with_conn(
         &self,
         conn: &Connection,
@@ -5159,6 +4767,13 @@ impl Runtime {
         data: &serde_json::Value,
     ) -> Result<String, RuntimeError> {
         let ent = self.require_entity(entity)?;
+        let defaulted;
+        let data = if entity_has_any_default(&self.manifest, entity) {
+            defaulted = apply_field_defaults(&self.manifest, entity, data);
+            &defaulted
+        } else {
+            data
+        };
         let prepared = self.prepare_write_payload(entity, data, true)?;
         let data: &serde_json::Value = &prepared;
         let id = resolve_or_generate_id(data)?;
@@ -7502,49 +7117,68 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
-    /// Regression: a SQLite-backed runtime must hand back strictly
-    /// monotonic seqs across process restarts. Without the persisted
-    /// `_pylon_change_seq` row, every restart starts the in-memory
-    /// counter at 0 and seed events fill 1..N; any client cursor from
-    /// the prior incarnation that's >= N permanently 410s — observed
-    /// in production as "cursor last_seq=49 is older than the oldest
-    /// retained seq=49" after a deploy roll.
-    ///
-    /// Pinned at the runtime-helper layer; SqliteSeqAllocator's own
-    /// monotonic-across-restart test (in crate::seq_allocator)
-    /// exercises the full allocator wrapper.
+    fn logged_event(row_id: &str) -> pylon_sync::ChangeEvent {
+        pylon_sync::ChangeEvent {
+            seq: 0,
+            entity: "User".into(),
+            row_id: row_id.into(),
+            kind: pylon_sync::ChangeKind::Insert,
+            data: Some(serde_json::json!({ "id": row_id })),
+            prev_data: None,
+            timestamp: "1Z".into(),
+        }
+    }
+
+    // The head starts at the old allocator's high-water mark, which
+    // becomes the gap floor, and a restart keeps both.
     #[test]
-    fn sqlite_change_seq_persists_across_restart() {
-        let dir = std::env::temp_dir().join("pylon-seq-persist");
-        let _ = std::fs::create_dir_all(&dir);
-        let db_path = dir.join("db.sqlite");
-        let _ = std::fs::remove_file(&db_path);
-
+    fn sqlite_change_log_head_starts_at_the_old_counter_and_survives_restart() {
+        use pylon_http::DataStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        // A database from before the head table: the old counter at 150.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE _pylon_change_seq (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL);\
+                 INSERT INTO _pylon_change_seq VALUES (1, 150);",
+            )
+            .unwrap();
         {
             let rt = Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap();
-            rt.bootstrap_sqlite_change_seq().unwrap();
-            assert_eq!(rt.current_sqlite_change_seq().unwrap(), 0);
-            // Reserve 100 seqs. After: persisted = 100, returned = 100.
-            assert_eq!(rt.reserve_sqlite_change_seq(100).unwrap(), 100);
-            // Reserve another 50. After: persisted = 150.
-            assert_eq!(rt.reserve_sqlite_change_seq(50).unwrap(), 150);
-            assert_eq!(rt.current_sqlite_change_seq().unwrap(), 150);
+            let head = rt.bootstrap_change_log().unwrap();
+            assert_eq!((head.seq, head.gap_floor), (150, 150));
+            let mut events = vec![logged_event("u1")];
+            rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+                .unwrap();
+            assert_eq!(events[0].seq, 151);
         }
-        {
-            // Reopen the same file — simulating a process restart. The
-            // counter must resume from 150, not 0.
-            let rt = Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap();
-            rt.bootstrap_sqlite_change_seq().unwrap();
-            assert_eq!(
-                rt.current_sqlite_change_seq().unwrap(),
-                150,
-                "restart must resume from persisted seq, not reset to 0"
-            );
-            // Next reservation continues from there.
-            assert_eq!(rt.reserve_sqlite_change_seq(25).unwrap(), 175);
-        }
+        let rt = Runtime::open(db_path.to_str().unwrap(), test_manifest()).unwrap();
+        let head = rt.bootstrap_change_log().unwrap();
+        assert_eq!((head.seq, head.gap_floor), (151, 150));
+        assert_eq!(rt.sqlite_change_log_pull_range(150, 10).unwrap().len(), 1);
+    }
 
-        let _ = std::fs::remove_file(&db_path);
+    // A failed write takes no number and leaves no log row.
+    #[test]
+    fn sqlite_rolled_back_write_uses_no_number() {
+        use pylon_http::DataStore as _;
+        let rt = Runtime::in_memory(test_manifest()).unwrap();
+        let err = rt
+            .in_transaction(&mut |tx| {
+                tx.log_changes(&mut [logged_event("u1")])?;
+                Err(pylon_http::DataError {
+                    code: "ABORT".into(),
+                    message: "abort".into(),
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "ABORT");
+        let mut events = vec![logged_event("u2")];
+        rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+            .unwrap();
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(rt.bootstrap_change_log().unwrap().seq, 1);
     }
 
     #[test]

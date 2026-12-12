@@ -110,8 +110,8 @@ pub struct CopyReport {
     pub tables: Vec<TableCount>,
     pub jobs: u64,
     pub workflows: u64,
-    /// The value `pylon_change_seq` was moved to; 0 when the app had no
-    /// change log.
+    /// The last change-log number, which the Postgres head row was set
+    /// to; 0 when the app had no change log.
     pub change_seq: u64,
     /// SQLite tables that are not copied: tables of entities the manifest no
     /// longer declares. Their data stays in the SQLite file.
@@ -298,8 +298,9 @@ const MERGED_TABLES: &[&str] = &["_pylon_crdt_private_entities"];
 
 /// Internal tables in the app database that are not copied, and why.
 const APP_DB_NOT_COPIED: &[&str] = &[
-    // Moved with `setval` on `pylon_change_seq`.
+    // Moved into the Postgres head row (`pylon_change_head`).
     "_pylon_change_seq",
+    "_pylon_change_head",
     // SQLite schema bookkeeping. Postgres keeps `_pylon_schema_state`,
     // which the schema step writes.
     "_pylon_schema_history",
@@ -309,8 +310,10 @@ const APP_DB_NOT_COPIED: &[&str] = &[
     // Machines that ran shards. The SQLite server forgets them at every
     // start, and Postgres machines register themselves.
     "_pylon_shard_machines",
-    // Search index. The copy fills the Postgres index from the rows.
+    // Search index and its build progress. The copy fills the Postgres
+    // index from the rows.
     "_facet_bitmap",
+    "_pylon_search_index_state",
 ];
 
 /// Search tables SQLite derives from the rows: `_fts_<Entity>`,
@@ -536,7 +539,8 @@ fn write_all<'a>(
 ) -> Result<CopyReport, CopyError> {
     let jobs = copy_jobs(pg, &source.jobs_db)?;
     let workflows = copy_workflows(pg, &source.workflows_db)?;
-    let change_seq = sqlite_change_seq(app)?;
+    let head = sqlite_change_head(app)?;
+    let change_seq = head.seq;
     let manifest = runtime.manifest();
 
     let tables = pg.with_transaction_raw(|tx| -> Result<Vec<TableCount>, CopyError> {
@@ -569,11 +573,13 @@ fn write_all<'a>(
         for entity in &manifest.entities {
             fill_search_index(tx, manifest, &entity.name)?;
         }
-        if change_seq > 0 {
-            let seq = i64::try_from(change_seq)
-                .map_err(|_| failed("change sequence", "value does not fit BIGINT"))?;
-            tx.execute("SELECT setval('pylon_change_seq', $1, true)", &[&seq])?;
-        }
+        let as_bigint = |v: u64| {
+            i64::try_from(v).map_err(|_| failed("change-log head", "value does not fit BIGINT"))
+        };
+        tx.execute(
+            "UPDATE pylon_change_head SET seq = $1, gap_floor = $2 WHERE id = 1",
+            &[&as_bigint(head.seq)?, &as_bigint(head.gap_floor)?],
+        )?;
         // Copied transfers keep their numbers; new ones continue after them.
         tx.execute(
             "SELECT setval('_pylon_shard_transfers_seq', \
@@ -611,10 +617,7 @@ fn write_all<'a>(
 fn create_internal_tables(runtime: &Runtime) -> Result<(), CopyError> {
     let pg = runtime.pg_data_store_pub().expect("checked by the caller");
     runtime
-        .bootstrap_global_change_seq()
-        .map_err(|e| failed("change sequence", e.message))?;
-    runtime
-        .bootstrap_pg_change_log()
+        .bootstrap_change_log()
         .map_err(|e| failed("change log", e.message))?;
     crate::server::create_pg_auth_tables(pg.shared_pool()).map_err(|e| failed("auth tables", e))?;
     let owner = "db-copy".to_string();
@@ -1382,32 +1385,42 @@ fn copy_workflows(
     Ok(workflows.len() as u64)
 }
 
-/// The highest change-log sequence the SQLite server reserved. The Postgres
-/// sequence must start above it: a client's sync cursor is a sequence
-/// number, and a lower Postgres sequence would hand that client unrelated
-/// changes as if they came after its cursor.
-fn sqlite_change_seq(app: &Connection) -> Result<u64, CopyError> {
-    let reserved: i64 = if sqlite_table_exists(app, "_pylon_change_seq")? {
-        app.query_row(
-            "SELECT COALESCE(MAX(value), 0) FROM _pylon_change_seq",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| failed("read _pylon_change_seq", e))?
-    } else {
-        0
+/// The change-log head the Postgres database must start from. A client's
+/// sync cursor is a change-log number: a lower Postgres head would hand
+/// that client unrelated changes as if they came after its cursor.
+///
+/// An app on the current version has `_pylon_change_head`. An older app
+/// has only the old allocator's `_pylon_change_seq` and the log; the
+/// highest of their numbers is both the head and the gap floor.
+fn sqlite_change_head(app: &Connection) -> Result<pylon_storage::change_log::Head, CopyError> {
+    let max = |table: &str, sql: &str| -> Result<i64, CopyError> {
+        if !sqlite_table_exists(app, table)? {
+            return Ok(0);
+        }
+        app.query_row(sql, [], |row| row.get(0))
+            .map_err(|e| failed(&format!("read {table}"), e))
     };
-    let logged: i64 = if sqlite_table_exists(app, "_pylon_change_log")? {
-        app.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM _pylon_change_log",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| failed("read _pylon_change_log", e))?
-    } else {
-        0
-    };
-    Ok(reserved.max(logged).max(0) as u64)
+    let reserved = max(
+        "_pylon_change_seq",
+        "SELECT COALESCE(MAX(value), 0) FROM _pylon_change_seq",
+    )?;
+    let logged = max(
+        "_pylon_change_log",
+        "SELECT COALESCE(MAX(seq), 0) FROM _pylon_change_log",
+    )?;
+    let old_high = reserved.max(logged).max(0) as u64;
+    if !sqlite_table_exists(app, "_pylon_change_head")? {
+        return Ok(pylon_storage::change_log::Head {
+            seq: old_high,
+            gap_floor: old_high,
+        });
+    }
+    let head = pylon_storage::change_log::sqlite_head(app)
+        .map_err(|e| failed("read _pylon_change_head", e.message))?;
+    Ok(pylon_storage::change_log::Head {
+        seq: head.seq.max(old_high),
+        gap_floor: head.gap_floor,
+    })
 }
 
 fn quote(name: &str) -> String {

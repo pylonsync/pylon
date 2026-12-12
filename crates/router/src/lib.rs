@@ -11,6 +11,7 @@ use pylon_policy::PolicyEngine;
 use pylon_sync::{ChangeKind, ChangeLog};
 use std::cell::RefCell;
 
+mod logged_write;
 pub mod merge;
 pub mod mutate;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +35,10 @@ pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuth
 pub use routes::rooms::{check_room_access, row_room, RoomDenied};
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use logged_write::{
+    broadcast_events, insert_with_event, transact_logged, update_with_event, write_logged,
+    StoreResolver, TransactError,
+};
 pub use org_resync::{resync_federated_orgs, OrgResync, ResyncError};
 
 // ---------------------------------------------------------------------------
@@ -2659,24 +2664,10 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     // read policies on subscribers degrade to entity-level only,
     // which is acceptable for purge — clients see "this user is
     // gone," not the row payload.
-    let snapshot = ctx.store.get_by_id("User", user_id).ok().flatten();
-    if let Ok(true) = ctx.store.delete("User", user_id) {
-        deleted += 1;
-        let event = ctx.change_log.record(
-            "User",
-            user_id,
-            pylon_sync::ChangeRecord::Delete {
-                snapshot: snapshot.clone(),
-            },
-        );
-        broadcast_change(
-            ctx.notifier,
-            event.seq,
-            "User",
-            user_id,
-            event.kind.clone(),
-            event.data.as_ref(),
-        );
+    match purge_row(ctx, "User", user_id) {
+        Ok(true) => deleted += 1,
+        Ok(false) => {}
+        Err(e) => errors.push(format!("delete User/{user_id}: {}", e.message)),
     }
 
     // Referencing rows.
@@ -2703,31 +2694,10 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
             let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            // Snapshot before the delete so the change event carries
-            // the row state row-scoped read policies need to evaluate
-            // delivery. Matches the pipeline's pre-delete snapshot
-            // invariant. (Same documented bypass-policy rationale as
-            // the User delete above.)
-            let snap = ctx.store.get_by_id(&ent.name, id).ok().flatten();
-            match ctx.store.delete(&ent.name, id) {
-                Ok(true) => {
-                    deleted += 1;
-                    let event = ctx.change_log.record(
-                        &ent.name,
-                        id,
-                        pylon_sync::ChangeRecord::Delete {
-                            snapshot: snap.clone(),
-                        },
-                    );
-                    broadcast_change(
-                        ctx.notifier,
-                        event.seq,
-                        &ent.name,
-                        id,
-                        event.kind.clone(),
-                        event.data.as_ref(),
-                    );
-                }
+            // Same documented bypass-policy rationale as the User delete
+            // above.
+            match purge_row(ctx, &ent.name, id) {
+                Ok(true) => deleted += 1,
                 Ok(false) => {}
                 Err(e) => errors.push(format!("delete {}/{}: {}", ent.name, id, e.message)),
             }
@@ -2749,6 +2719,32 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
         "purged_at": pylon_kernel::util::now_iso(),
     });
     (200, resp.to_string())
+}
+
+/// Delete one row for a GDPR purge, with no policy or plugin hooks, and
+/// log a Delete that carries the pre-delete row: row-scoped read rules on
+/// subscribers need it to decide delivery. `Ok(false)` when the row is
+/// already gone.
+fn purge_row(ctx: &RouterContext, entity: &str, id: &str) -> Result<bool, DataError> {
+    let (deleted, events) = write_logged(ctx.store, ctx.change_log, |tx| {
+        let snapshot = tx.get_by_id(entity, id)?;
+        if !tx.delete(entity, id)? {
+            return Ok::<_, DataError>((false, Vec::new()));
+        }
+        let event = pylon_sync::ChangeRecord::Delete { snapshot }.into_event(entity, id);
+        Ok((true, vec![event]))
+    })?;
+    for event in &events {
+        broadcast_change(
+            ctx.notifier,
+            event.seq,
+            entity,
+            id,
+            event.kind.clone(),
+            event.data.as_ref(),
+        );
+    }
+    Ok(deleted)
 }
 
 /// Project a User-entity row down to the safe-for-client field set,
@@ -9976,20 +9972,21 @@ mod privileged_user_write_tests {
             Ok((true, Vec::new()))
         }
 
-        fn crdt_apply_update(
+        fn crdt_apply_update_logged(
             &self,
             _entity: &str,
             _id: &str,
             _update: &[u8],
             _authorize: &dyn Fn(&serde_json::Value) -> Result<(), pylon_http::DataError>,
-        ) -> Result<Vec<u8>, pylon_http::DataError> {
+            _prepare: &dyn Fn(&mut [pylon_sync::ChangeEvent]),
+        ) -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), pylon_http::DataError> {
             if let Some((code, msg)) = self.crdt_error {
                 return Err(pylon_http::DataError {
                     code: code.to_string(),
                     message: msg.to_string(),
                 });
             }
-            Ok(vec![1, 2, 3])
+            Ok((vec![1, 2, 3], Vec::new()))
         }
     }
 

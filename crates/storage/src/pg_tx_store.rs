@@ -767,6 +767,16 @@ pub trait PgCrdtHook: Send + Sync {
         id: &str,
     ) -> Result<(), DataError>;
 
+    /// The row as the SQL columns store it, or `None` when that is
+    /// `row` itself. The runtime stores a `json` field's value as its
+    /// JSON text, so a JSON string `"42"` does not read back as the
+    /// number 42. [`PgTxStore`] passes every row it writes through this,
+    /// for CRDT and plain entities, after the other hooks have seen the
+    /// values as given.
+    fn storage_row(&self, _entity: &str, _row: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Called after the surrounding tx commits successfully — runtime
     /// uses this to refresh its in-memory cache.
     fn after_commit(&self, entity: &str, id: &str);
@@ -910,6 +920,22 @@ impl<'a> Drop for PgTxStore<'a> {
 }
 
 impl<'a> PgTxStore<'a> {
+    /// `row` as the SQL columns store it (see [`PgCrdtHook::storage_row`]).
+    fn storage_row<'v>(
+        &self,
+        entity: &str,
+        row: &'v serde_json::Value,
+    ) -> std::borrow::Cow<'v, serde_json::Value> {
+        match self
+            .crdt_hook
+            .as_ref()
+            .and_then(|hook| hook.storage_row(entity, row))
+        {
+            Some(stored) => std::borrow::Cow::Owned(stored),
+            None => std::borrow::Cow::Borrowed(row),
+        }
+    }
+
     /// Insert through the CRDT hook for a CRDT entity; `returning` also
     /// returns the row as stored.
     fn insert_row(
@@ -920,7 +946,8 @@ impl<'a> PgTxStore<'a> {
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let manifest = self.manifest;
         if !self.entity_is_crdt(entity) {
-            return self.with_tx(|tx| insert_row(tx, manifest, entity, data, returning));
+            let stored = self.storage_row(entity, data);
+            return self.with_tx(|tx| insert_row(tx, manifest, entity, &stored, returning));
         }
         let hook = self
             .crdt_hook
@@ -930,7 +957,14 @@ impl<'a> PgTxStore<'a> {
         let inserted = self.with_tx(|tx| {
             let projected_data = hook.before_insert(tx, entity, data)?;
             let row = projected_data.as_ref().unwrap_or(data);
-            insert_row(tx, manifest, entity, row, returning)
+            let stored = hook.storage_row(entity, row);
+            insert_row(
+                tx,
+                manifest,
+                entity,
+                stored.as_ref().unwrap_or(row),
+                returning,
+            )
         })?;
         self.record_crdt_touched(entity, &inserted.0);
         Ok(inserted)
@@ -1095,12 +1129,13 @@ impl<'a> DataStore for PgTxStore<'a> {
         data: &serde_json::Value,
     ) -> Result<Option<UpdatedRow>, DataError> {
         let manifest = self.manifest;
+        let stored = self.storage_row(entity, data);
         if !self.entity_is_crdt(entity) {
             return self.with_tx(|tx| {
                 let Some(before) = tx_lock_row(tx, entity, id)? else {
                     return Ok(None);
                 };
-                let after = tx_update_locked(tx, manifest, entity, id, data, &before)?;
+                let after = tx_update_locked(tx, manifest, entity, id, &stored, &before)?;
                 Ok(Some(UpdatedRow {
                     before: Some(before),
                     after,
@@ -1127,7 +1162,7 @@ impl<'a> DataStore for PgTxStore<'a> {
                 });
             };
             let corrections = hook.before_update(tx, entity, id, &before, data)?;
-            let mut after = tx_update_locked(tx, manifest, entity, id, data, &before)?;
+            let mut after = tx_update_locked(tx, manifest, entity, id, &stored, &before)?;
             if let (Some(corrections), Some(written)) = (&corrections, &after) {
                 after = tx_update_locked(tx, manifest, entity, id, corrections, written)?;
             }
@@ -1172,11 +1207,19 @@ impl<'a> DataStore for PgTxStore<'a> {
             .clone()
             .filter(|_| self.entity_is_crdt(entity))
         else {
-            return self.with_tx(|tx| tx_insert_many_returning(tx, manifest, entity, rows));
+            let stored: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| self.storage_row(entity, row).into_owned())
+                .collect();
+            return self.with_tx(|tx| tx_insert_many_returning(tx, manifest, entity, &stored));
         };
         let inserted = self.with_tx(|tx| {
             let projected = hook.before_insert_many(tx, entity, rows)?;
-            tx_insert_many_returning(tx, manifest, entity, &projected)
+            let stored: Vec<serde_json::Value> = projected
+                .into_iter()
+                .map(|row| hook.storage_row(entity, &row).unwrap_or(row))
+                .collect();
+            tx_insert_many_returning(tx, manifest, entity, &stored)
         })?;
         for (id, _) in &inserted {
             self.record_crdt_touched(entity, id);
@@ -1214,6 +1257,10 @@ impl<'a> DataStore for PgTxStore<'a> {
             .clone()
             .filter(|_| self.entity_is_crdt(entity));
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let stored: Vec<std::borrow::Cow<'_, serde_json::Value>> = rows
+            .iter()
+            .map(|row| self.storage_row(entity, &row.data))
+            .collect();
         let written = self.with_tx(|tx| -> Result<Vec<Option<UpdatedRow>>, DataError> {
             if crdt.is_some() {
                 // The docs' locks before the rows', as every CRDT write
@@ -1250,7 +1297,19 @@ impl<'a> DataStore for PgTxStore<'a> {
                 }
                 None => vec![None; found.len()],
             };
-            let after = tx_update_many_locked(tx, manifest, entity, &found)?;
+            // The hook saw the values as given; SQL takes them as stored.
+            let found_stored: Vec<LockedUpdate<'_>> = rows
+                .iter()
+                .zip(&stored)
+                .filter_map(|(row, stored)| {
+                    Some(LockedUpdate {
+                        id: &row.id,
+                        data: stored.as_ref(),
+                        before: before.get(&row.id)?,
+                    })
+                })
+                .collect();
+            let after = tx_update_many_locked(tx, manifest, entity, &found_stored)?;
             let mut by_id: std::collections::HashMap<&str, UpdatedRow> =
                 std::collections::HashMap::with_capacity(found.len());
             for ((row, after), corrections) in found.iter().zip(after).zip(corrections) {
@@ -1569,6 +1628,10 @@ impl<'a> DataStore for PgTxStore<'a> {
             .map(|row| row.is_some())
             .map_err(pg_err_to_data)
         })
+    }
+
+    fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        self.with_tx(|tx| crate::change_log::pg_append(tx, events))
     }
 
     fn fn_call_result(

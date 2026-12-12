@@ -15,22 +15,7 @@
 //! [`Head::gap_floor`]). Readers allow holes at or below that number.
 
 use pylon_http::DataError;
-
-/// SQLite head table. One row, `id = 1`.
-pub const SQLITE_HEAD_TABLE: &str = "_pylon_change_head";
-/// Postgres head table. One row, `id = 1`.
-pub const PG_HEAD_TABLE: &str = "pylon_change_head";
-
-/// One change event to log. `kind` is `insert`, `update` or `delete`.
-#[derive(Debug, Clone, Copy)]
-pub struct LogEntry<'a> {
-    pub entity: &'a str,
-    pub row_id: &'a str,
-    pub kind: &'static str,
-    pub data: Option<&'a serde_json::Value>,
-    pub prev_data: Option<&'a serde_json::Value>,
-    pub timestamp: &'a str,
-}
+use pylon_sync::ChangeEvent;
 
 /// The head row after bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,17 +35,26 @@ fn data_error(code: &str, message: String) -> DataError {
     }
 }
 
-/// Create the SQLite head table if it is missing. A new head starts at
-/// `legacy_high` or the highest logged number, whichever is larger, and
-/// that number becomes the gap floor. Expects `_pylon_change_log` to exist.
+/// Create `_pylon_change_log` and its head table if they are missing. A
+/// new head starts at `legacy_high` or the highest logged number, whichever
+/// is larger, and that number becomes the gap floor.
 pub fn sqlite_bootstrap(conn: &rusqlite::Connection, legacy_high: u64) -> Result<Head, DataError> {
-    let err = |e: rusqlite::Error| data_error("SQLITE_CHANGE_HEAD_BOOTSTRAP_FAILED", e.to_string());
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS _pylon_change_head (\
+    let err = |e: rusqlite::Error| data_error("SQLITE_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _pylon_change_log (\
+         seq INTEGER PRIMARY KEY,\
+         entity TEXT NOT NULL,\
+         row_id TEXT NOT NULL,\
+         kind TEXT NOT NULL,\
+         data BLOB,\
+         prev_data BLOB,\
+         timestamp TEXT NOT NULL);\
+         CREATE INDEX IF NOT EXISTS _pylon_change_log_entity_seq \
+         ON _pylon_change_log(entity, seq);\
+         CREATE TABLE IF NOT EXISTS _pylon_change_head (\
          id INTEGER PRIMARY KEY CHECK (id = 1),\
          seq INTEGER NOT NULL,\
-         gap_floor INTEGER NOT NULL)",
-        [],
+         gap_floor INTEGER NOT NULL);",
     )
     .map_err(err)?;
     conn.execute(
@@ -87,25 +81,24 @@ pub fn sqlite_head(conn: &rusqlite::Connection) -> Result<Head, DataError> {
     .map_err(|e| data_error("SQLITE_CHANGE_HEAD_READ_FAILED", e.to_string()))
 }
 
-/// Number `entries` and insert them into `_pylon_change_log`. Call inside
-/// an open write transaction, after the data writes and before COMMIT.
-/// Returns the first number; entry `i` gets `first + i`. Returns 0 and
-/// writes nothing for an empty slice.
+/// Number `events` in order and insert them into `_pylon_change_log`. Call
+/// inside an open write transaction, after the data writes and before
+/// COMMIT. Writes nothing for an empty slice.
 pub fn sqlite_append(
     conn: &rusqlite::Connection,
-    entries: &[LogEntry<'_>],
-) -> Result<u64, DataError> {
-    if entries.is_empty() {
-        return Ok(0);
+    events: &mut [ChangeEvent],
+) -> Result<(), DataError> {
+    if events.is_empty() {
+        return Ok(());
     }
     let last: i64 = conn
         .query_row(
             "UPDATE _pylon_change_head SET seq = seq + ?1 WHERE id = 1 RETURNING seq",
-            [entries.len() as i64],
+            [events.len() as i64],
             |row| row.get(0),
         )
         .map_err(|e| data_error("SQLITE_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?;
-    let first = last as u64 - entries.len() as u64 + 1;
+    let first = last as u64 - events.len() as u64 + 1;
     let mut stmt = conn
         .prepare_cached(
             "INSERT INTO _pylon_change_log \
@@ -113,41 +106,50 @@ pub fn sqlite_append(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(|e| data_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
-    for (i, entry) in entries.iter().enumerate() {
-        let data = entry.data.map(serde_json::to_vec).transpose();
-        let prev = entry.prev_data.map(serde_json::to_vec).transpose();
-        let (data, prev) = match (data, prev) {
-            (Ok(d), Ok(p)) => (d, p),
-            (Err(e), _) | (_, Err(e)) => {
-                return Err(data_error("SQLITE_CHANGE_LOG_ENCODE_FAILED", e.to_string()))
-            }
-        };
+    let encode = |v: &Option<serde_json::Value>| {
+        v.as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| data_error("SQLITE_CHANGE_LOG_ENCODE_FAILED", e.to_string()))
+    };
+    for (event, seq) in events.iter_mut().zip(first..) {
+        event.seq = seq;
         stmt.execute(rusqlite::params![
-            (first + i as u64) as i64,
-            entry.entity,
-            entry.row_id,
-            entry.kind,
-            data,
-            prev,
-            entry.timestamp,
+            seq as i64,
+            event.entity,
+            event.row_id,
+            event.kind.as_str(),
+            encode(&event.data)?,
+            encode(&event.prev_data)?,
+            event.timestamp,
         ])
         .map_err(|e| data_error("SQLITE_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
     }
-    Ok(first)
+    Ok(())
 }
 
-/// Create the Postgres head table if it is missing. Same starting rule as
-/// [`sqlite_bootstrap`]. Safe to run from several servers at once.
-/// Expects `pylon_change_log` to exist.
+/// Create `pylon_change_log` and its head table if they are missing. Same
+/// starting rule as [`sqlite_bootstrap`]. Safe to run from several servers
+/// at once.
 #[cfg(feature = "postgres-live")]
 pub fn pg_bootstrap(client: &mut postgres::Client, legacy_high: u64) -> Result<Head, DataError> {
-    let err = |e: postgres::Error| data_error("PG_CHANGE_HEAD_BOOTSTRAP_FAILED", e.to_string());
+    let err = |e: postgres::Error| data_error("PG_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
     client
         .batch_execute(
-            "CREATE TABLE IF NOT EXISTS pylon_change_head (\
+            "CREATE TABLE IF NOT EXISTS pylon_change_log (\
+             seq BIGINT PRIMARY KEY,\
+             entity TEXT NOT NULL,\
+             row_id TEXT NOT NULL,\
+             kind TEXT NOT NULL,\
+             data JSONB,\
+             prev_data JSONB,\
+             ts TEXT NOT NULL);\
+             CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
+             ON pylon_change_log(entity, seq);\
+             CREATE TABLE IF NOT EXISTS pylon_change_head (\
              id SMALLINT PRIMARY KEY CHECK (id = 1),\
              seq BIGINT NOT NULL,\
-             gap_floor BIGINT NOT NULL)",
+             gap_floor BIGINT NOT NULL);",
         )
         .map_err(err)?;
     client
@@ -170,19 +172,18 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy_high: u64) -> Result<H
     })
 }
 
-/// Number `entries` and insert them into `pylon_change_log` in one
+/// Number `events` in order and insert them into `pylon_change_log` in one
 /// statement. Call as the last statements of an open transaction: the head
-/// row stays locked until COMMIT. Returns the first number, or 0 for an
-/// empty slice.
+/// row stays locked until COMMIT. Writes nothing for an empty slice.
 #[cfg(feature = "postgres-live")]
 pub fn pg_append(
     tx: &mut crate::pg_exec::CachedTransaction<'_>,
-    entries: &[LogEntry<'_>],
-) -> Result<u64, DataError> {
-    if entries.is_empty() {
-        return Ok(0);
+    events: &mut [ChangeEvent],
+) -> Result<(), DataError> {
+    if events.is_empty() {
+        return Ok(());
     }
-    let n = entries.len() as i64;
+    let n = events.len() as i64;
     let last: i64 = tx
         .query_one(
             "UPDATE pylon_change_head SET seq = seq + $1 WHERE id = 1 RETURNING seq",
@@ -190,46 +191,40 @@ pub fn pg_append(
         )
         .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?
         .get(0);
-    let first = last - n + 1;
-    let seqs: Vec<i64> = (first..=last).collect();
-    let entities: Vec<&str> = entries.iter().map(|e| e.entity).collect();
-    let row_ids: Vec<&str> = entries.iter().map(|e| e.row_id).collect();
-    let kinds: Vec<&str> = entries.iter().map(|e| e.kind).collect();
-    let data: Vec<Option<&serde_json::Value>> = entries.iter().map(|e| e.data).collect();
-    let prev: Vec<Option<&serde_json::Value>> = entries.iter().map(|e| e.prev_data).collect();
-    let timestamps: Vec<&str> = entries.iter().map(|e| e.timestamp).collect();
+    let seqs: Vec<i64> = (last - n + 1..=last).collect();
+    for (event, seq) in events.iter_mut().zip(&seqs) {
+        event.seq = *seq as u64;
+    }
+    let entities: Vec<&str> = events.iter().map(|e| e.entity.as_str()).collect();
+    let row_ids: Vec<&str> = events.iter().map(|e| e.row_id.as_str()).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let data: Vec<Option<&serde_json::Value>> = events.iter().map(|e| e.data.as_ref()).collect();
+    let prev: Vec<Option<&serde_json::Value>> =
+        events.iter().map(|e| e.prev_data.as_ref()).collect();
+    let timestamps: Vec<&str> = events.iter().map(|e| e.timestamp.as_str()).collect();
     tx.execute(
         "INSERT INTO pylon_change_log (seq, entity, row_id, kind, data, prev_data, ts) \
          SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::jsonb[], $7::text[])",
         &[&seqs, &entities, &row_ids, &kinds, &data, &prev, &timestamps],
     )
     .map_err(|e| data_error("PG_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
-    Ok(first as u64)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pylon_sync::ChangeKind;
 
-    fn sqlite() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE _pylon_change_log (seq INTEGER PRIMARY KEY, entity TEXT NOT NULL, \
-             row_id TEXT NOT NULL, kind TEXT NOT NULL, data BLOB, prev_data BLOB, \
-             timestamp TEXT NOT NULL)",
-        )
-        .unwrap();
-        conn
-    }
-
-    fn entry(row_id: &str) -> LogEntry<'_> {
-        LogEntry {
-            entity: "Todo",
-            row_id,
-            kind: "insert",
-            data: None,
+    fn event(row_id: &str) -> ChangeEvent {
+        ChangeEvent {
+            seq: 0,
+            entity: "Todo".into(),
+            row_id: row_id.into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "id": row_id })),
             prev_data: None,
-            timestamp: "1Z",
+            timestamp: "1Z".into(),
         }
     }
 
@@ -245,10 +240,11 @@ mod tests {
 
     #[test]
     fn sqlite_head_starts_at_the_highest_old_number() {
-        let conn = sqlite();
-        conn.execute(
-            "INSERT INTO _pylon_change_log VALUES (40, 'Todo', 'a', 'insert', NULL, NULL, '1Z')",
-            [],
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite_bootstrap(&conn, 0).unwrap();
+        conn.execute_batch(
+            "DELETE FROM _pylon_change_head;\
+             INSERT INTO _pylon_change_log VALUES (40, 'Todo', 'a', 'insert', NULL, NULL, '1Z')",
         )
         .unwrap();
         let head = sqlite_bootstrap(&conn, 25).unwrap();
@@ -266,28 +262,34 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_append_numbers_entries_in_order() {
-        let conn = sqlite();
+    fn sqlite_append_numbers_events_in_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
         sqlite_bootstrap(&conn, 7).unwrap();
-        assert_eq!(sqlite_append(&conn, &[entry("a"), entry("b")]).unwrap(), 8);
-        assert_eq!(sqlite_append(&conn, &[entry("c")]).unwrap(), 10);
-        assert_eq!(sqlite_append(&conn, &[]).unwrap(), 0);
+        let mut first = [event("a"), event("b")];
+        sqlite_append(&conn, &mut first).unwrap();
+        let mut second = [event("c")];
+        sqlite_append(&conn, &mut second).unwrap();
+        sqlite_append(&conn, &mut []).unwrap();
+        assert_eq!([first[0].seq, first[1].seq, second[0].seq], [8, 9, 10]);
         assert_eq!(
             logged(&conn),
             vec![(8, "a".into()), (9, "b".into()), (10, "c".into())]
         );
+        assert_eq!(sqlite_head(&conn).unwrap().seq, 10);
     }
 
     #[test]
     fn sqlite_rollback_leaves_no_number_used() {
-        let mut conn = sqlite();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         sqlite_bootstrap(&conn, 0).unwrap();
         {
             let tx = conn.transaction().unwrap();
-            sqlite_append(&tx, &[entry("a")]).unwrap();
+            sqlite_append(&tx, &mut [event("a")]).unwrap();
             // Dropped without commit.
         }
-        assert_eq!(sqlite_append(&conn, &[entry("b")]).unwrap(), 1);
+        let mut after = [event("b")];
+        sqlite_append(&conn, &mut after).unwrap();
+        assert_eq!(after[0].seq, 1);
         assert_eq!(logged(&conn), vec![(1, "b".into())]);
     }
 }

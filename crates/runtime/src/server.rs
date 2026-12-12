@@ -402,14 +402,11 @@ fn start_server(
     policy_engine.set_resolver(Arc::new(crate::datastore::DataStoreResolver::new(
         Arc::clone(&runtime) as Arc<dyn pylon_http::DataStore>,
     )));
-    // Build the persistent change log: seq provider (PG SEQUENCE /
-    // SQLite high-water allocator) + on-disk store (hydrate the
-    // in-memory ring) + per-entity seed. Extracted so the lifecycle
-    // test harness exercises the exact wiring a real boot does — the
-    // four restart/reload P0s all lived in this seam, so the harness
-    // must drive it directly, not a reimplementation. See
-    // `build_persistent_change_log`.
-    let change_log = build_persistent_change_log(&runtime);
+    // Build the change log: durable head and log tables, the in-memory
+    // ring filled from them, and the per-entity seed. Extracted so the
+    // lifecycle test harness exercises the exact wiring a real boot does.
+    // See `build_persistent_change_log`.
+    let change_log = build_persistent_change_log(&runtime)?;
 
     // Snapshot the manifest once for every component that needs to
     // read it on the broadcast hot path. The hubs use it at the
@@ -2196,28 +2193,9 @@ fn start_server(
         final_streams,
     );
 
-    // Flush the change-log persister BEFORE the WAL checkpoint. The
-    // persister batches appends on a background thread (off the
-    // mutation hot path), so at shutdown the last few events may still
-    // be sitting in its channel. Draining them here is what makes a
-    // clean redeploy durable — without it, the final messages before a
-    // restart die in the channel and the next boot's hydration misses
-    // them ("send a message, restart, refresh, it's gone", narrowed to
-    // the shutdown window). Bounded by the same drain timeout; a
-    // timeout just means we exit with a few events un-persisted, same
-    // as a hard kill.
     // The requests that finished during the drain are in the request log;
     // write them, so the next process has them.
     crate::log_ring::flush();
-
-    if server_ctx.change_log.flush(drain_timeout) {
-        tracing::info!("Change-log persister flushed");
-    } else {
-        tracing::warn!(
-            "Change-log persister flush timed out after {}s; some events may not have persisted",
-            drain_timeout.as_secs()
-        );
-    }
 
     // Force-checkpoint the WAL so the next boot doesn't have to recover
     // any uncommitted journal pages. The wedge we hit on dev.db.jobs.db

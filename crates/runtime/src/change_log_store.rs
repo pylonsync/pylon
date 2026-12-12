@@ -1,22 +1,21 @@
-//! `ChangeLogStore` impls backed by SQLite + Postgres via [`Runtime`].
+//! `ChangeLogStore` impls backed by SQLite and Postgres through
+//! [`Runtime`].
 //!
-//! Both impls share a bg-thread persister (see
-//! [`crate::change_log_persister`]) — the hot path holds the
-//! write_conn / pg client for its own mutation tx and would deadlock
-//! or queue badly if append touched the connection inline.
+//! Write transactions insert the log rows (see
+//! `pylon_storage::change_log`). A store reads them back and keeps a
+//! [`ChangeLogPruner`] running for as long as it lives.
 
 use std::sync::Arc;
 
 use pylon_sync::{ChangeEvent, ChangeLogStore};
 
-use crate::change_log_persister::ChangeLogPersister;
+use crate::change_log_pruner::ChangeLogPruner;
 use crate::Runtime;
 
-/// SQLite-backed store. Reads route directly to the runtime; writes
-/// go through the bg-thread persister.
+/// Reads `_pylon_change_log`.
 pub struct SqliteChangeLogStore {
     runtime: Arc<Runtime>,
-    persister: ChangeLogPersister,
+    _pruner: ChangeLogPruner,
 }
 
 impl std::fmt::Debug for SqliteChangeLogStore {
@@ -27,36 +26,27 @@ impl std::fmt::Debug for SqliteChangeLogStore {
 
 impl SqliteChangeLogStore {
     pub fn new(runtime: Arc<Runtime>) -> Self {
-        let persister = ChangeLogPersister::spawn_sqlite(Arc::clone(&runtime));
-        Self { runtime, persister }
-    }
-
-    /// Snapshot the persister's counters for observability.
-    pub fn metrics(&self) -> crate::change_log_persister::PersisterMetricsSnapshot {
-        self.persister.metrics()
+        let pruner = ChangeLogPruner::spawn_sqlite(Arc::clone(&runtime));
+        Self {
+            runtime,
+            _pruner: pruner,
+        }
     }
 }
 
 impl ChangeLogStore for SqliteChangeLogStore {
-    fn append(&self, event: &ChangeEvent) {
-        self.persister.enqueue(event.clone());
-    }
     fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
         self.runtime.sqlite_change_log_load_recent(limit, max_bytes)
     }
     fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
         self.runtime.sqlite_change_log_pull_range(since, limit)
     }
-    fn flush(&self, timeout: std::time::Duration) -> bool {
-        self.persister.flush(timeout)
-    }
 }
 
-/// Postgres-backed store. Same shape as SQLite — bg-thread persister
-/// over the runtime's PG client.
+/// Reads `pylon_change_log`.
 pub struct PgChangeLogStore {
     runtime: Arc<Runtime>,
-    persister: ChangeLogPersister,
+    _pruner: ChangeLogPruner,
 }
 
 impl std::fmt::Debug for PgChangeLogStore {
@@ -67,26 +57,19 @@ impl std::fmt::Debug for PgChangeLogStore {
 
 impl PgChangeLogStore {
     pub fn new(runtime: Arc<Runtime>) -> Self {
-        let persister = ChangeLogPersister::spawn_pg(Arc::clone(&runtime));
-        Self { runtime, persister }
-    }
-
-    pub fn metrics(&self) -> crate::change_log_persister::PersisterMetricsSnapshot {
-        self.persister.metrics()
+        let pruner = ChangeLogPruner::spawn_pg(Arc::clone(&runtime));
+        Self {
+            runtime,
+            _pruner: pruner,
+        }
     }
 }
 
 impl ChangeLogStore for PgChangeLogStore {
-    fn append(&self, event: &ChangeEvent) {
-        self.persister.enqueue(event.clone());
-    }
     fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
         self.runtime.pg_change_log_load_recent(limit, max_bytes)
     }
     fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
         self.runtime.pg_change_log_pull_range(since, limit)
-    }
-    fn flush(&self, timeout: std::time::Duration) -> bool {
-        self.persister.flush(timeout)
     }
 }

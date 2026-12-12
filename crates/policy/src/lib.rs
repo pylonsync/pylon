@@ -37,6 +37,36 @@ pub trait PolicyDataResolver: Send + Sync {
     fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool;
 }
 
+thread_local! {
+    /// Set only inside [`with_scoped_resolver`]: the resolver `exists(...)`
+    /// uses on this thread in place of the engine's own.
+    static SCOPED_RESOLVER: std::cell::Cell<Option<*const (dyn PolicyDataResolver + 'static)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `exists(...)` in every policy check on this thread
+/// answered by `resolver`. A write transaction uses it so a write rule's
+/// `exists(...)` reads through the transaction: on SQLite the outer store
+/// would take the write connection the transaction holds, and on
+/// Postgres it would take a second pool connection and miss the
+/// transaction's own writes. Nests; the previous resolver is restored on
+/// return and on panic.
+pub fn with_scoped_resolver<R>(resolver: &dyn PolicyDataResolver, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*const (dyn PolicyDataResolver + 'static)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED_RESOLVER.with(|cell| cell.set(self.0));
+        }
+    }
+    // SAFETY: the pointer is only read by `PolicyEngine::resolver` on this
+    // thread while `f` runs, and `Restore` removes it before `resolver`'s
+    // borrow ends. The engine never keeps the reference past one check.
+    let erased: *const (dyn PolicyDataResolver + 'static) =
+        unsafe { std::mem::transmute(resolver as *const dyn PolicyDataResolver) };
+    let _restore = Restore(SCOPED_RESOLVER.with(|cell| cell.replace(Some(erased))));
+    f()
+}
+
 // ---------------------------------------------------------------------------
 // Per-scan `exists(...)` memoization
 // ---------------------------------------------------------------------------
@@ -584,6 +614,11 @@ impl PolicyEngine {
     }
 
     fn resolver(&self) -> Option<&dyn PolicyDataResolver> {
+        if let Some(scoped) = SCOPED_RESOLVER.with(|cell| cell.get()) {
+            // SAFETY: see `with_scoped_resolver`; the pointer is live for
+            // the whole scope, which encloses this check.
+            return Some(unsafe { &*scoped });
+        }
         self.resolver
             .get()
             .map(|a| a.as_ref() as &dyn PolicyDataResolver)

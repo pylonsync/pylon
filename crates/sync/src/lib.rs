@@ -51,6 +51,35 @@ pub enum ChangeKind {
     Delete,
 }
 
+impl ChangeRecord {
+    /// An unnumbered event for this change, with no timestamp. The write
+    /// transaction that logs it sets both (see [`ChangeLog::prepare`]).
+    pub fn into_event(self, entity: &str, row_id: &str) -> ChangeEvent {
+        let kind = self.kind();
+        let (data, prev_data) = self.into_parts();
+        ChangeEvent {
+            seq: 0,
+            entity: entity.to_string(),
+            row_id: row_id.to_string(),
+            kind,
+            data,
+            prev_data,
+            timestamp: String::new(),
+        }
+    }
+}
+
+impl ChangeKind {
+    /// The lowercase name stored in the change-log `kind` column.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChangeKind::Insert => "insert",
+            ChangeKind::Update => "update",
+            ChangeKind::Delete => "delete",
+        }
+    }
+}
+
 /// Typed, shape-correct change record. Use `ChangeLog::record` instead
 /// of `ChangeLog::append` whenever possible — the typed variants make
 /// invariants checkable at the call site:
@@ -234,44 +263,19 @@ pub enum RowConflictCheck {
 /// counter still increments monotonically; clients pulling with an old
 /// cursor will see only what remains in memory (or should issue a full
 /// re-sync if their cursor falls off the back).
-/// Closure called by `ChangeLog::append` to mint `n` new sequence
-/// numbers, ascending, in one call (a transaction's events are appended
-/// together). Wired by the runtime to Postgres' `nextval('pylon_change_seq')`
-/// in cluster mode — that gives globally-monotonic seqs across every
-/// instance writing to the same database. SQLite / single-instance
-/// deployments leave this `None` and the in-memory atomic counter
-/// generates seqs locally.
-pub type SeqProvider = std::sync::Arc<dyn Fn(usize) -> Vec<u64> + Send + Sync>;
-
 /// `(entity, pre, post)` → whether an update keeps its pre-update row.
 /// See [`ChangeLog::with_prev_data_filter`].
 pub type PrevDataFilter =
     std::sync::Arc<dyn Fn(&str, &serde_json::Value, &serde_json::Value) -> bool + Send + Sync>;
 
-/// Persistence layer for the change log. Single-process / SQLite
-/// deployments hydrate the in-memory ring buffer from this on boot
-/// and append every new event here as well, so clients that survive
-/// a server restart still pull the changes they missed.
+/// Read access to the durable change log. Write transactions number their
+/// events and insert the log rows themselves (see
+/// `pylon_storage::change_log`), so the store only reads: at boot to fill
+/// the in-memory ring, and in `pull` when the ring does not hold every
+/// number a client needs.
 ///
-/// Postgres / cluster mode doesn't use this — the cluster bus +
-/// per-instance ChangeLog::append_peer already converge state across
-/// nodes, and rows live in the entity tables that the
-/// `pylon_change_seq` sequence stamps. The trait lives in
-/// `pylon-sync` so `ChangeLog` can call it without depending on
-/// `pylon-runtime`.
-///
-/// All methods are sync because the change log is consulted on the
-/// mutation hot path; implementors should make `append` fast
-/// (single INSERT, no fsync per-event) and treat eviction / pruning
-/// as a background concern.
+/// The methods are sync because `pull` runs on request threads.
 pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
-    /// Persist a single event. Called from `append_with_prev` AFTER
-    /// the event has been pushed into the in-memory deque, so a
-    /// failure here doesn't lose the live broadcast — the next
-    /// boot would re-seed without it, which is what happens in
-    /// non-persistent deployments today.
-    fn append(&self, event: &ChangeEvent);
-
     /// Read the most recent events from disk, oldest first: at most
     /// `limit`, and only as many of the newest as fit `max_bytes` of
     /// [`event_bytes`] (always the newest one). Used at boot to seed the
@@ -299,22 +303,6 @@ pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
     /// caller returns a no-progress page so the client retries the same
     /// cursor once the store recovers.
     fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>>;
-
-    /// Block until every event handed to `append` before this call has
-    /// durably landed, or `timeout` elapses. Returns `true` on success.
-    ///
-    /// Stores that persist asynchronously (the runtime's SQLite /
-    /// Postgres backends batch appends on a background thread) override
-    /// this to drain their queue. The default is a no-op returning
-    /// `true` — synchronous stores have nothing to flush.
-    ///
-    /// Called on graceful shutdown so the last writes before a redeploy
-    /// reach disk instead of dying in the persister channel, and by
-    /// lifecycle tests that need a barrier before simulating a restart.
-    fn flush(&self, timeout: std::time::Duration) -> bool {
-        let _ = timeout;
-        true
-    }
 }
 
 /// Default byte budget for the in-memory change log: 32 MiB of
@@ -403,15 +391,8 @@ pub struct ChangeLog {
     /// Decides whether an update keeps its pre-update row (see
     /// [`ChangeLog::with_prev_data_filter`]). `None` keeps every one.
     prev_data_filter: Option<PrevDataFilter>,
-    /// External seq mint. When set, `append` calls this for every new
-    /// event's seq AND tracks max-seen in `seq` so `current_seq()` /
-    /// `append_peer()` interop correctly with the global counter.
-    seq_provider: Option<SeqProvider>,
-    /// Optional on-disk persistence. SQLite deployments wire this to
-    /// the `_pylon_change_log` table so clients that survive a server
-    /// restart still see the changes they missed. Postgres / cluster
-    /// mode leaves it `None` — the cluster bus + the entity tables'
-    /// `pylon_change_seq` SEQUENCE already handle persistence.
+    /// The durable change log, on SQLite or Postgres. When it is set,
+    /// write transactions number every event (see [`ChangeLog::publish`]).
     store: Option<std::sync::Arc<dyn ChangeLogStore>>,
     /// Highest number assigned before numbering moved into the write
     /// transaction. Holes at or below it are allowed in a delta. See
@@ -435,6 +416,9 @@ pub struct ChangeLog {
     /// `append_peer` does NOT fire sinks: a peer event was already
     /// pushed to the relay by the machine that minted it.
     sinks: Vec<std::sync::Arc<dyn ChangeLogSink>>,
+    /// Set once a write transaction's numbered events were added. In-memory
+    /// numbering is then off (see [`ChangeLog::append_all`]).
+    has_committed_events: std::sync::atomic::AtomicBool,
     /// Set once `append_peer` has been called; peer events can arrive slightly
     /// out of seq order, so conflict scans check the full ring instead of
     /// stopping at the first `e.seq <= base_seq`.
@@ -443,7 +427,7 @@ pub struct ChangeLog {
     /// the subsequent write on `(entity, row_id)`.
     row_push_locks: [Mutex<()>; 64],
     /// Unique lifetime token for non-persistent in-memory logs (`None` once a
-    /// persistent `store` or global `seq_provider` is attached).
+    /// durable `store` is attached).
     log_epoch: Option<String>,
     /// Whether this change log tracks cross-request history for optimistic
     /// concurrency (`base_seq`). False on stateless per-request backends such
@@ -609,12 +593,12 @@ impl ChangeLog {
             max_bytes: DEFAULT_MAX_BYTES,
             held_bytes: std::sync::atomic::AtomicUsize::new(0),
             prev_data_filter: None,
-            seq_provider: None,
             store: None,
             gap_floor: std::sync::atomic::AtomicU64::new(0),
             op_tracker: Mutex::new(OpTracker::with_capacity(10_000)),
             sinks: Vec::new(),
             has_peer_events: std::sync::atomic::AtomicBool::new(false),
+            has_committed_events: std::sync::atomic::AtomicBool::new(false),
             row_push_locks: std::array::from_fn(|_| Mutex::new(())),
             log_epoch: Some(new_log_epoch()),
             conflict_history_supported: true,
@@ -681,7 +665,7 @@ impl ChangeLog {
     }
 
     /// Attach a post-commit sink. Builder-style, composes with
-    /// `with_store` / `with_seq`. Multiple sinks fire in attach order.
+    /// `with_store`. Multiple sinks fire in attach order.
     pub fn with_sink(mut self, sink: std::sync::Arc<dyn ChangeLogSink>) -> Self {
         self.sinks.push(sink);
         self
@@ -693,9 +677,9 @@ impl ChangeLog {
     /// seen, so `current_seq()` resumes from the last persisted
     /// value instead of restarting at 0 on every process boot.
     ///
-    /// Call this BEFORE any append fires (typically at the very end
-    /// of runtime construction). Builder-style to compose with
-    /// `with_capacity` / `with_seq` / `with_initial_seq`.
+    /// Every event published after this must already be numbered by a
+    /// write transaction (see [`ChangeLog::publish`]). Call it before the
+    /// first write.
     pub fn with_store(mut self, store: std::sync::Arc<dyn ChangeLogStore>) -> Self {
         let loaded = store.load_recent(self.capacity, self.max_bytes);
         if !loaded.is_empty() {
@@ -720,32 +704,21 @@ impl ChangeLog {
                 }
             }
         }
-        // Retain `log_epoch` here: async `ChangeLogStore` persistence can lag
-        // behind published tip seqs across an abrupt restart, so only a
-        // durable `SeqProvider` (`with_seq`) clears the per-boot epoch fence.
+        // Numbers come from the durable head and survive a restart, so a
+        // client cursor stays valid without the per-boot epoch fence.
+        self.log_epoch = None;
         self.store = Some(store);
         self
     }
 
-    /// Install an external seq provider — typically a closure that
-    /// calls `nextval()` on a Postgres SEQUENCE so multi-instance
-    /// deployments share a single monotonic counter. Returns self so
-    /// callers can chain: `ChangeLog::with_capacity(N).with_seq(p)`.
-    ///
-    /// On install, seeds the internal `seq` mutex with the provider's
-    /// current value (`SELECT last_value FROM pylon_change_seq` style)
-    /// — the wiring closure should bump `seq` to that value before
-    /// returning, or pass it through `with_initial_seq`. We don't
-    /// query the provider here because that would couple the sync
-    /// crate to whatever the provider's I/O strategy is.
-    pub fn with_seq(mut self, provider: SeqProvider) -> Self {
-        self.seq_provider = Some(provider);
-        self.log_epoch = None;
-        self
+    /// Whether a durable store is attached (see [`ChangeLog::with_store`]).
+    /// Its events must be numbered by write transactions.
+    pub fn has_store(&self) -> bool {
+        self.store.is_some()
     }
 
     /// Lifetime token for non-persistent in-memory logs (`None` when backed by
-    /// a persistent store or external monotonic sequence provider).
+    /// a durable store).
     pub fn log_epoch(&self) -> Option<&str> {
         self.log_epoch.as_deref()
     }
@@ -1167,45 +1140,13 @@ impl ChangeLog {
             .expect("append_all returns one event per event")
     }
 
-    /// Append events committed together, in order, minting their seqs in
-    /// one call to the seq provider. Each event's `seq` and `timestamp`
-    /// are assigned here. Returns the events as appended.
-    ///
-    /// Lock order is `events` → `seq` (matches `pull()`'s order so
-    /// concurrent append + pull don't deadlock).
-    pub fn append_all(&self, pending: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
-        if pending.is_empty() {
-            return Vec::new();
-        }
-        let mut events = self.events.lock().unwrap();
-        let mut seq = self.seq.lock().unwrap();
-        // External provider (typically Postgres SEQUENCE for cluster
-        // mode) gives globally-monotonic seqs across instances.
-        let minted = self
-            .seq_provider
-            .as_ref()
-            .map(|provider| provider(pending.len()))
-            .filter(|minted| minted.len() == pending.len());
-        let seqs = match minted {
-            Some(minted) => {
-                if let Some(&last) = minted.iter().max() {
-                    if last > *seq {
-                        *seq = last;
-                    }
-                }
-                minted
-            }
-            None => (0..pending.len())
-                .map(|_| {
-                    *seq += 1;
-                    *seq
-                })
-                .collect(),
-        };
+    /// Set each event's timestamp, and drop an update's pre-update row when
+    /// no reader needs it (see [`ChangeLog::with_prev_data_filter`]). Call
+    /// before the events are logged, so the log row and the broadcast carry
+    /// the same event.
+    pub fn prepare(&self, events: &mut [ChangeEvent]) {
         let timestamp = now_iso8601();
-        let mut appended = Vec::with_capacity(pending.len());
-        for (mut event, new_seq) in pending.into_iter().zip(seqs) {
-            event.seq = new_seq;
+        for event in events.iter_mut() {
             event.timestamp = timestamp.clone();
             if let (Some(filter), Some(pre), Some(post)) =
                 (&self.prev_data_filter, &event.prev_data, &event.data)
@@ -1214,29 +1155,71 @@ impl ChangeLog {
                     event.prev_data = None;
                 }
             }
+        }
+    }
+
+    /// Add the events of a committed write and fire the sinks. Returns the
+    /// events as added.
+    ///
+    /// - Events with numbers were numbered and logged by the write
+    ///   transaction. They keep their numbers ([`ChangeLog::append_committed`]).
+    /// - Events with `seq == 0` come from a store without a durable log
+    ///   (Workers D1, test stores). They are numbered here
+    ///   ([`ChangeLog::append_all`]).
+    pub fn publish(&self, events: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
+        match events.first() {
+            None => events,
+            Some(first) if first.seq > 0 => {
+                debug_assert!(
+                    events.iter().all(|e| e.seq > 0),
+                    "a write published numbered and unnumbered events together"
+                );
+                self.append_committed(events.clone());
+                events
+            }
+            Some(_) => self.append_all(events),
+        }
+    }
+
+    /// Number events in memory, add them in order, and fire the sinks.
+    /// Returns the events as appended.
+    ///
+    /// Only for a log whose writes are not numbered by a transaction: no
+    /// durable store, no committed events. Mixing the two would hand out a
+    /// number twice.
+    ///
+    /// Lock order is `events` → `seq` (matches `pull()`'s order so
+    /// concurrent append + pull don't deadlock).
+    pub fn append_all(&self, mut pending: Vec<ChangeEvent>) -> Vec<ChangeEvent> {
+        debug_assert!(
+            self.store.is_none()
+                && !self
+                    .has_committed_events
+                    .load(std::sync::atomic::Ordering::Acquire),
+            "in-memory numbering on a change log whose writes are numbered by a transaction"
+        );
+        if pending.is_empty() {
+            return pending;
+        }
+        self.prepare(&mut pending);
+        let mut events = self.events.lock().unwrap();
+        let mut seq = self.seq.lock().unwrap();
+        for event in pending.iter_mut() {
+            *seq += 1;
+            event.seq = *seq;
             self.held_bytes
-                .fetch_add(event_bytes(&event), std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(event_bytes(event), std::sync::atomic::Ordering::Relaxed);
             events.push_back(event.clone());
-            appended.push(event);
         }
         self.evict(&mut events);
-        // Persist AFTER in-memory push so a slow / failing store
-        // never blocks the live broadcast. The mutation hot path
-        // pays one INSERT per event; the SQLite impl batches via
-        // WAL and prepared statements so this is sub-millisecond
-        // on commodity hardware. Failures here are logged by the
-        // store but not propagated — the in-memory state is still
-        // correct, and the next restart will just miss this event
-        // (same behavior as non-persistent deployments today).
-        for event in &appended {
-            if let Some(store) = self.store.as_ref() {
-                store.append(event);
-            }
+        drop(seq);
+        drop(events);
+        for event in &pending {
             for sink in &self.sinks {
                 sink.push(event);
             }
         }
-        appended
+        pending
     }
 
     /// Allow holes in sequence numbers at or below `floor` when serving a
@@ -1253,7 +1236,7 @@ impl ChangeLog {
     /// Add events that a committed transaction already numbered and
     /// wrote to the durable log. Keeps each event's `seq` and
     /// `timestamp`, inserts in seq order, and does not write to the
-    /// store. Fires the sinks, as [`ChangeLog::append_all`] does.
+    /// store. Fires the sinks.
     ///
     /// Two transactions can finish in a different order than their
     /// numbers. `pull` serves only an unbroken run of numbers, so a
@@ -1262,6 +1245,8 @@ impl ChangeLog {
         if committed.is_empty() {
             return;
         }
+        self.has_committed_events
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut events = self.events.lock().unwrap();
         let mut seq = self.seq.lock().unwrap();
         for event in &committed {
@@ -1454,17 +1439,6 @@ impl ChangeLog {
                     cursor: cursor.clone(),
                 })
             }
-        }
-    }
-
-    /// Flush the attached store (if any) so every appended event is
-    /// durably persisted, or `timeout` elapses. Returns `true` when
-    /// there's no store (nothing to flush) or the store's flush
-    /// succeeded. See [`ChangeLogStore::flush`].
-    pub fn flush(&self, timeout: std::time::Duration) -> bool {
-        match self.store.as_ref() {
-            Some(store) => store.flush(timeout),
-            None => true,
         }
     }
 
@@ -2267,10 +2241,49 @@ mod tests {
     struct MemStore {
         events: Mutex<Vec<ChangeEvent>>,
     }
-    impl ChangeLogStore for MemStore {
-        fn append(&self, event: &ChangeEvent) {
+    impl MemStore {
+        fn write(&self, event: &ChangeEvent) {
             self.events.lock().unwrap().push(event.clone());
         }
+    }
+
+    /// What a write transaction does: number the event after the log's
+    /// head, write it with `write` (the durable log), then publish it.
+    fn commit(
+        log: &ChangeLog,
+        write: impl Fn(&ChangeEvent),
+        entity: &str,
+        row_id: &str,
+        data: Option<serde_json::Value>,
+    ) -> ChangeEvent {
+        commit_kind(log, write, entity, row_id, ChangeKind::Insert, data)
+    }
+
+    fn commit_kind(
+        log: &ChangeLog,
+        write: impl Fn(&ChangeEvent),
+        entity: &str,
+        row_id: &str,
+        kind: ChangeKind,
+        data: Option<serde_json::Value>,
+    ) -> ChangeEvent {
+        let mut events = vec![ChangeEvent {
+            seq: log.current_seq() + 1,
+            entity: entity.into(),
+            row_id: row_id.into(),
+            kind,
+            data,
+            prev_data: None,
+            timestamp: String::new(),
+        }];
+        log.prepare(&mut events);
+        for event in &events {
+            write(event);
+        }
+        log.publish(events).remove(0)
+    }
+
+    impl ChangeLogStore for MemStore {
         fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
             let v = self.events.lock().unwrap();
             newest_within(v.iter().rev().take(limit).cloned(), max_bytes)
@@ -2298,16 +2311,18 @@ mod tests {
 
         // First session: append a few events.
         let log1 = ChangeLog::new().with_store(store.clone());
-        log1.append(
+        commit(
+            &log1,
+            |e| store.write(e),
             "Message",
             "m1",
-            ChangeKind::Insert,
             Some(serde_json::json!({"body": "hello"})),
         );
-        log1.append(
+        commit(
+            &log1,
+            |e| store.write(e),
             "Message",
             "m2",
-            ChangeKind::Insert,
             Some(serde_json::json!({"body": "world"})),
         );
         let current_seq_before = log1.current_seq();
@@ -2342,10 +2357,11 @@ mod tests {
         // Capacity = 2; we'll append 5 events so the ring rolls.
         let log = ChangeLog::with_capacity(2).with_store(store.clone());
         for i in 1..=5 {
-            log.append(
+            commit(
+                &log,
+                |e| store.write(e),
                 "Message",
                 &format!("m{}", i),
-                ChangeKind::Insert,
                 Some(serde_json::json!({"i": i})),
             );
         }
@@ -2372,9 +2388,6 @@ mod tests {
         max_page: usize,
     }
     impl ChangeLogStore for LaggedStore {
-        fn append(&self, event: &ChangeEvent) {
-            self.inner.append(event);
-        }
         fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
             self.inner.load_recent(limit, max_bytes)
         }
@@ -2397,10 +2410,11 @@ mod tests {
         });
         let log = ChangeLog::with_capacity(2).with_store(store.clone());
         for i in 1..=6 {
-            log.append(
+            commit(
+                &log,
+                |e| store.inner.write(e),
                 "Message",
                 &format!("m{}", i),
-                ChangeKind::Insert,
                 Some(serde_json::json!({"i": i})),
             );
         }
@@ -2431,7 +2445,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct PrunedStore;
     impl ChangeLogStore for PrunedStore {
-        fn append(&self, _event: &ChangeEvent) {}
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
@@ -2446,7 +2459,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct FailingStore;
     impl ChangeLogStore for FailingStore {
-        fn append(&self, _event: &ChangeEvent) {}
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
@@ -2464,7 +2476,7 @@ mod tests {
     fn pull_with_evicted_cursor_and_pruned_store_requires_resync() {
         let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(PrunedStore));
         for i in 1..=5 {
-            log.append("A", &format!("a{}", i), ChangeKind::Insert, None);
+            commit(&log, |_| {}, "A", &format!("a{}", i), None);
         }
         // Ring holds [4, 5]; the store is pruned (returns nothing). A
         // cursor of 1 is a genuine gap: events 2,3 are gone from BOTH the
@@ -2490,7 +2502,7 @@ mod tests {
     fn pull_with_evicted_cursor_and_failing_store_returns_no_progress() {
         let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(FailingStore));
         for i in 1..=5 {
-            log.append("A", &format!("a{}", i), ChangeKind::Insert, None);
+            commit(&log, |_| {}, "A", &format!("a{}", i), None);
         }
         // Ring holds [4, 5]; the store read FAILS (returns None). A cursor
         // of 1 is behind the front — the gap can't be confirmed pruned, so
@@ -2521,13 +2533,15 @@ mod tests {
         events: Mutex<Vec<ChangeEvent>>,
         drop_seq: u64,
     }
-    impl ChangeLogStore for GappedStore {
-        fn append(&self, event: &ChangeEvent) {
+    impl GappedStore {
+        fn write(&self, event: &ChangeEvent) {
             if event.seq == self.drop_seq {
-                return; // dropped: channel was full
+                return; // the hole
             }
             self.events.lock().unwrap().push(event.clone());
         }
+    }
+    impl ChangeLogStore for GappedStore {
         fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
             let v = self.events.lock().unwrap();
             newest_within(v.iter().rev().take(limit).cloned(), max_bytes)
@@ -2561,7 +2575,7 @@ mod tests {
         });
         let log = ChangeLog::with_capacity(2).with_store(store.clone());
         for i in 1..=5 {
-            log.append("A", &format!("a{}", i), ChangeKind::Insert, None);
+            commit(&log, |e| store.write(e), "A", &format!("a{}", i), None);
         }
         // Ring holds [4, 5]; the store holds [1, 2, 4, 5] (3 was dropped).
         // A cursor of 1 is behind the ring front (4), so pull falls back
@@ -2589,7 +2603,7 @@ mod tests {
         });
         let log = ChangeLog::with_capacity(2).with_store(store.clone());
         for i in 1..=5 {
-            log.append("A", &format!("a{}", i), ChangeKind::Insert, None);
+            commit(&log, |e| store.write(e), "A", &format!("a{}", i), None);
         }
         // Ring holds [4, 5]; the store holds [1..=5] contiguously. Cursor=1
         // → disk fallback returns [2, 3, 4, 5], a clean contiguous run.
@@ -2659,12 +2673,13 @@ mod tests {
             events: Mutex::new(Vec::new()),
             drop_seq: 0,
         });
-        let log = ChangeLog::with_capacity(2).with_store(intact);
-        let s1 = log.append("Task", "t1", ChangeKind::Insert, None);
-        let s2 = log.append("Task", "t1", ChangeKind::Update, None);
-        let _s3 = log.append("Task", "t2", ChangeKind::Insert, None);
-        let _s4 = log.append("Task", "t3", ChangeKind::Insert, None);
-        let _s5 = log.append("Task", "t4", ChangeKind::Insert, None);
+        let log = ChangeLog::with_capacity(2).with_store(intact.clone());
+        let write = |e: &ChangeEvent| intact.write(e);
+        let s1 = commit_kind(&log, write, "Task", "t1", ChangeKind::Insert, None).seq;
+        let s2 = commit_kind(&log, write, "Task", "t1", ChangeKind::Update, None).seq;
+        for row in ["t2", "t3", "t4"] {
+            commit(&log, write, "Task", row, None);
+        }
 
         // Ring holds [4, 5]; s2 is only in the persisted store.
         assert_eq!(
@@ -2692,9 +2707,15 @@ mod tests {
             events: Mutex::new(Vec::new()),
             drop_seq: 3,
         });
-        let gapped_log = ChangeLog::with_capacity(2).with_store(gapped);
+        let gapped_log = ChangeLog::with_capacity(2).with_store(gapped.clone());
         for i in 1..=5 {
-            gapped_log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+            commit(
+                &gapped_log,
+                |e| gapped.write(e),
+                "Task",
+                &format!("t{}", i),
+                None,
+            );
         }
         assert_eq!(
             gapped_log.check_row_conflict("Task", "t99", 1),
@@ -2798,9 +2819,9 @@ mod tests {
             events: Mutex::new(Vec::new()),
             drop_seq: 4,
         });
-        let log = ChangeLog::with_capacity(2).with_store(store);
+        let log = ChangeLog::with_capacity(2).with_store(store.clone());
         for i in 1..=5 {
-            log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+            commit(&log, |e| store.write(e), "Task", &format!("t{}", i), None);
         }
         assert_eq!(
             log.check_row_conflict("Task", "t99", 1),
@@ -2840,7 +2861,6 @@ mod tests {
         #[derive(Debug)]
         struct FailingStore;
         impl ChangeLogStore for FailingStore {
-            fn append(&self, _event: &ChangeEvent) {}
             fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
                 Vec::new()
             }
@@ -2850,7 +2870,7 @@ mod tests {
         }
         let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(FailingStore));
         for i in 1..=5 {
-            log.append("Task", &format!("t{}", i), ChangeKind::Insert, None);
+            commit(&log, |_| {}, "Task", &format!("t{}", i), None);
         }
         assert_eq!(
             log.check_row_conflict("Task", "t99", 1),
@@ -2865,7 +2885,6 @@ mod tests {
         #[derive(Debug)]
         struct StaticDisk(Vec<ChangeEvent>);
         impl ChangeLogStore for StaticDisk {
-            fn append(&self, _event: &ChangeEvent) {}
             fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
                 Vec::new()
             }
@@ -2956,7 +2975,6 @@ mod tests {
     struct DurableLog(Mutex<Vec<ChangeEvent>>);
 
     impl ChangeLogStore for DurableLog {
-        fn append(&self, _event: &ChangeEvent) {}
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }

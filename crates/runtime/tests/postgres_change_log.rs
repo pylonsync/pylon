@@ -5,22 +5,22 @@ use pylon_runtime::Runtime;
 use pylon_sync::{ChangeEvent, ChangeKind};
 use serde_json::{json, Value};
 
-fn event(seq: u64) -> ChangeEvent {
+fn event(i: u64) -> ChangeEvent {
     ChangeEvent {
-        seq,
-        entity: "Note".into(),
-        row_id: format!("row-{seq}"),
-        kind: match seq % 3 {
+        seq: 0,
+        entity: "ChangeLogPayloadTest".into(),
+        row_id: format!("row-{i}"),
+        kind: match i % 3 {
             0 => ChangeKind::Insert,
             1 => ChangeKind::Update,
             _ => ChangeKind::Delete,
         },
-        data: match seq % 3 {
+        data: match i % 3 {
             0 => None,
             1 => Some(Value::Null),
-            _ => Some(json!({"title":"quote ' and unicode λ", "seq":seq})),
+            _ => Some(json!({"title":"quote ' and unicode λ", "i":i})),
         },
-        prev_data: match seq % 3 {
+        prev_data: match i % 3 {
             0 => Some(json!({"owner":"before"})),
             1 => None,
             _ => Some(Value::Null),
@@ -29,77 +29,80 @@ fn event(seq: u64) -> ChangeEvent {
     }
 }
 
+/// Events logged in one transaction get contiguous numbers and read back
+/// as written: SQL NULL and JSON null stay apart, and large payloads
+/// round-trip. A batch whose insert fails rolls back whole and uses no
+/// number.
 #[test]
-fn postgres_change_batches_preserve_payloads_deduplication_and_atomicity() {
+fn postgres_logged_events_keep_payloads_and_a_failed_batch_uses_no_number() {
+    use pylon_http::DataStore;
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         return;
     };
     let runtime = Runtime::open_postgres(&url, AppManifest::default()).unwrap();
-    runtime.bootstrap_pg_change_log().unwrap();
     let mut client = Client::connect(&url, NoTls).unwrap();
-    client
-        .batch_execute(
-            "TRUNCATE pylon_change_log;
-        CREATE OR REPLACE FUNCTION count_change_batch() RETURNS trigger AS $$
-        BEGIN INSERT INTO change_batch_counts VALUES (1); RETURN NULL; END; $$ LANGUAGE plpgsql;
-        CREATE TABLE IF NOT EXISTS change_batch_counts (n integer);
-        TRUNCATE change_batch_counts;
-        DROP TRIGGER IF EXISTS count_change_batch ON pylon_change_log;
-        CREATE TRIGGER count_change_batch AFTER INSERT ON pylon_change_log
-        FOR EACH STATEMENT EXECUTE FUNCTION count_change_batch();",
-        )
-        .unwrap();
+
     let mut events: Vec<_> = (1..=600).map(event).collect();
-    let mut duplicate = event(1);
-    duplicate.data = Some(json!({"must_not_replace":true}));
-    events.insert(10, duplicate.clone());
-    events.push(duplicate);
-    runtime.pg_change_log_persist_batch(&events).unwrap();
-    let loaded = runtime.pg_change_log_load_recent(1000, usize::MAX);
-    assert_eq!(loaded, (1..=600).map(event).collect::<Vec<_>>());
-    let inserts: i64 = client
-        .query_one("SELECT count(*) FROM change_batch_counts", &[])
+    events[0].data = Some(json!({"text": "\u{0001}".repeat(200_000)}));
+    events[1].prev_data = Some(json!({"text": "large".repeat(40_000)}));
+    runtime
+        .in_transaction(&mut |tx| tx.log_changes(&mut events))
+        .unwrap();
+    let first = events[0].seq;
+    assert!(first > 0);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(e.seq, first + i as u64, "numbers are contiguous");
+    }
+    let loaded: Vec<_> = runtime
+        .pg_change_log_pull_range(first - 1, 600)
         .unwrap()
-        .get(0);
-    assert_eq!(inserts, 3, "one SQL INSERT per 256-event chunk");
-    let nulls = client.query("SELECT seq, data IS NULL, data = 'null'::jsonb FROM pylon_change_log WHERE seq IN (1,3) ORDER BY seq", &[]).unwrap();
-    assert!(!nulls[0].get::<_, bool>(1));
-    assert!(nulls[0].get::<_, bool>(2));
-    assert!(nulls[1].get::<_, bool>(1));
-
-    let mut large = vec![event(700), event(701), event(702)];
-    large[0].data = Some(json!({"text": "\u{0001}".repeat(200_000)}));
-    large[1].prev_data = Some(json!({"text": "large".repeat(40_000)}));
-    runtime.pg_change_log_persist_batch(&large).unwrap();
-    let inserts: i64 = client
-        .query_one("SELECT count(*) FROM change_batch_counts", &[])
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        inserts, 6,
-        "large event payloads use separate INSERT buffers"
-    );
-    assert_eq!(runtime.pg_change_log_load_recent(3, usize::MAX), large);
-
-    client.batch_execute("ALTER TABLE pylon_change_log ADD CONSTRAINT reject_test_event CHECK (entity <> 'reject')").unwrap();
-    let mut invalid: Vec<_> = (1000..=1300).map(event).collect();
-    invalid.last_mut().unwrap().entity = "reject".into();
-    assert!(runtime.pg_change_log_persist_batch(&invalid).is_err());
-    let count: i64 = client
-        .query_one(
-            "SELECT count(*) FROM pylon_change_log WHERE seq >= 1000",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(count, 0, "a later chunk failure rolls back earlier chunks");
-    client
-        .batch_execute(
-            "ALTER TABLE pylon_change_log DROP CONSTRAINT reject_test_event;
-        DROP TRIGGER count_change_batch ON pylon_change_log;
-        DROP FUNCTION count_change_batch(); DROP TABLE change_batch_counts;",
+        .into_iter()
+        .filter(|e| e.entity == "ChangeLogPayloadTest")
+        .collect();
+    assert_eq!(loaded, events);
+    let nulls = client
+        .query(
+            "SELECT data IS NULL, data = 'null'::jsonb FROM pylon_change_log \
+             WHERE seq IN ($1, $2) ORDER BY seq",
+            &[&((first + 1) as i64), &((first + 2) as i64)],
         )
         .unwrap();
+    // events[1] is i = 2 (a JSON object); events[2] is i = 3 (no data).
+    assert!(!nulls[0].get::<_, bool>(0));
+    assert!(nulls[1].get::<_, bool>(0));
+
+    let head_before: i64 = client
+        .query_one("SELECT seq FROM pylon_change_head WHERE id = 1", &[])
+        .unwrap()
+        .get(0);
+    let mut invalid: Vec<_> = (1..=300).map(event).collect();
+    invalid.last_mut().unwrap().entity = String::new();
+    client
+        .batch_execute(
+            "ALTER TABLE pylon_change_log DROP CONSTRAINT IF EXISTS reject_test_event;
+             ALTER TABLE pylon_change_log ADD CONSTRAINT reject_test_event CHECK (entity <> '') NOT VALID",
+        )
+        .unwrap();
+    let failed = runtime.in_transaction(&mut |tx| tx.log_changes(&mut invalid));
+    client
+        .batch_execute("ALTER TABLE pylon_change_log DROP CONSTRAINT reject_test_event")
+        .unwrap();
+    assert!(failed.is_err());
+    let head_after: i64 = client
+        .query_one("SELECT seq FROM pylon_change_head WHERE id = 1", &[])
+        .unwrap()
+        .get(0);
+    // Other tests share the database and may log meanwhile; none of the
+    // failed batch's rows may exist.
+    assert!(head_after >= head_before);
+    let leaked: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pylon_change_log WHERE entity = 'ChangeLogPayloadTest' AND seq > $1",
+            &[&head_before],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(leaked, 0, "a failed batch leaves no rows");
 }
 
 #[test]

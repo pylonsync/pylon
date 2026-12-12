@@ -1228,7 +1228,8 @@ fn maybe_merge_anonymous(
     let user_entity = ctx.store.manifest().auth.user.entity.clone();
     let summary = crate::merge::transfer_user_ownership(
         ctx.store,
-        ctx.store.manifest(),
+        ctx.change_log,
+        ctx.notifier,
         &from_user_id,
         to_user_id,
         &user_entity,

@@ -184,18 +184,25 @@ fn build_sqlite_app(dir: &std::path::Path) -> (SqliteSource, Vec<Value>, Vec<Val
     rt.update("Note", &second, &json!({ "views": 7 }))
         .expect("edit note 2");
 
-    // Change log as the SQLite server persists it.
-    rt.bootstrap_sqlite_change_seq().unwrap();
-    rt.bootstrap_sqlite_change_log().unwrap();
-    rt.reserve_sqlite_change_seq(100).expect("reserve seq");
-    let events: Vec<pylon_sync::ChangeEvent> = serde_json::from_value(json!([
+    // Change log as the SQLite server writes it: two events numbered 41
+    // and 42, and a head at 100 (numbers whose rows were pruned).
+    rt.lock_conn_pub()
+        .unwrap()
+        .execute_batch("UPDATE _pylon_change_head SET seq = 40")
+        .unwrap();
+    let mut events: Vec<pylon_sync::ChangeEvent> = serde_json::from_value(json!([
         { "seq": 41, "entity": "Author", "row_id": author, "kind": "insert",
           "data": { "id": author, "name": "Ada" }, "timestamp": "2026-10-05T12:00:00.000Z" },
         { "seq": 42, "entity": "Author", "row_id": author, "kind": "update",
           "data": { "id": author, "name": "Ada" }, "timestamp": "2026-10-05T12:00:01.000Z" }
     ]))
     .expect("events");
-    rt.sqlite_change_log_persist_batch(&events).unwrap();
+    pylon_http::DataStore::in_transaction(&rt, &mut |tx| tx.log_changes(&mut events)).unwrap();
+    assert_eq!((events[0].seq, events[1].seq), (41, 42));
+    rt.lock_conn_pub()
+        .unwrap()
+        .execute_batch("UPDATE _pylon_change_head SET seq = 100")
+        .unwrap();
 
     let authors = sorted(rt.list("Author").unwrap());
     let notes = sorted(rt.list("Note").unwrap());
@@ -347,7 +354,10 @@ fn sqlite_app_copies_into_postgres() {
     };
     assert_eq!(report.jobs, 2);
     assert_eq!(report.workflows, 1);
-    assert_eq!(report.change_seq, 100, "the reserved high-water mark wins");
+    assert_eq!(
+        report.change_seq, 100,
+        "the head wins over the log's last row"
+    );
     let skipped: Vec<_> = report
         .skipped
         .iter()
@@ -420,17 +430,17 @@ fn sqlite_app_copies_into_postgres() {
                 .unwrap()
                 .get(0);
             assert_eq!(kept, 1, "the target's own markers stay");
-            // Change log rows and the sequence.
+            // Change log rows and the head.
             let logged: i64 = c
                 .query_one("SELECT count(*) FROM pylon_change_log", &[])
                 .unwrap()
                 .get(0);
             assert_eq!(logged, 2);
-            let next: i64 = c
-                .query_one("SELECT nextval('pylon_change_seq')", &[])
+            let head: i64 = c
+                .query_one("SELECT seq FROM pylon_change_head WHERE id = 1", &[])
                 .unwrap()
                 .get(0);
-            assert_eq!(next, 101);
+            assert_eq!(head, 100);
             // Shard state and the SQLite cluster key, not a new one.
             let state: Vec<u8> = c
                 .query_one(

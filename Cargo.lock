@@ -3505,6 +3505,7 @@ name = "pylon-http"
 version = "0.22.88"
 dependencies = [
  "pylon-kernel",
+ "pylon-sync",
  "serde_json",
 ]
 
@@ -3721,6 +3722,7 @@ dependencies = [
  "postgres",
  "pylon-http",
  "pylon-kernel",
+ "pylon-sync",
  "rand 0.8.8",
  "roaring",
  "rusqlite",

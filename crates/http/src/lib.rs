@@ -482,6 +482,34 @@ pub trait DataStore: Send + Sync {
         })
     }
 
+    /// Run `f` in one write transaction. The transaction commits when `f`
+    /// returns `Ok` and rolls back when it returns `Err`. `f` gets a store
+    /// bound to the transaction; call [`DataStore::log_changes`] on it as
+    /// the last step.
+    ///
+    /// Stores with a durable change log implement it. The default returns
+    /// NOT_SUPPORTED: the store has no transactions, and its change events
+    /// are numbered in memory.
+    fn in_transaction(
+        &self,
+        _f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "this store has no write transactions".into(),
+        })
+    }
+
+    /// Number `events` and write them to the durable change log in the
+    /// current write transaction. Call it after the data writes and before
+    /// the commit. A rollback discards the numbers with the log rows.
+    fn log_changes(&self, _events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "the change log is written inside a write transaction".into(),
+        })
+    }
+
     /// The stored result of the idempotent call of `fn_name` with `key`,
     /// inside the current mutation transaction (see
     /// [`DataStore::record_fn_call`]). `None` when no such call committed.
@@ -634,13 +662,32 @@ pub trait DataStore: Send + Sync {
     ///
     /// Default impl returns `NOT_SUPPORTED` so backends without CRDT
     /// support compile cleanly.
+    ///
+    /// The merge is logged like any write (see
+    /// [`DataStore::crdt_apply_update_logged`]).
     fn crdt_apply_update(
+        &self,
+        entity: &str,
+        row_id: &str,
+        update: &[u8],
+        authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
+    ) -> Result<Vec<u8>, DataError> {
+        self.crdt_apply_update_logged(entity, row_id, update, authorize, &|_| {})
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`DataStore::crdt_apply_update`], and in the same transaction one
+    /// change-log Update event for the merged row, with the pre-merge row
+    /// as `prev_data`. `prepare` runs on the event before it is numbered
+    /// (`ChangeLog::prepare`). Returns the snapshot and the numbered event.
+    fn crdt_apply_update_logged(
         &self,
         _entity: &str,
         _row_id: &str,
         _update: &[u8],
         _authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
-    ) -> Result<Vec<u8>, DataError> {
+        _prepare: &dyn Fn(&mut [pylon_sync::ChangeEvent]),
+    ) -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), DataError> {
         Err(DataError {
             code: "NOT_SUPPORTED".into(),
             message: "crdt_apply_update() is not implemented by this backend".into(),

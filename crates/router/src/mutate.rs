@@ -25,11 +25,11 @@ use crate::{broadcast_change_with_crdt, ChangeNotifier, PluginHookOps, RouterCon
 use pylon_auth::AuthContext;
 use pylon_http::DataStore;
 use pylon_policy::{PolicyEngine, PolicyResult};
-use pylon_sync::{ChangeKind, ChangeLog, ChangeRecord};
+use pylon_sync::{ChangeEvent, ChangeKind, ChangeLog, ChangeRecord};
 
 /// One mutation the pipeline knows how to apply. Carries everything
 /// the pipeline needs — no further request parsing happens inside.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum MutationOp<'a> {
     Insert {
         entity: &'a str,
@@ -137,6 +137,15 @@ pub enum MutationError {
     Store { code: String, message: String },
 }
 
+impl From<pylon_http::DataError> for MutationError {
+    fn from(e: pylon_http::DataError) -> Self {
+        MutationError::Store {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
+
 /// Slice of [`RouterContext`] the pipeline actually touches.
 /// Constructed at the call site instead of taking the full context so
 /// lower-level callers (workflow runner, transact fanout, function
@@ -189,6 +198,98 @@ impl<'a> MutationCtx<'a> {
 /// nothing was broadcast; the store may or may not have been written
 /// depending on which step failed.
 pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutcome, MutationError> {
+    let (written, events) = crate::write_logged(ctx.store, ctx.change_log, |tx| {
+        let tx_ctx = MutationCtx { store: tx, ..*ctx };
+        let written = write_one(&tx_ctx, op)?;
+        let events = written.event.clone().into_iter().collect();
+        Ok::<_, MutationError>((written, events))
+    })?;
+    let Written {
+        entity,
+        row_id,
+        kind,
+        post_row,
+        after_fallback,
+        ..
+    } = written;
+
+    // after_* hook: prefer the post-write row, fall back to the hook_data
+    // (post-`before_*`-hook caller payload) so plugins still observe
+    // SOMETHING after a successful write even when the reread missed.
+    // Delete after-hook doesn't take a row.
+    let hook_payload = post_row.as_ref().or(after_fallback.as_ref());
+    let after_hooks = || match kind {
+        ChangeKind::Insert => {
+            if let Some(row) = hook_payload {
+                ctx.plugin_hooks
+                    .after_insert(&entity, &row_id, row, ctx.auth);
+            }
+        }
+        ChangeKind::Update => {
+            if let Some(row) = hook_payload {
+                ctx.plugin_hooks
+                    .after_update(&entity, &row_id, row, ctx.auth);
+            }
+        }
+        ChangeKind::Delete => {
+            ctx.plugin_hooks.after_delete(&entity, &row_id, ctx.auth);
+        }
+    };
+
+    let Some(event) = events.into_iter().next() else {
+        // No event: an update that changed nothing, or an insert/update
+        // whose reread missed (a concurrent delete fires its own event).
+        // The write succeeded, so the after-hook still fires. `seq: 0`
+        // never advances a client cursor.
+        if post_row.is_some() || after_fallback.is_some() {
+            after_hooks();
+        }
+        let row = if kind == ChangeKind::Update {
+            post_row
+        } else {
+            None
+        };
+        return Ok(MutationOutcome {
+            seq: 0,
+            row_id,
+            row,
+            kind,
+        });
+    };
+    broadcast_change_with_crdt(
+        ctx.notifier,
+        ctx.store,
+        event.seq,
+        &entity,
+        &row_id,
+        event.kind.clone(),
+        event.data.as_ref(),
+        event.prev_data.as_ref(),
+    );
+    after_hooks();
+    Ok(MutationOutcome {
+        seq: event.seq,
+        row_id,
+        row: post_row,
+        kind: event.kind,
+    })
+}
+
+/// What [`write_one`] wrote, for the post-commit broadcast and hooks.
+struct Written {
+    entity: String,
+    row_id: String,
+    kind: ChangeKind,
+    post_row: Option<serde_json::Value>,
+    after_fallback: Option<serde_json::Value>,
+    /// The unnumbered change event. `None` for an update that changed
+    /// nothing and for an insert/update whose reread missed.
+    event: Option<ChangeEvent>,
+}
+
+/// Pre-read, policy gate, `before_*` hook, write, reread, and the change
+/// event, all through `ctx.store`: the write transaction.
+fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError> {
     let entity = op.entity().to_string();
     let kind = op.change_kind();
 
@@ -477,15 +578,13 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
     if matches!(kind, ChangeKind::Update) {
         if let Some(post) = post_row.as_ref() {
             if crate::update_is_noop(ctx.store.manifest(), &entity, pre_row.as_ref(), post) {
-                if let Some(row) = post_row.as_ref().or(after_fallback.as_ref()) {
-                    ctx.plugin_hooks
-                        .after_update(&entity, &row_id, row, ctx.auth);
-                }
-                return Ok(MutationOutcome {
-                    seq: 0,
+                return Ok(Written {
+                    entity,
                     row_id,
-                    row: post_row,
                     kind,
+                    post_row,
+                    after_fallback,
+                    event: None,
                 });
             }
         }
@@ -504,77 +603,15 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
         }),
     };
 
-    if let Some(record) = record {
-        let event = ctx.change_log.record(&entity, &row_id, record);
-        broadcast_change_with_crdt(
-            ctx.notifier,
-            ctx.store,
-            event.seq,
-            &entity,
-            &row_id,
-            event.kind.clone(),
-            event.data.as_ref(),
-            event.prev_data.as_ref(),
-        );
-
-        // after_* hook: prefer the post-write row, fall back to the
-        // hook_data (post-`before_*`-hook caller payload) so plugins
-        // still observe SOMETHING after a successful write even when
-        // the reread missed. Delete after-hook doesn't take a row.
-        let hook_payload = post_row.as_ref().or(after_fallback.as_ref());
-        match event.kind {
-            ChangeKind::Insert => {
-                if let Some(row) = hook_payload {
-                    ctx.plugin_hooks
-                        .after_insert(&entity, &row_id, row, ctx.auth);
-                }
-            }
-            ChangeKind::Update => {
-                if let Some(row) = hook_payload {
-                    ctx.plugin_hooks
-                        .after_update(&entity, &row_id, row, ctx.auth);
-                }
-            }
-            ChangeKind::Delete => {
-                ctx.plugin_hooks.after_delete(&entity, &row_id, ctx.auth);
-            }
-        }
-
-        Ok(MutationOutcome {
-            seq: event.seq,
-            row_id,
-            row: post_row,
-            kind: event.kind,
-        })
-    } else {
-        // Insert/Update reread missed and this isn't a delete. The
-        // store mutation succeeded; fire the after-hook with the
-        // hook_data fallback so plugins still observe the write, but
-        // skip the broadcast (the concurrent delete will fire its
-        // own event). No change-log entry — without a row to ship
-        // there's nothing meaningful to log.
-        if let Some(row) = after_fallback.as_ref() {
-            match kind {
-                ChangeKind::Insert => {
-                    ctx.plugin_hooks
-                        .after_insert(&entity, &row_id, row, ctx.auth);
-                }
-                ChangeKind::Update => {
-                    ctx.plugin_hooks
-                        .after_update(&entity, &row_id, row, ctx.auth);
-                }
-                ChangeKind::Delete => {
-                    ctx.plugin_hooks.after_delete(&entity, &row_id, ctx.auth);
-                }
-            }
-        }
-        Ok(MutationOutcome {
-            seq: 0,
-            row_id,
-            row: None,
-            kind,
-        })
-    }
+    let event = record.map(|record| record.into_event(&entity, &row_id));
+    Ok(Written {
+        entity,
+        row_id,
+        kind,
+        post_row,
+        after_fallback,
+        event,
+    })
 }
 
 /// The FK column `relation` sets on `entity`, from the manifest. `None` when

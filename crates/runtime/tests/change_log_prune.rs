@@ -1,7 +1,8 @@
 //! The SQLite change-log prune keeps the newest events that fit both the
 //! event-count bound and the byte bound, whichever deletes more.
+use pylon_http::DataStore;
 use pylon_kernel::AppManifest;
-use pylon_runtime::change_log_persister::{PruneOutcome, RetainBounds};
+use pylon_runtime::change_log_pruner::{PruneOutcome, RetainBounds};
 use pylon_runtime::Runtime;
 use pylon_sync::{ChangeEvent, ChangeKind};
 use serde_json::json;
@@ -16,6 +17,26 @@ fn event(seq: u64) -> ChangeEvent {
         data: Some(json!({ "body": "x".repeat(1_000) })),
         prev_data: None,
         timestamp: "2026-12-09T00:00:00Z".into(),
+    }
+}
+
+/// Log `events` in one transaction; the head numbers them.
+fn log(runtime: &Runtime, events: &mut [ChangeEvent]) {
+    runtime
+        .in_transaction(&mut |tx| tx.log_changes(events))
+        .unwrap();
+}
+
+/// Log events numbered `seqs`, moving the SQLite head to each one's
+/// predecessor first, as holes left by the old allocator look.
+fn log_sqlite_at(runtime: &Runtime, seqs: &[u64]) {
+    for &seq in seqs {
+        runtime
+            .lock_conn_pub()
+            .unwrap()
+            .execute("UPDATE _pylon_change_head SET seq = ?1", [seq as i64 - 1])
+            .unwrap();
+        log(runtime, &mut [event(seq)]);
     }
 }
 
@@ -40,9 +61,8 @@ fn prune_applies_the_count_and_byte_bounds() {
         AppManifest::default(),
     )
     .unwrap();
-    runtime.bootstrap_sqlite_change_log().unwrap();
-    let events: Vec<_> = (1..=10).map(event).collect();
-    runtime.sqlite_change_log_persist_batch(&events).unwrap();
+    let mut events: Vec<_> = (1..=10).map(event).collect();
+    log(&runtime, &mut events);
 
     // Both bounds are above the log: nothing is deleted.
     let all = runtime
@@ -116,14 +136,12 @@ fn prune_applies_the_count_and_byte_bounds() {
     );
 }
 
-/// Gaps in the seq range (events another node persisted, or dropped
-/// events) do not shift the count bound: it counts rows, not seq numbers.
+/// Holes in the numbers (left by the allocator before the head table) do
+/// not shift the count bound: it counts rows, not numbers.
 #[test]
 fn count_bound_counts_rows_across_seq_gaps() {
     let runtime = Runtime::in_memory(AppManifest::default()).unwrap();
-    runtime.bootstrap_sqlite_change_log().unwrap();
-    let events: Vec<_> = [1, 2, 50, 51, 100].into_iter().map(event).collect();
-    runtime.sqlite_change_log_persist_batch(&events).unwrap();
+    log_sqlite_at(&runtime, &[1, 2, 50, 51, 100]);
     let pruned = runtime
         .sqlite_change_log_prune(bounds(3, u64::MAX))
         .unwrap();
@@ -139,9 +157,8 @@ fn page_usage_reports_the_database_file() {
         AppManifest::default(),
     )
     .unwrap();
-    runtime.bootstrap_sqlite_change_log().unwrap();
-    let events: Vec<_> = (1..=200).map(event).collect();
-    runtime.sqlite_change_log_persist_batch(&events).unwrap();
+    let mut events: Vec<_> = (1..=200).map(event).collect();
+    log(&runtime, &mut events);
     let (file_before, _) = runtime.sqlite_page_usage().unwrap();
     assert!(file_before > 200 * 1_000);
 
@@ -154,16 +171,20 @@ fn page_usage_reports_the_database_file() {
 }
 
 /// Same bounds on Postgres. Run against an isolated database with
-/// TEST_POSTGRES_URL; the test truncates `pylon_change_log`.
+/// TEST_POSTGRES_URL; the test empties `pylon_change_log` and resets its
+/// head.
 #[test]
 fn postgres_prune_applies_the_count_and_byte_bounds() {
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         return;
     };
     let runtime = Runtime::open_postgres(&url, AppManifest::default()).unwrap();
-    runtime.bootstrap_pg_change_log().unwrap();
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    client.batch_execute("TRUNCATE pylon_change_log").unwrap();
+    client
+        .batch_execute(
+            "TRUNCATE pylon_change_log; UPDATE pylon_change_head SET seq = 0, gap_floor = 0",
+        )
+        .unwrap();
     let pg_seqs = |runtime: &Runtime| -> Vec<u64> {
         runtime
             .pg_change_log_pull_range(0, 1_000)
@@ -173,8 +194,8 @@ fn postgres_prune_applies_the_count_and_byte_bounds() {
             .collect()
     };
 
-    let events: Vec<_> = (1..=10).map(event).collect();
-    runtime.pg_change_log_persist_batch(&events).unwrap();
+    let mut events: Vec<_> = (1..=10).map(event).collect();
+    log(&runtime, &mut events);
 
     let all = runtime.pg_change_log_prune(bounds(100, u64::MAX)).unwrap();
     assert_eq!(all.deleted, 0);
