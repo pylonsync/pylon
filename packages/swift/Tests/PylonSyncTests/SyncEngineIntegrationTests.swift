@@ -143,6 +143,31 @@ final class SyncEngineIntegrationTests: XCTestCase {
         XCTAssertEqual(serverRows["Todo"]?.count, 1)
     }
 
+    func testColdPullAcceptsSnapshotRowsAtSequenceZero() async throws {
+        let base = URL(string: "http://test.invalid")!
+        let transport = MockTransport { request in
+            guard request.url?.path == "/api/sync/pull" else { return (404, Data()) }
+            let page = request.url?.query?.contains("snapshot_after=next") == true ? "b" : "a"
+            var response: [String: Any] = [
+                "snapshot": true, "cursor": ["last_seq": 0], "has_more": page == "a",
+                "changes": [[
+                    "seq": 0, "entity": "Todo", "row_id": page, "kind": "insert",
+                    "timestamp": "", "data": ["title": page]
+                ]]
+            ]
+            if page == "a" { response["snapshot_after"] = "next" }
+            return (200, try JSONSerialization.data(withJSONObject: response))
+        }
+        let client = PylonClient(config: PylonClientConfig(baseURL: base), storage: MemoryStorage(), transport: transport)
+        let engine = await SyncEngine(config: SyncEngineConfig(baseURL: base, transport: .poll), client: client)
+        await engine.pull()
+        let store = await engine.store
+        XCTAssertEqual(store.get("Todo", id: "a")?["title"]?.stringValue, "a")
+        XCTAssertEqual(store.get("Todo", id: "b")?["title"]?.stringValue, "b")
+        let cursor = await engine.currentCursor()
+        XCTAssertEqual(cursor.last_seq, 0)
+    }
+
     func testPullAdvancesCursor() async throws {
         let server = FakeServer()
         // Seed the server with one change so the next pull has data.

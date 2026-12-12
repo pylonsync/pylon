@@ -464,7 +464,11 @@ public actor SyncEngine {
                     // skipped before touching the store, so a retransmit
                     // (WS + pull window overlap) is not applied twice.
                     // Parity with TS `enqueueApply`.
-                    let fresh = changes.filter { $0.seq > self.cursor.last_seq }
+                    // A new log can start at zero with rows already in the database.
+                    let acceptZero = startedFromZero && resp.snapshot == true && self.cursor.last_seq == 0
+                    let fresh = changes.filter {
+                        $0.seq > self.cursor.last_seq || (acceptZero && $0.seq == 0)
+                    }
                     self.noteTouchedForReconcile(fresh)
                     let rows = fresh.isEmpty ? [] : self.store.applyChangesInMemory(fresh)
                     var advance: SyncCursor? = nil
