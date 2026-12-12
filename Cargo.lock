@@ -3426,6 +3426,7 @@ dependencies = [
  "ignore",
  "libc",
  "notify",
+ "postgres",
  "pylon-auth",
  "pylon-kernel",
  "pylon-migrate",

@@ -90,15 +90,15 @@ pub fn broadcast_events(
     events: &[ChangeEvent],
 ) {
     for event in events {
-        crate::broadcast_change_with_crdt(
+        notifier.notify(event);
+        crate::broadcast_crdt_frame(
             notifier,
             store,
             event.seq,
             &event.entity,
             &event.row_id,
-            event.kind.clone(),
+            &event.kind,
             event.data.as_ref(),
-            event.prev_data.as_ref(),
         );
     }
 }
@@ -135,13 +135,18 @@ impl ChangeRecorder {
     ///
     /// [`take`]: ChangeRecorder::take
     pub fn after_write<T>(&self, result: Result<T, DataError>) -> Result<T, DataError> {
-        result.map_err(|e| self.fail(e))
+        result.map_err(|e| self.fail(&e.code, &e.message))
     }
 
-    /// Keep `e` (the first one) for [`take`], and return it.
+    /// Keep a [`CHANGE_CAPTURE_FAILED`] error (the first one) for [`take`],
+    /// and return it. `cause` and `message` say what failed.
     ///
     /// [`take`]: ChangeRecorder::take
-    pub fn fail(&self, e: DataError) -> DataError {
+    pub fn fail(&self, cause: &str, message: &str) -> DataError {
+        let e = DataError {
+            code: CHANGE_CAPTURE_FAILED.into(),
+            message: format!("the change event of a write could not be built ({cause}): {message}"),
+        };
         let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
         if failed.is_none() {
             *failed = Some(e.clone());
@@ -156,7 +161,7 @@ impl ChangeRecorder {
         id: &str,
         row: Option<serde_json::Value>,
     ) -> Result<(), DataError> {
-        let row = row.ok_or_else(|| self.fail(missing(entity, id, "insert")))?;
+        let row = row.ok_or_else(|| self.missing(entity, id, "insert"))?;
         self.push(ChangeRecord::Insert { row }.into_event(entity, id));
         Ok(())
     }
@@ -171,7 +176,7 @@ impl ChangeRecorder {
         prev: Option<serde_json::Value>,
         row: Option<serde_json::Value>,
     ) -> Result<(), DataError> {
-        let row = row.ok_or_else(|| self.fail(missing(entity, id, "update")))?;
+        let row = row.ok_or_else(|| self.missing(entity, id, "update"))?;
         if !crate::update_is_noop(manifest, entity, prev.as_ref(), &row) {
             self.push(ChangeRecord::Update { row, prev }.into_event(entity, id));
         }
@@ -206,6 +211,13 @@ impl ChangeRecorder {
         (events, failed)
     }
 
+    fn missing(&self, entity: &str, id: &str, write: &str) -> DataError {
+        self.fail(
+            "ROW_MISSING_AFTER_WRITE",
+            &format!("{entity}/{id} is missing after its {write}"),
+        )
+    }
+
     fn push(&self, event: ChangeEvent) {
         self.events
             .lock()
@@ -214,12 +226,10 @@ impl ChangeRecorder {
     }
 }
 
-fn missing(entity: &str, id: &str, write: &str) -> DataError {
-    DataError {
-        code: "ROW_MISSING_AFTER_WRITE".into(),
-        message: format!("{entity}/{id} is missing after its {write}"),
-    }
-}
+/// The error code of a write whose change event could not be built: a
+/// read after the write failed, or found no row. The store failed, not
+/// the write's input, so routes answer it with a 500.
+pub const CHANGE_CAPTURE_FAILED: &str = "CHANGE_CAPTURE_FAILED";
 
 /// A store without write transactions, recording the change events of
 /// the writes made through it with a [`ChangeRecorder`]. [`write_logged`]
@@ -239,22 +249,28 @@ impl<'a> RecordingStore<'a> {
     }
 
     /// Run an update-shaped write of `entity/id` and record its event.
+    /// Returns the row before and after it; `None` when no row has `id`.
     fn change_row(
         &self,
         entity: &str,
         id: &str,
         write: impl FnOnce() -> Result<bool, DataError>,
-    ) -> Result<bool, DataError> {
-        let prev = self.inner.get_by_id(entity, id)?;
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        let before = self.inner.get_by_id(entity, id)?;
         if !write()? {
-            return Ok(false);
+            return Ok(None);
         }
-        let row = self
+        let after = self
             .recorder
             .after_write(self.inner.get_by_id(entity, id))?;
-        self.recorder
-            .updated(self.inner.manifest(), entity, id, prev, row)?;
-        Ok(true)
+        self.recorder.updated(
+            self.inner.manifest(),
+            entity,
+            id,
+            before.clone(),
+            after.clone(),
+        )?;
+        Ok(Some(pylon_http::UpdatedRow { before, after }))
     }
 }
 
@@ -268,15 +284,35 @@ impl DataStore for RecordingStore<'_> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+        self.insert_returning(entity, data).map(|(id, _)| id)
+    }
+
+    /// The row the event was built from: without transactions, a second
+    /// read could fail after the insert is stored.
+    fn insert_returning(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let id = self.inner.insert(entity, data)?;
         let row = self
             .recorder
             .after_write(self.inner.get_by_id(entity, &id))?;
-        self.recorder.inserted(entity, &id, row)?;
-        Ok(id)
+        self.recorder.inserted(entity, &id, row.clone())?;
+        Ok((id, row))
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
+        self.update_returning(entity, id, data)
+            .map(|written| written.is_some())
+    }
+
+    fn update_returning(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
         self.change_row(entity, id, || self.inner.update(entity, id, data))
     }
 
@@ -299,10 +335,12 @@ impl DataStore for RecordingStore<'_> {
         self.change_row(entity, id, || {
             self.inner.link(entity, id, relation, target_id)
         })
+        .map(|written| written.is_some())
     }
 
     fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
         self.change_row(entity, id, || self.inner.unlink(entity, id, relation))
+            .map(|written| written.is_some())
     }
 
     fn transact(
@@ -470,11 +508,34 @@ fn parse_transact_ops(ops: &[serde_json::Value]) -> Result<Vec<TransactOp<'_>>, 
         .collect()
 }
 
+/// One write of a committed `transact` batch, for its `after_*` hook.
+#[derive(Debug, Clone)]
+pub struct TransactWrite {
+    pub kind: pylon_sync::ChangeKind,
+    pub entity: String,
+    pub id: String,
+    /// The row as stored after an insert or update, read in the
+    /// transaction. `None` for a delete.
+    pub row: Option<serde_json::Value>,
+}
+
+/// What a committed `transact` batch did.
+#[derive(Debug)]
+pub struct Transacted {
+    /// One result per op: `{op, id}`, with `updated` or `deleted` saying
+    /// whether a row changed.
+    pub results: Vec<serde_json::Value>,
+    /// The ops that wrote a row, in order. An update that left the row as
+    /// it was is here (its hook runs) but has no event.
+    pub writes: Vec<TransactWrite>,
+    /// The numbered change events, for the broadcast.
+    pub events: Vec<ChangeEvent>,
+}
+
 /// Run a `transact` batch (`[{op, entity, id?, data?}]`) in one
 /// transaction with its change-log events. Every op is checked before
-/// the transaction opens. Returns one result per op (`{op, id}`, with
-/// `updated` or `deleted` saying whether a row changed) and the numbered
-/// events; the caller broadcasts them and runs any `after_*` hooks.
+/// the transaction opens. The caller broadcasts the events and runs the
+/// `after_*` hooks of the writes.
 ///
 /// The events follow the rules of [`ChangeRecorder`]. No policy or plugin
 /// hook runs here.
@@ -482,39 +543,73 @@ pub fn transact_logged(
     store: &dyn DataStore,
     change_log: &ChangeLog,
     ops: &[serde_json::Value],
-) -> Result<(Vec<serde_json::Value>, Vec<ChangeEvent>), TransactError> {
+) -> Result<Transacted, TransactError> {
+    use pylon_sync::ChangeKind;
     let ops = parse_transact_ops(ops).map_err(TransactError::Invalid)?;
-    write_logged(store, change_log, |tx| {
+    let ((results, writes), events) = write_logged(store, change_log, |tx| {
         let mut results = Vec::with_capacity(ops.len());
+        let mut writes = Vec::with_capacity(ops.len());
         for op in &ops {
             let (kind, result) = match *op {
                 TransactOp::Insert { entity, data } => (
                     "insert",
-                    tx.insert(entity, data)
-                        .map(|id| serde_json::json!({"op": "insert", "id": id})),
+                    tx.insert(entity, data).map(|id| {
+                        let result = serde_json::json!({"op": "insert", "id": id});
+                        (result, Some((ChangeKind::Insert, entity, id)))
+                    }),
                 ),
                 TransactOp::Update { entity, id, data } => (
                     "update",
-                    tx.update(entity, id, data).map(
-                        |updated| serde_json::json!({"op": "update", "id": id, "updated": updated}),
-                    ),
+                    tx.update(entity, id, data).map(|updated| {
+                        let result =
+                            serde_json::json!({"op": "update", "id": id, "updated": updated});
+                        (
+                            result,
+                            updated.then(|| (ChangeKind::Update, entity, id.to_string())),
+                        )
+                    }),
                 ),
                 TransactOp::Delete { entity, id } => (
                     "delete",
-                    tx.delete(entity, id).map(
-                        |deleted| serde_json::json!({"op": "delete", "id": id, "deleted": deleted}),
-                    ),
+                    tx.delete(entity, id).map(|deleted| {
+                        let result =
+                            serde_json::json!({"op": "delete", "id": id, "deleted": deleted});
+                        (
+                            result,
+                            deleted.then(|| (ChangeKind::Delete, entity, id.to_string())),
+                        )
+                    }),
                 ),
             };
             match result {
-                Ok(result) => results.push(result),
+                Ok((result, write)) => {
+                    results.push(result);
+                    if let Some((kind, entity, id)) = write {
+                        let row = match kind {
+                            ChangeKind::Delete => None,
+                            _ => tx.get_by_id(entity, &id)?,
+                        };
+                        writes.push(TransactWrite {
+                            kind,
+                            entity: entity.to_string(),
+                            id,
+                            row,
+                        });
+                    }
+                }
+                Err(e) if e.code == CHANGE_CAPTURE_FAILED => return Err(TransactError::Store(e)),
                 Err(e) => {
                     results.push(serde_json::json!({"op": kind, "error": e.message}));
                     return Err(TransactError::Failed(results));
                 }
             }
         }
-        Ok(results)
+        Ok((results, writes))
+    })?;
+    Ok(Transacted {
+        results,
+        writes,
+        events,
     })
 }
 
@@ -646,8 +741,40 @@ mod tests {
             Ok::<_, DataError>("handled")
         });
         let err = result.expect_err("the write must not commit");
-        assert_eq!(err.code, "READ_FAILED");
+        assert_eq!(err.code, CHANGE_CAPTURE_FAILED);
+        assert!(err.message.contains("READ_FAILED"), "{}", err.message);
         assert!(!store.committed.load(Ordering::SeqCst));
+    }
+
+    /// Live subscribers get the committed event as logged, timestamp
+    /// included.
+    #[test]
+    fn broadcast_events_sends_the_committed_event() {
+        #[derive(Default)]
+        struct Seen(std::sync::Mutex<Vec<ChangeEvent>>);
+        impl crate::ChangeNotifier for Seen {
+            fn notify(&self, event: &ChangeEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+            fn notify_presence(&self, _: &str) {}
+        }
+        let store = UnreadableTxStore {
+            manifest: Default::default(),
+            changes: ChangeRecorder::new(),
+            committed: AtomicBool::new(false),
+        };
+        let mut event = ChangeRecord::Insert {
+            row: serde_json::json!({"id": "a"}),
+        }
+        .into_event("Doc", "a");
+        event.seq = 7;
+        event.timestamp = "2026-12-12T00:00:00Z".into();
+        let seen = Seen::default();
+        broadcast_events(&seen, &store, std::slice::from_ref(&event));
+        let sent = seen.0.into_inner().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].seq, 7);
+        assert_eq!(sent[0].timestamp, "2026-12-12T00:00:00Z");
     }
 
     #[test]
@@ -660,11 +787,16 @@ mod tests {
         assert!(recorder.take().unwrap().is_empty(), "take clears");
 
         let missing = recorder.inserted("Doc", "b", None).unwrap_err();
-        assert_eq!(missing.code, "ROW_MISSING_AFTER_WRITE");
+        assert_eq!(missing.code, CHANGE_CAPTURE_FAILED);
         let _ = recorder.after_write::<()>(Err(DataError {
             code: "LATER".into(),
             message: String::new(),
         }));
-        assert_eq!(recorder.take().unwrap_err().code, "ROW_MISSING_AFTER_WRITE");
+        let kept = recorder.take().unwrap_err();
+        assert!(
+            kept.message.contains("ROW_MISSING_AFTER_WRITE"),
+            "{}",
+            kept.message
+        );
     }
 }

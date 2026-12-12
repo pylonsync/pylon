@@ -81,10 +81,11 @@ pub fn sqlite_head(conn: &rusqlite::Connection) -> Result<Head, DataError> {
     .map_err(|e| data_error("SQLITE_CHANGE_HEAD_READ_FAILED", e.to_string()))
 }
 
-/// Number `events` in order and insert them into `_pylon_change_log`. Call
-/// inside an open write transaction, after the data writes and before
-/// COMMIT. Writes nothing for an empty slice.
-pub fn sqlite_append(
+/// Number `events` in order from `_pylon_change_head`, without keeping
+/// them in `_pylon_change_log`. For a database that nothing reads the log
+/// back from (an in-memory one: it restarts empty). Call inside an open
+/// write transaction, before COMMIT.
+pub fn sqlite_number(
     conn: &rusqlite::Connection,
     events: &mut [ChangeEvent],
 ) -> Result<(), DataError> {
@@ -99,6 +100,23 @@ pub fn sqlite_append(
         )
         .map_err(|e| data_error("SQLITE_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?;
     let first = last as u64 - events.len() as u64 + 1;
+    for (event, seq) in events.iter_mut().zip(first..) {
+        event.seq = seq;
+    }
+    Ok(())
+}
+
+/// Number `events` in order and insert them into `_pylon_change_log`. Call
+/// inside an open write transaction, after the data writes and before
+/// COMMIT. Writes nothing for an empty slice.
+pub fn sqlite_append(
+    conn: &rusqlite::Connection,
+    events: &mut [ChangeEvent],
+) -> Result<(), DataError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    sqlite_number(conn, events)?;
     let mut stmt = conn
         .prepare_cached(
             "INSERT INTO _pylon_change_log \
@@ -112,10 +130,9 @@ pub fn sqlite_append(
             .transpose()
             .map_err(|e| data_error("SQLITE_CHANGE_LOG_ENCODE_FAILED", e.to_string()))
     };
-    for (event, seq) in events.iter_mut().zip(first..) {
-        event.seq = seq;
+    for event in events.iter() {
         stmt.execute(rusqlite::params![
-            seq as i64,
+            event.seq as i64,
             event.entity,
             event.row_id,
             event.kind.as_str(),
@@ -128,53 +145,116 @@ pub fn sqlite_append(
     Ok(())
 }
 
-/// Create `pylon_change_log` and its head table if they are missing. Same
-/// starting rule as [`sqlite_bootstrap`]. Safe to run from several servers
-/// at once.
+/// Whether [`pg_bootstrap`] may move a database off the old allocator.
 #[cfg(feature = "postgres-live")]
-pub fn pg_bootstrap(client: &mut postgres::Client, legacy_high: u64) -> Result<Head, DataError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgLegacy {
+    /// Fail with [`CHANGE_LOG_CUTOVER_REQUIRED`]: a server of an older
+    /// version may still be numbering events with `pylon_change_seq`.
+    Refuse,
+    /// Start the head above the old allocator. Only for `pylon migrate
+    /// change-log`, run after every older server has stopped.
+    Cut,
+}
+
+/// The error code of a server that starts on a Postgres database still
+/// numbered by the old `pylon_change_seq` sequence.
+pub const CHANGE_LOG_CUTOVER_REQUIRED: &str = "CHANGE_LOG_CUTOVER_REQUIRED";
+
+/// Serializes head creation across servers and the cutover command.
+#[cfg(feature = "postgres-live")]
+const PG_HEAD_LOCK_KEY: i64 = 7_079_108_111_110_002;
+
+/// Create `pylon_change_log` and its head table if they are missing, in
+/// one transaction. A database with a head keeps it. A new database starts
+/// at the highest logged number (0 when empty). A database that still has
+/// the old `pylon_change_seq` sequence gets a head only with
+/// [`PgLegacy::Cut`]: servers of an older version number events from that
+/// sequence and write them after commit, so a head started while one of
+/// them runs hands out numbers it also uses.
+#[cfg(feature = "postgres-live")]
+pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<Head, DataError> {
     let err = |e: postgres::Error| data_error("PG_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
-    client
-        .batch_execute(
-            "CREATE TABLE IF NOT EXISTS pylon_change_log (\
-             seq BIGINT PRIMARY KEY,\
-             entity TEXT NOT NULL,\
-             row_id TEXT NOT NULL,\
-             kind TEXT NOT NULL,\
-             data JSONB,\
-             prev_data JSONB,\
-             ts TEXT NOT NULL);\
-             CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
-             ON pylon_change_log(entity, seq);\
-             CREATE TABLE IF NOT EXISTS pylon_change_head (\
-             id SMALLINT PRIMARY KEY CHECK (id = 1),\
-             seq BIGINT NOT NULL,\
-             gap_floor BIGINT NOT NULL);",
-        )
+    let mut tx = client.transaction().map_err(err)?;
+    tx.batch_execute(
+        "CREATE TABLE IF NOT EXISTS pylon_change_log (\
+         seq BIGINT PRIMARY KEY,\
+         entity TEXT NOT NULL,\
+         row_id TEXT NOT NULL,\
+         kind TEXT NOT NULL,\
+         data JSONB,\
+         prev_data JSONB,\
+         ts TEXT NOT NULL);\
+         CREATE INDEX IF NOT EXISTS pylon_change_log_entity_seq \
+         ON pylon_change_log(entity, seq);\
+         CREATE TABLE IF NOT EXISTS pylon_change_head (\
+         id SMALLINT PRIMARY KEY CHECK (id = 1),\
+         seq BIGINT NOT NULL,\
+         gap_floor BIGINT NOT NULL);",
+    )
+    .map_err(err)?;
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_HEAD_LOCK_KEY])
         .map_err(err)?;
-    client
-        .execute(
-            "INSERT INTO pylon_change_head (id, seq, gap_floor) \
-             SELECT 1, m, m FROM (SELECT GREATEST($1::bigint, COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) s \
-             ON CONFLICT (id) DO NOTHING",
-            &[&(legacy_high as i64)],
-        )
-        .map_err(err)?;
-    let row = client
-        .query_one(
+    let head = |row: postgres::Row| Head {
+        seq: row.get::<_, i64>(0) as u64,
+        gap_floor: row.get::<_, i64>(1) as u64,
+    };
+    if let Some(row) = tx
+        .query_opt(
             "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
             &[],
         )
-        .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", e.to_string()))?;
-    Ok(Head {
-        seq: row.get::<_, i64>(0) as u64,
-        gap_floor: row.get::<_, i64>(1) as u64,
-    })
+        .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", e.to_string()))?
+    {
+        return Ok(head(row));
+    }
+    // Postgres resolves a relation when it plans a statement, so the
+    // sequence is read in a second statement only when it exists.
+    let has_sequence: bool = tx
+        .query_one("SELECT to_regclass('pylon_change_seq') IS NOT NULL", &[])
+        .map_err(err)?
+        .get(0);
+    let legacy_high: i64 = if has_sequence {
+        if legacy == PgLegacy::Refuse {
+            return Err(data_error(
+                CHANGE_LOG_CUTOVER_REQUIRED,
+                "this database numbers changes with the pylon_change_seq sequence of an \
+                 older Pylon version. Stop every server that uses the database, run \
+                 `pylon migrate change-log` with DATABASE_URL set, then start this version"
+                    .into(),
+            ));
+        }
+        tx.query_one(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM pylon_change_seq",
+            &[],
+        )
+        .map_err(err)?
+        .get(0)
+    } else {
+        0
+    };
+    let row = tx
+        .query_one(
+            "INSERT INTO pylon_change_head (id, seq, gap_floor) \
+             SELECT 1, m, m FROM (SELECT GREATEST($1::bigint, \
+             COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) AS m) s \
+             RETURNING seq, gap_floor",
+            &[&legacy_high.max(0)],
+        )
+        .map_err(err)?;
+    let started = head(row);
+    tx.commit().map_err(err)?;
+    Ok(started)
 }
 
 /// Number `events` in order and insert them into `pylon_change_log` in one
 /// statement. Call as the last statements of an open transaction: the head
 /// row stays locked until COMMIT. Writes nothing for an empty slice.
+///
+/// Numbers start above both the head and the highest logged number, so a
+/// row that some other writer logged above the head (a server of an older
+/// version started after the cutover) fails one transaction, not every
+/// later one.
 #[cfg(feature = "postgres-live")]
 pub fn pg_append(
     tx: &mut crate::pg_exec::CachedTransaction<'_>,
@@ -186,7 +266,9 @@ pub fn pg_append(
     let n = events.len() as i64;
     let last: i64 = tx
         .query_one(
-            "UPDATE pylon_change_head SET seq = seq + $1 WHERE id = 1 RETURNING seq",
+            "UPDATE pylon_change_head SET seq = GREATEST(seq, \
+             COALESCE((SELECT MAX(seq) FROM pylon_change_log), 0)) + $1 \
+             WHERE id = 1 RETURNING seq",
             &[&n],
         )
         .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?

@@ -140,7 +140,12 @@ fn prune_applies_the_count_and_byte_bounds() {
 /// not shift the count bound: it counts rows, not numbers.
 #[test]
 fn count_bound_counts_rows_across_seq_gaps() {
-    let runtime = Runtime::in_memory(AppManifest::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(
+        dir.path().join("gaps.sqlite").to_str().unwrap(),
+        AppManifest::default(),
+    )
+    .unwrap();
     log_sqlite_at(&runtime, &[1, 2, 50, 51, 100]);
     let pruned = runtime
         .sqlite_change_log_prune(bounds(3, u64::MAX))

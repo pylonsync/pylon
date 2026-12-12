@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use pylon_storage::change_log::{pg_append, pg_bootstrap, Head};
+use pylon_storage::change_log::{
+    pg_append, pg_bootstrap, Head, PgLegacy, CHANGE_LOG_CUTOVER_REQUIRED,
+};
 use pylon_storage::pg_exec::CachedTransaction;
 use pylon_sync::{ChangeEvent, ChangeKind};
 
@@ -21,8 +23,34 @@ fn connect(schema: &str) -> Option<postgres::Client> {
     Some(client)
 }
 
-fn fresh_schema(client: &mut postgres::Client, legacy_high: u64) -> Head {
-    pg_bootstrap(client, legacy_high).unwrap()
+/// Give the schema the old allocator's sequence at `last_value`.
+fn legacy_sequence(client: &mut postgres::Client, last_value: i64) {
+    client
+        .batch_execute(&format!(
+            "CREATE SEQUENCE pylon_change_seq; SELECT setval('pylon_change_seq', {last_value})"
+        ))
+        .unwrap();
+}
+
+/// Bootstrap a schema, cut over from the old sequence at `legacy_high`
+/// when it is above 0.
+fn fresh_schema(client: &mut postgres::Client, legacy_high: i64) -> Head {
+    if legacy_high > 0 {
+        legacy_sequence(client, legacy_high);
+    }
+    pg_bootstrap(client, PgLegacy::Cut).unwrap()
+}
+
+fn has_head(client: &mut postgres::Client) -> bool {
+    let table: bool = client
+        .query_one("SELECT to_regclass('pylon_change_head') IS NOT NULL", &[])
+        .unwrap()
+        .get(0);
+    table
+        && client
+            .query_opt("SELECT 1 FROM pylon_change_head WHERE id = 1", &[])
+            .unwrap()
+            .is_some()
 }
 
 fn schema_name() -> String {
@@ -96,8 +124,8 @@ fn numbers_continue_from_the_old_allocator_and_skip_nothing_on_rollback() {
         logged(&mut client),
         vec![(13, "a".into()), (14, "b".into()), (15, "c".into())]
     );
-    // A second bootstrap keeps the head.
-    assert_eq!(pg_bootstrap(&mut client, 99).unwrap().seq, 15);
+    // A second bootstrap keeps the head, though the old sequence remains.
+    assert_eq!(pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap().seq, 15);
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
@@ -139,6 +167,93 @@ fn a_later_writer_waits_for_the_earlier_commit() {
         vec![(1, "first".into()), (2, "second".into())]
     );
     first
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A server refuses a database that the old sequence still numbers, and
+/// leaves it without a head, so a server of an older version that runs
+/// meanwhile cannot collide with it. The cutover starts the head above
+/// both the sequence and the log.
+#[test]
+fn a_legacy_database_needs_the_cutover() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    legacy_sequence(&mut client, 12);
+    // The log table as older versions created it.
+    client
+        .batch_execute(
+            "CREATE TABLE pylon_change_log (seq BIGINT PRIMARY KEY, entity TEXT NOT NULL, \
+             row_id TEXT NOT NULL, kind TEXT NOT NULL, data JSONB, prev_data JSONB, \
+             ts TEXT NOT NULL)",
+        )
+        .unwrap();
+    let err = pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap_err();
+    assert_eq!(err.code, CHANGE_LOG_CUTOVER_REQUIRED);
+    assert!(!has_head(&mut client));
+
+    // The old persister logged 20 after the sequence read 12.
+    client
+        .execute(
+            "INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (20, 'Todo', 'old', 'insert', '1Z')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Cut).unwrap(),
+        Head {
+            seq: 20,
+            gap_floor: 20
+        }
+    );
+    assert_eq!(pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap().seq, 20);
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A database with no old sequence gets its head without the cutover.
+#[test]
+fn a_new_database_starts_without_the_cutover() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    assert_eq!(
+        pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap(),
+        Head {
+            seq: 0,
+            gap_floor: 0
+        }
+    );
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}
+
+/// A row logged above the head by another writer does not make every
+/// later write fail on its number.
+#[test]
+fn numbers_start_above_a_row_logged_past_the_head() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    fresh_schema(&mut client, 0);
+    client
+        .execute(
+            "INSERT INTO pylon_change_log (seq, entity, row_id, kind, ts) \
+             VALUES (3, 'Todo', 'other', 'insert', '1Z')",
+            &[],
+        )
+        .unwrap();
+    let mut tx = CachedTransaction::new(client.transaction().unwrap());
+    assert_eq!(append(&mut tx, &["next"]), vec![4]);
+    tx.commit().unwrap();
+    client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
 }

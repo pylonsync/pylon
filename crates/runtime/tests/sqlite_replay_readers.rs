@@ -64,11 +64,16 @@ fn replay_reads_do_not_wait_for_the_writer() {
     result.expect("replay reads must use the reader pool");
 }
 
+// An in-memory database restarts empty, so the ring is its only change
+// log: events get numbers, and the log table stays empty.
 #[test]
-fn replay_reads_work_in_memory_and_start_empty() {
-    // Opening the runtime creates the log, so a new one reads empty.
+fn replay_reads_in_memory_find_no_rows() {
     let runtime = Runtime::in_memory(AppManifest::default()).unwrap();
     assert_eq!(runtime.sqlite_change_log_pull_range(0, 2), Some(Vec::new()));
     seed(&runtime);
-    check_reads(&runtime);
+    assert_eq!(
+        runtime.sqlite_change_log_pull_range(0, 10),
+        Some(Vec::new())
+    );
+    assert!(!runtime.sqlite_change_log_has_entity("Item"));
 }

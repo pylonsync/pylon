@@ -236,18 +236,7 @@ pub fn apply_mutation(ctx: &MutationCtx, op: MutationOp) -> Result<MutationOutco
 
     // A `before_*` hook may write other rows: every event is broadcast,
     // and the outcome takes this row's.
-    for event in &events {
-        broadcast_change_with_crdt(
-            ctx.notifier,
-            ctx.store,
-            event.seq,
-            &event.entity,
-            &event.row_id,
-            event.kind.clone(),
-            event.data.as_ref(),
-            event.prev_data.as_ref(),
-        );
-    }
+    crate::broadcast_events(ctx.notifier, ctx.store, &events);
     let Some(event) = events
         .into_iter()
         .rev()
@@ -427,14 +416,15 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                     message,
                 });
             }
-            let id = ctx
-                .store
-                .insert(ent, &hook_data)
-                .map_err(|e| MutationError::Store {
-                    code: e.code,
-                    message: e.message,
-                })?;
-            let post = reread(ctx.store, ent, &id)?;
+            // The store returns the row it recorded the event from, so the
+            // response and hook need no second read.
+            let (id, post) =
+                ctx.store
+                    .insert_returning(ent, &hook_data)
+                    .map_err(|e| MutationError::Store {
+                        code: e.code,
+                        message: e.message,
+                    })?;
             (id, post, Some(hook_data))
         }
         MutationOp::Update {
@@ -453,12 +443,9 @@ fn write_one(ctx: &MutationCtx, op: MutationOp) -> Result<Written, MutationError
                     message,
                 });
             }
-            match ctx.store.update(ent, row_id, &hook_data) {
-                Ok(true) => {
-                    let post = reread(ctx.store, ent, row_id)?;
-                    (row_id.to_string(), post, Some(hook_data))
-                }
-                Ok(false) => return Err(MutationError::NotFound),
+            match ctx.store.update_returning(ent, row_id, &hook_data) {
+                Ok(Some(written)) => (row_id.to_string(), written.after, Some(hook_data)),
+                Ok(None) => return Err(MutationError::NotFound),
                 Err(e) => {
                     return Err(MutationError::Store {
                         code: e.code,
@@ -622,6 +609,7 @@ pub fn error_response(err: &MutationError) -> (u16, String, String) {
         MutationError::Store { code, message } => {
             let status = match code.as_str() {
                 "ENTITY_NOT_FOUND" | "ROW_NOT_FOUND" => 404,
+                crate::CHANGE_CAPTURE_FAILED => 500,
                 "NOT_SUPPORTED" | "INVALID_INPUT" => 400,
                 _ => 400,
             };

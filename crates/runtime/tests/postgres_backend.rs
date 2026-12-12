@@ -2732,3 +2732,69 @@ fn json_scalars_keep_their_type_through_the_transaction_store() {
         }
     }
 }
+
+/// A delete that waits on the row lock while another transaction deletes
+/// the row and inserts a new one with the same id finds no row, and
+/// deletes nothing: under READ COMMITTED a later statement would see the
+/// new row, which is not this delete's to remove.
+#[test]
+fn a_delete_that_lost_its_row_leaves_a_reinserted_row_alone() {
+    use pylon_http::DataStore;
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let manifest = AppManifest {
+        entities: vec![ManifestEntity {
+            name: "Reborn".into(),
+            fields: vec![ManifestField {
+                name: "gen".into(),
+                field_type: "string".into(),
+                ..Default::default()
+            }],
+            sync: true,
+            ..Default::default()
+        }],
+        ..empty_manifest()
+    };
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"Reborn\" CASCADE")
+        .unwrap();
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = std::sync::Arc::new(Runtime::open_postgres(&url, manifest).unwrap());
+    let id = rt
+        .insert("Reborn", &serde_json::json!({ "gen": "old" }))
+        .unwrap();
+
+    // Another transaction deletes the row and inserts a new one with the
+    // same id, and holds both until our delete is waiting on the lock.
+    let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut tx = other.transaction().unwrap();
+    tx.execute("DELETE FROM \"Reborn\" WHERE id = $1", &[&id])
+        .unwrap();
+    tx.execute(
+        "INSERT INTO \"Reborn\" (id, gen) VALUES ($1, 'new')",
+        &[&id],
+    )
+    .unwrap();
+    let deleter = {
+        let rt = std::sync::Arc::clone(&rt);
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let mut deleted = None;
+            rt.in_transaction(&mut |store| {
+                deleted = Some(store.delete("Reborn", &id)?);
+                Ok(())
+            })
+            .unwrap();
+            deleted.unwrap()
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    tx.commit().unwrap();
+
+    assert!(!deleter.join().unwrap(), "the delete found no row");
+    let row = rt.get_by_id("Reborn", &id).unwrap().expect("the new row");
+    assert_eq!(row["gen"], "new");
+}

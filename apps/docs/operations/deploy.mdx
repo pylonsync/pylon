@@ -231,6 +231,20 @@ For a rolling deploy with more than one instance:
 
 More than one instance needs Postgres. SQLite allows one instance per database file. On a single instance a deploy restarts the process, so requests fail until the new process is ready. An abrupt stop does not corrupt SQLite: WAL mode is crash-consistent.
 
+### Upgrade a Postgres database to the transactional change log
+
+Servers of this version give each change its number in the write transaction. Older versions took numbers from the `pylon_change_seq` sequence. The two methods can give the same number to two changes, so old and new servers must not run on one database at the same time.
+
+A server of this version does not start on a Postgres database that still has `pylon_change_seq` and no change-log head. It stops with the error `CHANGE_LOG_CUTOVER_REQUIRED`. Do this upgrade one time for each database:
+
+1. Stop every server that uses the database, including job workers.
+2. Run `pylon migrate change-log` with `DATABASE_URL` set to the database.
+3. Start the servers of this version.
+
+The command watches the sequence for 5 seconds before it changes the database. If a server still writes changes, the command stops and changes nothing. After the upgrade, rolling deploys work as before. Do not start a server of an older version on the database after the upgrade: the changes it writes do not get to clients.
+
+SQLite databases need no step. The server upgrades the file when it starts.
+
 ## Native clients (iOS, macOS, Android)
 
 Native clients hit the same HTTP and WebSocket endpoints as browsers. Keep these points in mind:

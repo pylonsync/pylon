@@ -1347,6 +1347,10 @@ impl<'a> DataStore for PgTxStore<'a> {
 
     /// Locks as an update does (the row's CRDT doc, then the row) before
     /// reading the row and deleting it with its search and CRDT records.
+    /// When the lock finds no row, nothing is deleted: under READ
+    /// COMMITTED a later statement could see a row another transaction
+    /// inserted with the same id after deleting the old one, and that
+    /// row (and its CRDT doc) is not this delete's to remove.
     fn delete_returning(
         &self,
         entity: &str,
@@ -1361,11 +1365,13 @@ impl<'a> DataStore for PgTxStore<'a> {
             if crdt.is_some() {
                 lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
             }
-            let before = tx_lock_row(tx, entity, id)?;
+            let Some(before) = tx_lock_row(tx, entity, id)? else {
+                return Ok((false, None));
+            };
             if let Some(hook) = &crdt {
                 hook.before_delete(tx, entity, id)?;
             }
-            Ok((tx_delete(tx, manifest, entity, id)?, before))
+            Ok((tx_delete(tx, manifest, entity, id)?, Some(before)))
         })?;
         if crdt.is_some() {
             self.record_crdt_touched(entity, id);

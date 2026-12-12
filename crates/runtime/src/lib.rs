@@ -155,6 +155,27 @@ fn reject_taken_crdt_id(
     Ok(())
 }
 
+/// The error of a failed SQLite insert into `entity`. A duplicate id (a
+/// client-provided one, or a rare generator collision) is
+/// `OPTIMISTIC_ID_CONFLICT`, so optimistic-mutation retry logic can send
+/// it again with a new id or merge with the stored row. A duplicate of
+/// another UNIQUE column (email, slug) keeps its own code: a new id
+/// cannot resolve it.
+fn sqlite_insert_error(entity: &str, e: &rusqlite::Error) -> RuntimeError {
+    let code = if e
+        .to_string()
+        .contains(&format!("UNIQUE constraint failed: {entity}.id"))
+    {
+        "OPTIMISTIC_ID_CONFLICT"
+    } else {
+        sqlite_write_code(e, "INSERT_FAILED")
+    };
+    RuntimeError {
+        code: code.into(),
+        message: format!("Insert into {entity} failed: {e}"),
+    }
+}
+
 /// Internal error code: a CRDT update found no row and rolled back. Never
 /// leaves `Runtime::update`.
 const NO_ROW_ROLLBACK: &str = "_PYLON_NO_ROW_ROLLBACK";
@@ -1299,6 +1320,22 @@ impl Runtime {
         self.is_in_memory
     }
 
+    /// Number a SQLite write transaction's change events and log them,
+    /// on `conn`, before COMMIT. An in-memory database only numbers them:
+    /// it restarts empty, so nothing reads its log back, and the rows
+    /// would grow for the life of the process.
+    pub(crate) fn sqlite_log_changes(
+        &self,
+        conn: &rusqlite::Connection,
+        events: &mut [pylon_sync::ChangeEvent],
+    ) -> Result<(), pylon_http::DataError> {
+        if self.is_in_memory {
+            pylon_storage::change_log::sqlite_number(conn, events)
+        } else {
+            pylon_storage::change_log::sqlite_append(conn, events)
+        }
+    }
+
     /// Create the durable change log and its head row if they are missing,
     /// and return the head. Idempotent: opening the runtime calls it, and
     /// the boot wiring calls it again to read the head.
@@ -1307,34 +1344,19 @@ impl Runtime {
     /// used: `_pylon_change_seq` on SQLite, the `pylon_change_seq` sequence
     /// on Postgres. That number becomes the gap floor (see
     /// [`pylon_storage::change_log::Head`]), so cursors from before the
-    /// upgrade stay valid.
+    /// upgrade stay valid. A Postgres database that still has the sequence
+    /// and no head fails with `CHANGE_LOG_CUTOVER_REQUIRED` until `pylon
+    /// migrate change-log` runs (see
+    /// [`pylon_storage::change_log::pg_bootstrap`]).
     pub fn bootstrap_change_log(&self) -> Result<pylon_storage::change_log::Head, RuntimeError> {
         if let Some(pg) = self.pg_backend() {
             return pg
                 .store
-                .with_client(|c| -> Result<_, pylon_http::DataError> {
-                    // Two statements: Postgres resolves a relation when it
-                    // plans the query, so one that names a missing
-                    // sequence fails even in a branch that never runs.
-                    let read_legacy = |c: &mut postgres::Client| -> Result<i64, postgres::Error> {
-                        let has_sequence: bool = c
-                            .query_one("SELECT to_regclass('pylon_change_seq') IS NOT NULL", &[])?
-                            .get(0);
-                        if !has_sequence {
-                            return Ok(0);
-                        }
-                        Ok(c.query_one(
-                            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
-                             FROM pylon_change_seq",
-                            &[],
-                        )?
-                        .get(0))
-                    };
-                    let legacy = read_legacy(c).map_err(|e| pylon_http::DataError {
-                        code: "PG_CHANGE_LOG_BOOTSTRAP_FAILED".into(),
-                        message: format!("read pylon_change_seq: {e}"),
-                    })?;
-                    pylon_storage::change_log::pg_bootstrap(c, legacy.max(0) as u64)
+                .with_client(|c| {
+                    pylon_storage::change_log::pg_bootstrap(
+                        c,
+                        pylon_storage::change_log::PgLegacy::Refuse,
+                    )
                 })
                 .map_err(data_err_to_runtime);
         }
@@ -3505,26 +3527,8 @@ impl Runtime {
 
             let params: Vec<&dyn rusqlite::types::ToSql> =
                 values.iter().map(|v| v.as_ref()).collect();
-            conn.execute(&sql, params.as_slice()).map_err(|e| {
-                let msg = e.to_string();
-                // PK collision on a client-provided id (or, rare,
-                // a generator collision) — surface as a typed code
-                // so optimistic-mutation retry logic can tell this
-                // apart from a generic write failure and either
-                // re-issue with a fresh id or merge with the row
-                // already present. Match `<entity>.id` specifically
-                // so collisions on other UNIQUE columns (email,
-                // slug, …) keep their generic INSERT_FAILED code.
-                let code = if msg.contains(&format!("UNIQUE constraint failed: {entity}.id")) {
-                    "OPTIMISTIC_ID_CONFLICT"
-                } else {
-                    sqlite_write_code(&e, "INSERT_FAILED")
-                };
-                RuntimeError {
-                    code: code.into(),
-                    message: format!("Insert into {entity} failed: {e}"),
-                }
-            })?;
+            conn.execute(&sql, params.as_slice())
+                .map_err(|e| sqlite_insert_error(entity, &e))?;
 
             // Search-index maintenance lives inside the same tx so a
             // crash between the row insert and the FTS update can't leave
@@ -4828,18 +4832,8 @@ impl Runtime {
             placeholders.join(", ")
         );
         let params: Vec<&dyn rusqlite::types::ToSql> = values.iter().map(|v| v.as_ref()).collect();
-        conn.execute(&sql, params.as_slice()).map_err(|e| {
-            let msg = e.to_string();
-            let code = if msg.contains("UNIQUE constraint failed") {
-                "OPTIMISTIC_ID_CONFLICT"
-            } else {
-                sqlite_write_code(&e, "INSERT_FAILED")
-            };
-            RuntimeError {
-                code: code.into(),
-                message: format!("Insert into {entity} failed: {e}"),
-            }
-        })?;
+        conn.execute(&sql, params.as_slice())
+            .map_err(|e| sqlite_insert_error(entity, &e))?;
 
         // Faceted-search maintenance in the same transaction. Skipped
         // for entities that don't declare `search:` in their schema.
@@ -5026,9 +5020,13 @@ impl Runtime {
             message: format!("Failed to prepare query: {e}"),
         })?;
         let fields = ent.fields.as_slice();
-        let mut row = stmt
-            .query_row(rusqlite::params![id], |row| Ok(row_to_json(row, fields)))
-            .ok();
+        let mut row = rusqlite::OptionalExtension::optional(
+            stmt.query_row(rusqlite::params![id], |row| Ok(row_to_json(row, fields))),
+        )
+        .map_err(|e| RuntimeError {
+            code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+            message: format!("Read of {entity}/{id} failed: {e}"),
+        })?;
         if let Some(r) = row.as_mut() {
             self.normalize_row_on_read(entity, r);
         }
@@ -5054,7 +5052,12 @@ impl Runtime {
                 code: "QUERY_FAILED".into(),
                 message: format!("Query failed: {e}"),
             })?;
-        let mut out: Vec<serde_json::Value> = rows.flatten().collect();
+        let mut out = rows
+            .collect::<Result<Vec<serde_json::Value>, _>>()
+            .map_err(|e| RuntimeError {
+                code: sqlite_write_code(&e, "QUERY_FAILED").into(),
+                message: format!("Query failed: {e}"),
+            })?;
         for r in out.iter_mut() {
             self.normalize_row_on_read(entity, r);
         }
@@ -7181,6 +7184,38 @@ mod tests {
         assert_eq!(rt.bootstrap_change_log().unwrap().seq, 1);
     }
 
+    // An in-memory database numbers its events but keeps no log rows:
+    // nothing reads them back, and they would grow for the process's life.
+    // A file database keeps them.
+    #[test]
+    fn sqlite_in_memory_numbers_events_without_log_rows() {
+        use pylon_http::DataStore as _;
+        let log_rows = |rt: &Runtime| -> i64 {
+            rt.lock_conn_pub()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM _pylon_change_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        let memory = Runtime::in_memory(test_manifest()).unwrap();
+        for expected in 1..=3 {
+            let mut events = vec![logged_event("u1")];
+            memory
+                .in_transaction(&mut |tx| tx.log_changes(&mut events))
+                .unwrap();
+            assert_eq!(events[0].seq, expected);
+        }
+        assert_eq!(log_rows(&memory), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sqlite");
+        let file = Runtime::open(path.to_str().unwrap(), test_manifest()).unwrap();
+        let mut events = vec![logged_event("u1")];
+        file.in_transaction(&mut |tx| tx.log_changes(&mut events))
+            .unwrap();
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(log_rows(&file), 1);
+    }
+
     #[test]
     fn insert_and_get() {
         let rt = Runtime::in_memory(test_manifest()).unwrap();
@@ -7265,6 +7300,32 @@ mod tests {
             )
             .expect_err("duplicate id must fail");
         assert_eq!(err.code, "OPTIMISTIC_ID_CONFLICT");
+    }
+
+    /// Only a duplicate id is OPTIMISTIC_ID_CONFLICT, on the plain insert
+    /// and on the transaction store the entity API writes through: a new
+    /// id cannot resolve a duplicate email.
+    #[test]
+    fn only_a_duplicate_id_is_an_id_conflict_on_both_insert_paths() {
+        use pylon_http::DataStore as _;
+        let rt = Runtime::in_memory(test_manifest()).unwrap();
+        let first = serde_json::json!({"email": "a@example.com", "displayName": "A"});
+        let id = Runtime::insert(&rt, "User", &first).unwrap();
+        let same_email = serde_json::json!({"email": "a@example.com", "displayName": "B"});
+        let same_id = serde_json::json!({"id": id, "email": "b@example.com", "displayName": "B"});
+
+        let plain = |data: &serde_json::Value| Runtime::insert(&rt, "User", data).unwrap_err().code;
+        let in_tx = |data: &serde_json::Value| {
+            rt.in_transaction(&mut |tx| tx.insert("User", data).map(|_| ()))
+                .unwrap_err()
+                .code
+        };
+        for code in [plain(&same_email), in_tx(&same_email)] {
+            assert_ne!(code, "OPTIMISTIC_ID_CONFLICT");
+        }
+        for code in [plain(&same_id), in_tx(&same_id)] {
+            assert_eq!(code, "OPTIMISTIC_ID_CONFLICT");
+        }
     }
 
     /// Regression: when a new field is added in the middle of a manifest,

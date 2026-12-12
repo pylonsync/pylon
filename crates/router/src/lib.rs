@@ -36,7 +36,7 @@ pub use routes::rooms::{check_room_access, row_room, RoomDenied};
 
 pub use logged_write::{
     broadcast_events, transact_logged, write_logged, ChangeRecorder, RecordingStore, StoreResolver,
-    TransactError,
+    TransactError, TransactWrite, Transacted, CHANGE_CAPTURE_FAILED,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use org_resync::{resync_federated_orgs, OrgResync, ResyncError};
@@ -2475,6 +2475,20 @@ pub fn broadcast_change_with_crdt(
     prev_data: Option<&serde_json::Value>,
 ) {
     broadcast_change_event(notifier, seq, entity, row_id, kind.clone(), data, prev_data);
+    broadcast_crdt_frame(notifier, store, seq, entity, row_id, &kind, data);
+}
+
+/// The CRDT half of [`broadcast_change_with_crdt`]: the row's document
+/// frame, when the entity replicates its CRDT and a subscriber wants it.
+pub fn broadcast_crdt_frame(
+    notifier: &dyn ChangeNotifier,
+    store: &dyn DataStore,
+    seq: u64,
+    entity: &str,
+    row_id: &str,
+    kind: &ChangeKind,
+    data: Option<&serde_json::Value>,
+) {
     let manifest = store.manifest();
     if matches!(kind, ChangeKind::Delete)
         || !supports_crdt_replication(manifest, &manifest.auth.user, entity)
@@ -9531,7 +9545,7 @@ mod consolidation_tests {
         .err()
         .expect("the insert must fail");
         assert!(
-            matches!(&err, crate::mutate::MutationError::Store { code, .. } if code == "ROW_MISSING_AFTER_WRITE"),
+            matches!(&err, crate::mutate::MutationError::Store { code, .. } if code == crate::CHANGE_CAPTURE_FAILED),
             "{err:?}"
         );
         assert_eq!(

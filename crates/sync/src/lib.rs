@@ -1347,7 +1347,13 @@ impl ChangeLog {
         // committed on another server that has not reached this ring yet.
         // Advancing past it would skip it forever. A cursor of 0 belongs to
         // a fresh client, which takes whatever the ring holds.
+        //
+        // Below the floor (numbers from the old allocator) a jump can be a
+        // hole the old allocator left. With a durable log, the ring cannot
+        // tell such a hole from an evicted event, so any jump reads the
+        // log, and only its unbroken result may cross a hole.
         let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
+        let ring_floor = if self.store.is_some() { 0 } else { floor };
         let start = events.partition_point(|e| e.seq <= cursor.last_seq);
         let mut changes: Vec<ChangeEvent> = Vec::new();
         let mut gap = false;
@@ -1357,7 +1363,7 @@ impl ChangeLog {
                 break;
             }
             let fresh_start = cursor.last_seq == 0 && changes.is_empty();
-            if !fresh_start && !follows(prev, event.seq, floor) {
+            if !fresh_start && !follows(prev, event.seq, ring_floor) {
                 gap = true;
                 break;
             }
@@ -3074,6 +3080,29 @@ mod tests {
         let page = log.pull(&SyncCursor { last_seq: 12 }, 10).unwrap();
         assert!(page.changes.is_empty());
         assert_eq!(page.cursor.last_seq, 12);
+    }
+
+    // After an upgrade, a client behind the ring must get the old events
+    // still on disk. The ring's first event is within the floor of the
+    // cursor, but the events between them are on disk, not holes.
+    #[test]
+    fn pull_reads_disk_before_crossing_the_floor_at_the_ring_front() {
+        let store = std::sync::Arc::new(MemStore::default());
+        for seq in (801..=999).step_by(2) {
+            store.write(&committed(seq));
+        }
+        let log = ChangeLog::with_capacity(50)
+            .with_gap_floor(1000)
+            .with_store(store);
+        assert_eq!(
+            log.pull(&SyncCursor { last_seq: 950 }, 1).unwrap().changes[0].seq,
+            951
+        );
+
+        let page = log.pull(&SyncCursor { last_seq: 800 }, 10).unwrap();
+        let seqs: Vec<u64> = page.changes.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (801..=819).step_by(2).collect::<Vec<_>>());
+        assert!(page.has_more);
     }
 
     #[test]

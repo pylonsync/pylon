@@ -1712,7 +1712,7 @@ impl DataStore for Runtime {
                 }
                 .into_event(entity, row_id)];
                 prepare(&mut events);
-                pylon_storage::change_log::sqlite_append(&conn, &mut events)
+                self.sqlite_log_changes(&conn, &mut events)
                     .map_err(crate::data_err_to_runtime)?;
                 Ok((snap, events))
             },
@@ -3854,21 +3854,22 @@ impl<'a> TxStore<'a> {
 
     /// Run an update-shaped write of `entity/id` and record its event:
     /// the row before it is read first, inside the held write
-    /// transaction, so no other writer can change it in between.
+    /// transaction, so no other writer can change it in between. Returns
+    /// the row before and after it; `None` when no row has `id`.
     fn change_row(
         &self,
         entity: &str,
         id: &str,
         write: impl FnOnce() -> Result<bool, crate::RuntimeError>,
-    ) -> Result<bool, DataError> {
-        let prev = self.read(entity, id)?;
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        let before = self.read(entity, id)?;
         if !write().map_err(into_data_error)? {
-            return Ok(false);
+            return Ok(None);
         }
-        let row = self.changes.after_write(self.read(entity, id))?;
+        let after = self.changes.after_write(self.read(entity, id))?;
         self.changes
-            .updated(self.manifest(), entity, id, prev, row)?;
-        Ok(true)
+            .updated(self.manifest(), entity, id, before.clone(), after.clone())?;
+        Ok(Some(pylon_http::UpdatedRow { before, after }))
     }
 }
 
@@ -3882,7 +3883,7 @@ impl<'a> DataStore for TxStore<'a> {
     }
 
     fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
-        pylon_storage::change_log::sqlite_append(self.conn, events)
+        self.runtime.sqlite_log_changes(self.conn, events)
     }
 
     fn fn_call_result(
@@ -3924,13 +3925,21 @@ impl<'a> DataStore for TxStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+        self.insert_returning(entity, data).map(|(id, _)| id)
+    }
+
+    fn insert_returning(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let id = self
             .runtime
             .insert_with_conn(self.conn, entity, data)
             .map_err(into_data_error)?;
         let row = self.changes.after_write(self.read(entity, &id))?;
-        self.changes.inserted(entity, &id, row)?;
-        Ok(id)
+        self.changes.inserted(entity, &id, row.clone())?;
+        Ok((id, row))
     }
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
@@ -3957,6 +3966,16 @@ impl<'a> DataStore for TxStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
+        self.update_returning(entity, id, data)
+            .map(|written| written.is_some())
+    }
+
+    fn update_returning(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
         self.change_row(entity, id, || {
             self.runtime.update_with_conn(self.conn, entity, id, data)
         })
@@ -3998,6 +4017,7 @@ impl<'a> DataStore for TxStore<'a> {
             self.runtime
                 .link_with_conn(self.conn, entity, id, relation, target_id)
         })
+        .map(|written| written.is_some())
     }
 
     fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
@@ -4005,6 +4025,7 @@ impl<'a> DataStore for TxStore<'a> {
             self.runtime
                 .unlink_with_conn(self.conn, entity, id, relation)
         })
+        .map(|written| written.is_some())
     }
 
     fn query_filtered(
@@ -4671,56 +4692,36 @@ impl<'a> PgBufferedTxStore<'a> {
 
     /// Run the runtime's canonical write preprocessing (`maxLength`,
     /// UTC RFC 3339 datetime canonicalization, AEAD field encryption,
-    /// and vector validation) for this transaction store.
-    ///
-    /// For inserts on entities with `encrypted()` fields, resolves or
-    /// generates the row `id` first so `encrypt_row_fields` binds AAD to
-    /// the same row id that `inner` persists.
+    /// and vector validation) for this transaction store. An insert
+    /// (`assign_id`) also takes field defaults and a checked id.
     fn prepare_for_write<'d>(
         &self,
         entity: &str,
         data: &'d serde_json::Value,
         assign_id: bool,
     ) -> Result<std::borrow::Cow<'d, serde_json::Value>, DataError> {
-        // An insert takes the static field defaults, as `Runtime::insert`.
-        if assign_id && crate::entity_has_any_default(self.runtime.manifest(), entity) {
-            let defaulted = crate::apply_field_defaults(self.runtime.manifest(), entity, data);
-            return self
-                .prepare_payload(entity, &defaulted, true)
-                .map(|c| std::borrow::Cow::Owned(c.into_owned()));
-        }
-        self.prepare_payload(entity, data, assign_id)
-    }
-
-    fn prepare_payload<'d>(
-        &self,
-        entity: &str,
-        data: &'d serde_json::Value,
-        assign_id: bool,
-    ) -> Result<std::borrow::Cow<'d, serde_json::Value>, DataError> {
-        if assign_id && self.runtime.has_encrypted_fields(entity) {
-            if let Some(ent) = self
-                .runtime
-                .manifest
-                .entities
-                .iter()
-                .find(|e| e.name == entity)
-            {
-                crate::validate_field_lengths(ent, data).map_err(runtime_err_to_data)?;
-            }
-            let mut owned = data.clone();
-            let id = crate::resolve_or_generate_id(&owned).map_err(runtime_err_to_data)?;
-            if let Some(obj) = owned.as_object_mut() {
-                obj.insert("id".into(), serde_json::Value::String(id));
-            }
+        if !assign_id {
             return self
                 .runtime
-                .prepare_write_payload(entity, &owned, false)
-                .map(|c| std::borrow::Cow::Owned(c.into_owned()))
+                .prepare_write_payload(entity, data, false)
                 .map_err(runtime_err_to_data);
         }
+        // An insert takes the static field defaults and a checked id, as
+        // `Runtime::insert` does on SQLite: a client-provided id must be a
+        // Pylon id, and the id is set before the CRDT hook and encryption
+        // see the row (encryption binds its AAD to the id).
+        let mut row = if crate::entity_has_any_default(self.runtime.manifest(), entity) {
+            crate::apply_field_defaults(self.runtime.manifest(), entity, data)
+        } else {
+            data.clone()
+        };
+        let id = crate::resolve_or_generate_id(&row).map_err(runtime_err_to_data)?;
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("id".into(), serde_json::Value::String(id));
+        }
         self.runtime
-            .prepare_write_payload(entity, data, false)
+            .prepare_write_payload(entity, &row, false)
+            .map(|c| std::borrow::Cow::Owned(c.into_owned()))
             .map_err(runtime_err_to_data)
     }
 
@@ -4731,31 +4732,40 @@ impl<'a> PgBufferedTxStore<'a> {
         entity: &str,
         id: &str,
         mut row: Option<serde_json::Value>,
-    ) -> Result<(), DataError> {
+    ) -> Result<Option<serde_json::Value>, DataError> {
         if let Some(r) = row.as_mut() {
             self.normalize(entity, r);
         }
-        self.changes.inserted(entity, id, row)
+        self.changes.inserted(entity, id, row.clone())?;
+        Ok(row)
     }
 
-    /// Record the change event of an update; returns whether the row
-    /// existed. The row before the write was read under its lock.
+    /// Record the change event of an update; returns the rows, read as
+    /// the runtime reads them, or `None` when no row has `id`. The row
+    /// before the write was read under its lock.
     fn record_updated(
         &self,
         entity: &str,
         id: &str,
         written: Option<pylon_http::UpdatedRow>,
-    ) -> Result<bool, DataError> {
-        let Some(written) = written else {
-            return Ok(false);
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        let Some(mut written) = written else {
+            return Ok(None);
         };
-        let (mut prev, mut row) = (written.before, written.after);
-        for r in [prev.as_mut(), row.as_mut()].into_iter().flatten() {
+        for r in [written.before.as_mut(), written.after.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             self.normalize(entity, r);
         }
-        self.changes
-            .updated(self.manifest(), entity, id, prev, row)?;
-        Ok(true)
+        self.changes.updated(
+            self.manifest(),
+            entity,
+            id,
+            written.before.clone(),
+            written.after.clone(),
+        )?;
+        Ok(Some(written))
     }
 
     /// The foreign-key column `relation` of `entity` sets.
@@ -4855,10 +4865,18 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+        self.insert_returning(entity, data).map(|(id, _)| id)
+    }
+
+    fn insert_returning(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let data = self.prepare_for_write(entity, data, true)?;
         let (id, row) = self.inner.insert_returning(entity, &data)?;
-        self.record_inserted(entity, &id, row)?;
-        Ok(id)
+        let row = self.record_inserted(entity, &id, row)?;
+        Ok((id, row))
     }
 
     fn insert_many(
@@ -4910,6 +4928,16 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
+        self.update_returning(entity, id, data)
+            .map(|written| written.is_some())
+    }
+
+    fn update_returning(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
         let data = self.prepare_for_write(entity, data, false)?;
         let written = self.inner.update_returning(entity, id, &data)?;
         self.record_updated(entity, id, written)
@@ -4933,7 +4961,10 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         prepared
             .iter()
             .zip(written)
-            .map(|(row, written)| self.record_updated(entity, &row.id, written))
+            .map(|(row, written)| {
+                self.record_updated(entity, &row.id, written)
+                    .map(|written| written.is_some())
+            })
             .collect()
     }
 
@@ -5211,9 +5242,9 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
         ops: &[serde_json::Value],
     ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
         match pylon_router::transact_logged(self.inner, self.change_log.as_ref(), ops) {
-            Ok((results, events)) => {
-                self.broadcast(&events);
-                Ok((true, results))
+            Ok(done) => {
+                self.broadcast(&done.events);
+                Ok((true, done.results))
             }
             Err(pylon_router::TransactError::Failed(results)) => Ok((false, results)),
             Err(
@@ -9711,7 +9742,7 @@ mod auto_broadcast_tests {
         let err = store
             .insert("Render", &serde_json::json!({"status": "x"}))
             .expect_err("the insert must fail");
-        assert_eq!(err.code, "ROW_MISSING_AFTER_WRITE");
+        assert_eq!(err.code, pylon_router::CHANGE_CAPTURE_FAILED);
         assert!(cap.events.lock().unwrap().is_empty());
     }
 
@@ -9726,7 +9757,7 @@ mod auto_broadcast_tests {
         let err = store
             .update("Render", "r1", &serde_json::json!({"status": "x"}))
             .expect_err("the update must fail");
-        assert_eq!(err.code, "ROW_MISSING_AFTER_WRITE");
+        assert_eq!(err.code, pylon_router::CHANGE_CAPTURE_FAILED);
         assert!(cap.events.lock().unwrap().is_empty());
     }
 
@@ -10243,6 +10274,38 @@ mod sqlite_transact_tx_safety_tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// A batch update that leaves its row as it was logs no event, but is
+    /// still one of the batch's writes, so its `after_update` hook runs.
+    #[test]
+    fn transact_reports_a_no_op_update_as_a_write_without_an_event() {
+        let rt = Runtime::in_memory(manifest_with_unique_email()).unwrap();
+        let id = rt
+            .insert(
+                "User",
+                &serde_json::json!({"email": "a@b.com", "displayName": "A"}),
+            )
+            .unwrap();
+        let ops = vec![
+            serde_json::json!({"op": "update", "entity": "User", "id": id, "data": {"displayName": "A"}}),
+            serde_json::json!({"op": "update", "entity": "User", "id": id, "data": {"displayName": "B"}}),
+        ];
+        let done = pylon_router::transact_logged(&rt, &pylon_sync::ChangeLog::new(), &ops)
+            .expect("the batch commits");
+        assert_eq!(done.writes.len(), 2);
+        assert!(done
+            .writes
+            .iter()
+            .all(|w| w.kind == pylon_sync::ChangeKind::Update && w.id == id));
+        assert_eq!(done.writes[0].row.as_ref().unwrap()["displayName"], "A");
+        assert_eq!(done.writes[1].row.as_ref().unwrap()["displayName"], "B");
+        assert_eq!(
+            done.events.len(),
+            1,
+            "only the second update changed the row"
+        );
+        assert_eq!(done.events[0].data.as_ref().unwrap()["displayName"], "B");
     }
 
     /// Happy path: a single-insert transact commits and the row is

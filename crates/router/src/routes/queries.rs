@@ -2,7 +2,7 @@
 //! aggregate, graph query. All non-admin paths apply read-policy
 //! gates (entity-level + per-row).
 
-use crate::{broadcast_change_with_crdt, json_error, json_error_safe, parse_json, RouterContext};
+use crate::{json_error, json_error_safe, parse_json, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::ChangeKind;
 
@@ -33,36 +33,29 @@ pub(crate) fn handle(
         };
         return Some(
             match crate::transact_logged(ctx.store, ctx.change_log, &ops) {
-                Ok((results, events)) => {
-                    // After the commit: fan out each change and run the
-                    // `after_*` plugin hooks, as the entity API and sync push do.
-                    for event in &events {
-                        broadcast_change_with_crdt(
-                            ctx.notifier,
-                            ctx.store,
-                            event.seq,
-                            &event.entity,
-                            &event.row_id,
-                            event.kind.clone(),
-                            event.data.as_ref(),
-                            event.prev_data.as_ref(),
-                        );
-                        match (&event.kind, &event.data) {
+                Ok(done) => {
+                    // After the commit: fan out each change, then run the
+                    // `after_*` plugin hook of every write, as the entity
+                    // API and sync push do. An update that left its row as
+                    // it was has no event but still runs its hook.
+                    crate::broadcast_events(ctx.notifier, ctx.store, &done.events);
+                    for write in &done.writes {
+                        match (&write.kind, &write.row) {
                             (ChangeKind::Insert, Some(row)) => ctx.plugin_hooks.after_insert(
-                                &event.entity,
-                                &event.row_id,
+                                &write.entity,
+                                &write.id,
                                 row,
                                 ctx.auth_ctx,
                             ),
                             (ChangeKind::Update, Some(row)) => ctx.plugin_hooks.after_update(
-                                &event.entity,
-                                &event.row_id,
+                                &write.entity,
+                                &write.id,
                                 row,
                                 ctx.auth_ctx,
                             ),
                             (ChangeKind::Delete, _) => ctx.plugin_hooks.after_delete(
-                                &event.entity,
-                                &event.row_id,
+                                &write.entity,
+                                &write.id,
                                 ctx.auth_ctx,
                             ),
                             _ => {}
@@ -70,7 +63,8 @@ pub(crate) fn handle(
                     }
                     (
                         200,
-                        serde_json::json!({ "committed": true, "results": results }).to_string(),
+                        serde_json::json!({ "committed": true, "results": done.results })
+                            .to_string(),
                     )
                 }
                 Err(crate::TransactError::Failed(results)) => (

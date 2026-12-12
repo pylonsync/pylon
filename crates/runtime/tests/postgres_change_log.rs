@@ -230,3 +230,55 @@ fn postgres_running_instances_read_new_history_restrictions() {
     assert!(DataStore::has_private_crdt_history(&new, &name));
     assert!(DataStore::has_private_crdt_history(&old, &name));
 }
+
+/// A server of this version does not start on a database that the old
+/// `pylon_change_seq` sequence still numbers, and leaves it without a head;
+/// after `pylon migrate change-log`'s cutover it starts above the old
+/// numbers.
+#[test]
+fn a_server_refuses_a_database_before_the_cutover() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    let name = format!(
+        "pylon_cutover_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let mut admin = Client::connect(&url, NoTls).unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let db_url = format!("{base}/{name}");
+    {
+        let mut db = Client::connect(&db_url, NoTls).unwrap();
+        db.batch_execute(
+            "CREATE SEQUENCE pylon_change_seq; SELECT setval('pylon_change_seq', 41);",
+        )
+        .unwrap();
+
+        let err = Runtime::open_postgres(&db_url, AppManifest::default())
+            .err()
+            .expect("the server must not start");
+        assert_eq!(
+            err.code,
+            pylon_storage::change_log::CHANGE_LOG_CUTOVER_REQUIRED
+        );
+        let head: bool = db
+            .query_one("SELECT to_regclass('pylon_change_head') IS NOT NULL", &[])
+            .unwrap()
+            .get(0);
+        assert!(!head, "a refused start leaves the database without a head");
+
+        pylon_storage::change_log::pg_bootstrap(&mut db, pylon_storage::change_log::PgLegacy::Cut)
+            .unwrap();
+        let runtime = Runtime::open_postgres(&db_url, AppManifest::default()).unwrap();
+        assert_eq!(runtime.bootstrap_change_log().unwrap().seq, 41);
+    }
+    admin
+        .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .unwrap();
+}
