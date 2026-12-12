@@ -1548,7 +1548,10 @@ export class SyncEngine {
       },
       onResetReceived: (wipeMutations: boolean) => {
         this.followerResetPendingSync = true;
-        void this.resetReplicaInner({ wipeMutations });
+        // The reset rejects only when the stored queue could not be cleared.
+        this.resetReplicaInner({ wipeMutations }).catch((err) => {
+          console.warn("[sync] follower queue reset failed:", err);
+        });
       },
       onSyncedReceived: () => {
         if (this.isMultiTabLeader) return;
@@ -2103,12 +2106,18 @@ export class SyncEngine {
     // `seq: 0` and MUST be installed into the empty replica.
     const live = targetCursor === undefined && !opts.isPull;
     const acceptZeroSnapshot = opts.isSnapshot === true && this.cursor.last_seq === 0;
+    // A repeated sequence-zero page must not replace a row that has a
+    // pending or failed local edit. Parity with Swift `pendingKeys`.
+    const pendingKeys = acceptZeroSnapshot && changes.some((c) => c.seq === 0)
+      ? this.mutations.pendingRowKeys()
+      : null;
     let high = this.cursor.last_seq;
     const filtered: ChangeEvent[] = [];
     for (const c of changes) {
       if (typeof c.seq !== "number") continue;
       const keep = acceptZeroSnapshot
-        ? c.seq >= this.cursor.last_seq
+        ? c.seq > this.cursor.last_seq ||
+          (c.seq === 0 && !pendingKeys?.has(`${c.entity}/${c.row_id}`))
         : live
           ? c.seq > high
           : c.seq > this.cursor.last_seq;
