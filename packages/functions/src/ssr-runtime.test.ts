@@ -84,6 +84,28 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     expect(
       resolveOrigin({ host: "docs.example.com:80", publicUrl: "http://docs.example.com" }),
     ).toBe("http://docs.example.com");
+    // A trusted host matching an operator-configured HTTP PYLON_PUBLIC_URL
+    // preserves the configured http scheme (never taking X-Forwarded-Proto).
+    expect(
+      resolveOrigin({ host: "docs.example.com", publicUrl: "http://docs.example.com" }),
+    ).toBe("http://docs.example.com");
+    expect(
+      resolveOrigin({
+        host: "docs.example.com:80",
+        publicUrl: "http://docs.example.com:80",
+        forwardedProto: "https",
+      }),
+    ).toBe("http://docs.example.com:80");
+    expect(
+      resolveOrigin({ host: "docs.example.com", publicUrl: "http://docs.example.com:80" }),
+    ).toBe("http://docs.example.com");
+    expect(
+      resolveOrigin({
+        host: "docs.example.com:8080",
+        publicUrl: "http://docs.example.com:8080",
+        forwardedProto: "https",
+      }),
+    ).toBe("http://docs.example.com:8080");
     expect(
       resolveOrigin({
         host: "ws.example.com:443",

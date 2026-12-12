@@ -1314,6 +1314,21 @@ function explicitPort(url: string): string | null {
   return /^\d+$/.test(port) ? port : null;
 }
 
+/** The HTTP(S) scheme of a configured URL (`http` or `https`), if it parses as
+ *  one. Mirrors `configured_scheme` in crates/router/src/public_url.rs. */
+function configuredScheme(value: string): "http" | "https" | null {
+  const t = value.trim();
+  if (!t.includes("://")) return null;
+  try {
+    const protocol = new URL(t).protocol;
+    if (protocol === "http:") return "http";
+    if (protocol === "https:") return "https";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Pure origin resolution (exported for tests).
  *
  *  SECURITY: the request `Host` (and `X-Forwarded-Proto`) is attacker-
@@ -1337,11 +1352,11 @@ export function resolveOrigin(opts: {
   const publicUrl = (opts.publicUrl || "").trim().replace(/\/+$/, "");
   const host = opts.host?.trim().toLowerCase();
   if (host) {
-    const allow = new Set<string>();
+    const publicHosts = new Set(configuredHosts(opts.publicUrl || ""));
+    const allow = new Set<string>(publicHosts);
     const add = (v: string) => {
       for (const h of configuredHosts(v)) allow.add(h);
     };
-    add(opts.publicUrl || "");
     add(opts.canonicalHost || "");
     for (const x of (opts.trustedHostsCsv || "").split(",")) add(x);
     // A loopback host is trusted in dev mode only, even when it is
@@ -1349,17 +1364,19 @@ export function resolveOrigin(opts: {
     const loopback = isLoopbackHost(host);
     const isLoopback = loopback && opts.devMode === true;
     if (isLoopback || (!loopback && allow.has(host))) {
-      // Off-loopback (prod) we ALWAYS use https and never honor the request's
-      // X-Forwarded-Proto. The SSR cache is keyed only by host (not proto), so
-      // honoring a client-supplied `http` would poison the cached canonical/OG
-      // URL with a downgraded scheme for every subsequent visitor. Loopback
-      // (dev) may be plain http. (A genuinely non-https prod origin should set
-      // PYLON_PUBLIC_URL explicitly, which takes precedence above.)
+      // Off-loopback (prod) we never honor the request's X-Forwarded-Proto.
+      // The SSR cache is keyed only by host (not proto), so honoring a
+      // client-supplied `http` would poison the cached canonical/OG URL with a
+      // downgraded scheme for every subsequent visitor. When the trusted host
+      // matches the operator-configured PYLON_PUBLIC_URL, keep its configured
+      // scheme; otherwise default to https. Loopback (dev) may be plain http.
       const proto = isLoopback
         ? opts.forwardedProto === "https"
           ? "https"
           : "http"
-        : "https";
+        : publicHosts.has(host)
+          ? configuredScheme(opts.publicUrl || "") ?? "https"
+          : "https";
       return `${proto}://${host}`;
     }
   }

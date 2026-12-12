@@ -137,6 +137,20 @@ pub fn configured_hosts(value: &str) -> Vec<String> {
     hosts
 }
 
+/// The HTTP(S) scheme of a configured URL (`http` or `https`), if it parses
+/// as one. Mirrors `configuredScheme` in packages/functions/src/ssr-runtime.ts.
+pub fn configured_scheme(value: &str) -> Option<&'static str> {
+    let t = value.trim();
+    if !t.contains("://") {
+        return None;
+    }
+    match url::Url::parse(t).ok()?.scheme() {
+        "http" => Some("http"),
+        "https" => Some("https"),
+        _ => None,
+    }
+}
+
 /// The port a URL spells out in its authority, if any. The authority ends at
 /// the first `/`, `?` or `#`; user info before `@` is skipped.
 fn explicit_port(url: &str) -> Option<String> {
@@ -596,5 +610,22 @@ mod tests {
         assert!(!c.allows_host("app.example.com"));
         assert!(c.allows_host("other.example.com"));
         assert!(!c.allows_host(""));
+    }
+
+    #[test]
+    fn configured_scheme_reads_only_http_and_https() {
+        assert_eq!(configured_scheme("http://docs.example.com"), Some("http"));
+        assert_eq!(
+            configured_scheme("HTTP://docs.example.com:80/base"),
+            Some("http")
+        );
+        assert_eq!(
+            configured_scheme("https://docs.example.com:8443"),
+            Some("https")
+        );
+        assert_eq!(configured_scheme("docs.example.com"), None);
+        assert_eq!(configured_scheme("wss://ws.example.com"), None);
+        assert_eq!(configured_scheme("not a url://"), None);
+        assert_eq!(configured_scheme(""), None);
     }
 }

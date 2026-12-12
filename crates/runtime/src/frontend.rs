@@ -3291,28 +3291,32 @@ fn absolute_url(
 /// The absolute origin a render may bake into its output, for the request's
 /// host `bucket` (see [`ssr_cache_host_bucket`]). Mirrors `resolveOrigin` in
 /// packages/functions/src/ssr-runtime.ts: the bucket host when it is trusted
-/// (https, except a dev loopback host, which may be http), else
-/// `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as https, else none.
-/// `X-Forwarded-Host` is never read: it is client input.
+/// (preserving the configured scheme of `PYLON_PUBLIC_URL` when the bucket
+/// matches it, https for other non-loopback hosts, or http/https for a dev
+/// loopback host), else `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as
+/// https, else none. `X-Forwarded-Host` is never read: it is client input.
 fn trusted_origin(
     bucket: &str,
     headers: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
+    let public_url = std::env::var("PYLON_PUBLIC_URL").unwrap_or_default();
+    let public_url = public_url.trim().trim_end_matches('/');
     if !bucket.is_empty() {
-        let scheme = if is_loopback_host(bucket)
-            && headers.get("x-forwarded-proto").map(|p| p.trim()) != Some("https")
-        {
-            "http"
+        let scheme = if is_loopback_host(bucket) {
+            if headers.get("x-forwarded-proto").map(|p| p.trim()) == Some("https") {
+                "https"
+            } else {
+                "http"
+            }
+        } else if configured_hosts(public_url).iter().any(|h| h == bucket) {
+            configured_scheme(public_url).unwrap_or("https")
         } else {
             "https"
         };
         return Some(format!("{scheme}://{bucket}"));
     }
-    if let Ok(url) = std::env::var("PYLON_PUBLIC_URL") {
-        let url = url.trim().trim_end_matches('/');
-        if !url.is_empty() {
-            return Some(url.to_string());
-        }
+    if !public_url.is_empty() {
+        return Some(public_url.to_string());
     }
     let canon = configured_host(&std::env::var("PYLON_CANONICAL_HOST").unwrap_or_default());
     (!canon.is_empty()).then(|| format!("https://{canon}"))
@@ -3432,7 +3436,7 @@ fn respond_markdown(
 /// Lowercase `host[:port]` from a bare host or a full URL; `""` when empty.
 /// Mirrors `hostOf()` in ssr-runtime.ts so the Rust cache key agrees with the
 /// origin the TS render bakes into og:image / canonical URLs.
-use pylon_router::public_url::{configured_host, configured_hosts};
+use pylon_router::public_url::{configured_host, configured_hosts, configured_scheme};
 
 /// Loopback host? Exact match; see [`pylon_router::public_url::is_loopback_host`].
 fn is_loopback_host(host: &str) -> bool {
@@ -8387,6 +8391,48 @@ mod tests {
             ),
             "http://docs.example.com/p"
         );
+        // Matching an operator-configured HTTP PYLON_PUBLIC_URL keeps http
+        // rather than forcing https or taking X-Forwarded-Proto.
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com")),
+                &hdrs(&[("host", "docs.example.com"), ("x-forwarded-proto", "https")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
+        );
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com:80");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:80")),
+                &hdrs(&[
+                    ("host", "docs.example.com:80"),
+                    ("x-forwarded-proto", "https")
+                ]),
+                "/p"
+            ),
+            "http://docs.example.com:80/p"
+        );
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com")),
+                &hdrs(&[("host", "docs.example.com")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
+        );
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com:8080");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:8080")),
+                &hdrs(&[
+                    ("host", "docs.example.com:8080"),
+                    ("x-forwarded-proto", "https")
+                ]),
+                "/p"
+            ),
+            "http://docs.example.com:8080/p"
+        );
 
         std::env::remove_var("PYLON_TRUSTED_HOSTS");
         std::env::remove_var("PYLON_CANONICAL_HOST");
@@ -8839,6 +8885,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 
