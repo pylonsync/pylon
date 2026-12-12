@@ -230,6 +230,7 @@ export class MutationQueue {
       // hydrate was awaiting `loadAll()` will already have flushed a
       // snapshot that didn't include the loaded rows — re-flush
       // after merge so disk matches memory again.
+      const hadLocalWrites = this.queue.size > 0;
       let mergedAny = false;
       for (const m of loaded) {
         if (!this.queue.has(m.id)) {
@@ -237,10 +238,8 @@ export class MutationQueue {
           mergedAny = true;
         }
       }
-      if (mergedAny) {
-        this.flush();
-        this.changed();
-      }
+      if (hadLocalWrites) this.flush();
+      if (mergedAny) this.changed();
     } catch (err) {
       // Broken storage shouldn't prevent the app from running — warn
       // and degrade to memory-only mode.
@@ -624,13 +623,20 @@ export class MutationQueue {
     }
   }
 
-  /** Fire-and-forget persistence write. */
+  private lastSave: Promise<void> = Promise.resolve();
+
+  /** Wait for the most recent queue write. Backends must preserve write order. */
+  whenSaved(): Promise<void> {
+    return this.lastSave;
+  }
+
   private flush(upserts?: PendingMutation[], removedIds: string[] = []): void {
     if (!this.persistence) return;
     // Copy mutable status/owner fields before handing data to an async backend.
     const write = upserts && this.persistence.saveChanges
       ? this.persistence.saveChanges(upserts.map((m) => ({ ...m })), removedIds)
       : this.persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
+    this.lastSave = write;
     write.catch((err) => {
       console.warn("[sync] mutation-queue persist failed:", err);
     });

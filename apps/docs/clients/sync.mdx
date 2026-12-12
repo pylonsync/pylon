@@ -44,7 +44,7 @@ await engine.start();
 `start()`:
 
 1. Loads cached entities + cursor from IndexedDB
-2. Hydrates the mutation queue (offline writes survive restart)
+2. Restores the write queue if the storage adapter provides one
 3. Resolves the current session via `/api/auth/me`
 4. Pulls changes since the last cursor
 5. Connects the chosen real-time transport
@@ -291,7 +291,11 @@ The engine writes through to IndexedDB by default in browsers. The schema:
 
 On startup, the engine loads every entity row and the cursor, then catches up via pull. Mutations queued offline are hydrated and pushed on the next `push()` tick.
 
-For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
+React Native uses `AsyncStorageReplicaPersistence`. Swift uses SQLite.
+Custom TypeScript adapters can provide `ReplicaPersistence.mutationQueue`.
+Without it, a custom adapter keeps pending writes in memory only.
+Store the queue separately from the downloaded rows.
+A new snapshot can replace the rows while the user still has unsent writes.
 
 ## Resetting
 
