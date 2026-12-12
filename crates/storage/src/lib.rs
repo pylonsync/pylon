@@ -1,3 +1,4 @@
+pub mod change_log;
 pub mod files;
 pub mod graph;
 #[cfg(feature = "postgres-live")]
