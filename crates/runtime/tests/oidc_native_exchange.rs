@@ -32,6 +32,7 @@ fn string_field(name: &str, optional: bool, unique: bool) -> ManifestField {
         encrypted: false,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     }
 }
 

@@ -686,6 +686,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "age".into(),
@@ -700,6 +701,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "score".into(),
@@ -714,6 +716,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "active".into(),
@@ -728,6 +731,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "createdAt".into(),
@@ -742,6 +746,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "bio".into(),
@@ -756,6 +761,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                     ],
                     indexes: vec![ManifestIndex {
@@ -786,6 +792,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "authorId".into(),
@@ -800,6 +807,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                     ],
                     indexes: vec![],
@@ -828,6 +836,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "notify".into(),
@@ -842,6 +851,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 ..Default::default()
@@ -1075,6 +1085,7 @@ mod tests {
         );
         let plain = pylon_kernel::ManifestField {
             max_length: None,
+            unsearchable: false,
             ..field
         };
         assert_eq!(field_schema(&plain), json!({ "type": "string" }));

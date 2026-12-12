@@ -1322,6 +1322,7 @@ pub fn connection_entity() -> pylon_kernel::ManifestEntity {
         encrypted: opts.encrypted,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     };
     pylon_kernel::ManifestEntity {
         name: "_Connection".into(),

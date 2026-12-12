@@ -672,6 +672,14 @@ fn validate_search_fields(manifest: &AppManifest) -> Result<(), RuntimeError> {
                 problems.push(format!("{}.{name}: search field is not declared", ent.name));
             }
         }
+        for name in &search.text {
+            if ent.fields.iter().any(|f| &f.name == name && f.unsearchable) {
+                problems.push(format!(
+                    "{}.{name}: the field is marked unsearchable(). Remove it from search.text or remove unsearchable()",
+                    ent.name
+                ));
+            }
+        }
     }
     if problems.is_empty() {
         return Ok(());
@@ -2167,7 +2175,8 @@ impl Runtime {
             // Create an FTS5 virtual table over all text-ish fields so clients
             // can do full-text search via the `$search` query operator.
             //
-            // Fields that look like "string" / "richtext" / "text" are indexed.
+            // Fields that look like "string" / "richtext" / "text" are indexed,
+            // except secret fields and fields marked `unsearchable()`.
             // The FTS table is a contentless external-content table pointed at
             // the entity table, so SQLite keeps it consistent via triggers we
             // install below.
@@ -2175,7 +2184,7 @@ impl Runtime {
                 .fields
                 .iter()
                 .filter(|f| matches!(f.field_type.as_str(), "string" | "richtext" | "text"))
-                .filter(|f| !is_secret_field(&manifest, entity, f))
+                .filter(|f| !f.unsearchable && !is_secret_field(&manifest, entity, f))
                 .map(|f| f.name.as_str())
                 .collect();
             let fts_name = format!("{}_fts", entity.name);
@@ -7182,6 +7191,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "displayName".into(),
@@ -7196,6 +7206,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -7245,6 +7256,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "groupKey".into(),
@@ -7259,6 +7271,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
         ];
         post.indexes = vec![];
@@ -7334,6 +7347,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         ent.fields.push(ManifestField {
             name: "status".into(),
@@ -7348,6 +7362,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
 
         let row = serde_json::json!({ "email": "a@b.com", "displayName": "A" });
@@ -7575,6 +7590,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "displayName".into(),
@@ -7589,6 +7605,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "avatarColor".into(),
@@ -7603,6 +7620,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "createdAt".into(),
@@ -7617,6 +7635,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
         ];
         // Important: turn off CRDT mode for this test — CRDT mode writes
@@ -7728,6 +7747,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         let rt = Runtime::open(db, manifest).unwrap();
 
@@ -7778,6 +7798,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "isWarmup".into(),
@@ -7792,6 +7813,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "isCompleted".into(),
@@ -7806,6 +7828,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
             ManifestField {
                 name: "reps".into(),
@@ -7820,6 +7843,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             },
         ];
         manifest.entities[0].crdt = false;
@@ -8105,6 +8129,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             });
         let rt = Runtime::in_memory(manifest).unwrap();
         let insert = |email: &str, seen: &str| {
@@ -10228,6 +10253,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         manifest.entities[0].crdt = false;
         let rt = Runtime::in_memory(manifest).unwrap();
@@ -10315,6 +10341,7 @@ mod tests {
             encrypted,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         let manifest = AppManifest {
             required_env: Vec::new(),
@@ -10432,6 +10459,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         let ent = |name: &str, fields: Vec<ManifestField>, relations: Vec<ManifestRelation>| {
             ManifestEntity {
@@ -10971,6 +10999,7 @@ mod rotation_crdt_tests {
             encrypted,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         AppManifest {
             manifest_version: 1,
@@ -11131,6 +11160,7 @@ mod search_secret_field_tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 
@@ -11289,6 +11319,146 @@ mod search_secret_field_tests {
         let err = Runtime::in_memory(m).err().expect("boot must fail");
         assert_eq!(err.code, "SEARCH_MANIFEST_INVALID");
     }
+
+    fn envelope_manifest(body_unsearchable: bool, subject_unsearchable: bool) -> AppManifest {
+        AppManifest {
+            manifest_version: 1,
+            name: "unsearchable".into(),
+            version: "0.1.0".into(),
+            entities: vec![ManifestEntity {
+                name: "Envelope".into(),
+                fields: vec![
+                    ManifestField {
+                        unsearchable: subject_unsearchable,
+                        ..field("subject", false)
+                    },
+                    ManifestField {
+                        unsearchable: body_unsearchable,
+                        ..field("body", false)
+                    },
+                ],
+                crdt: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn fts_table_exists(rt: &Runtime, entity: &str) -> bool {
+        let conn = rt.lock_conn_pub().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE name = ?1",
+            [format!("{entity}_fts")],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn unsearchable_fields_are_not_indexed() {
+        let rt = Runtime::in_memory(envelope_manifest(true, false)).unwrap();
+        assert_eq!(fts_columns(&rt, "Envelope"), vec!["subject"]);
+        rt.insert(
+            "Envelope",
+            &serde_json::json!({ "subject": "hello", "body": "Y2lwaGVydGV4dA" }),
+        )
+        .unwrap();
+        let hits = rt
+            .query_filtered(
+                "Envelope",
+                &serde_json::json!({ "$search": "Y2lwaGVydGV4dA" }),
+            )
+            .unwrap();
+        assert!(hits.is_empty());
+        let hits = rt
+            .query_filtered("Envelope", &serde_json::json!({ "$search": "hello" }))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["body"], "Y2lwaGVydGV4dA");
+    }
+
+    /// An existing index is rebuilt without the field once it is marked
+    /// unsearchable, and dropped (with its triggers) once no searchable
+    /// text field is left. Writes keep working after each boot.
+    #[test]
+    fn marking_fields_unsearchable_rebuilds_then_drops_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db").to_str().unwrap().to_string();
+
+        {
+            let rt = Runtime::open(&path, envelope_manifest(false, false)).unwrap();
+            assert_eq!(fts_columns(&rt, "Envelope"), vec!["subject", "body"]);
+            rt.insert(
+                "Envelope",
+                &serde_json::json!({ "subject": "first", "body": "b2xkY2lwaGVy" }),
+            )
+            .unwrap();
+        }
+
+        {
+            let rt = Runtime::open(&path, envelope_manifest(true, false)).unwrap();
+            assert_eq!(fts_columns(&rt, "Envelope"), vec!["subject"]);
+            rt.insert(
+                "Envelope",
+                &serde_json::json!({ "subject": "second", "body": "bmV3Y2lwaGVy" }),
+            )
+            .unwrap();
+            let hits = rt
+                .query_filtered(
+                    "Envelope",
+                    &serde_json::json!({ "$search": "b2xkY2lwaGVy" }),
+                )
+                .unwrap();
+            assert!(
+                hits.is_empty(),
+                "the rebuilt index must not hold the old body"
+            );
+            let hits = rt
+                .query_filtered("Envelope", &serde_json::json!({ "$search": "first" }))
+                .unwrap();
+            assert_eq!(hits.len(), 1, "the rebuild backfills existing rows");
+        }
+
+        let rt = Runtime::open(&path, envelope_manifest(true, true)).unwrap();
+        assert!(!fts_table_exists(&rt, "Envelope"));
+        {
+            let conn = rt.lock_conn_pub().unwrap();
+            let triggers: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'Envelope_fts_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(triggers, 0);
+        }
+        rt.insert(
+            "Envelope",
+            &serde_json::json!({ "subject": "third", "body": "dGhpcmQ" }),
+        )
+        .unwrap();
+        assert_eq!(rt.list("Envelope").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn search_config_naming_an_unsearchable_field_fails_boot() {
+        let mut m = envelope_manifest(true, false);
+        m.entities[0].search = Some(pylon_kernel::ManifestSearchConfig {
+            text: vec!["subject".into(), "body".into()],
+            ..Default::default()
+        });
+        let err = Runtime::in_memory(m).err().expect("boot must fail");
+        assert_eq!(err.code, "SEARCH_MANIFEST_INVALID");
+        assert!(err.message.contains("Envelope.body"), "{}", err.message);
+        assert!(err.message.contains("unsearchable()"), "{}", err.message);
+
+        let mut m = envelope_manifest(true, false);
+        m.entities[0].search = Some(pylon_kernel::ManifestSearchConfig {
+            text: vec!["subject".into()],
+            ..Default::default()
+        });
+        assert!(Runtime::in_memory(m).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -11310,6 +11480,7 @@ mod write_preprocessing_tests {
             encrypted,
             sync_omit: false,
             max_length,
+            unsearchable: false,
         }
     }
 
@@ -11423,6 +11594,7 @@ mod exists_matching_tests {
             encrypted,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         let manifest = AppManifest {
             manifest_version: 1,
@@ -11535,6 +11707,7 @@ mod exists_matching_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "status".into(),
@@ -11549,6 +11722,7 @@ mod exists_matching_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "seq".into(),
@@ -11563,6 +11737,7 @@ mod exists_matching_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 ..Default::default()

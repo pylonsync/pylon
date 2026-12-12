@@ -8489,6 +8489,7 @@ pub(crate) fn cron_lease_entity() -> pylon_kernel::ManifestEntity {
         encrypted: false,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     };
     pylon_kernel::ManifestEntity {
         name: "_CronLease".into(),
@@ -9345,6 +9346,7 @@ mod hook_enforcing_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "tenantId".into(),
@@ -9359,6 +9361,7 @@ mod hook_enforcing_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 ..Default::default()
@@ -9855,6 +9858,7 @@ mod auto_broadcast_tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 ..Default::default()
             }],
@@ -10331,6 +10335,7 @@ mod user_projection_broadcast_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "email".into(),
@@ -10345,6 +10350,7 @@ mod user_projection_broadcast_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "passwordHash".into(),
@@ -10359,6 +10365,7 @@ mod user_projection_broadcast_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 ..Default::default()
@@ -10615,6 +10622,7 @@ mod sqlite_transact_tx_safety_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "displayName".into(),
@@ -10629,6 +10637,7 @@ mod sqlite_transact_tx_safety_tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -10861,6 +10870,7 @@ mod ssr_client_read_fence_tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 
@@ -11331,6 +11341,7 @@ mod mutation_read_boundary_tests {
             encrypted,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         AppManifest {
             manifest_version: 1,
@@ -11596,6 +11607,7 @@ mod mutation_read_boundary_tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         m.entities[0].fields[3].max_length = Some(12); // ssn max_length=12
 
@@ -11815,6 +11827,7 @@ mod resolver_exists_tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         let manifest = AppManifest {
             manifest_version: 1,
