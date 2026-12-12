@@ -5,7 +5,7 @@
   "description": "The dependencies of examples/_shared (@pylonsync/example-ui), installed beside it in the runtime image. Kept equal to examples/_shared/package.json (tools/check-image-locks.sh).",
   "dependencies": {
     "@ui-sdk/core": "0.1.0-beta.12",
-    "@ui-sdk/react": "0.1.0-beta.12",
+    "@ui-sdk/react": "0.1.0-beta.24",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.577.0",
