@@ -41,7 +41,7 @@
     "prosemirror-model": "^1.25.0",
     "prosemirror-state": "^1.4.3",
     "prosemirror-schema-basic": "^1.2.4",
-    "prosemirror-view": "^1.42.3",
+    "prosemirror-view": "^1.44.2",
     "@happy-dom/global-registrator": "^21.0.4"
   },
   "peerDependenciesMeta": {
