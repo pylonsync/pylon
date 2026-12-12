@@ -16,17 +16,32 @@ cd "$(dirname "$0")/.."
 
 status=0
 
+read_dependencies() {
+	jq -ceS -s '
+		select(length == 1) | .[0].dependencies | objects |
+		select(all(to_entries[]; (.key | length > 0) and (.value | type == "string")))
+	' "$1" || {
+		echo "::error file=$1::Expected one manifest with a dependencies object." >&2
+		return 1
+	}
+}
+
+framework=$(read_dependencies docker/framework-deps/package.json)
+entries=$(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$framework")
 while IFS=$'\t' read -r name version; do
+	[[ -n "$name" ]] || continue
 	if ! grep -Fq "\"${name}@${version}\"" bun.lock; then
 		resolved="$(grep -oE "\"${name//\//\\/}@[0-9][^\"]*\"" bun.lock | sort -u | tr '\n' ' ')"
 		echo "::error file=docker/framework-deps/package.json::${name} is ${version} here but the monorepo resolves ${resolved:-nothing}"
 		status=1
 	fi
-done < <(jq -r '.dependencies | to_entries[] | "\(.key)\t\(.value)"' docker/framework-deps/package.json)
+done <<<"$entries"
 
-if ! diff <(jq -S .dependencies examples/_shared/package.json) <(jq -S .dependencies docker/example-ui-deps/package.json) >/dev/null; then
+shared=$(read_dependencies examples/_shared/package.json)
+image=$(read_dependencies docker/example-ui-deps/package.json)
+if [[ "$shared" != "$image" ]]; then
 	echo "::error file=docker/example-ui-deps/package.json::dependencies differ from examples/_shared/package.json"
-	diff <(jq -S .dependencies examples/_shared/package.json) <(jq -S .dependencies docker/example-ui-deps/package.json) || true
+	diff <(jq . <<<"$shared") <(jq . <<<"$image") || true
 	status=1
 fi
 
