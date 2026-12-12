@@ -20,6 +20,7 @@ import {
 	readFileSync,
 	readdirSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,6 +83,10 @@ test("all template Git rules protect local credentials", () => {
 			["apps/api/.env.production", 0],
 			["apps/api/.env.example", 1],
 			["apps/api/.env.production.example", 1],
+			// The fix-layout-shift script saves a signed-in session here.
+			["auth.json", 0],
+			["apps/api/auth.json", 0],
+			["out/layout-shift/before/report.md", 0],
 		];
 		for (const [path, status] of paths) {
 			const result = spawnSync(
@@ -469,7 +474,32 @@ test("--skill adds the skill with no network, git, or prompt", () => {
 		readFileSync(join(root, ".claude", "skills", "pylon", "SKILL.md"), "utf8"),
 		canonical,
 	);
-	assert.match(res.stdout, /Pylon skill added/);
+	assert.match(res.stdout, /Pylon skill and design skills added/);
+
+	// Every design skill from the pinned copy, for both agent layouts, with
+	// the upstream license.
+	const bundled = resolve(HERE, "..", "design-skills");
+	const { skills } = JSON.parse(readFileSync(join(bundled, "SOURCE.json"), "utf8"));
+	for (const name of ["break-ui", "fix-layout-shift", "mobile-native", "review-animations", "emil-design-eng"]) {
+		assert.ok(skills.includes(name), `SOURCE.json lists ${name}`);
+	}
+	for (const name of skills) {
+		const want = readFileSync(join(bundled, name, "SKILL.md"), "utf8");
+		assert.equal(readFileSync(join(root, ".agents", "skills", name, "SKILL.md"), "utf8"), want, name);
+		assert.ok(lstatSync(join(root, ".claude", "skills", name)).isSymbolicLink(), name);
+		assert.equal(readFileSync(join(root, ".claude", "skills", name, "SKILL.md"), "utf8"), want, name);
+	}
+	// Supporting files come along with the SKILL.md.
+	assert.ok(existsSync(join(root, ".agents", "skills", "fix-layout-shift", "scripts", "shifts.cjs")));
+	assert.match(
+		readFileSync(join(root, ".agents", "skills", "LICENSE.emilkowalski-skills"), "utf8"),
+		/MIT License[\s\S]*Emil Kowalski/,
+	);
+});
+
+test("the published package ships the design skills", () => {
+	const pkg = JSON.parse(readFileSync(resolve(HERE, "..", "package.json"), "utf8"));
+	assert.ok(pkg.files.includes("design-skills"));
 });
 
 test("--no-skill adds no skill", () => {
@@ -478,6 +508,327 @@ test("--no-skill adds no skill", () => {
 	assert.equal(res.status, 0, res.stderr);
 	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
 	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
+});
+
+// Templates put no colored text on a tinted background (pastel avatars,
+// tinted status chips, tinted error boxes). A chip is neutral; a dot or a
+// border carries the color. The check flags a tinted background (a 50-200
+// shade, an opacity, a -soft token, or a non-gray hex) and a colored text on
+// one element, with no variant prefix.
+//
+// It parses each file with the TypeScript compiler (installed at the repo
+// root) and works out every value a class expression can have: a ternary
+// gives both branches, `a && b` gives b or the falsy a, a template string is
+// built in full. cn() and clsx() run the real clsx and tailwind-merge, as the
+// templates' `cn` does, so a later class that overrides a color counts. A
+// value the check cannot know adds no class. Every string, className value
+// and cn()/clsx() call is checked.
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
+const { clsx } = require("clsx");
+const { twMerge } = require("tailwind-merge");
+
+const HUES = "red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
+const STATUS = "brand|primary|accent|success|warning|warn|danger|destructive|error|info|ok|signal|stage-[a-z]+";
+const TINTED_BG = new RegExp(
+	`^bg-(?:(?:${HUES})-(?:50|100|200)(?:/\\d+)?|(?:${HUES})-\\d{3}/[\\d.\\[\\]]+|(?:${STATUS})(?:-soft|-subtle|-tint)?/[\\d.\\[\\]]+|(?:${STATUS})-(?:soft|subtle|tint))$`,
+);
+const COLORED_TEXT = new RegExp(
+	`^text-(?:(?:${HUES})-\\d{3}|(?:${STATUS})(?:-foreground)?|\\[[^\\]]*var\\(--(?:${STATUS})[^\\]]*\\])(?:/\\d+)?$`,
+);
+const HEX = (prefix) => new RegExp(`^${prefix}-\\[#([0-9a-fA-F]{6})\\](?:/[\\d.\\[\\]]+)?$`);
+const HEX_BG = HEX("bg");
+const HEX_TEXT = HEX("text");
+
+/** A hex color whose channels differ by 16 or more; gray is neutral. */
+function chromaticHex(match) {
+	if (!match) return false;
+	const [r, g, b] = [0, 2, 4].map((i) => Number.parseInt(match[1].slice(i, i + 2), 16));
+	return Math.max(r, g, b) - Math.min(r, g, b) >= 16;
+}
+const isTintedBg = (cls) => TINTED_BG.test(cls) || chromaticHex(HEX_BG.exec(cls));
+const isColoredText = (cls) => COLORED_TEXT.test(cls) || chromaticHex(HEX_TEXT.exec(cls));
+
+// A value the check cannot know. In a string it becomes UNKNOWN_TEXT, and a
+// class that holds it is dropped.
+const UNKNOWN = Symbol("unknown");
+const UNKNOWN_TEXT = "\u0000";
+function stateOf(text) {
+	const classes = text.split(/\s+/).filter((c) => c && !c.includes(UNKNOWN_TEXT));
+	return { bg: classes.find(isTintedBg) ?? null, text: classes.find(isColoredText) ?? null };
+}
+
+const isClassCall = (node) =>
+	ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^(cn|clsx)$/.test(node.expression.text);
+
+const MAX_VALUES = 4096;
+const valueKey = (v) =>
+	JSON.stringify(v, (_k, x) => (x === UNKNOWN ? "\u0000unknown" : x === undefined ? "\u0000undefined" : x));
+/** A deduplicated value list that fails the test past MAX_VALUES entries. */
+function valueSet(node) {
+	const seen = new Map();
+	return {
+		add(v) {
+			const k = valueKey(v);
+			if (seen.has(k)) return;
+			seen.set(k, v);
+			if (seen.size > MAX_VALUES) {
+				throw new Error(`class expression too complex for the color check: ${node.getText()}`);
+			}
+		},
+		values: () => [...seen.values()],
+	};
+}
+/** f applied to every combination of one value from each list. */
+function combine(lists, f, node) {
+	let partial = [[]];
+	for (const list of lists) {
+		const next = valueSet(node);
+		for (const p of partial) for (const v of list) next.add([...p, v]);
+		partial = next.values();
+	}
+	const out = valueSet(node);
+	for (const p of partial) out.add(f(p));
+	return out.values();
+}
+/**
+ * Folds one value from each list into an accumulator, step by step, keeping
+ * only distinct partial results: a string built from many substitutions
+ * stays as small as the number of different strings it can be.
+ */
+function fold(lists, init, step, node) {
+	let acc = [init];
+	for (const list of lists) {
+		const next = valueSet(node);
+		for (const a of acc) for (const v of list) next.add(step(a, v));
+		acc = next.values();
+	}
+	return acc;
+}
+const union = (node, ...lists) => {
+	const out = valueSet(node);
+	for (const list of lists) for (const v of list) out.add(v);
+	return out.values();
+};
+
+/** A value as a template string inserts it. */
+function toText(v) {
+	if (v === UNKNOWN) return UNKNOWN_TEXT;
+	if (Array.isArray(v)) return v.map((x) => (x == null ? "" : toText(x))).join(",");
+	if (v !== null && typeof v === "object") return "[object Object]";
+	return String(v);
+}
+/** A value as clsx reads it: the unknown value becomes one unknown class. */
+function toClassInput(v) {
+	if (v === UNKNOWN) return UNKNOWN_TEXT;
+	if (Array.isArray(v)) return v.map(toClassInput);
+	return v;
+}
+/** The truthiness of a value, or null when it is not known. */
+const truthy = (v) => (v === UNKNOWN ? null : Boolean(v));
+
+/** Every value `node` can evaluate to, as far as the check can tell. */
+function valuesOf(node) {
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
+	if (ts.isNumericLiteral(node)) return [Number(node.text)];
+	if (node.kind === ts.SyntaxKind.TrueKeyword) return [true];
+	if (node.kind === ts.SyntaxKind.FalseKeyword) return [false];
+	if (node.kind === ts.SyntaxKind.NullKeyword) return [null];
+	if (ts.isIdentifier(node) && node.text === "undefined") return [undefined];
+	if (
+		ts.isParenthesizedExpression(node) ||
+		ts.isAsExpression(node) ||
+		ts.isNonNullExpression(node) ||
+		ts.isSatisfiesExpression(node) ||
+		ts.isJsxExpression(node)
+	) {
+		return node.expression ? valuesOf(node.expression) : [undefined];
+	}
+	if (ts.isConditionalExpression(node)) return union(node, valuesOf(node.whenTrue), valuesOf(node.whenFalse));
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+		return union(node, valuesOf(node.operand).map((v) => (truthy(v) === null ? UNKNOWN : !v)));
+	}
+	if (ts.isBinaryExpression(node)) {
+		const op = node.operatorToken.kind;
+		const logical = {
+			[ts.SyntaxKind.AmpersandAmpersandToken]: (v) => truthy(v) !== false,
+			[ts.SyntaxKind.BarBarToken]: (v) => truthy(v) !== true,
+			[ts.SyntaxKind.QuestionQuestionToken]: (v) => v == null || v === UNKNOWN,
+		}[op];
+		if (logical) {
+			// The left value when it decides the result, the right one otherwise.
+			const left = valuesOf(node.left);
+			const kept = left.filter((v) => v === UNKNOWN || !logical(v) || truthy(v) === null);
+			const right = left.some(logical) ? valuesOf(node.right) : [];
+			return union(node, kept, right);
+		}
+		if (
+			[
+				ts.SyntaxKind.LessThanToken,
+				ts.SyntaxKind.GreaterThanToken,
+				ts.SyntaxKind.LessThanEqualsToken,
+				ts.SyntaxKind.GreaterThanEqualsToken,
+				ts.SyntaxKind.EqualsEqualsToken,
+				ts.SyntaxKind.EqualsEqualsEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsEqualsToken,
+				ts.SyntaxKind.InstanceOfKeyword,
+				ts.SyntaxKind.InKeyword,
+			].includes(op)
+		) {
+			return [true, false];
+		}
+		if (op === ts.SyntaxKind.PlusToken) {
+			return fold([valuesOf(node.left), valuesOf(node.right)], "", (a, v) => a + toText(v), node);
+		}
+	}
+	if (ts.isTemplateExpression(node)) {
+		const parts = [];
+		for (const span of node.templateSpans) parts.push(valuesOf(span.expression), [span.literal.text]);
+		return fold(parts, node.head.text, (a, v) => a + toText(v), node);
+	}
+	if (ts.isArrayLiteralExpression(node)) {
+		if (node.elements.some(ts.isSpreadElement)) return [UNKNOWN];
+		return combine(node.elements.map(valuesOf), (vs) => vs, node);
+	}
+	if (ts.isObjectLiteralExpression(node)) {
+		const props = node.properties;
+		if (!props.every((p) => ts.isPropertyAssignment(p) && (ts.isStringLiteral(p.name) || ts.isIdentifier(p.name)))) {
+			return [UNKNOWN];
+		}
+		// An unknown property value may be either truthy or falsy.
+		const lists = props.map((p) => valuesOf(p.initializer).flatMap((v) => (v === UNKNOWN ? [true, false] : [v])));
+		return combine(lists, (vs) => Object.fromEntries(props.map((p, i) => [p.name.text, vs[i]])), node);
+	}
+	if (isClassCall(node)) {
+		// clsx(a, b, c) is clsx(clsx(a, b), c), so the arguments fold.
+		const classes = fold(node.arguments.map(valuesOf), "", (a, v) => clsx(a, toClassInput(v)), node);
+		return node.expression.text === "cn" ? union(node, classes.map((c) => twMerge(c))) : classes;
+	}
+	return [UNKNOWN];
+}
+
+function tintedChips(src, fileName = "x.tsx") {
+	// The extension picks the grammar: `<T>(x: T) => x` is a generic in .ts
+	// and an element in .tsx.
+	const kind = fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+	const file = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, kind);
+	const found = [];
+	const check = (node, values) => {
+		for (const v of values) {
+			if (typeof v !== "string") continue;
+			const st = stateOf(v);
+			if (st.bg !== null && st.text !== null) {
+				const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+				found.push({ line, bg: st.bg, text: st.text });
+				return;
+			}
+		}
+	};
+	const visit = (node) => {
+		if (
+			ts.isStringLiteral(node) ||
+			ts.isNoSubstitutionTemplateLiteral(node) ||
+			ts.isTemplateExpression(node) ||
+			isClassCall(node)
+		) {
+			// Every string on its own, class maps included.
+			check(node, valuesOf(node));
+		} else if (ts.isJsxAttribute(node) && node.name.getText(file) === "className" && node.initializer) {
+			check(node, valuesOf(node.initializer));
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(file);
+	return found;
+}
+
+function sourceFiles(dir) {
+	const out = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		if (entry.name === "node_modules") continue;
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...sourceFiles(path));
+		else if (/\.(tsx|ts)$/.test(entry.name)) out.push(path);
+	}
+	return out;
+}
+
+test("no template puts colored text on a tinted background", () => {
+	const templates = resolve(HERE, "..", "templates");
+	const found = [];
+	for (const file of sourceFiles(templates)) {
+		for (const { line, bg, text } of tintedChips(readFileSync(file, "utf8"), file)) {
+			found.push(`${file.slice(templates.length + 1)}:${line} ${bg} ${text}`);
+		}
+	}
+	assert.deepEqual([...new Set(found)], []);
+});
+
+test("the tinted-chip check catches the patterns it is for", () => {
+	for (const src of [
+		`<span className="bg-violet-100 text-violet-700" />`,
+		`const TONES = ["bg-indigo-500/15 text-indigo-500"];`,
+		`<p className="bg-destructive/10 text-destructive" />`,
+		`<i className="bg-brand-soft text-brand" />`,
+		`<b className="bg-success/14 text-success-foreground" />`,
+		`<b className="bg-[#e0e7ff] text-indigo-800" />`,
+		`<b className="bg-brand/20 text-[#f3b58c]" />`,
+		`const S = { pending: "bg-stage-proposal/12 text-[color-mix(in_oklab,var(--stage-proposal)_80%,black)]" };`,
+		// Split across the arguments of one class expression.
+		`<span className={cn("rounded px-2", "bg-red-100", ok && "text-red-700")} />`,
+		`<span className={\`px-2 \${on ? "bg-amber-50" : ""} text-amber-800\`} />`,
+		`<span className={"rounded " + (warn ? "bg-amber-50 text-amber-800" : "bg-white")} />`,
+		`<span className={clsx({ "bg-rose-100": a }, "text-rose-700")} />`,
+		// A class map value with an interpolation.
+		"const S = { open: `bg-red-100 text-red-700 ${pad}` };",
+		// Nine binary arguments before the colored text: no combination is dropped.
+		`<span className={cn(a ? "px-1" : "bg-red-100", b && "p1", c && "p2", d && "p3", e && "p4", f && "p5", g && "p6", h && "p7", i && "p8", "text-red-700")} />`,
+		// A substitution with spaces around it keeps the classes on each side.
+		"const S = { open: `bg-red-100 ${on ? \"ring-1\" : \"\"} text-red-700` };",
+		// A class from a cn() call inside a substitution.
+		"const S = { open: `bg-red-100 ${cn(\"text-red-700\")}` };",
+		"const S = { open: `bg-red-100 ${\"text-\" + \"red-700\"}` };",
+		"const S = { open: `bg-red-100 ${clsx(active && [\"text-red-700\"])}` };",
+		'const S = { open: `bg-red-100 text-${(active ? "x" : "") && "dark:"}red-700` };',
+		// A URL in JSX text is text, not a comment.
+		`<p>https://example.org <span className="bg-red-100 text-red-700" /></p>`,
+	]) {
+		assert.equal(tintedChips(src).length > 0, true, src);
+	}
+	// In a .ts file `<T>(x: T) => x` is a generic, not an unclosed element that
+	// would swallow the rest of the file as JSX text.
+	assert.equal(
+		tintedChips('const id = <T,>(x: T) => x;\nconst id2 = <T>(x: T) => x;\nconst C = "bg-red-100 text-red-700";', "x.ts").length,
+		1,
+	);
+	for (const src of [
+		`<span className="bg-zinc-100 text-zinc-600" />`,
+		`<span className="bg-muted text-muted-foreground" />`,
+		`<span className="bg-foreground/[0.06] text-foreground/80" />`,
+		`<p className="border border-red-200 bg-white text-red-700" />`,
+		`<p className="bg-[#ffffff] text-red-700" />`,
+		`<p className="bg-[#f4f4f5] text-red-700" />`,
+		`<p className="bg-sky-100 text-[#ffffff]/80" />`,
+		`<b className="bg-primary text-primary-foreground" />`,
+		`<span className={cn("bg-muted", dot)}><span className="bg-green-500" /></span>`,
+		// A class glued to a substitution is a different class.
+		'const S = { open: `bg-red-100 ${active ? "hover:" : "focus:"}text-red-700` };',
+		"const S = { open: `bg-red-100 ${variant}text-red-700` };",
+		// A false `&&` inserts "false": text-falsered-700 or text-dark:red-700.
+		'const S = { open: `bg-red-100 text-${(x > 0) && "dark:"}red-700` };',
+		// Many substitutions with few distinct results stay under the limit.
+		"const S = `bg-red-100 ${a ? \"p\" : \"\"}${b ? \"p\" : \"\"}${c ? \"p\" : \"\"}${d ? \"p\" : \"\"}${e ? \"p\" : \"\"}${f ? \"p\" : \"\"}${g ? \"p\" : \"\"}${h ? \"p\" : \"\"}${i ? \"p\" : \"\"}${j ? \"p\" : \"\"}${k ? \"p\" : \"\"}${l ? \"p\" : \"\"}${m ? \"p\" : \"\"}`;",
+		// tailwind-merge in cn() drops the earlier text color.
+		'const S = { open: `bg-red-100 ${cn("text-red-700", "text-zinc-700")}` };',
+		// A property known to be false is never emitted.
+		'const S = { open: `bg-red-100 ${clsx({ "text-red-700": false })}` };',
+		// The two branches of a ternary never apply together.
+		`<span className={ok ? "bg-red-100" : "text-red-700"} />`,
+		`<span className={cn(ok ? "bg-red-100 text-zinc-700" : "bg-white text-red-700")} />`,
+	]) {
+		assert.deepEqual(tintedChips(src), [], src);
+	}
 });
 
 // Every template with a frontend ships the same UI base: primitives built on

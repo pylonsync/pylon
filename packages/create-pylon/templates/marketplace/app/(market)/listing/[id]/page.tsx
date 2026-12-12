@@ -15,7 +15,6 @@ import { WatchButton } from "../../../../client/WatchButton";
 import { LiveListingStatus } from "../../../../client/LiveListingStatus";
 import { ListingCard } from "../../../../client/ListingCard";
 import {
-  avatarColor,
   conditionLabel,
   gradient,
   initials,
@@ -199,8 +198,7 @@ function Detail({
           <div className="mt-6 flex items-center gap-3 rounded-2xl bg-card p-3 shadow-[var(--shadow-border)]">
             <span
               aria-hidden="true"
-              className="grid size-11 shrink-0 place-items-center rounded-full text-sm font-semibold text-white"
-              style={{ background: avatarColor(listing.sellerName) }}
+              className="grid size-11 shrink-0 place-items-center rounded-full bg-muted text-sm font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--color-border)]"
             >
               {initials(listing.sellerName)}
             </span>

@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { persistSession } from "@pylonsync/client";
 import { Link } from "@pylonsync/react";
 
 const inputCls =
-  "h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-zinc-900 focus:ring-2 focus:ring-zinc-900/10";
+  "h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition-[border-color,box-shadow] placeholder:text-zinc-400 focus:border-zinc-900 focus:ring-2 focus:ring-zinc-900/10";
 const buttonCls =
   "inline-flex h-10 w-full items-center justify-center rounded-lg bg-zinc-900 text-sm font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-60";
 
@@ -67,7 +68,7 @@ export function ForgotPasswordForm() {
       />
       {error && <p className="text-[13px] text-red-700">{error}</p>}
       <button type="submit" disabled={pending} className={buttonCls}>
-        {pending ? "…" : "Send reset link"}
+        <BusyLabel busy={pending} idle="Send reset link" pending="Sending…" />
       </button>
       <p className="text-center text-[13px] text-zinc-500">
         <Link href="/login" className="underline underline-offset-2">
@@ -128,7 +129,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
       />
       {error && <p className="text-[13px] text-red-700">{error}</p>}
       <button type="submit" disabled={pending} className={buttonCls}>
-        {pending ? "…" : "Set new password"}
+        <BusyLabel busy={pending} idle="Set new password" pending="Saving…" />
       </button>
     </form>
   );

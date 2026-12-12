@@ -87,7 +87,7 @@ export function Sidebar({
         <ul className="space-y-px">
           {online.map((m) => (
             <li key={m.userId} className="flex h-9 items-center gap-2.5 rounded-md px-2 text-[14px]">
-              <Avatar name={m.name} hue={m.hue} size="sm" online />
+              <Avatar name={m.name} size="sm" online />
               <span className="truncate text-sidebar-muted-strong">{m.name}</span>
               {m.userId === self?.userId ? (
                 <span className="text-[12px] text-sidebar-muted">you</span>
@@ -164,7 +164,7 @@ function SelfCard({ self, onRename }: { self: ChatMember; onRename: (name: strin
         </form>
       ) : (
         <div className="flex items-center gap-2.5 rounded-lg p-1.5">
-          <Avatar name={self.name} hue={self.hue} size="sm" online />
+          <Avatar name={self.name} size="sm" online />
           <div className="min-w-0 flex-1 leading-tight">
             <div className="truncate text-[14px] font-medium">{self.name}</div>
             <div className="text-[12px] text-sidebar-muted">Guest</div>

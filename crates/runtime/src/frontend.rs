@@ -2865,16 +2865,14 @@ fn serve_via_ssr_rpc(
         .get("x-pylon-nav")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let cache_vary = ssr_cache_vary(
-        headers_map.get("host").map(String::as_str),
-        nav,
-        md.is_some(),
-    );
     // `props.host`: the SAME value as the cache key's host dimension, so a
     // page that renders per host (a platform app serving each customer's
     // custom domain) can never share a cache entry across hosts, and an
-    // untrusted or forged `Host` reads as "".
+    // untrusted or forged `Host` reads as "". Resolved once: the trusted set
+    // can change mid-request (a tenant domain refresh), and the cache keys,
+    // the prop and the markdown URL must all use the same answer.
     let page_host = ssr_cache_host_bucket(headers_map.get("host").map(String::as_str));
+    let cache_vary = ssr_cache_vary_for(page_host.clone(), nav, md.is_some());
 
     let params_json =
         serde_json::to_value(&matched.params).unwrap_or_else(|_| serde_json::json!({}));
@@ -2897,12 +2895,8 @@ fn serve_via_ssr_rpc(
     let session_present = auth.user_id.is_some();
     // Bucket cache key — host + session presence. A render emitting the
     // `x-pylon-bucket` proof is stored here; the read path keys the same way.
-    let bucket_vary = ssr_cache_bucket_vary(
-        headers_map.get("host").map(String::as_str),
-        session_present,
-        nav,
-        md.is_some(),
-    );
+    let bucket_vary =
+        ssr_cache_bucket_vary_for(page_host.clone(), session_present, nav, md.is_some());
 
     // Cold-start robustness: the Rust HTTP listener accepts connections the
     // moment it binds, but the Bun runner that executes this render boots
@@ -2976,8 +2970,9 @@ fn serve_via_ssr_rpc(
     // Absolute URL of the page, for the markdown frontmatter — captured before
     // `headers_map` moves into the render thread. A page that sets its own
     // `<link rel="canonical">` overrides this during conversion.
-    let absolute_page_url: Option<String> =
-        md.as_ref().map(|_| absolute_url(&headers_map, &path_only));
+    let absolute_page_url: Option<String> = md
+        .as_ref()
+        .map(|_| absolute_url(&page_host, &headers_map, &path_only));
 
     let fn_ops_for_render = std::sync::Arc::clone(&fn_ops);
     let component_owned = component.clone();
@@ -3278,32 +3273,53 @@ fn serve_via_ssr_rpc(
     Ok(())
 }
 
-/// Absolute URL for `path`, from the request's forwarding headers. Used only
-/// for the markdown frontmatter, so a missing/odd Host degrades to a
-/// path-relative value rather than failing the response.
-fn absolute_url(headers: &std::collections::HashMap<String, String>, path: &str) -> String {
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .map(|h| h.trim())
-        .filter(|h| !h.is_empty());
-    let host = match host {
-        Some(h) => h,
-        None => return path.to_string(),
-    };
-    // Behind a proxy the client's scheme is the forwarded one; direct-to-Pylon
-    // in dev is plain HTTP on localhost.
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .map(|p| p.split(',').next().unwrap_or("https").trim().to_string())
-        .unwrap_or_else(|| {
-            if is_loopback_host(&host.to_ascii_lowercase()) {
-                "http".to_string()
+/// Absolute URL for `path` for the markdown frontmatter, from the trusted
+/// origin (see [`trusted_origin`]). With no trusted origin it is the path
+/// alone. The markdown entry is cached per host bucket, so the URL must never
+/// come from a Host the bucket does not trust.
+fn absolute_url(
+    bucket: &str,
+    headers: &std::collections::HashMap<String, String>,
+    path: &str,
+) -> String {
+    match trusted_origin(bucket, headers) {
+        Some(origin) => format!("{origin}{path}"),
+        None => path.to_string(),
+    }
+}
+
+/// The absolute origin a render may bake into its output, for the request's
+/// host `bucket` (see [`ssr_cache_host_bucket`]). Mirrors `resolveOrigin` in
+/// packages/functions/src/ssr-runtime.ts: the bucket host when it is trusted
+/// (preserving the configured scheme of `PYLON_PUBLIC_URL` when the bucket
+/// matches it, https for other non-loopback hosts, or http/https for a dev
+/// loopback host), else `PYLON_PUBLIC_URL`, else `PYLON_CANONICAL_HOST` as
+/// https, else none. `X-Forwarded-Host` is never read: it is client input.
+fn trusted_origin(
+    bucket: &str,
+    headers: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let public_url = std::env::var("PYLON_PUBLIC_URL").unwrap_or_default();
+    let public_url = public_url.trim().trim_end_matches('/');
+    if !bucket.is_empty() {
+        let scheme = if is_loopback_host(bucket) {
+            if headers.get("x-forwarded-proto").map(|p| p.trim()) == Some("https") {
+                "https"
             } else {
-                "https".to_string()
+                "http"
             }
-        });
-    format!("{scheme}://{host}{path}")
+        } else if configured_hosts(public_url).iter().any(|h| h == bucket) {
+            configured_scheme(public_url).unwrap_or("https")
+        } else {
+            "https"
+        };
+        return Some(format!("{scheme}://{bucket}"));
+    }
+    if !public_url.is_empty() {
+        return Some(public_url.to_string());
+    }
+    let canon = configured_host(&std::env::var("PYLON_CANONICAL_HOST").unwrap_or_default());
+    (!canon.is_empty()).then(|| format!("https://{canon}"))
 }
 
 /// Buffer a finished render, convert it to markdown, and send it.
@@ -3420,18 +3436,7 @@ fn respond_markdown(
 /// Lowercase `host[:port]` from a bare host or a full URL; `""` when empty.
 /// Mirrors `hostOf()` in ssr-runtime.ts so the Rust cache key agrees with the
 /// origin the TS render bakes into og:image / canonical URLs.
-fn host_of(value: &str) -> String {
-    let t = value.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    let host = match t.find("://") {
-        // scheme://host/path… → take the authority up to the next '/'.
-        Some(i) => t[i + 3..].split('/').next().unwrap_or("").to_string(),
-        None => t.trim_matches('/').to_string(),
-    };
-    host.to_ascii_lowercase()
-}
+use pylon_router::public_url::{configured_host, configured_hosts, configured_scheme};
 
 /// Loopback host? Exact match; see [`pylon_router::public_url::is_loopback_host`].
 fn is_loopback_host(host: &str) -> bool {
@@ -3455,23 +3460,32 @@ fn is_loopback_host(host: &str) -> bool {
 /// spraying arbitrary `Host` headers can't multiply cache entries. Only the
 /// finite set of operator-configured trusted hosts gets its own bucket.
 ///
+/// A loopback host is trusted only in dev mode. The bucket is also the page's
+/// `host` prop, and a production server must not let a request that sends
+/// `Host: localhost` reach a page as a loopback host.
+///
 /// MUST stay in sync with `resolveOrigin`'s allowlist in
 /// packages/functions/src/ssr-runtime.ts (same env vars + loopback rule).
 fn ssr_cache_host_bucket(request_host: Option<&str>) -> String {
-    let host = host_of(request_host.unwrap_or(""));
+    ssr_cache_host_bucket_in(request_host, is_dev_mode())
+}
+
+/// [`ssr_cache_host_bucket`] with the dev-mode flag passed in, so tests do not
+/// have to change `PYLON_DEV_MODE`.
+fn ssr_cache_host_bucket_in(request_host: Option<&str>, dev_mode: bool) -> String {
+    // The request Host is compared as sent (trimmed, lowercased), like
+    // `resolveOrigin`. It never goes through the URL parser: that would
+    // accept values that are not an HTTP authority (`user@host`) and map
+    // them to an allowlisted host.
+    let host = request_host.unwrap_or("").trim().to_ascii_lowercase();
     if host.is_empty() {
         return String::new();
     }
     if is_loopback_host(&host) {
-        return host;
+        return if dev_mode { host } else { String::new() };
     }
     let mut allow: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut add = |v: &str| {
-        let h = host_of(v);
-        if !h.is_empty() {
-            allow.insert(h);
-        }
-    };
+    let mut add = |v: &str| allow.extend(configured_hosts(v));
     if let Ok(v) = std::env::var("PYLON_PUBLIC_URL") {
         add(&v);
     }
@@ -3608,8 +3622,13 @@ fn ssr_prefetch_shed_response(cors_origin: &str) -> Response<std::io::Cursor<Vec
 /// the other is expected: a navigation rendering a raw JSON blob, or a
 /// crawler being handed a payload instead of a page.
 fn ssr_cache_vary(request_host: Option<&str>, nav: bool, markdown: bool) -> Vec<(String, String)> {
+    ssr_cache_vary_for(ssr_cache_host_bucket(request_host), nav, markdown)
+}
+
+/// [`ssr_cache_vary`] for a host bucket already resolved for this request.
+fn ssr_cache_vary_for(bucket: String, nav: bool, markdown: bool) -> Vec<(String, String)> {
     let mut vary = vec![
-        ("host".to_string(), ssr_cache_host_bucket(request_host)),
+        ("host".to_string(), bucket),
         ("nav".to_string(), if nav { "1" } else { "0" }.to_string()),
     ];
     // Same reasoning as `nav`: the markdown representation is a different
@@ -3634,8 +3653,23 @@ fn ssr_cache_bucket_vary(
     nav: bool,
     markdown: bool,
 ) -> Vec<(String, String)> {
+    ssr_cache_bucket_vary_for(
+        ssr_cache_host_bucket(request_host),
+        session_present,
+        nav,
+        markdown,
+    )
+}
+
+/// [`ssr_cache_bucket_vary`] for a host bucket already resolved for this request.
+fn ssr_cache_bucket_vary_for(
+    bucket: String,
+    session_present: bool,
+    nav: bool,
+    markdown: bool,
+) -> Vec<(String, String)> {
     let mut vary = vec![
-        ("host".to_string(), ssr_cache_host_bucket(request_host)),
+        ("host".to_string(), bucket),
         (
             "sess".to_string(),
             if session_present { "1" } else { "0" }.to_string(),
@@ -8013,12 +8047,18 @@ mod tests {
             )),
             "session presence still separates nav entries"
         );
-        // Loopback hosts each get their own bucket (untrusted public hosts
+        // Two trusted hosts get distinct nav entries (untrusted public hosts
         // deliberately collapse to one, so a Host sprayer can't multiply
-        // entries — see ssr_cache_host_bucket).
+        // entries — see ssr_cache_host_bucket). The host pair is set by hand
+        // so the test does not depend on env.
+        let with_host = |host: &str| {
+            let mut vary = ssr_cache_vary(None, true, false);
+            vary[0].1 = host.to_string();
+            vary
+        };
         assert_ne!(
-            key(&ssr_cache_vary(Some("127.0.0.1"), true, false)),
-            key(&ssr_cache_vary(Some("localhost"), true, false)),
+            key(&with_host("127.0.0.1")),
+            key(&with_host("localhost")),
             "host still separates nav entries"
         );
     }
@@ -8219,7 +8259,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_host_bucket_trusts_only_allowlisted_and_loopback_hosts() {
+    fn cache_host_bucket_trusts_only_allowlisted_and_dev_loopback_hosts() {
         // Drives global env; CI runs --test-threads=1 so this is safe.
         std::env::remove_var("PYLON_PUBLIC_URL");
         std::env::remove_var("PYLON_CANONICAL_HOST");
@@ -8252,23 +8292,147 @@ mod tests {
             ssr_cache_host_bucket(Some("WWW.Example.COM")),
             "www.example.com"
         );
-        // Loopback always trusted (dev).
+        // Loopback is trusted in dev mode only, even when it is allowlisted.
         assert_eq!(
-            ssr_cache_host_bucket(Some("localhost:4321")),
+            ssr_cache_host_bucket_in(Some("localhost:4321"), true),
             "localhost:4321"
         );
         assert_eq!(
-            ssr_cache_host_bucket(Some("127.0.0.1:4321")),
+            ssr_cache_host_bucket_in(Some("127.0.0.1:4321"), true),
             "127.0.0.1:4321"
         );
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, localhost:4321");
+        for host in ["localhost:4321", "127.0.0.1", "[::1]:4321"] {
+            assert_eq!(ssr_cache_host_bucket_in(Some(host), false), "", "{host}");
+        }
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
 
         // UNtrusted / spoofed / absent hosts ALL collapse to the "" bucket —
         // they render identical canonical-origin URLs (so sharing is correct)
         // and an attacker spraying distinct Host values can't multiply entries.
+        // A configured URL is parsed: the default https port is dropped, as
+        // `new URL(v).host` does in resolveOrigin.
+        std::env::set_var(
+            "PYLON_TRUSTED_HOSTS",
+            "www.example.com, apex.example.com, https://docs.example.com:443/x",
+        );
+        assert_eq!(
+            ssr_cache_host_bucket(Some("docs.example.com")),
+            "docs.example.com"
+        );
+        assert_eq!(
+            ssr_cache_host_bucket(Some("docs.example.com:443")),
+            "docs.example.com:443"
+        );
+        // A request Host is never URL-parsed: user info does not reach the
+        // allowlisted host.
+        assert_eq!(ssr_cache_host_bucket(Some("evil@docs.example.com")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("https://docs.example.com")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("docs.example.com:8443")), "");
+        // Only an https URL adds its default port.
+        std::env::set_var(
+            "PYLON_TRUSTED_HOSTS",
+            "wss://ws.example.com, http://plain.example.com",
+        );
+        assert_eq!(ssr_cache_host_bucket(Some("ws.example.com:443")), "");
+        assert_eq!(ssr_cache_host_bucket(Some("plain.example.com:80")), "");
+        std::env::set_var("PYLON_TRUSTED_HOSTS", "www.example.com, apex.example.com");
         assert_eq!(ssr_cache_host_bucket(Some("evil.com")), "");
         assert_eq!(ssr_cache_host_bucket(Some("attacker.example.net")), "");
         assert_eq!(ssr_cache_host_bucket(None), "");
         assert_eq!(ssr_cache_host_bucket(Some("")), "");
+
+        // The markdown frontmatter URL comes from the same trusted origin: a
+        // trusted host is kept, anything else (an untrusted Host, a forged
+        // X-Forwarded-Host) falls back to PYLON_PUBLIC_URL.
+        let hdrs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("www.example.com")),
+                &hdrs(&[("host", "www.example.com")]),
+                "/p"
+            ),
+            "https://www.example.com/p"
+        );
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("evil.com")),
+                &hdrs(&[("host", "evil.com")]),
+                "/p"
+            ),
+            "https://public.example.com:8443/base/p"
+        );
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("www.example.com")),
+                &hdrs(&[
+                    ("host", "www.example.com"),
+                    ("x-forwarded-host", "evil.com")
+                ]),
+                "/p"
+            ),
+            "https://www.example.com/p"
+        );
+
+        // An http public URL: `host:80` is not trusted, so the link keeps
+        // the configured http origin instead of becoming https://host:80.
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com");
+        std::env::remove_var("PYLON_TRUSTED_HOSTS");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:80")),
+                &hdrs(&[("host", "docs.example.com:80")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
+        );
+        // Matching an operator-configured HTTP PYLON_PUBLIC_URL keeps http
+        // rather than forcing https or taking X-Forwarded-Proto.
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com")),
+                &hdrs(&[("host", "docs.example.com"), ("x-forwarded-proto", "https")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
+        );
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com:80");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:80")),
+                &hdrs(&[
+                    ("host", "docs.example.com:80"),
+                    ("x-forwarded-proto", "https")
+                ]),
+                "/p"
+            ),
+            "http://docs.example.com:80/p"
+        );
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com")),
+                &hdrs(&[("host", "docs.example.com")]),
+                "/p"
+            ),
+            "http://docs.example.com/p"
+        );
+        std::env::set_var("PYLON_PUBLIC_URL", "http://docs.example.com:8080");
+        assert_eq!(
+            absolute_url(
+                &ssr_cache_host_bucket(Some("docs.example.com:8080")),
+                &hdrs(&[
+                    ("host", "docs.example.com:8080"),
+                    ("x-forwarded-proto", "https")
+                ]),
+                "/p"
+            ),
+            "http://docs.example.com:8080/p"
+        );
 
         std::env::remove_var("PYLON_TRUSTED_HOSTS");
         std::env::remove_var("PYLON_CANONICAL_HOST");
@@ -8282,7 +8446,7 @@ mod tests {
         // serves its own absolute URLs) while everything in the "" untrusted
         // bucket shares ONE entry. Env-free — bucket *derivation* from the
         // allowlist is covered by
-        // `cache_host_bucket_trusts_only_allowlisted_and_loopback_hosts`.
+        // `cache_host_bucket_trusts_only_allowlisted_and_dev_loopback_hosts`.
         let k = |bucket: &str| {
             crate::ssr_cache::cache_key("/p", "/p", &[("host".to_string(), bucket.to_string())])
         };
@@ -8721,6 +8885,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 

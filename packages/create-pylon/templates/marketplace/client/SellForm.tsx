@@ -345,7 +345,7 @@ function Form() {
 
         <div aria-live="polite">
           {err ? (
-            <p className="rounded-xl bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <p className="rounded-xl border border-destructive/30 bg-background px-3 py-2 text-sm text-destructive">
               {err}
             </p>
           ) : null}

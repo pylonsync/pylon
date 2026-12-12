@@ -61,7 +61,7 @@ export function BookingsDashboard({ userEmail }: { userEmail: string }) {
 
   if (denied) return <OwnerOnly email={userEmail} />;
   if (error) {
-    return <div className="border border-brand bg-brand-soft px-5 py-4 text-sm text-brand">{error}</div>;
+    return <div className="border border-brand bg-white px-5 py-4 text-sm text-brand">{error}</div>;
   }
   if (!bookings) return <Skeleton />;
 
@@ -246,7 +246,7 @@ function StatusTag({ status }: { status: string }) {
       ? "border-ink/30 text-ink/70"
       : status === "cancelled"
         ? "border-ink/20 text-ink/40"
-        : "border-brand bg-brand-soft text-brand";
+        : "border-brand text-brand";
   const label = status === "pending" ? "To confirm" : status === "confirmed" ? "Confirmed" : "Cancelled";
   return <span className={"border px-1.5 py-px text-[11px] font-medium " + tone}>{label}</span>;
 }

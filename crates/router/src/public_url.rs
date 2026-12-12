@@ -53,8 +53,8 @@ impl PublicOriginConfig {
         std::iter::once(self.public_url.as_str())
             .chain(std::iter::once(self.canonical_host.as_str()))
             .chain(self.trusted_hosts.iter().map(String::as_str))
-            .map(host_of)
-            .any(|h| !h.is_empty() && h == host)
+            .flat_map(configured_hosts)
+            .any(|h| h == host)
     }
 
     /// True when `host` is loopback, in the operator allowlist, or accepted by
@@ -77,13 +77,99 @@ impl PublicOriginConfig {
                 ));
             }
         }
-        let canon = host_of(&self.canonical_host);
+        let canon = configured_host(&self.canonical_host);
         (!canon.is_empty()).then(|| format!("https://{canon}"))
     }
 }
 
-/// The lowercase authority (`host[:port]`) of a URL or bare host value.
-/// `https://App.example.com:8443/base` → `app.example.com:8443`.
+/// The lowercase authority (`host[:port]`) of a configured URL or bare host
+/// (`PYLON_PUBLIC_URL`, `PYLON_CANONICAL_HOST`, `PYLON_TRUSTED_HOSTS`). A full
+/// URL goes through a URL parser, like `new URL(v).host` in `hostOf`
+/// (packages/functions/src/ssr-runtime.ts): the host is lowercased and the
+/// scheme's default port dropped. `https://App.example.com:8443/base` →
+/// `app.example.com:8443`; `https://docs.example.com:443` →
+/// `docs.example.com`. Unparseable → "".
+pub fn configured_host(value: &str) -> String {
+    let t = value.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if !t.contains("://") {
+        return t.trim_matches('/').to_ascii_lowercase();
+    }
+    match url::Url::parse(t) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}").to_ascii_lowercase(),
+            (Some(h), None) => h.to_ascii_lowercase(),
+            (None, _) => String::new(),
+        },
+        Err(_) => String::new(),
+    }
+}
+
+/// The request hosts a configured value trusts: its parsed host
+/// ([`configured_host`]), and, when the value spells out the scheme's default
+/// port, that host with the port (`http://hooks.example.com:80` also trusts
+/// `hooks.example.com:80`). Both use the parser's normalized host, so a raw
+/// spelling such as `127.1` never reaches the allowlist. An `https:` URL with
+/// no port also trusts `host:443`; browsers send either, and an off-loopback
+/// origin is always rendered as https. No other default port is added: an
+/// implicit `:80` would render as `https://host:80`. Mirrors
+/// `configuredHosts` in packages/functions/src/ssr-runtime.ts.
+pub fn configured_hosts(value: &str) -> Vec<String> {
+    let host = configured_host(value);
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts = vec![host.clone()];
+    let Ok(u) = url::Url::parse(value.trim()) else {
+        return hosts;
+    };
+    if u.port().is_some() {
+        // A non-default port is already part of `host`.
+        return hosts;
+    }
+    let port =
+        explicit_port(value.trim()).or_else(|| (u.scheme() == "https").then(|| "443".to_string()));
+    if let Some(port) = port {
+        hosts.push(format!("{host}:{port}"));
+    }
+    hosts
+}
+
+/// The HTTP(S) scheme of a configured URL (`http` or `https`), if it parses
+/// as one. Mirrors `configuredScheme` in packages/functions/src/ssr-runtime.ts.
+pub fn configured_scheme(value: &str) -> Option<&'static str> {
+    let t = value.trim();
+    if !t.contains("://") {
+        return None;
+    }
+    match url::Url::parse(t).ok()?.scheme() {
+        "http" => Some("http"),
+        "https" => Some("https"),
+        _ => None,
+    }
+}
+
+/// The port a URL spells out in its authority, if any. The authority ends at
+/// the first `/`, `?` or `#`; user info before `@` is skipped.
+fn explicit_port(url: &str) -> Option<String> {
+    let rest = &url[url.find("://")? + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let after_host = match host_port.rfind(']') {
+        Some(i) => &host_port[i + 1..],
+        None => host_port,
+    };
+    let port = after_host.rsplit_once(':')?.1;
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then(|| port.to_string())
+}
+
+/// The lowercase authority (`host[:port]`) of a URL or bare host value, as
+/// written: no URL parsing, so a default port is kept.
+/// `https://App.example.com:8443/base` → `app.example.com:8443`. Request host
+/// headers go through this and [`is_valid_authority`]; configured values go
+/// through [`configured_host`].
 pub fn host_of(value: &str) -> String {
     let t = value.trim();
     if t.is_empty() {
@@ -224,6 +310,98 @@ fn is_valid_authority(h: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_hosts_add_the_https_default_port_only() {
+        assert_eq!(
+            configured_hosts("https://docs.example.com:443/x"),
+            vec!["docs.example.com", "docs.example.com:443"]
+        );
+        assert_eq!(
+            configured_hosts("https://docs.example.com"),
+            vec!["docs.example.com", "docs.example.com:443"]
+        );
+        // An explicit port is trusted as written; no implicit :80 is added.
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        // The port ends at a query or fragment.
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80?tenant=a"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        assert_eq!(
+            configured_hosts("http://hooks.example.com:80#x"),
+            vec!["hooks.example.com", "hooks.example.com:80"]
+        );
+        // The parser's host is used: `127.1` is never trusted as spelled.
+        assert_eq!(
+            configured_hosts("http://127.1:80"),
+            vec!["127.0.0.1", "127.0.0.1:80"]
+        );
+        assert_eq!(
+            configured_hosts("http://hooks.example.com"),
+            vec!["hooks.example.com"]
+        );
+        assert_eq!(
+            configured_hosts("HTTPS://Docs.Example.com:8443/base"),
+            vec!["docs.example.com:8443"]
+        );
+        assert_eq!(
+            configured_hosts("http://docs.example.com"),
+            vec!["docs.example.com"]
+        );
+        assert_eq!(
+            configured_hosts("wss://docs.example.com"),
+            vec!["docs.example.com"]
+        );
+        assert_eq!(
+            configured_hosts("docs.example.com"),
+            vec!["docs.example.com"]
+        );
+        assert_eq!(configured_host("http://[::1]:80/"), "[::1]");
+        assert!(configured_hosts("https://").is_empty());
+    }
+
+    #[test]
+    fn request_url_trusts_an_explicitly_configured_http_port() {
+        let cfg = PublicOriginConfig {
+            public_url: "https://app.example.com".into(),
+            canonical_host: String::new(),
+            trusted_hosts: vec!["http://hooks.example.com:80".into()],
+        };
+        assert_eq!(
+            request_public_url(
+                &hdrs(&[
+                    ("host", "hooks.example.com:80"),
+                    ("x-forwarded-proto", "http")
+                ]),
+                "/hook",
+                &cfg,
+                |_| false
+            ),
+            "http://hooks.example.com:80/hook"
+        );
+    }
+
+    #[test]
+    fn request_url_trusts_the_https_default_port_of_a_configured_host() {
+        let cfg = PublicOriginConfig {
+            public_url: "https://app.example.com".into(),
+            canonical_host: String::new(),
+            trusted_hosts: vec!["https://docs.example.com".into()],
+        };
+        assert_eq!(
+            request_public_url(
+                &hdrs(&[("host", "docs.example.com:443")]),
+                "/hook",
+                &cfg,
+                |_| false
+            ),
+            "https://docs.example.com:443/hook"
+        );
+    }
 
     fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -432,5 +610,22 @@ mod tests {
         assert!(!c.allows_host("app.example.com"));
         assert!(c.allows_host("other.example.com"));
         assert!(!c.allows_host(""));
+    }
+
+    #[test]
+    fn configured_scheme_reads_only_http_and_https() {
+        assert_eq!(configured_scheme("http://docs.example.com"), Some("http"));
+        assert_eq!(
+            configured_scheme("HTTP://docs.example.com:80/base"),
+            Some("http")
+        );
+        assert_eq!(
+            configured_scheme("https://docs.example.com:8443"),
+            Some("https")
+        );
+        assert_eq!(configured_scheme("docs.example.com"), None);
+        assert_eq!(configured_scheme("wss://ws.example.com"), None);
+        assert_eq!(configured_scheme("not a url://"), None);
+        assert_eq!(configured_scheme(""), None);
     }
 }

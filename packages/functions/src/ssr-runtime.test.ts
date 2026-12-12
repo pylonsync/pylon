@@ -50,8 +50,84 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
     );
   });
 
-  test("loopback is trusted for dev; X-Forwarded-Proto honored only there", () => {
-    expect(resolveOrigin({ host: "localhost:4321" })).toBe("http://localhost:4321");
+  test("loopback is trusted in dev mode only; X-Forwarded-Proto honored only there", () => {
+    expect(resolveOrigin({ host: "localhost:4321", devMode: true })).toBe("http://localhost:4321");
+    // In production a loopback Host is untrusted like any other.
+    expect(resolveOrigin({ host: "localhost:4321", publicUrl })).toBe("https://www.notbehind.com");
+    expect(resolveOrigin({ host: "127.0.0.1:4321" })).toBe("");
+    // A configured URL drops its default port, as host_of does in Rust.
+    expect(
+      resolveOrigin({ host: "docs.example.com", trustedHostsCsv: "https://docs.example.com:443/x" }),
+    ).toBe("https://docs.example.com");
+    expect(
+      resolveOrigin({ host: "docs.example.com:443", trustedHostsCsv: "https://docs.example.com:443/x" }),
+    ).toBe("https://docs.example.com:443");
+    // An explicitly written port is trusted as written.
+    expect(
+      resolveOrigin({
+        host: "hooks.example.com:80",
+        trustedHostsCsv: "http://hooks.example.com:80",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://hooks.example.com:80");
+    // The port ends at a query or fragment.
+    for (const configured of ["http://hooks.example.com:80?tenant=a", "http://hooks.example.com:80#x"]) {
+      expect(
+        resolveOrigin({ host: "hooks.example.com:80", trustedHostsCsv: configured, publicUrl: "https://app.example.com" }),
+      ).toBe("https://hooks.example.com:80");
+    }
+    // The parser's host is used: `127.1:80` as spelled is never trusted.
+    expect(
+      resolveOrigin({ host: "127.1:80", trustedHostsCsv: "http://127.1:80", publicUrl: "https://app.example.com" }),
+    ).toBe("https://app.example.com");
+    // Only an https URL adds its default port.
+    expect(
+      resolveOrigin({ host: "docs.example.com:80", publicUrl: "http://docs.example.com" }),
+    ).toBe("http://docs.example.com");
+    // A trusted host matching an operator-configured HTTP PYLON_PUBLIC_URL
+    // preserves the configured http scheme (never taking X-Forwarded-Proto).
+    expect(
+      resolveOrigin({ host: "docs.example.com", publicUrl: "http://docs.example.com" }),
+    ).toBe("http://docs.example.com");
+    expect(
+      resolveOrigin({
+        host: "docs.example.com:80",
+        publicUrl: "http://docs.example.com:80",
+        forwardedProto: "https",
+      }),
+    ).toBe("http://docs.example.com:80");
+    expect(
+      resolveOrigin({ host: "docs.example.com", publicUrl: "http://docs.example.com:80" }),
+    ).toBe("http://docs.example.com");
+    expect(
+      resolveOrigin({
+        host: "docs.example.com:8080",
+        publicUrl: "http://docs.example.com:8080",
+        forwardedProto: "https",
+      }),
+    ).toBe("http://docs.example.com:8080");
+    expect(
+      resolveOrigin({
+        host: "ws.example.com:443",
+        trustedHostsCsv: "wss://ws.example.com",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://app.example.com");
+    // A request Host is compared as sent: user info is not stripped.
+    expect(
+      resolveOrigin({
+        host: "evil@docs.example.com",
+        trustedHostsCsv: "https://docs.example.com",
+        publicUrl: "https://app.example.com",
+      }),
+    ).toBe("https://app.example.com");
+    expect(
+      resolveOrigin({ host: "docs.example.com:8443", trustedHostsCsv: "https://docs.example.com", publicUrl: "https://app.example.com" }),
+    ).toBe("https://app.example.com");
+    // An allowlisted loopback host is still untrusted in production.
+    expect(
+      resolveOrigin({ host: "localhost:4321", publicUrl, trustedHostsCsv: "localhost:4321" }),
+    ).toBe("https://www.notbehind.com");
     // Attacker downgrade attempt on an untrusted host is ignored (falls back).
     expect(
       resolveOrigin({ host: "evil.com", forwardedProto: "http", publicUrl }),
@@ -78,10 +154,10 @@ describe("resolveOrigin — Host-header allowlist (cache-poisoning fence)", () =
       }),
     ).toBe("https://www.notbehind.com");
     // Loopback (dev) may be http; an explicit https there is honored.
-    expect(resolveOrigin({ host: "localhost:4321", forwardedProto: "http" })).toBe(
+    expect(resolveOrigin({ host: "localhost:4321", forwardedProto: "http", devMode: true })).toBe(
       "http://localhost:4321",
     );
-    expect(resolveOrigin({ host: "localhost:4321", forwardedProto: "https" })).toBe(
+    expect(resolveOrigin({ host: "localhost:4321", forwardedProto: "https", devMode: true })).toBe(
       "https://localhost:4321",
     );
   });
@@ -389,13 +465,25 @@ describe("opengraph-image file convention", () => {
     expect(md).toEqual(input);
   });
 
-  test("localhost host yields an http (non-secure) absolute URL", () => {
+  test("localhost host yields an http (non-secure) absolute URL in dev mode only", () => {
     const dir = makeApp();
     fs.mkdirSync(path.join(dir, "app"), { recursive: true });
     fs.writeFileSync(path.join(dir, "app", "opengraph-image.png"), pngHeader(10, 10));
-    const md = applyAutoSocialImages("app/page", { host: "localhost:4321" }, undefined);
-    expect(md?.openGraph?.image).toContain("http://localhost:4321/_pylon/og?src=");
-    expect(md?.openGraph?.imageSecureUrl).toBeUndefined();
+    const prev = process.env.PYLON_DEV_MODE;
+    try {
+      process.env.PYLON_DEV_MODE = "1";
+      const dev = applyAutoSocialImages("app/page", { host: "localhost:4321" }, undefined);
+      expect(dev?.openGraph?.image).toContain("http://localhost:4321/_pylon/og?src=");
+      expect(dev?.openGraph?.imageSecureUrl).toBeUndefined();
+
+      // In production a loopback Host is untrusted: no absolute origin from it.
+      process.env.PYLON_DEV_MODE = "false";
+      const prod = applyAutoSocialImages("app/page", { host: "localhost:4321" }, undefined);
+      expect(prod?.openGraph?.image).not.toContain("localhost");
+    } finally {
+      if (prev === undefined) delete process.env.PYLON_DEV_MODE;
+      else process.env.PYLON_DEV_MODE = prev;
+    }
   });
 });
 

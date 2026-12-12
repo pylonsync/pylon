@@ -2,6 +2,7 @@ import React from "react";
 import { type Metadata } from "@pylonsync/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { BusyLabel } from "@/components/ui/busy-label";
 import {
   Card,
   CardContent,
@@ -105,6 +106,22 @@ export default function ComponentsPage() {
           </Button>
           <Button variant="outline" render={<a href="/internal/design" />}>
             Link as button
+          </Button>
+        </Example>
+      </Showcase>
+
+      <Showcase
+        id="busy-label"
+        title="Busy label"
+        source="components/ui/busy-label.tsx"
+        description="Use a busy label when a button label changes while its action runs. The button keeps its width."
+      >
+        <Example label="Idle and busy">
+          <Button size="sm">
+            <BusyLabel busy={false} idle="Save changes" pending="Saving…" />
+          </Button>
+          <Button size="sm" disabled>
+            <BusyLabel busy idle="Save changes" pending="Saving…" />
           </Button>
         </Example>
       </Showcase>

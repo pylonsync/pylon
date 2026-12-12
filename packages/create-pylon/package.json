@@ -17,6 +17,7 @@
     "bin",
     "templates",
     "skill",
+    "design-skills",
     "LICENSE"
   ],
   "engines": {
@@ -31,5 +32,9 @@
     "backend"
   ],
   "homepage": "https://pylonsync.com",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^2.5.0"
+  }
 }

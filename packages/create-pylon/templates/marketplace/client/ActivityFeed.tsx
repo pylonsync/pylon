@@ -145,7 +145,7 @@ function Tag({ kind }: { kind: ActivityEvent["kind"] }) {
     <span
       className={cn(
         "rounded-full px-1.5 py-px text-[10px] font-semibold",
-        kind === "offer" && "bg-signal/12 text-signal-foreground",
+        kind === "offer" && "border border-border text-foreground",
         kind === "sold" && "bg-foreground text-background",
         kind === "listed" && "bg-muted text-muted-foreground",
       )}

@@ -32,7 +32,8 @@ declare const Bun: {
  * EventSource then 404-retried `/_pylon/dev/live` forever).
  */
 export function isDevMode(): boolean {
-  const v = process.env.PYLON_DEV_MODE;
+  // Trimmed like dev_access::env_flag in Rust, so both runtimes agree.
+  const v = process.env.PYLON_DEV_MODE?.trim();
   return v === "1" || v?.toLowerCase() === "true";
 }
 
@@ -1278,6 +1279,56 @@ function hostOf(value: string): string {
   }
 }
 
+/** The request hosts a configured value trusts: its parsed host, and, when
+ *  the value spells out the scheme's default port, that host with the port
+ *  (`http://hooks.example.com:80` also trusts `hooks.example.com:80`). Both
+ *  use the parser's normalized host, so a raw spelling such as `127.1` never
+ *  reaches the allowlist. An `https:` URL with no port also trusts
+ *  `host:443`; browsers send either, and an off-loopback origin is always
+ *  rendered as https. No other default port is added: an implicit `:80`
+ *  would render as `https://host:80`. Mirrors `configured_hosts` in
+ *  crates/router/src/public_url.rs. */
+function configuredHosts(value: string): string[] {
+  const host = hostOf(value);
+  if (!host) return [];
+  const t = value.trim();
+  if (!t.includes("://")) return [host];
+  const u = new URL(t);
+  // A non-default port is already part of `host`.
+  if (u.port) return [host];
+  const port = explicitPort(t) ?? (u.protocol === "https:" ? "443" : null);
+  return port ? [host, `${host}:${port}`] : [host];
+}
+
+/** The port a URL spells out in its authority, if any. The authority ends at
+ *  the first `/`, `?` or `#`; user info before `@` is skipped. */
+function explicitPort(url: string): string | null {
+  const i = url.indexOf("://");
+  if (i < 0) return null;
+  const authority = url.slice(i + 3).split(/[/?#]/)[0];
+  const hostPort = authority.slice(authority.lastIndexOf("@") + 1);
+  const afterHost = hostPort.slice(hostPort.lastIndexOf("]") + 1);
+  const colon = afterHost.lastIndexOf(":");
+  if (colon < 0) return null;
+  const port = afterHost.slice(colon + 1);
+  return /^\d+$/.test(port) ? port : null;
+}
+
+/** The HTTP(S) scheme of a configured URL (`http` or `https`), if it parses as
+ *  one. Mirrors `configured_scheme` in crates/router/src/public_url.rs. */
+function configuredScheme(value: string): "http" | "https" | null {
+  const t = value.trim();
+  if (!t.includes("://")) return null;
+  try {
+    const protocol = new URL(t).protocol;
+    if (protocol === "http:") return "http";
+    if (protocol === "https:") return "https";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Pure origin resolution (exported for tests).
  *
  *  SECURITY: the request `Host` (and `X-Forwarded-Proto`) is attacker-
@@ -1295,31 +1346,37 @@ export function resolveOrigin(opts: {
   publicUrl?: string;
   canonicalHost?: string;
   trustedHostsCsv?: string;
+  /** Loopback hosts are trusted only in dev mode. */
+  devMode?: boolean;
 }): string {
   const publicUrl = (opts.publicUrl || "").trim().replace(/\/+$/, "");
   const host = opts.host?.trim().toLowerCase();
   if (host) {
-    const allow = new Set<string>();
+    const publicHosts = new Set(configuredHosts(opts.publicUrl || ""));
+    const allow = new Set<string>(publicHosts);
     const add = (v: string) => {
-      const h = hostOf(v);
-      if (h) allow.add(h);
+      for (const h of configuredHosts(v)) allow.add(h);
     };
-    add(opts.publicUrl || "");
     add(opts.canonicalHost || "");
     for (const x of (opts.trustedHostsCsv || "").split(",")) add(x);
-    const isLoopback = isLoopbackHost(host);
-    if (isLoopback || allow.has(host)) {
-      // Off-loopback (prod) we ALWAYS use https and never honor the request's
-      // X-Forwarded-Proto. The SSR cache is keyed only by host (not proto), so
-      // honoring a client-supplied `http` would poison the cached canonical/OG
-      // URL with a downgraded scheme for every subsequent visitor. Loopback
-      // (dev) may be plain http. (A genuinely non-https prod origin should set
-      // PYLON_PUBLIC_URL explicitly, which takes precedence above.)
+    // A loopback host is trusted in dev mode only, even when it is
+    // allowlisted, so it lands in the same cache bucket as on the Rust side.
+    const loopback = isLoopbackHost(host);
+    const isLoopback = loopback && opts.devMode === true;
+    if (isLoopback || (!loopback && allow.has(host))) {
+      // Off-loopback (prod) we never honor the request's X-Forwarded-Proto.
+      // The SSR cache is keyed only by host (not proto), so honoring a
+      // client-supplied `http` would poison the cached canonical/OG URL with a
+      // downgraded scheme for every subsequent visitor. When the trusted host
+      // matches the operator-configured PYLON_PUBLIC_URL, keep its configured
+      // scheme; otherwise default to https. Loopback (dev) may be plain http.
       const proto = isLoopback
         ? opts.forwardedProto === "https"
           ? "https"
           : "http"
-        : "https";
+        : publicHosts.has(host)
+          ? configuredScheme(opts.publicUrl || "") ?? "https"
+          : "https";
       return `${proto}://${host}`;
     }
   }
@@ -1341,6 +1398,7 @@ function resolveRequestOrigin(headers: Record<string, string> | undefined): stri
     publicUrl: env.PYLON_PUBLIC_URL,
     canonicalHost: env.PYLON_CANONICAL_HOST,
     trustedHostsCsv: env.PYLON_TRUSTED_HOSTS,
+    devMode: isDevMode(),
   });
 }
 

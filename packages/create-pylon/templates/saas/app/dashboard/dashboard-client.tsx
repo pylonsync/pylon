@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn } from "@pylonsync/react";
 import {
   createInvite,
@@ -26,6 +27,7 @@ import {
   formatPrice,
   planById,
 } from "@/lib/plans";
+import { formatCount } from "@/lib/utils";
 import { inputCls } from "./projects-client";
 
 // OrgMember rows as returned by `serverData.list("OrgMember")` (the entity
@@ -97,16 +99,11 @@ export interface OrgInfo {
 const isManager = (role: string) => role === "owner" || role === "admin";
 
 function RoleBadge({ role }: { role: string }) {
-  const tone =
-    role === "owner"
-      ? "bg-brand-soft text-brand"
-      : role === "admin"
-        ? "bg-amber-50 text-amber-700"
-        : "bg-zinc-100 text-zinc-600";
+  const tone = role === "owner" ? "border-zinc-300 text-zinc-900" : "border-zinc-200 text-zinc-500";
   return (
     <span
       className={
-        "rounded-full px-2 py-0.5 text-[11px] font-medium capitalize " + tone
+        "shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize " + tone
       }
     >
       {role}
@@ -116,18 +113,24 @@ function RoleBadge({ role }: { role: string }) {
 
 export function Members({
   tenantId,
+  memberCount,
   currentUserId,
   role,
 }: {
   tenantId: string | null;
+  /** Rows in the server render, so the loading rows match the roster. */
+  memberCount: number;
   currentUserId: string | null;
   role: string;
 }) {
   if (!tenantId) return <NoOrg />;
   return (
-    <MembersList orgId={tenantId} currentUserId={currentUserId} role={role} />
+    <MembersList orgId={tenantId} memberCount={memberCount} currentUserId={currentUserId} role={role} />
   );
 }
+
+/** Loading rows shown for the roster; the members page reads one row more. */
+export const MEMBER_SKELETON_ROWS = 20;
 
 // The roster comes from the framework's members endpoint, which joins each
 // member's email + name server-side (the User read policy blocks reading other
@@ -135,10 +138,12 @@ export function Members({
 // Invites + the roster are gated to owners/admins here AND on the server.
 function MembersList({
   orgId,
+  memberCount,
   currentUserId,
   role,
 }: {
   orgId: string;
+  memberCount: number;
   currentUserId: string | null;
   role: string;
 }) {
@@ -221,7 +226,16 @@ function MembersList({
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
-    <Card title="Members" action={members ? <Count n={members.length} /> : null}>
+    <Card
+      title="Members"
+      action={
+        members ? (
+          <Count n={members.length} />
+        ) : memberCount <= MEMBER_SKELETON_ROWS ? (
+          <Count n={memberCount} />
+        ) : null
+      }
+    >
       {canManage && (
         <form onSubmit={invite} className="flex items-center gap-2">
           <input
@@ -233,20 +247,29 @@ function MembersList({
             className={inputCls}
           />
           <Button type="submit" size="sm" disabled={inviting || !email.trim()}>
-            {inviting ? "…" : "Invite"}
+            <BusyLabel busy={inviting} idle="Invite" pending="Sending…" />
           </Button>
         </form>
       )}
-      {note && <p className="mt-2 text-xs text-zinc-500">{note}</p>}
+      {/* The line is always there, so a note never moves the list below. */}
+      {canManage && (
+        <p role="status" className="mt-2 min-h-4 text-xs text-zinc-500">
+          {note}
+        </p>
+      )}
 
       <ul className="mt-3 divide-y divide-zinc-100">
         {members === null
-          ? // Skeleton rows while the roster loads — sized to the real row so
-            // there's no layout shift when it lands.
-            Array.from({ length: 3 }).map((_, i) => (
+          ? // Loading rows: one per member in the server render, each the
+            // height of a real row, so the list keeps its height when the
+            // roster lands.
+            Array.from({ length: Math.max(1, Math.min(memberCount, MEMBER_SKELETON_ROWS)) }).map((_, i) => (
               <li key={i} className="flex items-center gap-3 py-2.5">
-                <div className="size-8 animate-pulse rounded-full bg-zinc-100" />
-                <div className="h-3 w-40 animate-pulse rounded bg-zinc-100" />
+                <div className="size-8 shrink-0 animate-pulse rounded-full bg-zinc-100" />
+                <div className="flex h-9 flex-col justify-center gap-2">
+                  <div className="h-3 w-40 animate-pulse rounded bg-zinc-100" />
+                  <div className="h-2.5 w-56 max-w-full animate-pulse rounded bg-zinc-100" />
+                </div>
               </li>
             ))
           : members.map((m) => {
@@ -257,20 +280,20 @@ function MembersList({
                   key={m.user_id}
                   className="flex items-center gap-3 py-2.5"
                 >
-                  <Avatar id={m.user_id} name={label} size="md" />
+                  <Avatar name={label} size="md" />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium text-zinc-900">
+                      <span className="truncate text-sm font-medium text-zinc-900" title={label}>
                         {label}
                       </span>
                       {isMe && (
-                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500">
+                        <span className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500">
                           You
                         </span>
                       )}
                     </div>
                     {m.email && label !== m.email && (
-                      <div className="truncate text-xs text-zinc-500">
+                      <div className="truncate text-xs text-zinc-500" title={m.email}>
                         {m.email}
                       </div>
                     )}
@@ -281,7 +304,7 @@ function MembersList({
                         value={m.role}
                         onChange={(e) => void changeRole(m.user_id, e.target.value)}
                         aria-label={`Role for ${label}`}
-                        className="h-8 rounded-md border border-zinc-300 bg-white px-2 text-[12px] text-zinc-700"
+                        className="h-8 shrink-0 rounded-md border border-zinc-300 bg-white px-2 text-[12px] text-zinc-700"
                       >
                         <option value="member">Member</option>
                         <option value="admin">Admin</option>
@@ -289,7 +312,7 @@ function MembersList({
                       <button
                         type="button"
                         onClick={() => void remove(m)}
-                        className="text-[13px] font-medium text-zinc-400 transition-colors hover:text-red-600"
+                        className="shrink-0 text-[13px] font-medium text-zinc-400 transition-colors hover:text-red-600"
                       >
                         Remove
                       </button>
@@ -313,7 +336,7 @@ function MembersList({
         title="Pending invitations"
         action={
           <span className="text-[13px] text-zinc-400">
-            {invites.length} pending
+            {formatCount(invites.length)} pending
           </span>
         }
       >
@@ -324,7 +347,7 @@ function MembersList({
                 <Mail className="size-3.5" strokeWidth={1.75} />
               </span>
               <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium text-zinc-900">
+                <div className="truncate text-sm font-medium text-zinc-900" title={inv.email}>
                   {inv.email}
                 </div>
                 <div className="text-xs text-zinc-500">
@@ -335,7 +358,7 @@ function MembersList({
               <button
                 type="button"
                 onClick={() => revoke(inv.id)}
-                className="text-[13px] font-medium text-zinc-400 transition-colors hover:text-red-600"
+                className="shrink-0 text-[13px] font-medium text-zinc-400 transition-colors hover:text-red-600"
               >
                 Revoke
               </button>
@@ -355,8 +378,8 @@ function unixToIso(sec: number) {
 
 function Count({ n }: { n: number }) {
   return (
-    <span className="text-[13px] text-zinc-400">
-      {n} {n === 1 ? "person" : "people"}
+    <span className="text-[13px] tabular-nums text-zinc-400">
+      {formatCount(n)} {n === 1 ? "person" : "people"}
     </span>
   );
 }
@@ -472,7 +495,7 @@ function AccountSettings({ me }: { me: AccountInfo }) {
                 className={inputCls}
               />
               <Button type="submit" size="sm" disabled={busy === "name" || !displayName.trim()}>
-                {busy === "name" ? "…" : "Save"}
+                <BusyLabel busy={busy === "name"} idle="Save" pending="Saving…" />
               </Button>
             </div>
           </label>
@@ -506,7 +529,7 @@ function AccountSettings({ me }: { me: AccountInfo }) {
           />
           {pwNote && <p className="text-xs text-zinc-600">{pwNote}</p>}
           <Button type="submit" size="sm" variant="outline" disabled={busy === "password" || !current || next.length < 10}>
-            {busy === "password" ? "…" : "Change password"}
+            <BusyLabel busy={busy === "password"} idle="Change password" pending="Saving…" />
           </Button>
           <p className="text-[12px] text-zinc-400">
             Signed in with an email code or Google? Set a password from the{" "}
@@ -538,7 +561,7 @@ function AccountSettings({ me }: { me: AccountInfo }) {
           disabled={busy === "delete" || confirm.trim().toLowerCase() !== me.email.toLowerCase()}
           className="mt-3 inline-flex h-9 items-center rounded-lg bg-red-600 px-4 text-[13px] font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-40"
         >
-          {busy === "delete" ? "Deleting…" : "Delete my account"}
+          <BusyLabel busy={busy === "delete"} idle="Delete my account" pending="Deleting…" />
         </button>
       </Card>
     </div>
@@ -601,7 +624,7 @@ function SettingsView({
               />
               {canManage && (
                 <Button type="submit" size="sm" disabled={!dirty || saving}>
-                  {saving ? "…" : "Save"}
+                  <BusyLabel busy={saving} idle="Save" pending="Saving…" />
                 </Button>
               )}
             </div>
@@ -691,7 +714,7 @@ function DeleteOrg({
         disabled={!armed || deleting}
         className="inline-flex h-9 items-center rounded-lg bg-red-600 px-4 text-[13px] font-medium text-white transition-colors hover:bg-red-700 disabled:opacity-40"
       >
-        {deleting ? "Deleting…" : "Delete workspace"}
+        <BusyLabel busy={deleting} idle="Delete workspace" pending="Deleting…" />
       </button>
     </div>
   );
@@ -883,11 +906,11 @@ function BillingView({
                 onClick={manage}
                 disabled={!!busy}
               >
-                {busy === "manage" ? "…" : "Manage billing"}
+                <BusyLabel busy={busy === "manage"} idle="Manage billing" pending="Opening…" />
               </Button>
             ) : (
               <Button type="button" onClick={upgrade} disabled={!!busy}>
-                {busy === "upgrade" ? "…" : "Upgrade to Pro"}
+                <BusyLabel busy={busy === "upgrade"} idle="Upgrade to Pro" pending="Opening…" />
               </Button>
             )
           ) : (
@@ -929,7 +952,7 @@ function BillingView({
                 disabled={!!busy}
                 className="font-medium text-brand hover:underline disabled:opacity-50"
               >
-                {busy === "restore" ? "…" : "Resume subscription"}
+                <BusyLabel busy={busy === "restore"} idle="Resume subscription" pending="Resuming…" />
               </button>
             ) : (
               <button
@@ -938,7 +961,7 @@ function BillingView({
                 disabled={!!busy}
                 className="text-zinc-500 hover:text-red-600 disabled:opacity-50"
               >
-                {busy === "cancel" ? "…" : "Cancel at period end"}
+                <BusyLabel busy={busy === "cancel"} idle="Cancel at period end" pending="Canceling…" />
               </button>
             )}
           </div>

@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   BOARD_STAGES,
   PIPELINE,
-  accentIndex,
   closeDue,
   daysUntil,
   groupByStage,
@@ -166,20 +165,6 @@ describe("initials", () => {
     expect(initials("")).toBe("?");
     expect(initials(null)).toBe("?");
     expect(initials("   ")).toBe("?");
-  });
-});
-
-describe("accentIndex", () => {
-  test("is stable for the same seed", () => {
-    expect(accentIndex("Acme")).toBe(accentIndex("Acme"));
-  });
-
-  test("stays in range", () => {
-    for (const seed of ["", "a", "Northwind Logistics", "🙂"]) {
-      const index = accentIndex(seed, 6);
-      expect(index).toBeGreaterThanOrEqual(0);
-      expect(index).toBeLessThan(6);
-    }
   });
 });
 

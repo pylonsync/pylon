@@ -142,7 +142,7 @@ export default function LandingPage({ auth }: PageProps) {
                   {f.q}
                   <span className="relative size-4 shrink-0 text-zinc-400" aria-hidden>
                     <span className="absolute left-0 top-1/2 h-px w-4 bg-current" />
-                    <span className="absolute left-1/2 top-0 h-4 w-px bg-current transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] group-open:rotate-90" />
+                    <span className="absolute left-1/2 top-0 h-4 w-px bg-current transition-transform duration-200 ease-out-strong group-open:rotate-90" />
                   </span>
                 </summary>
                 <p className="mt-3 max-w-2xl text-[14.5px] leading-relaxed text-zinc-500">{f.a}</p>
@@ -167,7 +167,7 @@ export default function LandingPage({ auth }: PageProps) {
             <div className="mt-8 flex justify-center">
               <Link
                 href={primaryHref}
-                className="group inline-flex h-10 items-center gap-2 rounded-full bg-white pl-5 pr-4 text-[14px] font-medium text-zinc-950 transition-[background-color,transform] duration-200 hover:bg-zinc-100 active:scale-[0.98]"
+                className="group inline-flex h-10 items-center gap-2 rounded-full bg-white pl-5 pr-4 text-[14px] font-medium text-zinc-950 transition-[background-color,transform] duration-150 ease-out-strong hover:bg-zinc-100 active:scale-[0.97]"
               >
                 {signedIn ? "Open dashboard" : finalCta.cta}
                 <ArrowRight className="size-4 transition-transform group-hover:translate-x-0.5" />

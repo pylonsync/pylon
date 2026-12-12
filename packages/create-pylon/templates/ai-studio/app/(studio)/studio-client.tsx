@@ -304,13 +304,23 @@ function StatusPill({ status, demo }: { status: string; demo: boolean }) {
     return demo ? (
       <span className="rounded-full border border-dashed border-zinc-300 px-2 py-0.5 text-[10px] font-medium text-zinc-500">demo</span>
     ) : (
-      <span className="rounded-full bg-green-50 px-2 py-0.5 text-[10px] font-medium text-green-700">done</span>
+      <DotPill dot="bg-green-500" label="done" />
     );
   }
   if (status === "failed") {
-    return <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-medium text-red-600">failed</span>;
+    return <DotPill dot="bg-red-500" label="failed" />;
   }
-  return <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium capitalize text-amber-700">{status}</span>;
+  return <DotPill dot="bg-amber-500" label={status} />;
+}
+
+// A neutral pill; the dot carries the status color.
+function DotPill({ dot, label }: { dot: string; label: string }) {
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium capitalize text-zinc-600">
+      <span aria-hidden className={"size-1.5 rounded-full " + dot} />
+      {label}
+    </span>
+  );
 }
 
 function DemoNote({ text }: { text: string }) {

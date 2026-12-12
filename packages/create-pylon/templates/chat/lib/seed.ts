@@ -18,7 +18,6 @@ export interface SeedPerson {
   /** Stable author id for seeded rows. Real users have session ids instead. */
   userId: string;
   name: string;
-  hue: number;
 }
 
 export interface SeedMessage {
@@ -35,10 +34,10 @@ export const seedChannels: SeedChannel[] = [
 ];
 
 export const seedPeople: SeedPerson[] = [
-  { userId: "seed_maya", name: "Maya Chen", hue: 28 },
-  { userId: "seed_theo", name: "Theo Okafor", hue: 250 },
-  { userId: "seed_priya", name: "Priya Raman", hue: 150 },
-  { userId: "seed_jonas", name: "Jonas Weber", hue: 330 },
+  { userId: "seed_maya", name: "Maya Chen" },
+  { userId: "seed_theo", name: "Theo Okafor" },
+  { userId: "seed_priya", name: "Priya Raman" },
+  { userId: "seed_jonas", name: "Jonas Weber" },
 ];
 
 const DAY = 24 * 60;

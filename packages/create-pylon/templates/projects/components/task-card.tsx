@@ -58,11 +58,18 @@ export function TaskCard({
     >
       <p className="line-clamp-2 text-[13px] font-medium leading-snug">{task.title}</p>
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        {assignee ? <Avatar name={assignee} size="sm" /> : <span />}
+        {assignee ? (
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Avatar name={assignee} size="sm" />
+            <span className="truncate text-[11.5px] text-muted-foreground">{assignee}</span>
+          </span>
+        ) : (
+          <span />
+        )}
         {loggedMinutes > 0 ? (
           <span
             className={cn(
-              "tabular text-[11px]",
+              "tabular shrink-0 text-[11px]",
               over ? "text-destructive" : "text-muted-foreground",
             )}
             title={estimate > 0 ? `Estimate ${duration(estimate)}` : undefined}

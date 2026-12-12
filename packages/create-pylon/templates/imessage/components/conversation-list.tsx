@@ -119,7 +119,7 @@ function Tag({
         selected
           ? "bg-white/20 text-white"
           : tone === "warn"
-            ? "bg-warn/12 text-warn"
+            ? "bg-black/[0.05] font-semibold text-foreground dark:bg-white/[0.08]"
             : "bg-black/[0.05] text-muted-foreground dark:bg-white/[0.08]",
       )}
     >

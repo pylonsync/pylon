@@ -667,7 +667,7 @@ function StatusChip({
       <button
         type="button"
         onClick={onOpenSetup}
-        className="press inline-flex h-8 items-center gap-2 rounded-full bg-warn-soft px-3 text-[12.5px] font-medium text-warn ring-1 ring-warn/15 transition-colors duration-200 hover:bg-warn/10"
+        className="press inline-flex h-8 items-center gap-2 rounded-full bg-surface px-3 text-[12.5px] font-medium text-ink ring-1 ring-line transition-colors duration-200 hover:bg-hover"
       >
         <span className="size-1.5 rounded-full bg-warn" />
         No API key
