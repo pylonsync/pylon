@@ -460,11 +460,19 @@ public actor SyncEngine {
                 // (the network await vs. the store await).
                 pendingApply = Task {
                     if epoch != self.replicaEpoch { return }
-                    // Per-event monotonic filter: an already-seen seq is
-                    // skipped before touching the store, so a retransmit
-                    // (WS + pull window overlap) is not applied twice.
-                    // Parity with TS `enqueueApply`.
-                    let fresh = changes.filter { $0.seq > self.cursor.last_seq }
+                    // A new log can start at zero with rows already in the database.
+                    // Repeated pages must preserve pending edits in memory and on disk.
+                    let acceptZero = startedFromZero && resp.snapshot == true && self.cursor.last_seq == 0
+                    var pendingKeys = Set<String>()
+                    if acceptZero && changes.contains(where: { $0.seq == 0 }) {
+                        pendingKeys = await self.mutations.pendingRowKeys()
+                        guard epoch == self.replicaEpoch else { return }
+                    }
+                    let fresh = changes.filter { change in
+                        if change.seq > self.cursor.last_seq { return true }
+                        return acceptZero && change.seq == 0
+                            && !pendingKeys.contains("\(change.entity)/\(change.row_id)")
+                    }
                     self.noteTouchedForReconcile(fresh)
                     let rows = fresh.isEmpty ? [] : self.store.applyChangesInMemory(fresh)
                     var advance: SyncCursor? = nil

@@ -61,6 +61,8 @@ public struct PullResponse: Sendable, Codable {
     /// snapshot rather than a partial prefix. Absent on delta pulls and on
     /// the final snapshot page.
     public var snapshot_after: String?
+    /// True for pages of current rows, including rows at sequence zero.
+    public var snapshot: Bool?
 }
 
 /// Outgoing mutation in `POST /api/sync/push`.

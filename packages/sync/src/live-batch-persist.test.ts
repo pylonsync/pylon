@@ -178,3 +178,41 @@ describe("live frame group commit", () => {
     t.engine.stop();
   });
 });
+
+test("the final snapshot batch commits missing rows as deletes with the cursor", async () => {
+  const t = await startEngine();
+  try {
+    await t.deliver([
+      insert(1, "gone", {}),
+      insert(2, "kept", { v: 1 }),
+      { ...insert(3, "outside", {}), entity: "Other" },
+    ]);
+    const pages = [
+      { changes: [insert(7, "kept", { v: 2 })], cursor: { last_seq: 0 }, snapshot_after: "next" },
+      { changes: [insert(7, "new", {})], cursor: { last_seq: 7 }, snapshot_entities: ["Msg"] },
+    ];
+    globalThis.fetch = (async (_input: RequestInfo | URL) =>
+      Response.json({ snapshot: true, has_more: false, ...pages.shift() })) as typeof fetch;
+
+    const saveBatch = t.persistence.saveBatch.bind(t.persistence);
+    let rejected = false;
+    t.persistence.saveBatch = async (changes, cursor) => {
+      if (changes.some((c) => c.kind === "delete")) {
+        rejected = true;
+        return false;
+      }
+      return saveBatch(changes, cursor);
+    };
+    await t.engine.pull();
+    expect(rejected).toBe(true);
+    expect(t.engine.store.list("Msg").map((r) => r.id).sort()).toEqual(["kept", "new"]);
+    expect(t.engine.store.get("Other", "outside")).not.toBeNull();
+    expect(t.engine.getCursor().last_seq).toBe(7);
+    const disk = await t.persistence.loadSnapshot();
+    expect(disk.cursor?.last_seq).toBe(3);
+    expect(disk.entities.Msg?.map((r) => r.id).sort()).toEqual(["gone", "kept"]);
+    expect(disk.entities.Msg?.find((r) => r.id === "kept")?.v).toBe(2);
+  } finally {
+    t.engine.stop();
+  }
+});

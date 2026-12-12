@@ -3,12 +3,25 @@ import { afterEach, expect, mock, test } from "bun:test";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-afterEach(cleanup);
+const dismiss = mock((_id: string) => true);
+const outbox = {
+  pending: [] as { entity: string }[],
+  failed: [] as { entity: string; kind: string; id: string }[],
+  dismiss,
+};
+
+afterEach(() => {
+  cleanup();
+  outbox.pending = [];
+  outbox.failed = [];
+  dismiss.mockClear();
+});
 
 // The list reads Pylon's data hooks, so mock that module before the component
 // is imported. Each insert waits for the test to refuse it.
 let refuse: (err: Error) => void = () => {};
 mock.module("@pylonsync/react", () => ({
+  useOutbox: () => outbox,
   db: {
     useQuery: () => ({ data: [], loading: false }),
     insert: () =>
@@ -60,4 +73,26 @@ test("a refused insert keeps text typed while it was in flight", async () => {
   await act(async () => refuse(new Error("POLICY_DENIED")));
   expect(input.value).toBe("Call Sam");
   restore();
+});
+
+test("the list reports only pending item writes", async () => {
+  outbox.pending = [{ entity: "Item" }, { entity: "Other" }];
+  const { ItemList } = await import("../app/(app)/items-client");
+  const view = render(<ItemList />);
+  expect(screen.getByRole("status").textContent).toBe("1 change waiting to sync");
+  outbox.pending = [];
+  view.rerender(<ItemList />);
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+test("a failed delete stays visible until the user dismisses it", async () => {
+  outbox.failed = [
+    { id: "a", entity: "Other", kind: "insert" },
+    { id: "b", entity: "Item", kind: "delete" },
+  ];
+  const { ItemList } = await import("../app/(app)/items-client");
+  render(<ItemList />);
+  expect(screen.getByRole("alert").textContent).toContain("Could not delete an item.");
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(dismiss).toHaveBeenCalledWith("b");
 });

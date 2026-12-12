@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { ReplicaPersistence, Row, SyncCursor } from "@pylonsync/sync";
+import type { MutationQueuePersistence, PendingMutation, ReplicaPersistence, Row, SyncCursor } from "@pylonsync/sync";
 
 // ---------------------------------------------------------------------------
 // AsyncStorage-backed replica persistence
@@ -22,7 +22,69 @@ import type { ReplicaPersistence, Row, SyncCursor } from "@pylonsync/sync";
 const CURSOR_KEY = "cursor";
 const IDENTITY_KEY = "identity";
 
+// One key per app keeps retry (replace one operation with another) atomic.
+// A later save must never finish before an earlier save of the same queue.
+class AsyncStorageQueue implements MutationQueuePersistence {
+  private tail: Promise<void> = Promise.resolve();
+  private loaded = false;
+
+  private discardPending = false;
+  private readonly discardKey: string;
+
+  constructor(private readonly key: string) {
+    this.discardKey = key + ":discard";
+  }
+
+  private async finishDiscard(): Promise<void> {
+    await AsyncStorage.removeItem(this.key);
+    await AsyncStorage.removeItem(this.discardKey);
+    this.discardPending = false;
+  }
+
+  async loadAll(): Promise<PendingMutation[]> {
+    await this.tail;
+    this.loaded = false;
+    this.discardPending = (await AsyncStorage.getItem(this.discardKey)) !== null;
+    if (this.discardPending) await this.finishDiscard();
+    const raw = await AsyncStorage.getItem(this.key);
+    const entries = raw === null ? [] : JSON.parse(raw);
+    if (!Array.isArray(entries) || entries.some((entry) =>
+      typeof entry?.id !== "string" || !entry.id || entry.change?.op_id !== entry.id ||
+      typeof entry.change.entity !== "string" || typeof entry.change.row_id !== "string" ||
+      !["insert", "update", "delete"].includes(entry.change.kind) ||
+      !["pending", "failed"].includes(entry.status) ||
+      (entry.owner !== null && typeof entry.owner !== "string" && entry.ownerPending !== true)
+    )) {
+      throw new Error("Invalid mutation queue");
+    }
+    this.loaded = true;
+    return entries;
+  }
+
+  async saveAll(entries: PendingMutation[]): Promise<void> {
+    // Never replace a queue we failed to read with an incomplete snapshot.
+    if (!this.loaded) throw new Error("Cannot save an unread mutation queue");
+    const queued = entries.filter((entry) => entry.status !== "applied");
+    const data = queued.length ? JSON.stringify(queued) : null;
+    const write = this.tail.then(async () => {
+      if (this.discardPending) await this.finishDiscard();
+      if (data !== null) return AsyncStorage.setItem(this.key, data);
+      try {
+        await AsyncStorage.removeItem(this.key);
+      } catch {
+        // A reset must survive a failed delete. Record the discard separately
+        // and retry before the next load or save can use the old queue.
+        await AsyncStorage.setItem(this.discardKey, "1");
+        this.discardPending = true;
+      }
+    });
+    this.tail = write.catch(() => {});
+    return write;
+  }
+}
+
 export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
+  readonly mutationQueue: MutationQueuePersistence;
   private prefix: string;
   private mirror = new Map<string, Map<string, Row>>();
   private pendingFlush = new Map<string, Promise<boolean>>();
@@ -30,6 +92,7 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
 
   constructor(appName = "default") {
     this.prefix = `pylon:${appName}:replica`;
+    this.mutationQueue = new AsyncStorageQueue(`pylon:${appName}:mutations`);
   }
 
   private key(suffix: string): string {
@@ -157,7 +220,7 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
     this.mirror.clear();
     try {
       const allKeys = await AsyncStorage.getAllKeys();
-      const mine = allKeys.filter((k) => k.startsWith(this.prefix));
+      const mine = allKeys.filter((k) => k.startsWith(this.prefix + ":"));
       await Promise.all(mine.map((k) => AsyncStorage.removeItem(k)));
       return true;
     } catch {

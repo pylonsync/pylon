@@ -1,6 +1,6 @@
 ---
 title: React Native SDK
-description: "Use @pylonsync/react-native with an Expo SQLite offline replica and AsyncStorage adapter."
+description: "Use @pylonsync/react-native with an AsyncStorage replica and an offline write queue."
 ---
 
 `@pylonsync/react-native` brings the React hooks to mobile. Same API as `@pylonsync/react` plus:
@@ -84,13 +84,16 @@ const engine = createSyncEngine("https://your-app.com", {
 });
 ```
 
-Now:
+The adapter saves downloaded rows before it saves the cursor.
+It stores pending and failed row writes under a separate key for each app.
+A restart restores these writes. A change of account clears the old queue.
 
-- The replica snapshot + cursor are persisted to AsyncStorage (durable across cold launches)
-- The mutation queue is persisted (offline writes survive app kill)
-- App startup hydrates from the persisted replica first, then catches up via pull
+Wait for `insert`, `update`, or `delete` to finish before closing the app.
+If the network is down and AsyncStorage rejects the save, the call rejects.
+The write can still be in memory. Check `useOutbox()` before you submit it again.
+The queue stores row writes only. File uploads need separate storage.
 
-The RN replica persistence mirrors the crash-safety model of the web client's IndexedDB path. The engine writes the replica before the cursor advances. A crash mid-pull cannot leave the cursor ahead of durable state.
+If you supply your own replica adapter, implement `mutationQueue` to keep writes across restarts.
 
 ## Network status
 

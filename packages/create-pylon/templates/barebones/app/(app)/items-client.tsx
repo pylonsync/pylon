@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { db } from "@pylonsync/react";
+import { db, useOutbox } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { Button } from "@/components/ui/button";
 
@@ -28,6 +28,9 @@ export function ItemList() {
 function List() {
   const [text, setText] = useState("");
   const { data: items, loading } = db.useQuery<Item>("Item");
+
+  const { pending, failed, dismiss } = useOutbox();
+  const waiting = pending.filter((write) => write.entity === "Item").length;
 
   async function addItem(e: React.FormEvent) {
     e.preventDefault();
@@ -60,6 +63,20 @@ function List() {
         <Button type="submit">Add</Button>
       </form>
 
+      {waiting > 0 && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {waiting} {waiting === 1 ? "change" : "changes"} waiting to sync
+        </p>
+      )}
+      {failed.filter((write) => write.entity === "Item").map((write) => (
+        <div key={write.id} role="alert" className="flex items-center justify-between gap-2 text-sm">
+          <span>{write.kind === "delete" ? "Could not delete an item." : "Could not save an item."}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => { dismiss(write.id); }}>
+            Dismiss
+          </Button>
+        </div>
+      ))}
+
       {loading && items.length === 0 ? (
         <Skeleton />
       ) : items.length === 0 ? (
@@ -78,8 +95,8 @@ function List() {
               <button
                 type="button"
                 aria-label="Delete item"
-                onClick={() => db.delete("Item", item.id)}
-                className="text-muted-foreground/40 transition-colors hover:text-red-600"
+                onClick={() => db.delete("Item", item.id).catch((err) => console.error(err))}
+                className="text-muted-foreground transition-colors hover:text-destructive"
               >
                 ✕
               </button>

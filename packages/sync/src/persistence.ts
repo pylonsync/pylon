@@ -17,6 +17,9 @@ import type {
  * the engine + `persistChange` use, nothing more.
  */
 export interface ReplicaPersistence {
+  /** Custom adapters can persist queued writes separately from the replica.
+   * A replica clear during a same-user resync must leave this queue intact. */
+  readonly mutationQueue?: MutationQueuePersistence;
   open(): Promise<void>;
   /** Rows + cursor read as ONE consistent snapshot (see warm-load notes). */
   loadSnapshot(): Promise<{
