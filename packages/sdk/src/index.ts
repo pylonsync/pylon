@@ -115,6 +115,17 @@ export interface FieldDefinition {
    */
   maxLength?: number;
   /**
+   * When true, the field is left out of the automatic full-text index
+   * that backs `$search`. An entity `search` config that lists the
+   * field in `text` fails at boot. The value is still stored, synced,
+   * and returned.
+   *
+   * Use for text that nobody searches: ciphertext, tokens, base64 or
+   * other encoded data. Indexing such values costs disk space and gives
+   * no useful matches.
+   */
+  unsearchable?: boolean;
+  /**
    * When true, the field is **set on insert but cannot be changed
    * by client updates**. The framework rejects any `PATCH`/`PUT`
    * payload that mentions the field with a `READONLY_FIELD` error,
@@ -213,6 +224,14 @@ interface FieldBuilder {
    */
   max(n: number): FieldBuilder;
   /**
+   * Keep the field out of the automatic full-text index. String and
+   * richtext fields only. See [`FieldDefinition.unsearchable`].
+   *
+   * Example: `body: field.string().unsearchable()` stops base64
+   * ciphertext from being indexed for `$search`.
+   */
+  unsearchable(): FieldBuilder;
+  /**
    * Mark the field as set-on-insert-only. See [`FieldDefinition.readonly`]
    * for the full semantics.
    *
@@ -305,6 +324,14 @@ function buildField(def: FieldDefinition): FieldBuilder {
         throw new Error(`.max(n): n must be a positive integer, got ${n}`);
       }
       return buildField({ ...def, maxLength: n });
+    },
+    unsearchable() {
+      if (def.type !== "string" && def.type !== "richtext") {
+        throw new Error(
+          `.unsearchable() applies to field.string() and field.richtext(), not ${def.type}`,
+        );
+      }
+      return buildField({ ...def, unsearchable: true });
     },
     readonly() {
       return buildField({ ...def, readonly: true });
@@ -782,6 +809,9 @@ export interface ManifestField {
   /** Set by `.max(n)` — see [`FieldDefinition.maxLength`]. Omitted when
    *  the field has no limit. */
   maxLength?: number;
+  /** Set when the field is `field.X().unsearchable()` — see
+   *  [`FieldDefinition.unsearchable`]. Omitted by default. */
+  unsearchable?: boolean;
   /** Set when the field is `field.X().readonly()` — see
    *  [`FieldDefinition.readonly`]. Omitted by default. */
   readonly?: boolean;
@@ -1636,6 +1666,9 @@ export function entitiesToManifest(
         }
         if (fb._def.maxLength !== undefined) {
           f.maxLength = fb._def.maxLength;
+        }
+        if (fb._def.unsearchable) {
+          f.unsearchable = true;
         }
         if (fb._def.readonly) {
           f.readonly = true;

@@ -12,10 +12,11 @@ const badgeVariants = cva(
         secondary: "border-transparent bg-secondary text-secondary-foreground",
         destructive: "border-transparent bg-destructive text-white",
         outline: "text-foreground",
+        // Neutral pill; the dot carries the status color.
         success:
-          "border-transparent bg-success/15 text-success-foreground",
+          "gap-1.5 text-foreground before:size-1.5 before:rounded-full before:bg-success before:content-['']",
         warning:
-          "border-transparent bg-warning/15 text-warning-foreground",
+          "gap-1.5 text-foreground before:size-1.5 before:rounded-full before:bg-warning before:content-['']",
       },
     },
     defaultVariants: {

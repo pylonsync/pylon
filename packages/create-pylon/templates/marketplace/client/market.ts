@@ -102,13 +102,6 @@ export function gradient(seed: string): string {
   return `linear-gradient(160deg, hsl(${a} 22% 82%), hsl(${a + 12} 18% 64%))`;
 }
 
-/** A stable, muted avatar color for a person's name. */
-export function avatarColor(name: string): string {
-  const hues = [18, 32, 96, 152, 196, 262, 340];
-  const hue = hues[hash(name) % hues.length];
-  return `hsl(${hue} 32% 42%)`;
-}
-
 export function initials(title: string): string {
   return (
     title

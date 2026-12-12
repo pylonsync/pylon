@@ -69,7 +69,7 @@ export function ShopDashboard({ userEmail }: { userEmail: string }) {
 
   if (denied) return <OwnerOnly email={userEmail} />;
   if (error) {
-    return <div className="rounded-xl border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-700">{error}</div>;
+    return <div className="rounded-xl border border-red-200 bg-white px-5 py-4 text-sm text-red-700">{error}</div>;
   }
   if (!orders) return <Skeleton />;
 
@@ -190,19 +190,21 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
+// A neutral pill; the dot carries the status color.
 function StatusBadge({ status }: { status: string }) {
-  const tone =
-    status === "fulfilled"
-      ? "bg-green-50 text-green-700"
-      : status === "paid"
-        ? "bg-emerald-50 text-emerald-700"
-        : status === "pending"
-          ? "bg-zinc-100 text-zinc-500"
-          : status === "cancelled"
-            ? "bg-zinc-100 text-zinc-400"
-            : "bg-amber-50 text-amber-700"; // reserved
+  const dot =
+    status === "fulfilled" || status === "paid"
+      ? "bg-green-500"
+      : status === "pending" || status === "cancelled"
+        ? "bg-zinc-300"
+        : "bg-amber-500"; // reserved
   const label = status === "pending" ? "awaiting payment" : status;
-  return <span className={"rounded-full px-2 py-0.5 text-[10px] font-medium capitalize " + tone}>{label}</span>;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium capitalize text-zinc-600">
+      <span aria-hidden className={"size-1.5 rounded-full " + dot} />
+      {label}
+    </span>
+  );
 }
 
 function OwnerOnly({ email }: { email: string }) {

@@ -161,18 +161,15 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
             .
           </p>
         ) : null}
-        {error ? (
-          <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] leading-snug text-red-700">
-            {error}
-          </p>
-        ) : null}
         <button
           type="submit"
           disabled={pending || (method === "code" && codeSent && code.length !== 6)}
           className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-zinc-900 text-sm font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-60"
         >
           {pending
-            ? "…"
+            ? method === "code" && !codeSent
+              ? "Sending…"
+              : "Signing in…"
             : method === "code"
               ? codeSent
                 ? "Continue"
@@ -181,6 +178,13 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
                 ? "Sign in"
                 : "Create account"}
         </button>
+        {/* Below the button, so an error never moves the button the person
+            just pressed. */}
+        {error ? (
+          <p className="rounded-lg border border-red-200 bg-white px-3 py-2 text-[13px] leading-snug text-red-700">
+            {error}
+          </p>
+        ) : null}
       </form>
 
       <button
@@ -277,7 +281,7 @@ function IconField({
         <input
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          className="h-10 w-full rounded-lg border border-zinc-200 bg-white pl-9 pr-3 text-sm text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5 disabled:bg-zinc-50 disabled:text-zinc-500"
+          className="h-10 w-full rounded-lg border border-zinc-200 bg-white pl-9 pr-3 text-sm text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition-[border-color,box-shadow] placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5 disabled:bg-zinc-50 disabled:text-zinc-500"
           {...rest}
         />
       </span>

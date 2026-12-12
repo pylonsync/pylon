@@ -269,7 +269,7 @@ function AccountPanel({
   return (
     <div className="border-t border-line p-3">
       <div className="flex items-center gap-3 rounded-xl px-2 py-1.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-brand-soft text-[13px] font-semibold uppercase text-brand">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-[13px] font-semibold uppercase text-zinc-600">
           {email.slice(0, 1)}
         </span>
         <span className="min-w-0 flex-1 truncate text-[13.5px] text-ink">{email}</span>

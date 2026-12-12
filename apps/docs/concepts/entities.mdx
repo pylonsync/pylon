@@ -129,6 +129,14 @@ const Profile = entity("Profile", {
 
 For a limit that depends on the caller, compare `len(...)` in a policy, which counts characters the same way. `len` of a missing or `null` value is `null`, and a comparison with `null` denies, so let an optional field be empty explicitly: `allowUpdate: "auth.isAdmin || data.bio == null || len(data.bio) <= 280"`.
 
+**`.unsearchable()`** — on SQLite, Pylon builds a full-text index (`<Entity>_fts`) over every `string` and `richtext` field so `$search` works without a `search:` block. `.unsearchable()` leaves the field out of that index. Use it for text that nobody searches, such as ciphertext, tokens, and base64 data. Large values of this kind can make the index bigger than the table. The value is still stored, synced, and returned. The next boot rebuilds the index without the field, or drops the index when no text field is left. A `search:` block that lists the field in `text` fails at boot.
+
+```ts
+const Envelope = entity("Envelope", {
+  body: field.string().unsearchable(),
+});
+```
+
 **`.readonly()`** — the field is settable on insert but rejected on update. A client write that sets the field returns `400 READONLY_FIELD` before the policy runs. That covers `PATCH /api/entities/<entity>/<id>`, an update in `/api/sync/push`, `/api/link` and `/api/unlink` on a readonly foreign key, and a CRDT push that changes the field. Closes the canonical IDOR-via-update-payload shape:
 
 ```ts

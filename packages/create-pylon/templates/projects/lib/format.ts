@@ -12,14 +12,6 @@ export function initials(nameOrEmail: string | null | undefined): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-/** A stable accent per record, so the same person keeps their colour. */
-export function accentIndex(seed: string, buckets = 6): number {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  }
-  return Math.abs(hash) % buckets;
-}
 
 /** "just now" / "4h ago" / "Mar 3". */
 export function relativeTime(

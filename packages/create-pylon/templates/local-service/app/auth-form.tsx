@@ -75,7 +75,7 @@ export function AuthForm() {
           />
         </label>
         {error ? (
-          <p className="border border-brand bg-brand-soft px-3 py-2 text-[13px] leading-snug text-brand">
+          <p className="border border-brand bg-white px-3 py-2 text-[13px] leading-snug text-brand">
             {error}
           </p>
         ) : null}

@@ -21,7 +21,6 @@
     "@ui-sdk/react": "0.1.0-beta.12",
     "tailwindcss": "^4.3.0",
     "@tailwindcss/cli": "^4.3.0",
-    "tw-animate-css": "^1.2.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "tailwind-merge": "^2.5.0",

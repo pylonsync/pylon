@@ -1367,6 +1367,13 @@ pub struct ManifestField {
     /// cap. Only valid on `string` and `richtext` fields.
     #[serde(default, rename = "maxLength", skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u32>,
+    /// `true` when the TS def used `field.X().unsearchable()`. The field
+    /// stays out of the automatic `<Entity>_fts` index that backs
+    /// `$search` on SQLite, and an entity `search` config may not list it
+    /// (boot fails). For text nobody searches: ciphertext, tokens, encoded
+    /// blobs. The value is still stored, synced, and returned.
+    #[serde(default, rename = "unsearchable", skip_serializing_if = "is_false_ref")]
+    pub unsearchable: bool,
 }
 
 fn is_false_ref(b: &bool) -> bool {
@@ -1454,6 +1461,7 @@ impl Default for ManifestField {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 }
@@ -1812,6 +1820,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 

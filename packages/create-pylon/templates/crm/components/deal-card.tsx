@@ -68,9 +68,8 @@ export function DealCard({
           <span
             className={cn(
               "tabular rounded px-1.5 py-px text-[11px] font-medium",
-              due.tone === "overdue"
-                ? "bg-destructive/10 text-destructive"
-                : "bg-foreground/[0.05] text-muted-foreground",
+              "bg-foreground/[0.05]",
+              due.tone === "overdue" ? "text-destructive" : "text-muted-foreground",
             )}
           >
             {due.label}

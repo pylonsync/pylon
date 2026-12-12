@@ -1,5 +1,5 @@
 import { mutation, type DbWriter } from "@pylonsync/functions";
-import { guestHue, guestName } from "../lib/chat";
+import { guestName } from "../lib/chat";
 import { includeDemoConversation, seedChannels, seedMessages, seedPeople } from "../lib/seed";
 
 /**
@@ -8,8 +8,7 @@ import { includeDemoConversation, seedChannels, seedMessages, seedPeople } from 
  * 1. On the first call against an empty database, creates the channels from
  *    lib/seed.ts and, when `includeDemoConversation` is on, the four demo
  *    people and their conversation.
- * 2. Creates the caller's Member row (a generated name like "Amber Otter" and
- *    an avatar hue) if it does not exist yet.
+ * 2. Creates the caller's Member row (a generated name like "Amber Otter") if it does not exist yet.
  * 3. Returns the server time, which the client uses as the starting "read up
  *    to" mark for channels it has not opened yet.
  *
@@ -48,7 +47,6 @@ export default mutation({
     const memberId = await ctx.db.unsafe.insert("Member", {
       userId,
       name: guestName(userId),
-      hue: guestHue(userId),
     });
     return { memberId, seeded, now };
   },
@@ -65,7 +63,7 @@ async function seedChannelRows(db: DbWriter): Promise<Map<string, string>> {
 
 async function seedConversation(db: DbWriter, channelIds: Map<string, string>) {
   for (const p of seedPeople) {
-    await db.unsafe.insert("Member", { userId: p.userId, name: p.name, hue: p.hue });
+    await db.unsafe.insert("Member", { userId: p.userId, name: p.name });
   }
   const now = Date.now();
   for (const m of seedMessages) {

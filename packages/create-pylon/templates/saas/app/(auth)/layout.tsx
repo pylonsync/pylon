@@ -23,7 +23,7 @@ export default function AuthLayout({ children, auth, response }: LayoutProps) {
     return null;
   }
   return (
-    <div className="grid min-h-screen bg-white lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
+    <div className="grid min-h-svh bg-white lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
       {/* Form side */}
       <div className="flex items-center justify-center px-4 py-12 sm:px-6">
         <div className="w-full max-w-[380px]">

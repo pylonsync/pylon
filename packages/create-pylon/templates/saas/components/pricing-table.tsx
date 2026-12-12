@@ -54,7 +54,7 @@ export function PricingTable({ signedIn }: { signedIn: boolean }) {
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-semibold">{p.name}</h3>
                 {featured && (
-                  <span className="rounded-full bg-brand-soft px-2.5 py-0.5 text-[12px] font-medium text-brand">
+                  <span className="rounded-full border border-zinc-200 px-2.5 py-0.5 text-[12px] font-medium text-zinc-600">
                     {TRIAL_DAYS}-day free trial
                   </span>
                 )}

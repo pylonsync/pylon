@@ -1713,6 +1713,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             ..Default::default()
         }];
@@ -1917,6 +1918,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             ..Default::default()
         }];
@@ -1944,6 +1946,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             ..Default::default()
         }];
@@ -1982,6 +1985,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 ..Default::default()
             }],
@@ -2030,6 +2034,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         }
     }
 

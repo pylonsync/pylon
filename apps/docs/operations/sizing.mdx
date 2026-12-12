@@ -45,7 +45,26 @@ The WS hub `broadcast` number measures the enqueue side. It fans out to 16 shard
 
 The server keeps recent change events in memory, so a client that reconnects can catch up. The ring holds at most 10,000 events and 32 MiB of event data, whichever limit comes first. Events that leave the ring stay in `_pylon_change_log` on disk (SQLite), where a client that is further behind reads them.
 
-Apps that rewrite large rows often, such as a chat transcript updated while a model streams, fill the byte limit first. To change it, set `PYLON_CHANGE_LOG_MEMORY_MB`. `PYLON_CHANGE_LOG_RETAIN` sets how many events stay on disk (default 100,000).
+Apps that rewrite large rows often, such as a chat transcript updated while a model streams, fill the byte limit first. To change it, set `PYLON_CHANGE_LOG_MEMORY_MB`.
+
+### Change log on disk
+
+On the first write after boot, and then at most every 5 minutes while writes continue, the server deletes the oldest events from the on-disk change log. It keeps the newest events that fit both limits:
+
+| Variable | Default | Limit |
+| --- | --- | --- |
+| `PYLON_CHANGE_LOG_RETAIN` | 100,000 | Number of events |
+| `PYLON_CHANGE_LOG_RETAIN_BYTES` | 268,435,456 (256 MiB) | Bytes of stored event data |
+
+Each event stores the row before and after the write. With 25 KB rows, 100,000 events take about 2.4 GB, so the byte limit applies first. A client that is offline for longer than the kept events cover gets a full resync when it reconnects. Raise the limits to cover longer offline periods. Make sure the disk has room for them.
+
+SQLite reuses the space of deleted events for new writes. The database file does not get smaller unless you run `VACUUM`.
+
+### Disk space
+
+After each prune, a SQLite server checks the filesystem that holds the database file. It logs a warning when the filesystem is more than 80% full and an error when it is more than 90% full. The log line includes the change log size and the free space inside the database file. When the filesystem is full, every write fails with `database or disk is full`.
+
+`GET /metrics` reports the same reading in a `disk` object (JSON) or as `pylon_disk_total_bytes`, `pylon_disk_used_bytes`, and `pylon_disk_available_bytes` (Prometheus). Postgres servers do not report it.
 
 ## What these numbers mean for deploy sizing
 

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn, db } from "@pylonsync/react";
 import { createInvite, createOrg, renameOrg } from "@pylonsync/client";
 import { Check, Sparkles } from "lucide-react";
@@ -13,7 +14,7 @@ type Step = "workspace" | "team" | "project" | "plan";
 const ORDER: Step[] = ["workspace", "team", "project", "plan"];
 
 const inputCls =
-  "h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5";
+  "h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 shadow-[0_1px_1px_rgba(0,0,0,0.03)] outline-none transition-[border-color,box-shadow] placeholder:text-zinc-400 focus:border-zinc-400 focus:ring-4 focus:ring-zinc-900/5";
 
 /**
  * Four short steps, each one decision, each skippable after the first:
@@ -132,7 +133,7 @@ export function OnboardingWizard({
   const pro = planById("pro")!;
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-zinc-50 px-6 py-12">
+    <div className="flex min-h-svh items-center justify-center bg-zinc-50 px-6 py-12">
       <div className="w-full max-w-md">
         <div className="mb-8 flex items-center justify-center gap-2">
           <span className="flex size-7 items-center justify-center rounded-lg bg-zinc-900 text-[13px] font-bold text-white">
@@ -180,7 +181,7 @@ export function OnboardingWizard({
                 />
               </label>
               <Button type="submit" className="w-full" disabled={busy || !name.trim() || (askName && !person.trim())}>
-                {busy ? "…" : "Continue"}
+                <BusyLabel busy={busy} idle="Continue" pending="Saving…" />
               </Button>
             </form>
           )}
@@ -209,7 +210,7 @@ export function OnboardingWizard({
                   Skip for now
                 </Button>
                 <Button type="button" className="flex-1" onClick={sendInvites} disabled={busy}>
-                  {busy ? "…" : "Send invites"}
+                  <BusyLabel busy={busy} idle="Send invites" pending="Sending…" />
                 </Button>
               </div>
             </div>
@@ -230,7 +231,7 @@ export function OnboardingWizard({
                 className={inputCls}
               />
               <Button type="submit" className="w-full" disabled={busy || !project.trim()}>
-                {busy ? "…" : "Create project"}
+                <BusyLabel busy={busy} idle="Create project" pending="Creating…" />
               </Button>
               <div className="flex items-center gap-3 text-[12px] text-zinc-400">
                 <span className="h-px flex-1 bg-zinc-200" />
@@ -243,7 +244,7 @@ export function OnboardingWizard({
                 disabled={busy}
                 className="flex w-full items-start gap-3 rounded-xl border border-zinc-200 p-3.5 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-60"
               >
-                <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-700">
                   <Sparkles className="size-4" strokeWidth={1.75} />
                 </span>
                 <span>
@@ -280,7 +281,7 @@ export function OnboardingWizard({
                 ))}
               </ul>
               <Button type="button" className="w-full" onClick={() => void finish(true)} disabled={busy}>
-                {busy ? "…" : pro.cta}
+                <BusyLabel busy={busy} idle={pro.cta} pending="Opening…" />
               </Button>
               <button
                 type="button"
@@ -294,7 +295,7 @@ export function OnboardingWizard({
           )}
 
           {error && (
-            <p className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-700">
+            <p className="mt-4 rounded-lg border border-red-200 bg-white px-3 py-2 text-[13px] text-red-700">
               {error.replace(/^[A-Z_]+:\s*/, "")}
             </p>
           )}

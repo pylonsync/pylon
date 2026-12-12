@@ -103,6 +103,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }
         }
         AppManifest {
@@ -193,6 +194,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             ..Default::default()
         };

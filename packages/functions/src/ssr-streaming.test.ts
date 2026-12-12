@@ -48,6 +48,11 @@ describe("isDevMode (PYLON_DEV_MODE parity with Rust host)", () => {
       expect(isDevMode()).toBe(true);
       set("TRUE");
       expect(isDevMode()).toBe(true);
+      // Surrounding whitespace is trimmed, as in Rust's env_flag.
+      set(" true ");
+      expect(isDevMode()).toBe(true);
+      set(" 1\n");
+      expect(isDevMode()).toBe(true);
       // The bug this guards: a prod machine explicitly set PYLON_DEV_MODE=false,
       // and `if (process.env.PYLON_DEV_MODE)` treated the truthy STRING "false"
       // as dev → injected the live-reload script → EventSource 404-looped on

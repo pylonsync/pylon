@@ -33,7 +33,7 @@ function SetupNotice() {
   const missing = missingSiteConfig();
   if (missing.length === 0) return null;
   return (
-    <div className="border-b border-amber-300 bg-amber-50 px-4 py-3 text-center text-[13px] text-amber-900">
+    <div className="border-b border-zinc-200 bg-zinc-50 px-4 py-3 text-center text-[13px] text-zinc-800">
       Finish <code className="font-mono">lib/site.ts</code> before you publish
       this site. Still blank: {missing.join(", ")}. The privacy policy and
       terms need your details, and a lawyer should read them.

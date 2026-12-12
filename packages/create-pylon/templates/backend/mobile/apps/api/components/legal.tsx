@@ -25,7 +25,7 @@ export function LegalPage({
         {site.company ? ` · ${site.company}` : ""}
       </p>
       {unfinished ? (
-        <p className="mt-8 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] leading-relaxed text-amber-900">
+        <p className="mt-8 rounded-xl border border-zinc-300 bg-zinc-50 px-4 py-3 text-[13px] leading-relaxed text-zinc-800">
           Draft. This text describes what the app in this template actually
           does, which makes it a useful starting point, but it has not been
           reviewed by a lawyer and it does not know your business. Fill in

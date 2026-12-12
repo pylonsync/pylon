@@ -22,10 +22,10 @@ export function PrimaryButton({
   return (
     <Link
       href={href}
-      className={`group inline-flex h-10 items-center gap-2 rounded-full bg-zinc-950 pl-5 pr-4 text-[14px] font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_1px_2px_rgba(0,0,0,0.2)] transition-[background-color,transform] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:bg-zinc-800 active:scale-[0.98] ${className}`}
+      className={`group inline-flex h-10 items-center gap-2 rounded-full bg-zinc-950 pl-5 pr-4 text-[14px] font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_1px_2px_rgba(0,0,0,0.2)] transition-[background-color,transform] duration-150 ease-out-strong hover:bg-zinc-800 active:scale-[0.97] ${className}`}
     >
       {children}
-      <ArrowRight className="size-4 transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:translate-x-0.5" />
+      <ArrowRight className="size-4 transition-transform duration-200 ease-out-strong group-hover:translate-x-0.5" />
     </Link>
   );
 }
@@ -108,7 +108,7 @@ export function FeatureList({ items }: { items: { title: string; body: string }[
     <ul className="grid gap-x-8 gap-y-5 sm:grid-cols-2">
       {items.map((f) => (
         <li key={f.title} className="flex gap-3">
-          <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-brand-soft text-brand">
+          <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-zinc-900">
             <Check className="size-3" strokeWidth={2.5} />
           </span>
           <span>

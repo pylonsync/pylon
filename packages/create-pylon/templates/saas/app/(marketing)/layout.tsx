@@ -46,7 +46,7 @@ function NavDropdown({ label, items }: { label: string; items: MenuItem[] }) {
         <ChevronDown className="size-3.5 text-zinc-400 transition-transform duration-200 group-hover:rotate-180" />
       </button>
       {/* `pt-2` (padding, not margin) bridges the gap so hover doesn't drop. */}
-      <div className="invisible absolute left-0 top-full z-40 w-[340px] translate-y-1 pt-2 opacity-0 transition-all duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:visible group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:visible group-focus-within:translate-y-0 group-focus-within:opacity-100">
+      <div className="invisible absolute left-0 top-full z-40 w-[340px] translate-y-1 pt-2 opacity-0 transition-[opacity,translate,visibility] duration-150 ease-out-strong motion-reduce:translate-y-0 group-hover:visible group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:visible group-focus-within:translate-y-0 group-focus-within:opacity-100">
         <div className="rounded-2xl bg-white p-1.5 shadow-[0_0_0_1px_rgba(0,0,0,0.06),0_24px_60px_-20px_rgba(0,0,0,0.25)]">
           {items.map((it) => (
             <a
@@ -81,7 +81,7 @@ function MobileNav({ signedIn }: { signedIn: boolean }) {
       >
         <Menu className="size-[18px]" strokeWidth={1.75} />
       </summary>
-      <div className="fixed inset-x-0 top-14 z-40 max-h-[calc(100dvh-3.5rem)] overflow-y-auto border-b border-zinc-200 bg-white shadow-[0_24px_48px_-24px_rgba(0,0,0,0.25)]">
+      <div className="fixed inset-x-0 top-[calc(3.5rem+env(safe-area-inset-top,0px))] z-40 max-h-[calc(100dvh-3.5rem-env(safe-area-inset-top,0px))] overflow-y-auto overscroll-contain border-b border-zinc-200 bg-white shadow-[0_24px_48px_-24px_rgba(0,0,0,0.25)]">
         <div className="mx-auto max-w-6xl space-y-6 px-4 py-6">
           <MobileGroup title="Product" items={PRODUCT_MENU} />
           <MobileGroup title="Resources" items={RESOURCES_MENU} />
@@ -158,8 +158,8 @@ export default function MarketingLayout({ children, auth }: LayoutProps) {
   const signedIn = Boolean(auth?.user_id);
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-zinc-950/[0.06] bg-white/75 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
+      <header className="sticky top-0 z-30 border-b border-zinc-950/[0.06] bg-white/75 pt-[env(safe-area-inset-top,0px)] backdrop-blur-xl">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6">
           <div className="flex items-center gap-6">
             <Logo />
             <nav className="hidden items-center md:flex">

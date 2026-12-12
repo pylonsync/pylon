@@ -63,7 +63,7 @@ export function AgencyDashboard({ userEmail }: { userEmail: string }) {
   }, []);
 
   if (error) {
-    return <div className="rounded-xl border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-700">{error}</div>;
+    return <div className="rounded-xl border border-red-200 bg-white px-5 py-4 text-sm text-red-700">{error}</div>;
   }
   if (authorized === null) return <Skeleton />;
   if (!authorized) return <OwnerOnly email={userEmail} />;
@@ -342,7 +342,7 @@ function WorkPanel() {
                       <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-500">draft</span>
                     ) : null}
                     {p.selected && p.published ? (
-                      <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">featured</span>
+                      <span className="rounded border border-zinc-200 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">featured</span>
                     ) : null}
                   </div>
                   <div className="mt-0.5 truncate text-[12.5px] text-zinc-500">
@@ -388,7 +388,7 @@ function WorkPanel() {
                     type="button"
                     disabled={busyId === p.id}
                     onClick={() => remove(p)}
-                    className="rounded-md p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-red-600 disabled:opacity-50"
                     title="Delete"
                     aria-label="Delete"
                   >
@@ -547,7 +547,7 @@ function ClientsPanel() {
         action={<NewButton onClick={() => setEditing("new")}>New client</NewButton>}
       />
       {note ? (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-800">{note}</div>
+        <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-[13px] text-zinc-700">{note}</div>
       ) : null}
 
       <Card title="Contacts" count={clients.length}>
@@ -576,7 +576,7 @@ function ClientsPanel() {
                     type="button"
                     disabled={busyId === c.id}
                     onClick={() => remove(c)}
-                    className="rounded-md p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-red-600 disabled:opacity-50"
                     title="Delete"
                     aria-label="Delete"
                   >
@@ -787,7 +787,7 @@ function InvoicesPanel() {
                     type="button"
                     disabled={busyId === inv.id}
                     onClick={() => remove(inv)}
-                    className="rounded-md p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                    className="rounded-md p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-red-600 disabled:opacity-50"
                     title="Delete"
                     aria-label="Delete"
                   >
@@ -1100,7 +1100,7 @@ function InvoiceForm({
   return (
     <Modal title={initial ? "Edit invoice" : "New invoice"} onClose={onClose} onSubmit={save} saving={saving} error={err}>
       {noClients ? (
-        <p className="rounded-lg bg-amber-50 px-3 py-2 text-[13px] text-amber-800">
+        <p className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] text-zinc-700">
           Add a client first. An invoice needs someone to bill.
         </p>
       ) : null}
@@ -1159,7 +1159,7 @@ function InvoiceForm({
                 type="button"
                 onClick={() => removeItem(i)}
                 disabled={items.length === 1}
-                className="shrink-0 rounded-md px-2 py-1 text-[13px] text-zinc-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-30"
+                className="shrink-0 rounded-md px-2 py-1 text-[13px] text-zinc-400 hover:bg-zinc-100 hover:text-red-600 disabled:opacity-30"
                 title="Remove line"
                 aria-label="Remove line"
               >
@@ -1281,26 +1281,32 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
   );
 }
 
-// One pill component for every status across the dashboard, tone-mapped by kind.
+// One pill component for every status across the dashboard. The pill is
+// neutral; a dot carries the status color.
 function Pill({ kind, status }: { kind: "inquiry" | "client" | "invoice"; status: string }) {
-  const tones: Record<string, string> = {
+  const dots: Record<string, string> = {
     // inquiry
-    new: "bg-amber-50 text-amber-700",
-    booked: "bg-green-50 text-green-700",
-    declined: "bg-zinc-100 text-zinc-400",
+    new: "bg-amber-500",
+    booked: "bg-green-500",
+    declined: "bg-zinc-300",
     // client
-    prospect: "bg-blue-50 text-blue-700",
-    active: "bg-green-50 text-green-700",
-    past: "bg-zinc-100 text-zinc-500",
+    prospect: "bg-blue-500",
+    active: "bg-green-500",
+    past: "bg-zinc-300",
     // invoice
-    draft: "bg-zinc-100 text-zinc-500",
-    sent: "bg-blue-50 text-blue-700",
-    paid: "bg-green-50 text-green-700",
-    overdue: "bg-red-50 text-red-700",
+    draft: "bg-zinc-300",
+    sent: "bg-blue-500",
+    paid: "bg-green-500",
+    overdue: "bg-red-500",
   };
   const label = kind === "inquiry" && status === "new" ? "new lead" : status;
+  return <StatusDotPill dot={dots[status] ?? "bg-zinc-300"} label={label} />;
+}
+
+function StatusDotPill({ dot, label }: { dot: string; label: string }) {
   return (
-    <span className={"rounded-full px-2 py-0.5 text-[10px] font-medium capitalize " + (tones[status] ?? "bg-zinc-100 text-zinc-500")}>
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium capitalize text-zinc-600">
+      <span aria-hidden className={"size-1.5 rounded-full " + dot} />
       {label}
     </span>
   );

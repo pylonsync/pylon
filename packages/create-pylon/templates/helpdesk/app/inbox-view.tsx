@@ -96,7 +96,7 @@ export function InboxView({
                   className={
                     "flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] transition-colors " +
                     (unassigned
-                      ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                      ? "border-foreground/30 bg-muted font-medium text-foreground"
                       : "border-border text-muted-foreground hover:text-foreground")
                   }
                 >

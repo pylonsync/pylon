@@ -3,7 +3,7 @@
 import React from "react";
 import { Link } from "@pylonsync/react";
 import { MarketProvider, useAuth } from "./MarketProvider";
-import { avatarColor, initials } from "./market";
+import { initials } from "./market";
 
 // Sign-in state for the header. Signed out: a link to the dashboard, which
 // shows the prefilled demo sign-in. Signed in: an avatar and a sign-out button.
@@ -25,8 +25,7 @@ function Nav() {
         href="/me"
         aria-label={`Your market (${identity.name})`}
         title={identity.name}
-        className="grid size-9 place-items-center rounded-full text-xs font-semibold text-white"
-        style={{ background: avatarColor(identity.name) }}
+        className="grid size-9 place-items-center rounded-full bg-muted text-xs font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--color-border)]"
       >
         {initials(identity.name)}
       </Link>

@@ -3,7 +3,6 @@ import {
   cleanName,
   dayLabel,
   groupMessages,
-  guestHue,
   guestName,
   initials,
   sortMessages,
@@ -22,17 +21,13 @@ const at = (iso: string, authorId = "a", id = iso, channelId = "c1"): ChatMessag
 });
 
 describe("guest identity", () => {
-  test("the same id always gets the same name and hue", () => {
+  test("the same id always gets the same name", () => {
     expect(guestName("guest_abc")).toBe(guestName("guest_abc"));
-    expect(guestHue("guest_abc")).toBe(guestHue("guest_abc"));
   });
 
-  test("names are two words and hues are angles", () => {
+  test("names are two words", () => {
     for (const id of ["guest_1", "guest_2", "guest_ffff", "u_42"]) {
       expect(guestName(id)).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
-      const hue = guestHue(id);
-      expect(hue).toBeGreaterThanOrEqual(0);
-      expect(hue).toBeLessThan(360);
     }
   });
 });

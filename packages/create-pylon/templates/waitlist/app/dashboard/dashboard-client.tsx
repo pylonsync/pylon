@@ -52,7 +52,7 @@ export function WaitlistDashboard({ userEmail }: { userEmail: string }) {
   if (denied) return <OwnerOnly email={userEmail} />;
   if (error) {
     return (
-      <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300">
+      <div className="rounded-lg border border-red-500/30 bg-transparent px-5 py-4 text-sm text-red-300">
         {error}
       </div>
     );

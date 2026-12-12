@@ -8,3 +8,12 @@ import { twMerge } from "tailwind-merge";
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
+
+// One fixed locale, so the server render and the browser print the same
+// string and hydration matches.
+const COUNT_FORMAT = new Intl.NumberFormat("en-US");
+
+/** A count with thousands separators: 1284 → "1,284". */
+export function formatCount(n: number): string {
+  return COUNT_FORMAT.format(n);
+}

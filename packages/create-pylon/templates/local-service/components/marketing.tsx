@@ -34,7 +34,7 @@ export function FeatureGrid({
       {items.map((f) => (
         <div key={f.title}>
           {f.icon ? (
-            <span className="flex size-9 items-center justify-center rounded-lg bg-brand-soft text-brand">
+            <span className="flex size-9 items-center justify-center rounded-lg border border-zinc-200 text-zinc-700">
               {f.icon}
             </span>
           ) : null}

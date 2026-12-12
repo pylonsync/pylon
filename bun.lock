@@ -501,6 +501,10 @@
       "bin": {
         "create-pylon": "./bin/create-pylon.js",
       },
+      "devDependencies": {
+        "clsx": "^2.1.1",
+        "tailwind-merge": "^2.5.0",
+      },
     },
     "packages/functions": {
       "name": "@pylonsync/functions",
@@ -1770,6 +1774,8 @@
     "@pylon-site/www/@pylonsync/react": ["@pylonsync/react@0.7.0", "", { "dependencies": { "@pylonsync/sdk": "0.7.0", "@pylonsync/sync": "0.7.0" }, "peerDependencies": { "react": ">=19.0.0" } }, "sha512-AG0yX4HfEGeGLn8c7zjVwK9dI13Gy7SG3hvNDsUcn7v/tR9eY//kvUtaEHl2QKpDczMk0RcBuAcjQGsNNHufqQ=="],
 
     "@pylon-site/www/@pylonsync/sdk": ["@pylonsync/sdk@0.7.0", "", {}, "sha512-MB1C09/f4pCdMASE4QR5l2CGnAtwDx/AWgZISJo99RyjiZuIY2bP/lFr2O2rwpmyGYPmcu4MUsbEbnxLRJs0AA=="],
+
+    "@pylonsync/create-pylon/tailwind-merge": ["tailwind-merge@2.6.2", "", {}, "sha512-o2TX9QB8K2cfaJYgMwv96uAUQK5SqpRJHD2vGDK5nyF/tk9PQTZFpwgsDsySQjlIbYdZ6ZDkk5W+bSuWSe92AA=="],
 
     "@react-native/dev-middleware/ws": ["ws@7.5.14", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": "^5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-u9Oi2nQ8SZnTUAf6spLLKF5TyqoG3Nbbrd4ai6Sjo4P24bycDewhQqtNMIg4bFpnpH/TD4qk4IuAVhT0HIIqug=="],
 

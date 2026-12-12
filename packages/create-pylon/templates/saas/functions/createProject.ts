@@ -1,5 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
-import { normalizeProjectName } from "../lib/projects";
+import { MAX_DESCRIPTION, normalizeProjectDescription, normalizeProjectName } from "../lib/projects";
 import { canCreateProject, planFromSubscriptions } from "../lib/plans";
 
 // createProject — the free-tier cap lives here, on the server. The Project
@@ -19,6 +19,10 @@ export default mutation<
     const name = normalizeProjectName(args.name);
     if (!name) {
       throw ctx.error("INVALID_ARGS", "Project name must be 1–80 characters.");
+    }
+    const description = normalizeProjectDescription(args.description);
+    if (description === null) {
+      throw ctx.error("INVALID_ARGS", `Project description must be ${MAX_DESCRIPTION} characters or fewer.`);
     }
     // Any member of the workspace may create a project. Fails closed.
     await ctx.requireMember(args.orgId);
@@ -43,7 +47,7 @@ export default mutation<
       orgId: args.orgId,
       name,
       status: "active",
-      ...(args.description?.trim() ? { description: args.description.trim() } : {}),
+      ...(description ? { description } : {}),
     })) as string;
     return { id };
   },

@@ -21,6 +21,7 @@ pylon-realtime = { path = "../realtime", version = "0.22.88" }  # x-release-plea
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+url = { workspace = true }
 # Used by /api/auth/passkey/* endpoints to base64url-decode
 # the credentialId / authenticatorData / clientDataJSON / signature
 # bytes the WebAuthn frontend serializes.

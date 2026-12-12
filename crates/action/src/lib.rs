@@ -119,6 +119,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                         ManifestField {
                             name: "authorId".into(),
@@ -133,6 +134,7 @@ mod tests {
                             encrypted: false,
                             sync_omit: false,
                             max_length: None,
+                            unsearchable: false,
                         },
                     ],
                     ..Default::default()
@@ -152,6 +154,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     }],
                     ..Default::default()
                 },
@@ -207,6 +210,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 },
                 ManifestField {
                     name: "y".into(),
@@ -221,6 +225,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 },
             ],
             ..Default::default()

@@ -309,8 +309,13 @@ function Row({
 function StatusTag({ status }: { status: string }) {
   if (status === "confirmed") return null;
   const label = status === "pending" ? "To confirm" : "Cancelled";
-  const tone = status === "pending" ? "bg-brand/20 text-[#f3b58c]" : "bg-white/10 text-[var(--cream-2)]";
-  return <span className={"rounded-full px-2 py-0.5 text-[11px] font-medium " + tone}>{label}</span>;
+  // A neutral pill; a brand dot marks a booking that needs an answer.
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-medium text-[var(--cream-2)]">
+      {status === "pending" ? <span aria-hidden className="size-1.5 rounded-full bg-brand" /> : null}
+      {label}
+    </span>
+  );
 }
 
 // Setup notes for the owner live here, not on the public site.

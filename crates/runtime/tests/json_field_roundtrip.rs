@@ -23,6 +23,7 @@ fn field(name: &str, ftype: &str, optional: bool) -> ManifestField {
         encrypted: false,
         sync_omit: false,
         max_length: None,
+        unsearchable: false,
     }
 }
 

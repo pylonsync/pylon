@@ -43,7 +43,7 @@ export function ProvisionWorkspace() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-zinc-50 px-6 text-center">
+    <div className="flex min-h-svh flex-col items-center justify-center gap-4 bg-zinc-50 px-6 text-center">
       {error ? (
         <>
           <p className="max-w-sm text-sm text-red-700">{error}</p>

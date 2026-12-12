@@ -47,17 +47,22 @@ function Thumb({ listing, className }: { listing?: Listing; className?: string }
   );
 }
 
+// A neutral pill; the dot carries the status color.
 function StatusTag({ status }: { status: string }) {
+  const dot =
+    status === "pending"
+      ? "bg-signal"
+      : status === "accepted" || status === "sold"
+        ? "bg-success"
+        : null;
   return (
     <span
       className={cn(
-        "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize",
-        status === "pending" && "bg-signal/12 text-signal-foreground",
-        (status === "accepted" || status === "sold") && "bg-success/14 text-success-foreground",
-        status === "declined" && "bg-muted text-muted-foreground",
-        status === "active" && "bg-muted text-foreground",
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-semibold capitalize",
+        status === "declined" ? "text-muted-foreground" : "text-foreground",
       )}
     >
+      {dot ? <span aria-hidden="true" className={cn("size-1.5 rounded-full", dot)} /> : null}
       {status === "active" ? "Listed" : status}
     </span>
   );

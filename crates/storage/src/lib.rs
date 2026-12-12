@@ -969,6 +969,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 indexes: vec![],
                 relations: vec![],
@@ -1083,6 +1084,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -1118,6 +1120,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         let plan = DiffAdapter { from: old }.plan_schema(&new).unwrap();
         assert!(plan.operations.iter().any(|op| matches!(
@@ -1159,6 +1162,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
 
         let adapter = DiffAdapter { from: old };
@@ -1408,6 +1412,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "name".into(),
@@ -1422,6 +1427,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 indexes: vec![],
@@ -1493,6 +1499,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 indexes: vec![ManifestIndex {
                     name: "by_email".into(),
@@ -1597,6 +1604,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "plan".into(),
@@ -1611,6 +1619,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -1718,6 +1727,7 @@ mod tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 // Manifest dropped the old_idx entry.
                 indexes: vec![],
@@ -1865,6 +1875,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             indexes: vec![],
             relations: vec![],

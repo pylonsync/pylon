@@ -10839,6 +10839,7 @@ mod privileged_user_write_tests {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 }],
                 ..Default::default()
             }],

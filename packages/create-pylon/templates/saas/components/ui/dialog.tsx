@@ -23,7 +23,7 @@ function DialogBackdrop({
   return (
     <DialogBackdropPart
       className={cn(
-        "fixed inset-0 z-50 bg-black/50 transition-opacity duration-200 data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+        "fixed inset-0 z-50 bg-black/50 transition-opacity duration-200 ease-out-strong data-ending-style:duration-150 data-starting-style:opacity-0 data-ending-style:opacity-0",
         className,
       )}
       {...props}
@@ -48,7 +48,9 @@ function DialogContent({
       <DialogContentPart
         className={cn(
           "fixed inset-0 z-50 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg gap-4 overflow-y-auto overscroll-contain rounded-xl border bg-background p-6 text-foreground shadow-lg outline-none",
-          "transition-[opacity,scale] duration-200 data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-95 data-ending-style:opacity-0 motion-reduce:transition-none",
+          "transition-[opacity,scale] duration-200 ease-out-strong data-ending-style:duration-150 data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-95 data-ending-style:opacity-0",
+          // Reduced motion: the panel fades without scaling.
+          "motion-reduce:transition-opacity motion-reduce:data-starting-style:scale-100 motion-reduce:data-ending-style:scale-100",
           className,
         )}
         {...props}

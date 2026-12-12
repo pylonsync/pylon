@@ -487,6 +487,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }
         }
         AppManifest {
@@ -704,6 +705,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
         manifest.entities[0].fields.push(ManifestField {
             name: "stripeCustomerId".into(),
@@ -718,6 +720,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         });
 
         manifest.actions.push(ManifestAction {
@@ -735,6 +738,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             }],
             ..Default::default()
         });

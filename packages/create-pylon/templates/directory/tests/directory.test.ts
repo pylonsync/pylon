@@ -8,8 +8,7 @@ describe("monogram", () => {
     expect(monogram("Tidepool DB").letters).toBe("TD");
     expect(monogram("Keyloft").letters).toBe("Ke");
   });
-  test("the tint is stable for a name", () => {
-    expect(monogram("Keyloft")).toEqual(monogram("Keyloft"));
+  test("surrounding whitespace does not change the letters", () => {
     expect(monogram("  Keyloft ")).toEqual(monogram("Keyloft"));
   });
 });

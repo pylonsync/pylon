@@ -1180,6 +1180,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "displayName".into(),
@@ -1194,6 +1195,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                     ManifestField {
                         name: "age".into(),
@@ -1208,6 +1210,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -1665,6 +1668,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     }],
                     indexes: vec![],
                     relations: vec![],
@@ -1688,6 +1692,7 @@ mod tests {
                         encrypted: false,
                         sync_omit: false,
                         max_length: None,
+                        unsearchable: false,
                     }],
                     indexes: vec![],
                     relations: vec![],

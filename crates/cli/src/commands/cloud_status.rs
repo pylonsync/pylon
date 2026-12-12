@@ -60,6 +60,16 @@ struct ShardStats {
     subscribers: u64,
 }
 
+/// Filesystem that holds the SQLite database. Absent on Postgres apps and
+/// on servers before the field existed.
+#[derive(Deserialize)]
+struct Disk {
+    used_bytes: u64,
+    total_bytes: u64,
+    #[serde(default)]
+    used_percent: f64,
+}
+
 #[derive(Deserialize)]
 struct Metrics {
     #[serde(default)]
@@ -69,6 +79,8 @@ struct Metrics {
     realtime: Option<Realtime>,
     /// Absent when the app runs no shards.
     shards: Option<Vec<Shard>>,
+    #[serde(default)]
+    disk: Option<Disk>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +176,11 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
                 "count": s.len(),
                 "subscribers": shard_subscribers(s),
             })),
+            "disk": m.disk.as_ref().map(|d| serde_json::json!({
+                "used_bytes": d.used_bytes,
+                "total_bytes": d.total_bytes,
+                "used_percent": d.used_percent,
+            })),
         });
         println!("{}", serde_json::to_string(&out).unwrap_or_default());
         return ExitCode::Ok;
@@ -197,7 +214,24 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
             shard_subscribers(s)
         );
     }
+    if let Some(d) = &m.disk {
+        println!("  Disk:     {}", fmt_disk(d));
+    }
     ExitCode::Ok
+}
+
+fn fmt_disk(d: &Disk) -> String {
+    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mut line = format!(
+        "{:.1} GiB used of {:.1} GiB ({:.1}%)",
+        gib(d.used_bytes),
+        gib(d.total_bytes),
+        d.used_percent
+    );
+    if d.used_percent > 90.0 {
+        line.push_str(" · writes fail when the disk is full");
+    }
+    line
 }
 
 fn shard_subscribers(shards: &[Shard]) -> u64 {
@@ -228,4 +262,34 @@ fn resolve_project(creds: &Credentials, slug: &str) -> Result<ProjectForCli, Str
     }
     post_json(creds, "/api/fn/getProjectForCli", &Args { slug })
         .map_err(|e| format!("Could not resolve project \"{slug}\": {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_reads_from_metrics_and_formats() {
+        let m: Metrics = serde_json::from_value(serde_json::json!({
+            "requests": {"total": 0, "ok": 0, "error": 0},
+            "disk": {
+                "path": "/data/pylon.db",
+                "total_bytes": 3_221_225_472u64,
+                "used_bytes": 3_113_851_290u64,
+                "available_bytes": 107_374_182u64,
+                "used_percent": 96.7,
+            },
+        }))
+        .unwrap();
+        let d = m.disk.as_ref().unwrap();
+        assert_eq!(
+            fmt_disk(d),
+            "2.9 GiB used of 3.0 GiB (96.7%) · writes fail when the disk is full"
+        );
+        let old: Metrics = serde_json::from_value(serde_json::json!({
+            "requests": {"total": 0, "ok": 0, "error": 0},
+        }))
+        .unwrap();
+        assert!(old.disk.is_none());
+    }
 }

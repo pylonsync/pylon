@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn } from "@pylonsync/react";
 import { listOrgMembers, type OrgMember } from "@pylonsync/client";
 import { CalendarDays, Plus, Trash2 } from "lucide-react";
@@ -34,10 +35,14 @@ import {
   type TaskRow,
   type TaskStatus,
 } from "@/lib/tasks";
-import { useLiveRows } from "@/lib/use-live";
+import { useLiveRows, usePreview } from "@/lib/use-live";
+import { formatCount } from "@/lib/utils";
 import { errorText, inputCls, type Project } from "./projects-client";
 
 type Member = { userId: string; name: string };
+
+/** Cards a column shows before its "Show all" button. */
+const COLUMN_LIMIT = 50;
 
 // A project's task board: one column per status. Tasks start from the server
 // render and stay live, so a change made in another tab or by a teammate
@@ -56,16 +61,25 @@ export function Board({
   today: string;
 }) {
   const all = useLiveRows<TaskRow>("Task", initialTasks, tenantId);
-  const tasks = all.filter((t) => t.projectId === project.id);
+  const preview = usePreview();
+  const nextPreviewId = useRef(0);
+  const [previewTasks, setPreviewTasks] = useState<TaskRow[]>(initialTasks);
+  useEffect(() => {
+    setPreviewTasks(initialTasks);
+  }, [initialTasks]);
+  const tasks = (preview ? previewTasks : all).filter((t) => t.projectId === project.id);
   const [members, setMembers] = useState<Member[]>([]);
   const [editing, setEditing] = useState<TaskRow | null>(null);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Set<TaskStatus>>(() => new Set());
   const pr = progressOf(tasks);
 
   // Names for the assignee picker. The roster endpoint joins each member's
-  // email and name on the server.
+  // email and name on the server. A fixture preview has no real workspace to
+  // read.
   useEffect(() => {
+    if (preview) return;
     let alive = true;
     listOrgMembers(tenantId)
       .then((rows: OrgMember[]) => {
@@ -76,10 +90,20 @@ export function Board({
     return () => {
       alive = false;
     };
-  }, [tenantId]);
+  }, [tenantId, preview]);
 
   async function setStatus(t: TaskRow, status: string) {
     setError(null);
+    if (preview) {
+      setPreviewTasks((prev) =>
+        prev.map((row) =>
+          row.id === t.id
+            ? { ...row, status, completedAt: status === "done" ? `${today}T12:00:00Z` : null }
+            : row,
+        ),
+      );
+      return;
+    }
     try {
       await callFn("updateTask", { taskId: t.id, status });
     } catch (err) {
@@ -91,11 +115,11 @@ export function Board({
     <div className="-mx-4 sm:-mx-6 md:-mx-8">
       <div className="flex flex-wrap items-start justify-between gap-4 px-4 sm:px-6 md:px-8">
         <div className="flex min-w-0 items-start gap-3">
-          <ProjectMark id={project.id} name={project.name} className="mt-0.5 size-9 text-[12px]" />
+          <ProjectMark name={project.name} className="mt-0.5 size-9 text-[12px]" />
           <div className="min-w-0">
             <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-zinc-900">{project.name}</h1>
             {project.description ? (
-              <p className="mt-0.5 max-w-xl text-[13.5px] text-zinc-500">{project.description}</p>
+              <p className="mt-0.5 max-w-xl text-[13.5px] text-zinc-500 [overflow-wrap:anywhere]">{project.description}</p>
             ) : null}
           </div>
         </div>
@@ -121,28 +145,38 @@ export function Board({
         <div className="grid grid-cols-1 gap-3 px-4 sm:px-6 md:min-w-[880px] md:grid-cols-4 md:px-8">
           {TASK_STATUSES.map((status) => {
             const col = tasks.filter((t) => t.status === status).sort(compareTasks);
+            const shown = expanded.has(status) ? col : col.slice(0, COLUMN_LIMIT);
             return (
               <section key={status} className="flex flex-col rounded-xl bg-zinc-50 p-1.5 md:min-h-[320px]">
                 <header className="flex items-center gap-2 px-2 pb-2 pt-1.5">
                   <StatusIcon status={status} />
                   <h2 className="text-[13px] font-medium text-zinc-800">{STATUS_LABEL[status]}</h2>
-                  <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">{col.length}</span>
+                  <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">{formatCount(col.length)}</span>
                   <button
                     type="button"
                     aria-label={`Add a task to ${STATUS_LABEL[status]}`}
                     onClick={() => setAdding(status)}
-                    className="ml-auto flex size-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-700"
+                    className="ml-auto flex size-6 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-700 active:bg-zinc-200"
                   >
                     <Plus className="size-3.5" />
                   </button>
                 </header>
                 <ul className="flex flex-col gap-1.5">
-                  {col.map((t) => (
+                  {shown.map((t) => (
                     <li key={t.id}>
                       <TaskCard task={t} today={today} onOpen={() => setEditing(t)} onStatus={(s) => void setStatus(t, s)} />
                     </li>
                   ))}
                 </ul>
+                {shown.length < col.length ? (
+                  <button
+                    type="button"
+                    onClick={() => setExpanded((prev) => new Set(prev).add(status))}
+                    className="mt-1.5 h-8 rounded-lg text-[12.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-800"
+                  >
+                    Show all {formatCount(col.length)}
+                  </button>
+                ) : null}
               </section>
             );
           })}
@@ -155,6 +189,56 @@ export function Board({
         task={editing ?? undefined}
         initialStatus={adding ?? "todo"}
         members={members}
+        onPreviewSave={
+          preview
+            ? (draft) => {
+                const assigneeName =
+                  members.find((m) => m.userId === draft.assigneeId)?.name ??
+                  (draft.assigneeId && draft.assigneeId === editing?.assigneeId
+                    ? editing.assigneeName
+                    : null);
+                setPreviewTasks((prev) => {
+                  if (draft.taskId) {
+                    return prev.map((row) =>
+                      row.id === draft.taskId
+                        ? {
+                            ...row,
+                            title: draft.title,
+                            status: draft.status,
+                            priority: draft.priority,
+                            assigneeId: draft.assigneeId || null,
+                            assigneeName: draft.assigneeId ? assigneeName : null,
+                            dueDate: draft.dueDate || null,
+                            completedAt: draft.status === "done" ? `${today}T12:00:00Z` : null,
+                          }
+                        : row,
+                    );
+                  }
+                  const created: TaskRow = {
+                    id: `preview-task-${++nextPreviewId.current}`,
+                    orgId: tenantId,
+                    projectId: project.id,
+                    title: draft.title,
+                    status: draft.status,
+                    priority: draft.priority,
+                    assigneeId: draft.assigneeId || null,
+                    assigneeName: draft.assigneeId ? assigneeName : null,
+                    dueDate: draft.dueDate || null,
+                    completedAt: draft.status === "done" ? `${today}T12:00:00Z` : null,
+                    createdAt: `${today}T12:00:00Z`,
+                  };
+                  return [created, ...prev];
+                });
+              }
+            : undefined
+        }
+        onPreviewDelete={
+          preview
+            ? (taskId) => {
+                setPreviewTasks((prev) => prev.filter((row) => row.id !== taskId));
+              }
+            : undefined
+        }
         onClose={() => {
           setAdding(null);
           setEditing(null);
@@ -200,7 +284,7 @@ function TaskCard({
           type="button"
           onClick={onOpen}
           className={
-            "min-w-0 flex-1 text-left text-[13px] leading-snug after:absolute after:inset-0 after:content-[''] " +
+            "min-w-0 flex-1 text-left text-[13px] leading-snug [overflow-wrap:anywhere] after:absolute after:inset-0 after:content-[''] " +
             (done ? "text-zinc-400" : "text-zinc-800")
           }
         >
@@ -212,7 +296,7 @@ function TaskCard({
         <DueLabel due={task.dueDate} today={today} done={done} />
         <span className="ml-auto">
           {task.assigneeId ? (
-            <Avatar id={task.assigneeId} name={task.assigneeName || "Member"} size="xs" />
+            <Avatar name={task.assigneeName || "Member"} size="xs" />
           ) : (
             <EmptyAvatar size="xs" />
           )}
@@ -229,6 +313,8 @@ function TaskDialog({
   task,
   initialStatus,
   members,
+  onPreviewSave,
+  onPreviewDelete,
   onClose,
 }: {
   open: boolean;
@@ -236,6 +322,15 @@ function TaskDialog({
   task?: TaskRow;
   initialStatus: TaskStatus;
   members: Member[];
+  onPreviewSave?: (draft: {
+    taskId?: string;
+    title: string;
+    status: string;
+    priority: string;
+    assigneeId: string;
+    dueDate: string;
+  }) => void;
+  onPreviewDelete?: (taskId: string) => void;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState("");
@@ -265,6 +360,18 @@ function TaskDialog({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) return;
+    if (onPreviewSave) {
+      onPreviewSave({
+        taskId: task?.id,
+        title: title.trim(),
+        status,
+        priority,
+        assigneeId,
+        dueDate,
+      });
+      onClose();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -290,6 +397,11 @@ function TaskDialog({
 
   async function remove() {
     if (!task) return;
+    if (onPreviewDelete) {
+      onPreviewDelete(task.id);
+      onClose();
+      return;
+    }
     setBusy(true);
     try {
       await callFn("deleteTask", { taskId: task.id });
@@ -386,7 +498,7 @@ function TaskDialog({
                 Cancel
               </Button>
               <Button type="submit" size="sm" disabled={busy || !title.trim()}>
-                {busy ? "Saving…" : task ? "Save changes" : "Create task"}
+                <BusyLabel busy={busy} idle={task ? "Save changes" : "Create task"} pending="Saving…" />
               </Button>
             </div>
           </DialogFooter>

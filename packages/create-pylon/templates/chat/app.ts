@@ -13,7 +13,7 @@ import {
 //
 //   • Channel: a room in the sidebar (#general, #launch, …). Created by the
 //              seed; clients can read but not write.
-//   • Member:  a display name + avatar hue per user, including guests. Written
+//   • Member:  a display name per user, including guests. Written
 //              only by the joinChat / renameMember functions, which take the
 //              user id from the session.
 //   • Message: one chat line. `authorId: field.owner()` stamps the sender from
@@ -36,8 +36,6 @@ const Channel = entity(
 const Member = entity("Member", {
   userId: field.string().unique(),
   name: field.string(),
-  // Avatar color, as an OKLCH hue angle (0–359).
-  hue: field.int(),
   createdAt: field.datetime().defaultNow(),
 });
 
@@ -66,7 +64,7 @@ const channelPolicy = policy({
   allowDelete: "false",
 });
 
-// Names and avatar hues are public so every message can show its author.
+// Names are public so every message can show its author.
 // Writes go through joinChat / renameMember, which validate the name and use
 // the caller's session id.
 const memberPolicy = policy({

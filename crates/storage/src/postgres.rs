@@ -2970,6 +2970,7 @@ mod tests {
             encrypted: false,
             sync_omit: false,
             max_length: None,
+            unsearchable: false,
         };
         AppManifest {
             required_env: Vec::new(),
@@ -3380,6 +3381,7 @@ mod tests {
                 encrypted: false,
                 sync_omit: false,
                 max_length: None,
+                unsearchable: false,
             });
         assert_ne!(base, schema_fingerprint(&added_field), "new column");
 

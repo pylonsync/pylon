@@ -51,6 +51,7 @@ fn test_manifest() -> AppManifest {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 },
                 ManifestField {
                     name: "done".into(),
@@ -65,6 +66,7 @@ fn test_manifest() -> AppManifest {
                     encrypted: false,
                     sync_omit: false,
                     max_length: None,
+                    unsearchable: false,
                 },
             ],
             indexes: vec![],
