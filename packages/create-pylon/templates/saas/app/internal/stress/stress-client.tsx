@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import { DashboardShell } from "@/components/dashboard-shell";
 import { Overview } from "@/app/dashboard/overview-client";
 import { ProjectsPage } from "@/app/dashboard/projects-client";
@@ -37,7 +37,10 @@ export function StressView({
   /** `YYYY-MM-DD` from the server render, so both renders build the same rows. */
   today: string;
 }) {
-  const data = stressData(dataset, new Date(`${today}T12:00:00Z`));
+  const data = useMemo(
+    () => stressData(dataset, new Date(`${today}T12:00:00Z`)),
+    [dataset, today],
+  );
   const tenantId = data.projects[0]?.orgId ?? "stress-org";
   const boardProject = data.projects.find((p) => p.status !== "archived");
   const title =

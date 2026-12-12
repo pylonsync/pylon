@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn, Link } from "@pylonsync/react";
 import { Archive, ArchiveRestore, Check, FolderPlus, Pencil, Plus, Trash2 } from "lucide-react";
@@ -17,7 +17,7 @@ import { Avatar, Progress, ProjectMark } from "@/components/task-ui";
 import { FREE_PROJECT_LIMIT, TRIAL_DAYS, planById } from "@/lib/plans";
 import { MAX_DESCRIPTION } from "@/lib/projects";
 import { progressOf, type TaskRow } from "@/lib/tasks";
-import { useLiveRows } from "@/lib/use-live";
+import { useLiveRows, usePreview } from "@/lib/use-live";
 
 export interface Project {
   id: string;
@@ -55,7 +55,14 @@ export function ProjectsPage({
   projects: Project[];
   tasks: TaskRow[];
 }) {
-  const projects = useLiveRows<Project>("Project", initialProjects, tenantId);
+  const liveProjects = useLiveRows<Project>("Project", initialProjects, tenantId);
+  const preview = usePreview();
+  const nextPreviewId = useRef(0);
+  const [previewProjects, setPreviewProjects] = useState<Project[]>(initialProjects);
+  useEffect(() => {
+    setPreviewProjects(initialProjects);
+  }, [initialProjects]);
+  const projects = preview ? previewProjects : liveProjects;
   const tasks = useLiveRows<TaskRow>("Task", initialTasks, tenantId);
   const [view, setView] = useState<"active" | "archived">("active");
   const [creating, setCreating] = useState(false);
@@ -80,6 +87,10 @@ export function ProjectsPage({
 
   async function setStatus(p: Project, status: "active" | "archived") {
     setError(null);
+    if (preview) {
+      setPreviewProjects((prev) => prev.map((row) => (row.id === p.id ? { ...row, status } : row)));
+      return;
+    }
     try {
       await callFn("setProjectStatus", { projectId: p.id, status });
     } catch (err) {
@@ -93,6 +104,10 @@ export function ProjectsPage({
     const detail = count > 0 ? ` and its ${count} ${count === 1 ? "task" : "tasks"}` : "";
     if (!window.confirm(`Delete ${p.name}${detail}? This can't be undone.`)) return;
     setError(null);
+    if (preview) {
+      setPreviewProjects((prev) => prev.filter((row) => row.id !== p.id));
+      return;
+    }
     try {
       await callFn("deleteProject", { projectId: p.id });
     } catch (err) {
@@ -206,6 +221,23 @@ export function ProjectsPage({
         open={creating}
         onClose={() => setCreating(false)}
         orgId={tenantId}
+        onPreviewSave={
+          preview
+            ? ({ name, description }) => {
+                setPreviewProjects((prev) => [
+                  {
+                    id: `preview-project-${++nextPreviewId.current}`,
+                    orgId: tenantId,
+                    name,
+                    description: description ?? null,
+                    status: "active",
+                    createdAt: new Date().toISOString(),
+                  },
+                  ...prev,
+                ]);
+              }
+            : undefined
+        }
         onLimit={() => {
           setCreating(false);
           setLimitHit(true);
@@ -216,6 +248,18 @@ export function ProjectsPage({
         project={editing ?? undefined}
         onClose={() => setEditing(null)}
         orgId={tenantId}
+        onPreviewSave={
+          preview
+            ? ({ projectId, name, description }) => {
+                if (!projectId) return;
+                setPreviewProjects((prev) =>
+                  prev.map((row) =>
+                    row.id === projectId ? { ...row, name, description: description ?? null } : row,
+                  ),
+                );
+              }
+            : undefined
+        }
         onLimit={() => setLimitHit(true)}
       />
       <UpgradeDialog open={limitHit} onClose={() => setLimitHit(false)} />
@@ -268,12 +312,14 @@ function ProjectDialog({
   open,
   project,
   orgId,
+  onPreviewSave,
   onClose,
   onLimit,
 }: {
   open: boolean;
   project?: Project;
   orgId: string;
+  onPreviewSave?: (draft: { projectId?: string; name: string; description?: string }) => void;
   onClose: () => void;
   onLimit: () => void;
 }) {
@@ -292,6 +338,15 @@ function ProjectDialog({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
+    if (onPreviewSave) {
+      onPreviewSave({
+        projectId: project?.id,
+        name: name.trim(),
+        description: desc.trim() || undefined,
+      });
+      onClose();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {

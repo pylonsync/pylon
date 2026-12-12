@@ -17,7 +17,7 @@ import {
 } from "@/components/task-ui";
 import { FREE_PROJECT_LIMIT } from "@/lib/plans";
 import { compareTasks, daysUntil, progressOf, type TaskRow } from "@/lib/tasks";
-import { useLiveRows } from "@/lib/use-live";
+import { useLiveRows, usePreview } from "@/lib/use-live";
 import { formatCount } from "@/lib/utils";
 import type { Project } from "./projects-client";
 
@@ -295,9 +295,11 @@ function Stat({
 }
 
 function EmptyWorkspace({ orgId, canSeed }: { orgId: string; canSeed: boolean }) {
+  const preview = usePreview();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function seed() {
+    if (preview) return;
     setBusy(true);
     setError(null);
     try {

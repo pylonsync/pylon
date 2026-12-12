@@ -148,7 +148,7 @@ export function DashboardShell({
               {title}
             </span>
           </div>
-          <main className="min-w-0 flex-1 py-6 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 md:px-8 md:py-8">{children}</main>
+          <main className="min-w-0 flex-1 pt-6 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] md:pt-8 md:pb-[calc(2rem+env(safe-area-inset-bottom,0px))] md:pl-[max(2rem,env(safe-area-inset-left))] md:pr-[max(2rem,env(safe-area-inset-right))]">{children}</main>
         </div>
       </div>
     </div>

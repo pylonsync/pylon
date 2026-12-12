@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BusyLabel } from "@/components/ui/busy-label";
 import { callFn } from "@pylonsync/react";
 import { listOrgMembers, type OrgMember } from "@pylonsync/client";
@@ -61,7 +61,13 @@ export function Board({
   today: string;
 }) {
   const all = useLiveRows<TaskRow>("Task", initialTasks, tenantId);
-  const tasks = all.filter((t) => t.projectId === project.id);
+  const preview = usePreview();
+  const nextPreviewId = useRef(0);
+  const [previewTasks, setPreviewTasks] = useState<TaskRow[]>(initialTasks);
+  useEffect(() => {
+    setPreviewTasks(initialTasks);
+  }, [initialTasks]);
+  const tasks = (preview ? previewTasks : all).filter((t) => t.projectId === project.id);
   const [members, setMembers] = useState<Member[]>([]);
   const [editing, setEditing] = useState<TaskRow | null>(null);
   const [adding, setAdding] = useState<TaskStatus | null>(null);
@@ -72,7 +78,6 @@ export function Board({
   // Names for the assignee picker. The roster endpoint joins each member's
   // email and name on the server. A fixture preview has no real workspace to
   // read.
-  const preview = usePreview();
   useEffect(() => {
     if (preview) return;
     let alive = true;
@@ -89,6 +94,16 @@ export function Board({
 
   async function setStatus(t: TaskRow, status: string) {
     setError(null);
+    if (preview) {
+      setPreviewTasks((prev) =>
+        prev.map((row) =>
+          row.id === t.id
+            ? { ...row, status, completedAt: status === "done" ? `${today}T12:00:00Z` : null }
+            : row,
+        ),
+      );
+      return;
+    }
     try {
       await callFn("updateTask", { taskId: t.id, status });
     } catch (err) {
@@ -174,6 +189,56 @@ export function Board({
         task={editing ?? undefined}
         initialStatus={adding ?? "todo"}
         members={members}
+        onPreviewSave={
+          preview
+            ? (draft) => {
+                const assigneeName =
+                  members.find((m) => m.userId === draft.assigneeId)?.name ??
+                  (draft.assigneeId && draft.assigneeId === editing?.assigneeId
+                    ? editing.assigneeName
+                    : null);
+                setPreviewTasks((prev) => {
+                  if (draft.taskId) {
+                    return prev.map((row) =>
+                      row.id === draft.taskId
+                        ? {
+                            ...row,
+                            title: draft.title,
+                            status: draft.status,
+                            priority: draft.priority,
+                            assigneeId: draft.assigneeId || null,
+                            assigneeName: draft.assigneeId ? assigneeName : null,
+                            dueDate: draft.dueDate || null,
+                            completedAt: draft.status === "done" ? `${today}T12:00:00Z` : null,
+                          }
+                        : row,
+                    );
+                  }
+                  const created: TaskRow = {
+                    id: `preview-task-${++nextPreviewId.current}`,
+                    orgId: tenantId,
+                    projectId: project.id,
+                    title: draft.title,
+                    status: draft.status,
+                    priority: draft.priority,
+                    assigneeId: draft.assigneeId || null,
+                    assigneeName: draft.assigneeId ? assigneeName : null,
+                    dueDate: draft.dueDate || null,
+                    completedAt: draft.status === "done" ? `${today}T12:00:00Z` : null,
+                    createdAt: `${today}T12:00:00Z`,
+                  };
+                  return [created, ...prev];
+                });
+              }
+            : undefined
+        }
+        onPreviewDelete={
+          preview
+            ? (taskId) => {
+                setPreviewTasks((prev) => prev.filter((row) => row.id !== taskId));
+              }
+            : undefined
+        }
         onClose={() => {
           setAdding(null);
           setEditing(null);
@@ -248,6 +313,8 @@ function TaskDialog({
   task,
   initialStatus,
   members,
+  onPreviewSave,
+  onPreviewDelete,
   onClose,
 }: {
   open: boolean;
@@ -255,6 +322,15 @@ function TaskDialog({
   task?: TaskRow;
   initialStatus: TaskStatus;
   members: Member[];
+  onPreviewSave?: (draft: {
+    taskId?: string;
+    title: string;
+    status: string;
+    priority: string;
+    assigneeId: string;
+    dueDate: string;
+  }) => void;
+  onPreviewDelete?: (taskId: string) => void;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState("");
@@ -284,6 +360,18 @@ function TaskDialog({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) return;
+    if (onPreviewSave) {
+      onPreviewSave({
+        taskId: task?.id,
+        title: title.trim(),
+        status,
+        priority,
+        assigneeId,
+        dueDate,
+      });
+      onClose();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -309,6 +397,11 @@ function TaskDialog({
 
   async function remove() {
     if (!task) return;
+    if (onPreviewDelete) {
+      onPreviewDelete(task.id);
+      onClose();
+      return;
+    }
     setBusy(true);
     try {
       await callFn("deleteTask", { taskId: task.id });

@@ -124,6 +124,20 @@ describe("TaskBoard", () => {
     fireEvent.click(screen.getByText("Dispatcher board UI"));
     expect(opened).toEqual(["t1"]);
   });
+
+  test("shows the full assignee name on a card", () => {
+    render(
+      <TaskBoard
+        tasks={tasks}
+        assigneeName={(task) => (task.id === "t1" ? "Alice Brown" : "Andrew Baker")}
+        minutesFor={noMinutes}
+        onMove={() => {}}
+        onOpen={() => {}}
+      />,
+    );
+    expect(screen.getByText("Alice Brown")).toBeDefined();
+    expect(screen.getByText("Andrew Baker")).toBeDefined();
+  });
 });
 
 describe("TimeDialog", () => {
