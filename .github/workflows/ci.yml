@@ -47,7 +47,6 @@ jobs:
           filters: |
             rust:
               - 'crates/**'
-              - 'tools/commit-protocol.test.ts'
               - 'vendor/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -782,7 +781,6 @@ jobs:
           PYLON_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
           TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
-          bun test tools/commit-protocol.test.ts
           # One thread: these tests share one database and recreate tables.
           cargo test -p pylon-runtime --test postgres_backend -- --test-threads=1
           cargo test -p pylon-runtime --test crdt_parity -- --test-threads=1

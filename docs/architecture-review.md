@@ -19,17 +19,36 @@ user. They do not estimate frequency.
 
 | Priority | Baseline evidence | Consequence and action |
 | --- | --- | --- |
+| 1 | [Function mutations](../crates/runtime/src/datastore.rs) call `publish_committed` after commit. [ChangeLogPersister](../crates/runtime/src/change_log_persister.rs) can drop an event when its channel fills. | A committed row can lack a replay record. [Gap checks](../crates/sync/src/lib.rs) can force a new snapshot when they detect missing history. Recovery can cost a full download. The production transaction still needs work. |
+| 1 | The [Postgres sequence provider](../crates/runtime/src/server/cluster_wiring.rs) initializes a local counter at startup. Successful database allocations leave that counter unchanged. | A failed allocation can reuse a position on one server. A client can miss a committed row. Remove the fallback and roll back the write if allocation fails. |
 | 1 | In [the TypeScript engine](../packages/sync/src/index.ts), the final page advanced the cursor before a separate cleanup removed absent rows. A failed delete left the saved cursor at 9 instead of 4. The IndexedDB test recorded 7 instead of 3. | A deleted row can return after restart. This change includes deletes in the final batch. An adapter that writes one row at a time saves the cursor last. |
 | 1 | [React Native](../packages/react-native/src/replica-persistence.ts) saved the replica. Only IndexedDB had a queue in `SyncEngine.start`. The restart test recovered zero of one pending insert. | The app could lose work after reporting it as queued. This change stores pending and failed row writes separately. It waits for local storage before it reports an offline write as queued. |
 | 1 | [The Swift pull loop](../packages/swift/Sources/PylonSync/SyncEngine.swift) required a higher sequence for every row. The [router](../crates/router/src/routes/sync.rs) assigns the snapshot sequence to all rows. Both rows were absent in a two-page test at sequence zero. | A populated database with a new log can look empty. This change accepts zero on explicit cold snapshot pages. The live event filter stays strict. |
-| 1 | [Function mutations](../crates/runtime/src/datastore.rs) call `publish_committed` after commit. [ChangeLogPersister](../crates/runtime/src/change_log_persister.rs) can drop an event when its channel fills. | A committed row can lack a replay record. [Gap checks](../crates/sync/src/lib.rs) can force a new snapshot when they detect missing history. Recovery can cost a full download. The production transaction still needs work. |
 | 1 | [The Postgres path](../crates/runtime/src/datastore.rs) uses `persist_pending_schedules_in_tx`. SQLite calls `flush_pending_schedules` after commit. [JobQueue](../crates/runtime/src/jobs.rs) requires Postgres for transactional enqueue. | A crash can leave the SQLite row without its requested job. Commit the job request in the application database. Treat job execution as a separate retryable step. |
 | 2 | [Sync push](../crates/router/src/routes/sync.rs) claims operation IDs in a [bounded process-local tracker](../crates/sync/src/lib.rs). [Keyed function calls](../crates/runtime/src/fn_calls.rs) already have a durable result table. | The tracker alone cannot guarantee replay across a restart or two servers. Use the stored result pattern for externally retried commands. |
-| 2 | [The SDK](../packages/sdk/src/index.ts) enables replication by default. [Snapshot requests](../crates/router/src/routes/sync.rs) scan replicated entities. The SDK already supports a scope and a limit. | Adding a history table can increase every cold start. Require an explicit working set in the next manifest version. Keep the current default for existing apps. |
+| 2 | [The SDK](../packages/sdk/src/index.ts) enables replication by default. [Snapshot requests](../crates/router/src/routes/sync.rs) scan replicated entities. The SDK already supports a scope and a limit. | Adding a history table can increase every cold start. Measure the cost before changing the default. The subscription policy is a separate product decision. |
 | 2 | [The starter](../packages/create-pylon/bin/create-pylon.js) selected `barebones`. The README described `saas`. The list logged a rejected insert and did not handle a rejected delete. | The first run contradicted the instructions. The README now identifies both choices. The list shows queued writes and failed writes. |
 
-The last five findings come from code inspection and the scaffold check.
-No production incident count follows from them.
+### How replay fails
+
+I tested one local Pylon 0.22.88 server with a disposable Postgres database.
+After two inserts, I set the maximum of `pylon_change_seq` to 2 to force an
+allocation error. The next insert returned HTTP 201. A snapshot contained
+all three rows. A pull from 2 returned no changes. After I removed the limit,
+a fourth insert reached the client at 3. The third row still had no log entry.
+The [log writer](../crates/runtime/src/lib.rs) ignores duplicate positions.
+This experiment tests failure handling. It does not measure failure rates.
+
+For function writes, [append_all](../crates/sync/src/lib.rs) assigns positions
+after commit while it holds the local log lock. That lock protects publication
+in one process. It cannot order events across servers. In a direct log test,
+a pull from 1 returned 3. After I delivered 2, a pull from 3 returned nothing.
+A pull from 1 then returned both events. This test simulated peer delivery.
+It did not run two server processes.
+
+I identified the full channel, job scheduling and push retry risks by reading
+the code. A full channel can lose a durable replay record even if live delivery
+succeeds. I did not measure production exposure.
 
 ## Greenfield design
 
@@ -54,9 +73,15 @@ until queue lag or fault isolation warrants a separate process.
 5. Return the result after commit. Use sockets and the cluster bus to wake readers. Each reader resumes from the durable log. A job worker claims work with a lease. Give external services a stable retry key where they support one.
 
 A cursor marks the last complete group the client can recover.
-A sequence allocated before commit can let a later transaction finish first.
-The head lock prevents that inversion. It also serializes the end of every
-write for an app. Measure lock wait under concurrent writes before adoption.
+Calling Postgres `nextval` inside a transaction still lets a later transaction
+finish first. Hold the lock on the sequence row through commit.
+This serializes the end of each write for an app.
+Measure lock wait under concurrent writes before adoption.
+Check the durable log for missing records before applying access rules.
+The [pull route](../crates/router/src/routes/sync.rs) can hide events from the
+caller. Return the last position that the server scanned safely. A client
+cannot infer loss from gaps between visible events.
+
 Keep receipts for the supported retry period independently of log retention.
 Reject expired requests that cannot be verified. Do not silently replay them.
 
@@ -94,20 +119,22 @@ across two tabs before it asks for deployment credentials.
    Measure queue size and save time. The React Native adapter rewrites a JSON
    array. Move large queues to a transactional device store before claiming
    unbounded offline capacity.
-2. **Server.** Add the new log beside the old log in both databases.
-   Run the same command suite through entity, sync, function and batch paths.
-   Stop the process before commit, after commit and before notification.
-   Check that every committed command has exactly one effect and one replayable
-   group. Check that a rollback leaves no receipt, job or event.
-3. **Compare.** Replay into a separate replica without notifying users or
-   executing jobs twice. Compare projected rows, deletes and receipt results
-   after each test run. Measure p95 commit time, lock wait, bytes per cold
-   start, retry count, and time to convergence on identical workloads.
-   Require zero mismatches. Agree on latency and storage budgets before cutover.
-4. **Cut over by app.** Change the log generation and force one fresh snapshot.
-   Keep the previous reader until the rollback window closes. On rollback,
-   change generation again and rebuild from committed rows. Never translate
-   a cursor by copying its number across logs. Retain receipts and pending jobs.
+2. **Server.** Repair the current write path in place. Use the existing
+   change log. Commit the position and event with the data on both databases.
+   Read the durable log on each server. Remove the local sequence fallback.
+   The [SQLite job store](../crates/runtime/src/server.rs) uses a separate file.
+   Save the job request in the app transaction. Use a stable job ID to prevent
+   duplicate delivery to the queue. Commit sync receipts with their effects.
+3. **Runtime tests.** Exercise entity, sync, function and batch writes in Rust
+   on SQLite and Postgres. Stop the process before commit, after commit and
+   before notification. Check recovery after restart. Check that a rollback
+   leaves no receipt, job or event. Force allocation failure and delayed peer
+   delivery. Retry on a second server. Check that policy filters can hide
+   events without blocking the cursor. Measure commit time and lock wait.
+4. **Upgrade.** Stop old writers before enabling the new write path. Check
+   existing cursors and retained history. If continuity is uncertain, require
+   a fresh snapshot and preserve pending edits. A snapshot can repair the row
+   view. It cannot recover lost jobs or reconstruct missing receipts.
 5. **Expand deployment support.** Require each target to pass the same
    recovery suite before advertising parity. Keep Workers experimental while
    [the adapter limitations](../crates/workers/README.md) remain.
