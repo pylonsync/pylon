@@ -2791,7 +2791,28 @@ fn a_delete_that_lost_its_row_leaves_a_reinserted_row_alone() {
             deleted.unwrap()
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Commit only once the delete waits on the row lock.
+    let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query LIKE '%Reborn%'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delete never waited on the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     tx.commit().unwrap();
 
     assert!(!deleter.join().unwrap(), "the delete found no row");

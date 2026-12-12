@@ -257,3 +257,22 @@ fn numbers_start_above_a_row_logged_past_the_head() {
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
 }
+
+/// A bootstrap that finds the head still keeps the log table it had to
+/// recreate.
+#[test]
+fn a_bootstrap_with_a_head_recreates_a_missing_log_table() {
+    let schema = schema_name();
+    let Some(mut client) = connect(&schema) else {
+        return;
+    };
+    fresh_schema(&mut client, 0);
+    client.batch_execute("DROP TABLE pylon_change_log").unwrap();
+    pg_bootstrap(&mut client, PgLegacy::Refuse).unwrap();
+    let mut tx = CachedTransaction::new(client.transaction().unwrap());
+    assert_eq!(append(&mut tx, &["after"]), vec![1]);
+    tx.commit().unwrap();
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}

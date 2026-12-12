@@ -550,22 +550,31 @@ pub fn transact_logged(
         let mut results = Vec::with_capacity(ops.len());
         let mut writes = Vec::with_capacity(ops.len());
         for op in &ops {
+            // The stores return the row they built the event from, so the
+            // after-hooks need no second read.
+            let write = |kind, entity: &str, id: &str, row| TransactWrite {
+                kind,
+                entity: entity.to_string(),
+                id: id.to_string(),
+                row,
+            };
             let (kind, result) = match *op {
                 TransactOp::Insert { entity, data } => (
                     "insert",
-                    tx.insert(entity, data).map(|id| {
+                    tx.insert_returning(entity, data).map(|(id, row)| {
                         let result = serde_json::json!({"op": "insert", "id": id});
-                        (result, Some((ChangeKind::Insert, entity, id)))
+                        (result, Some(write(ChangeKind::Insert, entity, &id, row)))
                     }),
                 ),
                 TransactOp::Update { entity, id, data } => (
                     "update",
-                    tx.update(entity, id, data).map(|updated| {
-                        let result =
-                            serde_json::json!({"op": "update", "id": id, "updated": updated});
+                    tx.update_returning(entity, id, data).map(|written| {
+                        let result = serde_json::json!({
+                            "op": "update", "id": id, "updated": written.is_some(),
+                        });
                         (
                             result,
-                            updated.then(|| (ChangeKind::Update, entity, id.to_string())),
+                            written.map(|w| write(ChangeKind::Update, entity, id, w.after)),
                         )
                     }),
                 ),
@@ -576,26 +585,15 @@ pub fn transact_logged(
                             serde_json::json!({"op": "delete", "id": id, "deleted": deleted});
                         (
                             result,
-                            deleted.then(|| (ChangeKind::Delete, entity, id.to_string())),
+                            deleted.then(|| write(ChangeKind::Delete, entity, id, None)),
                         )
                     }),
                 ),
             };
             match result {
-                Ok((result, write)) => {
+                Ok((result, done)) => {
                     results.push(result);
-                    if let Some((kind, entity, id)) = write {
-                        let row = match kind {
-                            ChangeKind::Delete => None,
-                            _ => tx.get_by_id(entity, &id)?,
-                        };
-                        writes.push(TransactWrite {
-                            kind,
-                            entity: entity.to_string(),
-                            id,
-                            row,
-                        });
-                    }
+                    writes.extend(done);
                 }
                 Err(e) if e.code == CHANGE_CAPTURE_FAILED => return Err(TransactError::Store(e)),
                 Err(e) => {

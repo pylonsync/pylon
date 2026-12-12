@@ -3977,13 +3977,16 @@ mod auth_gate_tests {
         user_row: Option<serde_json::Value>,
         /// Whether the row an insert writes (`stub-id`) reads back.
         inserts_readable: bool,
+        /// Reads of the row an insert writes.
+        pub(crate) insert_reads: std::sync::atomic::AtomicUsize,
     }
     impl StubDataStore {
-        fn empty(manifest: AppManifest) -> Self {
+        pub(crate) fn empty(manifest: AppManifest) -> Self {
             Self {
                 manifest,
                 user_row: None,
                 inserts_readable: true,
+                insert_reads: Default::default(),
             }
         }
 
@@ -3992,6 +3995,7 @@ mod auth_gate_tests {
                 manifest,
                 user_row: Some(user_row),
                 inserts_readable: true,
+                insert_reads: Default::default(),
             }
         }
 
@@ -3999,6 +4003,7 @@ mod auth_gate_tests {
         pub(crate) fn unreadable_inserts(manifest: AppManifest) -> Self {
             Self {
                 inserts_readable: false,
+                insert_reads: Default::default(),
                 ..Self::empty(manifest)
             }
         }
@@ -4019,6 +4024,10 @@ mod auth_gate_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            if id == "stub-id" {
+                self.insert_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if id == "stub-id" && self.inserts_readable {
                 return Ok(Some(serde_json::json!({ "id": "stub-id" })));
             }
@@ -9507,6 +9516,31 @@ mod consolidation_tests {
     /// An insert whose row cannot be read back fails: its change event
     /// cannot carry the row as stored, and a write is never committed
     /// without its event. No hook runs after it and nothing is broadcast.
+    /// A transact insert reads its row once, for its event; the
+    /// after-hook uses that row. A second read could fail on a store
+    /// without transactions after the insert is stored.
+    #[test]
+    fn transact_reads_an_inserted_row_once() {
+        let store = auth_gate_tests::StubDataStore::empty(empty_manifest());
+        let done = crate::transact_logged(
+            &store,
+            &ChangeLog::new(),
+            &[serde_json::json!({"op": "insert", "entity": "Post", "data": {"title": "t"}})],
+        )
+        .unwrap_or_else(|_| panic!("the transact must succeed"));
+        assert_eq!(done.writes.len(), 1);
+        assert_eq!(
+            done.writes[0].row,
+            Some(serde_json::json!({"id": "stub-id"}))
+        );
+        assert_eq!(
+            store
+                .insert_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
     #[test]
     fn insert_whose_row_cannot_be_read_back_fails() {
         struct CapturingNotifier {

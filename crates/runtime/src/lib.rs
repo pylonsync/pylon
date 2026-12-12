@@ -1472,6 +1472,30 @@ impl Runtime {
         result.ok()
     }
 
+    /// The last number any server committed to `pylon_change_log`.
+    /// `None` on a backend mismatch or a failed read. See
+    /// [`pylon_sync::ChangeLogStore::head`].
+    pub fn pg_change_log_head(&self) -> Option<u64> {
+        let RuntimeBackend::Postgres(pg) = &self.backend else {
+            return None;
+        };
+        let result: Result<i64, pylon_http::DataError> = pg.store.with_client(|c| {
+            c.query_one("SELECT seq FROM pylon_change_head WHERE id = 1", &[])
+                .map(|row| row.get(0))
+                .map_err(|e| pylon_http::DataError {
+                    code: "PG_CHANGE_HEAD_READ_FAILED".into(),
+                    message: e.to_string(),
+                })
+        });
+        match result {
+            Ok(seq) => Some(seq.max(0) as u64),
+            Err(e) => {
+                tracing::warn!("[change_log] head read failed: {}", e.message);
+                None
+            }
+        }
+    }
+
     /// Prune `pylon_change_log` to the newest events that fit both
     /// bounds in `retain`. Same semantics as
     /// [`Runtime::sqlite_change_log_prune`]. One statement: the CTE finds

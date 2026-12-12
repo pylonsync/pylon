@@ -72,4 +72,7 @@ impl ChangeLogStore for PgChangeLogStore {
     fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
         self.runtime.pg_change_log_pull_range(since, limit)
     }
+    fn head(&self) -> Option<u64> {
+        self.runtime.pg_change_log_head()
+    }
 }

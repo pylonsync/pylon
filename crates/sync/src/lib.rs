@@ -303,6 +303,77 @@ pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
     /// caller returns a no-progress page so the client retries the same
     /// cursor once the store recovers.
     fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>>;
+
+    /// The highest number any server has committed to the log, for a
+    /// store that several servers write (Postgres). `None` when only this
+    /// process writes, so the ring already sees every commit, or when the
+    /// read failed. [`ChangeLog::pull`] reads it before it tells a client
+    /// that no more events exist.
+    fn head(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// One store head read shared by the pulls that wait for it. A pull uses
+/// only a read that started after the pull asked, so a commit that
+/// finished before the pull began is always seen.
+#[derive(Default)]
+struct SharedHeadRead {
+    state: Mutex<HeadReadState>,
+    finished: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct HeadReadState {
+    /// Reads started so far; a read's number is its position.
+    started: u64,
+    /// The number of the last read that finished, and its result.
+    finished: u64,
+    value: Option<u64>,
+    running: bool,
+}
+
+impl SharedHeadRead {
+    fn read(&self, store: &dyn ChangeLogStore) -> Option<u64> {
+        let lock = || self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = lock();
+        let wanted = state.started + 1;
+        loop {
+            if state.finished >= wanted {
+                return state.value;
+            }
+            if !state.running {
+                state.running = true;
+                state.started += 1;
+                let number = state.started;
+                drop(state);
+                // Clears `running` and wakes the waiters even if the read
+                // panics.
+                struct Finish<'a> {
+                    shared: &'a SharedHeadRead,
+                    number: u64,
+                    value: Option<u64>,
+                }
+                impl Drop for Finish<'_> {
+                    fn drop(&mut self) {
+                        let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.running = false;
+                        state.finished = self.number;
+                        state.value = self.value;
+                        self.shared.finished.notify_all();
+                    }
+                }
+                let mut finish = Finish {
+                    shared: self,
+                    number,
+                    value: None,
+                };
+                finish.value = store.head();
+                return finish.value;
+            }
+            state = self.finished.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 /// Default byte budget for the in-memory change log: 32 MiB of
@@ -394,6 +465,8 @@ pub struct ChangeLog {
     /// The durable change log, on SQLite or Postgres. When it is set,
     /// write transactions number every event (see [`ChangeLog::publish`]).
     store: Option<std::sync::Arc<dyn ChangeLogStore>>,
+    /// The store head reads of [`ChangeLog::pull`].
+    head_read: SharedHeadRead,
     /// Highest number assigned before numbering moved into the write
     /// transaction. Holes at or below it are allowed in a delta. See
     /// [`ChangeLog::with_gap_floor`].
@@ -594,6 +667,7 @@ impl ChangeLog {
             held_bytes: std::sync::atomic::AtomicUsize::new(0),
             prev_data_filter: None,
             store: None,
+            head_read: SharedHeadRead::default(),
             gap_floor: std::sync::atomic::AtomicU64::new(0),
             op_tracker: Mutex::new(OpTracker::with_capacity(10_000)),
             sinks: Vec::new(),
@@ -1332,14 +1406,22 @@ impl ChangeLog {
     pub fn pull(&self, cursor: &SyncCursor, limit: usize) -> Result<PullResponse, PullError> {
         let events = self.events.lock().unwrap();
         let current_seq = *self.seq.lock().unwrap();
+        let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
 
-        // A cursor ahead of every number this log has seen comes from an
-        // earlier log lifetime. Force a resync.
+        // A cursor ahead of every number this ring has seen is valid when
+        // another server committed that number. Otherwise it comes from an
+        // earlier log lifetime: force a resync.
         if cursor.last_seq > current_seq {
-            return Err(PullError::ResyncRequired {
-                oldest_seq: current_seq.saturating_add(1),
-                cursor: cursor.clone(),
-            });
+            drop(events);
+            return match self.durable_head(floor) {
+                Some(head) if cursor.last_seq <= head => {
+                    self.pull_store(cursor, limit, Vec::new(), None, head, 0)
+                }
+                _ => Err(PullError::ResyncRequired {
+                    oldest_seq: current_seq.saturating_add(1),
+                    cursor: cursor.clone(),
+                }),
+            };
         }
 
         // Serve from the ring only while each number follows the previous
@@ -1349,12 +1431,21 @@ impl ChangeLog {
         // a fresh client, which takes whatever the ring holds.
         //
         // Below the floor (numbers from the old allocator) a jump can be a
-        // hole the old allocator left. With a durable log, the ring cannot
-        // tell such a hole from an evicted event, so any jump reads the
-        // log, and only its unbroken result may cross a hole.
-        let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
-        let ring_floor = if self.store.is_some() { 0 } else { floor };
+        // hole the old allocator left. The ring evicts only from its front,
+        // so when the front is at most `cursor + 1` the ring holds every
+        // number after the cursor and its jumps below the floor are holes.
+        // When the front is further on, numbers before it may be evicted
+        // events: with a durable log, any jump reads the log, and only its
+        // unbroken result may cross a hole.
+        let front_seq = events.front().map(|e| e.seq).unwrap_or(0);
+        let ring_covers_cursor = front_seq <= cursor.last_seq.saturating_add(1);
+        let ring_floor = if self.store.is_none() || ring_covers_cursor {
+            floor
+        } else {
+            0
+        };
         let start = events.partition_point(|e| e.seq <= cursor.last_seq);
+        let ring_next = events.get(start).map(|e| e.seq);
         let mut changes: Vec<ChangeEvent> = Vec::new();
         let mut gap = false;
         let mut prev = cursor.last_seq;
@@ -1370,33 +1461,66 @@ impl ChangeLog {
             prev = event.seq;
             changes.push(event.clone());
         }
-        if !gap {
-            let has_more = start + changes.len() < events.len();
-            let last_seq = changes.last().map(|e| e.seq).unwrap_or(cursor.last_seq);
-            return Ok(PullResponse {
-                changes,
-                cursor: SyncCursor { last_seq },
-                has_more,
-                log_epoch: self.log_epoch.clone(),
-            });
-        }
-        let front_seq = events.front().map(|e| e.seq).unwrap_or(0);
+        let ring_has_more = start + changes.len() < events.len();
         drop(events);
 
-        let ring_page = |changes: Vec<ChangeEvent>, has_more: bool| {
-            let last_seq = changes.last().map(|e| e.seq).unwrap_or(cursor.last_seq);
-            PullResponse {
-                changes,
-                cursor: SyncCursor { last_seq },
-                has_more,
-                log_epoch: self.log_epoch.clone(),
+        if gap {
+            return self.pull_store(cursor, limit, changes, ring_next, current_seq, front_seq);
+        }
+        if ring_has_more {
+            return Ok(self.page(cursor, changes, true));
+        }
+        // The ring holds nothing past this page. Another server may have
+        // committed more, and its events may not reach this ring (the
+        // cluster bus can drop them), so check the store before saying so.
+        let last_seq = changes.last().map_or(cursor.last_seq, |e| e.seq);
+        match self.durable_head(floor) {
+            Some(head) if head > last_seq && changes.is_empty() => {
+                self.pull_store(cursor, limit, changes, None, head, front_seq)
             }
-        };
+            Some(head) if head > last_seq => Ok(self.page(cursor, changes, true)),
+            _ => Ok(self.page(cursor, changes, false)),
+        }
+    }
 
+    /// The store's head, when it is above the gap floor. A head at or
+    /// below the floor can be a number the old allocator took and never
+    /// logged, and every event another server commits is above the floor.
+    fn durable_head(&self, floor: u64) -> Option<u64> {
+        let store = self.store.as_ref()?;
+        self.head_read
+            .read(store.as_ref())
+            .filter(|&head| head > floor)
+    }
+
+    fn page(&self, cursor: &SyncCursor, changes: Vec<ChangeEvent>, has_more: bool) -> PullResponse {
+        let last_seq = changes.last().map_or(cursor.last_seq, |e| e.seq);
+        PullResponse {
+            changes,
+            cursor: SyncCursor { last_seq },
+            has_more,
+            log_epoch: self.log_epoch.clone(),
+        }
+    }
+
+    /// Serve the events after `cursor` from the durable log. `ring` is the
+    /// unbroken run the ring had after the cursor (possibly empty),
+    /// `ring_next` the first number the ring holds after the cursor, `tip`
+    /// the highest number known to be committed, and `front_seq` the
+    /// oldest number in the ring.
+    fn pull_store(
+        &self,
+        cursor: &SyncCursor,
+        limit: usize,
+        ring: Vec<ChangeEvent>,
+        ring_next: Option<u64>,
+        tip: u64,
+        front_seq: u64,
+    ) -> Result<PullResponse, PullError> {
         let Some(store) = self.store.as_ref() else {
             // No durable log to fill the gap. An empty run that starts
             // past `cursor + 1` means the ring evicted the events.
-            if changes.is_empty() && cursor.last_seq > 0 && cursor.last_seq + 1 < front_seq {
+            if ring.is_empty() && cursor.last_seq > 0 && cursor.last_seq + 1 < front_seq {
                 return Err(PullError::ResyncRequired {
                     oldest_seq: front_seq,
                     cursor: cursor.clone(),
@@ -1404,34 +1528,39 @@ impl ChangeLog {
             }
             // Serve the unbroken run. The cursor stops before the gap, and
             // the next pull serves the rest once the missing event arrives.
-            return Ok(ring_page(changes, false));
+            return Ok(self.page(cursor, ring, false));
         };
-
+        let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
         match store.pull_range(cursor.last_seq, limit) {
             // The read failed. Do not force a resync: a database blip would
             // send every reconnecting client into a full snapshot at once.
             // Serve the unbroken ring run (possibly empty) and keep the
             // cursor before the gap.
-            None => Ok(ring_page(changes, false)),
+            None => Ok(self.page(cursor, ring, false)),
             Some(stored) => {
                 let unbroken = stored.first().is_some_and(|first| {
                     cursor.last_seq == 0 || follows(cursor.last_seq, first.seq, floor)
                 }) && stored
                     .windows(2)
                     .all(|w| follows(w[0].seq, w[1].seq, floor));
-                if unbroken && stored.len() >= changes.len() {
-                    let last_seq = stored.last().map(|e| e.seq).unwrap_or(cursor.last_seq);
-                    return Ok(PullResponse {
-                        changes: stored,
-                        cursor: SyncCursor { last_seq },
-                        has_more: last_seq < current_seq,
-                        log_epoch: self.log_epoch.clone(),
-                    });
+                // A log pruned past an event the ring still holds cannot
+                // stand in for the ring: its page would skip that event.
+                let pruned_past_ring = matches!(
+                    (stored.first(), ring_next),
+                    (Some(first), Some(next)) if first.seq > next
+                );
+                if unbroken && !pruned_past_ring && stored.len() >= ring.len() {
+                    let more = stored.last().is_some_and(|e| e.seq < tip);
+                    return Ok(self.page(cursor, stored, more));
                 }
-                if !changes.is_empty() {
+                if !ring.is_empty() {
                     // The ring run is valid and reaches further than the
                     // durable log. Serve it; the next pull reads past it.
-                    return Ok(ring_page(changes, true));
+                    return Ok(self.page(cursor, ring, true));
+                }
+                if stored.is_empty() && cursor.last_seq >= tip {
+                    // The cursor is at the newest committed number.
+                    return Ok(self.page(cursor, ring, false));
                 }
                 // The durable log has no event after the cursor, or has a
                 // hole above the legacy floor. The events were pruned or
@@ -2997,6 +3126,202 @@ mod tests {
             rows.truncate(limit);
             Some(rows)
         }
+    }
+
+    /// A durable log several servers write: `head` is the last number any
+    /// of them committed.
+    #[derive(Debug, Default)]
+    struct SharedLog {
+        events: Mutex<Vec<ChangeEvent>>,
+        head: Mutex<Option<u64>>,
+    }
+
+    impl SharedLog {
+        fn with(seqs: std::ops::RangeInclusive<u64>) -> std::sync::Arc<Self> {
+            let log = Self::default();
+            *log.head.lock().unwrap() = Some(*seqs.end());
+            log.events.lock().unwrap().extend(seqs.map(committed));
+            std::sync::Arc::new(log)
+        }
+    }
+
+    impl ChangeLogStore for SharedLog {
+        fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
+            Vec::new()
+        }
+        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+            Some(
+                self.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.seq > since)
+                    .take(limit)
+                    .cloned()
+                    .collect(),
+            )
+        }
+        fn head(&self) -> Option<u64> {
+            *self.head.lock().unwrap()
+        }
+    }
+
+    fn seqs(page: &PullResponse) -> Vec<u64> {
+        page.changes.iter().map(|e| e.seq).collect()
+    }
+
+    // Another server committed 11, and its event never reached this ring.
+    // A client at this ring's tip gets 11 on its first pull.
+    #[test]
+    fn pull_sees_an_event_another_server_committed() {
+        let store = SharedLog::with(1..=11);
+        let log = ChangeLog::new().with_store(store);
+        log.append_committed((1..=10).map(committed).collect());
+
+        let page = log.pull(&SyncCursor { last_seq: 10 }, 10).unwrap();
+        assert_eq!(seqs(&page), vec![11]);
+        assert!(!page.has_more);
+    }
+
+    // A page that ends at this ring's tip says more exists when another
+    // server committed past it, so the client pulls again.
+    #[test]
+    fn a_page_at_the_ring_tip_reports_events_another_server_committed() {
+        let store = SharedLog::with(1..=11);
+        let log = ChangeLog::new().with_store(store);
+        log.append_committed((1..=10).map(committed).collect());
+
+        let page = log.pull(&SyncCursor { last_seq: 8 }, 10).unwrap();
+        assert_eq!(seqs(&page), vec![9, 10]);
+        assert!(page.has_more);
+        let next = log.pull(&page.cursor, 10).unwrap();
+        assert_eq!(seqs(&next), vec![11]);
+        assert!(!next.has_more);
+    }
+
+    // A cursor that another server gave the client is ahead of this ring,
+    // but not of the durable head. It is not a resync.
+    #[test]
+    fn a_cursor_from_another_server_is_not_a_resync() {
+        let store = SharedLog::with(1..=11);
+        let log = ChangeLog::new().with_store(store);
+        log.append_committed((1..=10).map(committed).collect());
+
+        let page = log.pull(&SyncCursor { last_seq: 11 }, 10).unwrap();
+        assert!(page.changes.is_empty());
+        assert_eq!(page.cursor.last_seq, 11);
+        assert!(!page.has_more);
+        assert!(matches!(
+            log.pull(&SyncCursor { last_seq: 12 }, 10),
+            Err(PullError::ResyncRequired { .. })
+        ));
+    }
+
+    // After the cutover the head can sit on a number the old allocator
+    // took and never logged. A client at the last logged event is caught
+    // up: no endless "more", no resync.
+    #[test]
+    fn a_head_at_the_gap_floor_is_not_more_events() {
+        let store = SharedLog::with(1..=20);
+        *store.head.lock().unwrap() = Some(41);
+        let log = ChangeLog::new()
+            .with_initial_seq(41)
+            .with_gap_floor(41)
+            .with_store(store);
+        log.append_committed((15..=20).map(committed).collect());
+
+        let page = log.pull(&SyncCursor { last_seq: 18 }, 10).unwrap();
+        assert_eq!(seqs(&page), vec![19, 20]);
+        assert!(!page.has_more);
+        let tip = log.pull(&page.cursor, 10).unwrap();
+        assert!(tip.changes.is_empty());
+        assert!(!tip.has_more);
+    }
+
+    // Below the floor, a ring that holds every number after the cursor
+    // may cross the old allocator's holes. A durable log pruned past the
+    // ring must not replace ring events it no longer has.
+    #[test]
+    fn a_pruned_durable_log_does_not_replace_ring_events() {
+        let store = std::sync::Arc::new(DurableLog::default());
+        store.0.lock().unwrap().extend([committed(6), committed(8)]);
+        let log = ChangeLog::new().with_gap_floor(8).with_store(store);
+        log.append_committed([2, 4, 6, 8].map(committed).to_vec());
+
+        let page = log.pull(&SyncCursor { last_seq: 1 }, 10).unwrap();
+        assert_eq!(seqs(&page), vec![2, 4, 6, 8]);
+    }
+
+    // The ring starts past the cursor, so numbers between them may be
+    // evicted events, and the durable log was pruned past the ring's first
+    // event. No delta can cover them: resync rather than skip event 4.
+    #[test]
+    fn a_log_pruned_past_the_ring_front_needs_a_resync() {
+        let store = std::sync::Arc::new(DurableLog::default());
+        store.0.lock().unwrap().extend([committed(6), committed(8)]);
+        let log = ChangeLog::new().with_gap_floor(8).with_store(store);
+        log.append_committed([4, 6, 8].map(committed).to_vec());
+
+        assert!(matches!(
+            log.pull(&SyncCursor { last_seq: 1 }, 10),
+            Err(PullError::ResyncRequired { .. })
+        ));
+    }
+
+    /// A head read that blocks the first call until released.
+    #[derive(Debug, Default)]
+    struct SlowHead {
+        calls: std::sync::atomic::AtomicU64,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ChangeLogStore for SlowHead {
+        fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
+            Vec::new()
+        }
+        fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
+            Some(Vec::new())
+        }
+        fn head(&self) -> Option<u64> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call == 1 {
+                let gate = self.gate.lock().unwrap().take().unwrap();
+                gate.recv().unwrap();
+            }
+            Some(call)
+        }
+    }
+
+    // Pulls that ask while a head read runs do not use it (it may have
+    // started before their event committed). They share the next read.
+    #[test]
+    fn waiting_pulls_share_one_head_read_that_started_after_them() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let store = std::sync::Arc::new(SlowHead::default());
+        *store.gate.lock().unwrap() = Some(gate);
+        let shared = std::sync::Arc::new(SharedHeadRead::default());
+
+        let first = {
+            let (shared, store) = (shared.clone(), store.clone());
+            std::thread::spawn(move || shared.read(store.as_ref()))
+        };
+        while store.calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let waiters: Vec<_> = (0..6)
+            .map(|_| {
+                let (shared, store) = (shared.clone(), store.clone());
+                std::thread::spawn(move || shared.read(store.as_ref()))
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release.send(()).unwrap();
+
+        assert_eq!(first.join().unwrap(), Some(1));
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Some(2));
+        }
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     // Events 1 and 3 arrive, then 2 arrives late. A reader at 1 must not

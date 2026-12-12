@@ -176,6 +176,10 @@ const PG_HEAD_LOCK_KEY: i64 = 7_079_108_111_110_002;
 pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<Head, DataError> {
     let err = |e: postgres::Error| data_error("PG_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
     let mut tx = client.transaction().map_err(err)?;
+    // Before the DDL: concurrent CREATE TABLE IF NOT EXISTS can fail on a
+    // duplicate catalog key.
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_HEAD_LOCK_KEY])
+        .map_err(err)?;
     tx.batch_execute(
         "CREATE TABLE IF NOT EXISTS pylon_change_log (\
          seq BIGINT PRIMARY KEY,\
@@ -193,8 +197,6 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
          gap_floor BIGINT NOT NULL);",
     )
     .map_err(err)?;
-    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_HEAD_LOCK_KEY])
-        .map_err(err)?;
     let head = |row: postgres::Row| Head {
         seq: row.get::<_, i64>(0) as u64,
         gap_floor: row.get::<_, i64>(1) as u64,
@@ -206,6 +208,8 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
         )
         .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", e.to_string()))?
     {
+        // Commit: the DDL above may have recreated a missing log table.
+        tx.commit().map_err(err)?;
         return Ok(head(row));
     }
     // Postgres resolves a relation when it plans a statement, so the

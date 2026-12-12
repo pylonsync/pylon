@@ -282,3 +282,49 @@ fn a_server_refuses_a_database_before_the_cutover() {
         .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .unwrap();
 }
+
+/// Two servers on one database, with no cluster bus between them. A
+/// client of server B gets the event server A committed on its first pull,
+/// and a cursor that A gave it is not a resync on B.
+#[test]
+fn a_pull_on_one_server_sees_a_commit_on_another() {
+    use pylon_http::DataStore;
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    let a = Runtime::open_postgres(&url, AppManifest::default()).unwrap();
+    let b = std::sync::Arc::new(Runtime::open_postgres(&url, AppManifest::default()).unwrap());
+    let before = b.bootstrap_change_log().unwrap();
+    let log_b = pylon_sync::ChangeLog::new()
+        .with_initial_seq(before.seq)
+        .with_gap_floor(before.gap_floor)
+        .with_store(std::sync::Arc::new(
+            pylon_runtime::change_log_store::PgChangeLogStore::new(std::sync::Arc::clone(&b)),
+        ));
+
+    let mut events = vec![event(0)];
+    a.in_transaction(&mut |tx| tx.log_changes(&mut events))
+        .unwrap();
+    let seq = events[0].seq;
+    assert_eq!(seq, before.seq + 1);
+
+    let page = log_b
+        .pull(
+            &pylon_sync::SyncCursor {
+                last_seq: before.seq,
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(
+        page.changes.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [seq]
+    );
+    assert!(!page.has_more);
+
+    let at_a = log_b
+        .pull(&pylon_sync::SyncCursor { last_seq: seq }, 10)
+        .unwrap();
+    assert!(at_a.changes.is_empty());
+    assert_eq!(at_a.cursor.last_seq, seq);
+}
