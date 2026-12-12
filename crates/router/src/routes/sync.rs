@@ -366,7 +366,7 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
     let snapshot_seq: u64 = snapshot_after_parsed
         .as_ref()
         .and_then(|v| v.get("s").and_then(|s| s.as_u64()))
-        .unwrap_or_else(|| ctx.change_log.current_seq());
+        .unwrap_or_else(|| ctx.change_log.durable_seq());
 
     // Per-request scanned-row budget. The page row limit bounds rows
     // EMITTED, but a data-dependent sparse policy (e.g. `auth.userId ==

@@ -132,7 +132,7 @@ pub(crate) fn run(
         return;
     }
     let started = Instant::now();
-    let head = log.current_seq();
+    let head = log.durable_seq();
     let mut after = match resume_after {
         Some(seq) if seq <= head => seq,
         _ => head,
@@ -153,7 +153,7 @@ pub(crate) fn run(
             Err(PullError::ResyncRequired { .. }) => {
                 // The client is behind the retained window. It continues
                 // from the head and knows that it missed changes.
-                after = log.current_seq();
+                after = log.durable_seq();
                 out.push_str(&status_frame("resync", log));
             }
         }

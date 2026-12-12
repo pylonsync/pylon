@@ -327,4 +327,10 @@ fn a_pull_on_one_server_sees_a_commit_on_another() {
         .unwrap();
     assert!(at_a.changes.is_empty());
     assert_eq!(at_a.cursor.last_seq, seq);
+
+    // A snapshot or a Studio stream on B starts at A's commit.
+    let mut more = vec![event(1)];
+    a.in_transaction(&mut |tx| tx.log_changes(&mut more))
+        .unwrap();
+    assert_eq!(log_b.durable_seq(), more[0].seq);
 }
