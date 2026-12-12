@@ -427,3 +427,117 @@ fn previous_keys_without_a_current_key_fail_boot() {
     std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
     assert!(result.is_err());
 }
+
+/// Log an insert and an update of `id` through one write transaction, and
+/// return the published events.
+fn log_insert_and_update(rt: &Runtime, id: &str) -> Vec<pylon_sync::ChangeEvent> {
+    use pylon_http::DataStore;
+    let mut published = Vec::new();
+    rt.in_transaction(&mut |tx| {
+        tx.insert(
+            "Customer",
+            &json!({"id": id, "name": "Log", "ssn": "first-ssn"}),
+        )?;
+        tx.update("Customer", id, &json!({"ssn": "second-ssn"}))?;
+        let mut events = tx.take_changes()?;
+        tx.log_changes(&mut events)?;
+        published = events;
+        Ok(())
+    })
+    .unwrap();
+    published
+}
+
+/// The published events and the events read back from the log carry the
+/// plaintext; the log rows hold only ciphertext.
+fn assert_sealed_log(
+    published: &[pylon_sync::ChangeEvent],
+    raw_rows: &[String],
+    read_back: &[pylon_sync::ChangeEvent],
+) {
+    assert_eq!(published.len(), 2);
+    assert!(published.iter().all(|e| e.seq > 0));
+    assert_eq!(published[0].data.as_ref().unwrap()["ssn"], "first-ssn");
+    assert_eq!(published[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    assert_eq!(published[1].prev_data.as_ref().unwrap()["ssn"], "first-ssn");
+    assert_eq!(raw_rows.len(), 2);
+    for raw in raw_rows {
+        assert!(
+            !raw.contains("first-ssn") && !raw.contains("second-ssn"),
+            "plaintext in the change log: {raw}"
+        );
+        assert!(raw.contains("enc:v2:"), "{raw}");
+    }
+    assert_eq!(
+        read_back.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        published.iter().map(|e| e.seq).collect::<Vec<_>>()
+    );
+    assert_eq!(read_back[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    assert_eq!(read_back[1].prev_data.as_ref().unwrap()["ssn"], "first-ssn");
+}
+
+#[test]
+fn the_sqlite_change_log_holds_encrypted_fields_as_ciphertext() {
+    with_encryption_key(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::open(
+            dir.path().join("log.sqlite").to_str().unwrap(),
+            manifest_with_encrypted_ssn(),
+        )
+        .unwrap();
+        let id = "abababababababababababababababababababab";
+        let published = log_insert_and_update(&rt, id);
+        let first = published[0].seq;
+        let raw: Vec<String> = {
+            let conn = rt.lock_conn_pub().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT CAST(data AS TEXT) || ' ' || COALESCE(CAST(prev_data AS TEXT), '') \
+                     FROM _pylon_change_log WHERE seq >= ?1 ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([first as i64], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let read_back = rt.sqlite_change_log_pull_range(first - 1, 10).unwrap();
+        assert_sealed_log(&published, &raw, &read_back);
+        let recent = rt.sqlite_change_log_load_recent(2, usize::MAX);
+        assert_eq!(recent[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    });
+}
+
+#[test]
+fn the_postgres_change_log_holds_encrypted_fields_as_ciphertext() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    with_encryption_key(|| {
+        let manifest = manifest_with_encrypted_ssn();
+        let mut adapter =
+            pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+        adapter
+            .exec_raw("DROP TABLE IF EXISTS \"Customer\" CASCADE")
+            .unwrap();
+        let plan = adapter.plan_from_live(&manifest).unwrap();
+        adapter.apply_plan(&plan).unwrap();
+        let rt = Runtime::open_postgres(&url, manifest).unwrap();
+        let id = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let published = log_insert_and_update(&rt, id);
+        let first = published[0].seq;
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let raw: Vec<String> = client
+            .query(
+                "SELECT data::text || ' ' || COALESCE(prev_data::text, '') \
+                 FROM pylon_change_log WHERE seq >= $1 ORDER BY seq",
+                &[&(first as i64)],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let read_back = rt.pg_change_log_pull_range(first - 1, 10).unwrap();
+        assert_sealed_log(&published, &raw, &read_back);
+    });
+}

@@ -1332,8 +1332,77 @@ impl Runtime {
         if self.is_in_memory {
             pylon_storage::change_log::sqlite_number(conn, events)
         } else {
-            pylon_storage::change_log::sqlite_append(conn, events)
+            self.log_sealed(events, |events| {
+                pylon_storage::change_log::sqlite_append(conn, events)
+            })
         }
+    }
+
+    /// Log `events` through `append` with their encrypted fields sealed as
+    /// the entity tables store them, so the log rows hold no plaintext the
+    /// tables do not. `events` keep their plaintext (they are published)
+    /// and get the numbers `append` assigned.
+    pub(crate) fn log_sealed(
+        &self,
+        events: &mut [pylon_sync::ChangeEvent],
+        append: impl FnOnce(&mut [pylon_sync::ChangeEvent]) -> Result<(), pylon_http::DataError>,
+    ) -> Result<(), pylon_http::DataError> {
+        if !events
+            .iter()
+            .any(|e| self.encrypted_fields.contains_key(&e.entity))
+        {
+            return append(events);
+        }
+        let mut sealed = events.to_vec();
+        for event in &mut sealed {
+            if !self.encrypted_fields.contains_key(&event.entity) {
+                continue;
+            }
+            for row in [event.data.as_mut(), event.prev_data.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                *row = self.maybe_encrypt_row(&event.entity, row).map_err(|e| {
+                    pylon_http::DataError {
+                        code: e.code,
+                        message: e.message,
+                    }
+                })?;
+            }
+        }
+        append(&mut sealed)?;
+        for (event, logged) in events.iter_mut().zip(&sealed) {
+            event.seq = logged.seq;
+        }
+        Ok(())
+    }
+
+    /// Decrypt the encrypted fields of an event read back from the log
+    /// (see [`Runtime::log_sealed`]). A value that fails to decrypt stays
+    /// as ciphertext, as on a table read.
+    pub(crate) fn open_logged_event(
+        &self,
+        mut event: pylon_sync::ChangeEvent,
+    ) -> pylon_sync::ChangeEvent {
+        let (Some(fields), Some(key)) = (
+            self.encrypted_fields.get(&event.entity),
+            &self.encryption_key,
+        ) else {
+            return event;
+        };
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        for row in [event.data.as_mut(), event.prev_data.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(e) = encryption::decrypt_row_fields(key, &event.entity, row, &field_refs) {
+                tracing::warn!(
+                    "[encryption] Failed to decrypt a logged {} event: {e}",
+                    event.entity
+                );
+            }
+        }
+        event
     }
 
     /// Create the durable change log and its head row if they are missing,
@@ -1420,6 +1489,7 @@ impl Runtime {
                         let Some(ev) = pg_row_to_change_event(r) else {
                             continue;
                         };
+                        let ev = self.open_logged_event(ev);
                         bytes += pylon_sync::event_bytes(&ev);
                         if bytes > max_bytes && !newest_first.is_empty() {
                             break 'pages;
@@ -1464,7 +1534,7 @@ impl Runtime {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
                     if let Some(ev) = pg_row_to_change_event(&r) {
-                        out.push(ev);
+                        out.push(self.open_logged_event(ev));
                     }
                 }
                 Ok(out)
@@ -1733,7 +1803,12 @@ impl Runtime {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        pylon_sync::newest_within(rows.flatten().flatten(), max_bytes)
+        pylon_sync::newest_within(
+            rows.flatten()
+                .flatten()
+                .map(|event| self.open_logged_event(event)),
+            max_bytes,
+        )
     }
 
     /// Read events with seq > `since` from `_pylon_change_log`,
@@ -1763,7 +1838,12 @@ impl Runtime {
                 change_log_row_map,
             )
             .ok()?;
-        Some(rows.flatten().flatten().collect())
+        Some(
+            rows.flatten()
+                .flatten()
+                .map(|event| self.open_logged_event(event))
+                .collect(),
+        )
     }
 
     /// Filesystem path to the SQLite database, if this runtime is file-backed.

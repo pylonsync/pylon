@@ -1529,7 +1529,9 @@ impl DataStore for Runtime {
                     }
                     .into_event(entity, row_id)];
                     prepare(&mut events);
-                    pylon_storage::change_log::pg_append(tx, &mut events)?;
+                    self.log_sealed(&mut events, |events| {
+                        pylon_storage::change_log::pg_append(tx, events)
+                    })?;
                     Ok((snap, events))
                 },
             );
@@ -4827,7 +4829,8 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
-        self.inner.log_changes(events)
+        self.runtime
+            .log_sealed(events, |events| self.inner.log_changes(events))
     }
 
     fn check_shard_fence(&self, shard: &str, machine: &str, epoch: i64) -> Result<bool, DataError> {
