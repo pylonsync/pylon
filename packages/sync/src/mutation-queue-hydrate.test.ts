@@ -734,3 +734,30 @@ test("a status change made before storage attaches is saved", async () => {
   await queue.saved();
   expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
 });
+
+test("a write kept in memory goes before a newer one another engine stored", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  const older = queue.add({ ...own("row"), kind: "update" as const }, undefined, undefined, undefined, 1_000);
+  disk.stored.set("newer", {
+    id: "newer", change: { ...change("newer"), row_id: "row" }, status: "pending", createdAt: 2_000,
+  });
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual([older, "newer"]);
+});
+
+test("a forwarded write added before storage does not replace its stored status", async () => {
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  const queue = new MutationQueue();
+  queue.add(forwarded);
+  const disk = scriptedStore({});
+  disk.stored.set("mut_other_tab", {
+    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
+  });
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  queue.add(own("later"));
+  await queue.saved();
+  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
+});

@@ -324,26 +324,42 @@ export class MutationQueue {
         this.scheduleSave();
         return;
       }
-      // Stored entries go first: they were queued before anything this
-      // session added while the read was out, and the queue sends in
-      // order. An entry in both keeps its live object.
+      // The queue sends in order. Stored entries keep their stored
+      // order; entries only in memory go among them by creation time (a
+      // write kept in memory after a failed save can be older than one
+      // another engine stored since). On equal times, stored entries go
+      // first. An entry in both keeps its live object.
       const live = this.queue;
-      this.queue = new Map();
+      const storedIds = new Set(loaded.map((m) => m.id));
+      const fromStorage: Array<{ entry: PendingMutation; at: number }> = [];
+      const seen = new Set<string>();
       for (const m of loaded) {
-        if (this.queue.has(m.id)) continue;
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
         const current = live.get(m.id);
         // Removed here while saves were held, or dropped by a wipe: the
         // next save deletes it.
         if (!current && (this.dirty.has(m.id) || this.wipes(m))) continue;
-        this.queue.set(m.id, current ?? m);
+        fromStorage.push({ entry: current ?? m, at: m.createdAt ?? 0 });
       }
-      const stored = new Set(loaded.map((m) => m.id));
+      const memoryOnly: PendingMutation[] = [];
       for (const [id, m] of live) {
-        if (this.queue.has(id)) continue;
-        this.queue.set(id, m);
+        if (storedIds.has(id)) continue;
+        memoryOnly.push(m);
         // Added before storage attached, or during the read.
-        if (!stored.has(id)) this.dirty.set(id, ++this.changeCount);
+        this.dirty.set(id, ++this.changeCount);
       }
+      this.queue = new Map();
+      let i = 0;
+      for (const m of memoryOnly) {
+        const at = m.createdAt ?? 0;
+        while (i < fromStorage.length && fromStorage[i].at <= at) {
+          this.queue.set(fromStorage[i].entry.id, fromStorage[i].entry);
+          i += 1;
+        }
+        this.queue.set(m.id, m);
+      }
+      for (; i < fromStorage.length; i++) this.queue.set(fromStorage[i].entry.id, fromStorage[i].entry);
       // Removals first, then upserts in queue order: a backend that keeps
       // insertion order reloads the queue in order.
       const ordered = new Map<string, number>();
@@ -405,7 +421,10 @@ export class MutationQueue {
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.set(id, entry);
     if (id !== change.op_id) this.local.add(id);
-    this.flush([entry]);
+    // Before the stored queue is read, an add needs no record: the read
+    // saves the entries storage lacks, and keeps what it holds for one
+    // (another tab may have stored this write with a later status).
+    if (this.storage === "read") this.flush([entry]);
     this.changed();
     return id;
   }
