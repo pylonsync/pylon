@@ -585,8 +585,10 @@ final class MutationQueueHydrateTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         let ids = await second.ids
         XCTAssertEqual(ids, ["theirs"])
-        wipe.cancel()
-        add.cancel()
+        // Release the waiting calls so the test leaves no task behind.
+        await queue.releaseSaves()
+        await wipe.value
+        _ = await add.value
     }
 
     func testAReplacementBackendGetsMissingEntriesInQueueOrder() async throws {
@@ -652,6 +654,82 @@ final class MutationQueueHydrateTests: XCTestCase {
         try await Task.sleep(nanoseconds: 1_200_000_000)
         let ids = await store.ids
         XCTAssertEqual(ids, [], "no retry after stop")
+    }
+
+    func testAStoppedQueueDoesNotRetryAFailedSaveAtOnce() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        await store.slowWrites([30_000_000])
+        await store.fail(1)
+        let first = Task { await queue.add(self.change("a")) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let second = Task { await queue.add(self.change("b")) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await queue.stop()
+        _ = await first.value
+        _ = await second.value
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let writes = await store.writes
+        XCTAssertEqual(writes, 1, "a newer engine may own the storage")
+    }
+
+    func testAWriteKeepsWaitingAcrossAReadThatStartsTheNextSave() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let a = await queue.add(change("a"))
+        await store.slowWrites([30_000_000])
+        let b = Task { await queue.add(self.change("b")) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let removal = Task { await queue.remove(a) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let hydration = Task { await queue.hydrate() }
+        await removal.value
+        let ids = await store.ids
+        XCTAssertFalse(ids.contains(a))
+        _ = await b.value
+        await hydration.value
+    }
+
+    func testAWriteMadeDuringTheReadReturnsAfterItsOwnAttempt() async throws {
+        let store = OrderedStore()
+        await store.slowRead(30_000_000)
+        // The first save fails after 80 ms; the second takes 600 ms.
+        await store.fail(1)
+        await store.slowWrites([80_000_000, 600_000_000])
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let started = Date()
+        let first = Task { await queue.add(self.change("a")) }
+        // During the first save.
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let second = Task { await queue.add(self.change("b")) }
+        _ = await first.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.4)
+        _ = await second.value
+        await hydration.value
+    }
+
+    func testASaveThatFailsWhileStoppedIsRetriedOnResume() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        await store.slowWrites([20_000_000])
+        await store.fail(1)
+        let add = Task { await queue.add(self.change("a")) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await queue.stop()
+        _ = await add.value
+        await queue.resume()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let count = await store.ids.count
+        XCTAssertEqual(count, 1)
     }
 }
 

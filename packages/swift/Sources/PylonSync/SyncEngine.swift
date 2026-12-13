@@ -738,7 +738,9 @@ public actor SyncEngine {
             }
             if let pending = pendingApply { await pending.value }
             // Cut short by a reset: nothing here describes the new replica.
-            if epoch != replicaEpoch { return PullOutcome(ok: false) }
+            if epoch != replicaEpoch {
+                return PullOutcome(ok: false, lostHold: pullHoldOwner != holdOwner)
+            }
             // Pages remain: this pull did not catch up, so it fails (and is
             // retried) instead of lifting the fences.
             if !readToEnd { throw PullStoppedEarly() }

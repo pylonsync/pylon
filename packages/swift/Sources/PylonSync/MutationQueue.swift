@@ -182,10 +182,10 @@ public actor MutationQueue {
         retryTask = nil
     }
 
-    /// The engine started again: failed saves are retried.
+    /// The engine started again: a save that failed is tried now.
     public func resume() {
         stopped = false
-        if saveFailures > 0, saving == nil { scheduleRetry() }
+        if saveFailures > 0 { scheduleSave() }
     }
 
     /// Load any persisted mutations from the backend. Call once at startup.
@@ -212,6 +212,7 @@ public actor MutationQueue {
             // Wiped before or during the read: nothing stored is kept.
             storage = .read
             scheduleSave()
+            finishHydration()
             await saving?.value
             return
         }
@@ -241,14 +242,19 @@ public actor MutationQueue {
         dirtyOrder = order
         storage = .read
         scheduleSave()
+        // Writes waiting on the read now wait for their own save attempt.
+        finishHydration()
         await saving?.value
     }
 
     private func finishHydration() {
+        guard hydrationPending else { return }
         hydrationPending = false
         let waiters = hydrationWaiters
         hydrationWaiters.removeAll()
         for w in waiters { w.resume() }
+        // No save follows the read: release callers waiting for one.
+        if saving == nil { releaseWaiters(Int.max) }
     }
 
     /// Append a mutation. Returns the `op_id` for caller bookkeeping.
@@ -502,19 +508,23 @@ public actor MutationQueue {
         while let current = persistence, attachment == started, canSave() {
             let covered = changeCount
             let ok = await saveOnce(current, attachment: started)
+            attempted = max(attempted, covered)
             releaseWaiters(covered)
-            if !ok, changeCount == covered {
+            // Changes made during a failed attempt are tried at once,
+            // unless the engine stopped: a newer engine may own the
+            // storage now.
+            if !ok, stopped || changeCount == covered {
                 scheduleRetry()
                 break
             }
         }
         saving = nil
-        // Nothing more is attempted until a change, a read or a retry.
-        releaseWaiters(Int.max)
+        // A pending read starts the next save; its callers keep waiting.
+        // Otherwise nothing more is attempted until a change or a retry.
+        if storage != .reading, !hydrationPending { releaseWaiters(Int.max) }
     }
 
     private func releaseWaiters(_ covered: Int) {
-        attempted = max(attempted, min(covered, changeCount))
         let waiting = saveWaiters
         saveWaiters.removeAll()
         for w in waiting {
@@ -569,9 +579,10 @@ public actor MutationQueue {
     /// Retry after 1 s, doubling to 30 s. The entries stay queued in
     /// memory meanwhile, and a change before then saves them too.
     private func scheduleRetry() {
-        guard retryTask == nil, !stopped else { return }
+        // Counted even while stopped, so `resume()` retries.
         let delay = min(30.0, pow(2.0, Double(min(saveFailures, 5))))
         saveFailures += 1
+        guard retryTask == nil, !stopped else { return }
         retryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }

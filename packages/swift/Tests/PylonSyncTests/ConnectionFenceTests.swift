@@ -530,5 +530,39 @@ final class ConnectionFenceTests: XCTestCase {
         XCTAssertEqual(pulls, 1)
         await engine.stop()
     }
+
+    private actor FirstOnly {
+        private var used = false
+        func take() -> Bool { defer { used = true }; return !used }
+    }
+
+    func testACatchUpPullCutOffByAResetStillRetries() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets, retryBase: 0.25)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        let socket = sockets.last!
+        // Only the catch-up pull for the first unreadable frame is slow.
+        let first = FirstOnly()
+        await server.setAfterRead {
+            if await first.take() { try? await Task.sleep(nanoseconds: 300_000_000) }
+        }
+        socket.deliver(#"{"seq":1,"#)
+        try await settle(20)
+        // A reset cuts the slow pull short, and a newer pull lands first.
+        await engine.resetReplica()
+        await engine.pull()
+        // A second unreadable frame arrives before the slow pull ends.
+        socket.deliver(#"{"seq":2,"#)
+        try await settle(900)
+        let live = await server.insert("t1")
+        socket.deliver(live)
+        try await settle(100)
+        let t1 = await row(engine, "t1")
+        XCTAssertTrue(t1, "live frames apply again")
+        await engine.stop()
+    }
 }
 
