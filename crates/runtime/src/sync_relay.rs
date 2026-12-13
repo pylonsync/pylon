@@ -185,9 +185,11 @@ impl RelayConfig {
 type Seal = dyn Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send + Sync;
 
 pub struct SyncRelaySink {
-    sender: SyncSender<ChangeEvent>,
-    /// Set by [`ChangeLogSink::close`]: the shipper sends what it holds,
-    /// then stops, and sends no more manifests.
+    /// `None` after [`ChangeLogSink::close`]: later events are not taken,
+    /// and the shipper sends the events already queued, then stops.
+    sender: std::sync::Mutex<Option<SyncSender<ChangeEvent>>>,
+    /// Set by [`ChangeLogSink::close`]: the shipper sends no more
+    /// manifests.
     closed: Arc<AtomicBool>,
     /// Prepares an event for the relay, which stores it: encrypted fields
     /// are sealed. An error drops the event.
@@ -220,16 +222,26 @@ impl ChangeLogSink for SyncRelaySink {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        match self.sender.try_send(event) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sent = match sender.as_ref() {
+            Some(sender) => sender.try_send(event).is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Dropping the sender ends the shipper once the queue is empty.
+        self.sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 }
 
@@ -271,7 +283,7 @@ impl SyncRelaySink {
             cfg_for_log.app
         );
         Arc::new(Self {
-            sender: tx,
+            sender: std::sync::Mutex::new(Some(tx)),
             closed,
             seal: Box::new(seal),
             dropped,
@@ -370,10 +382,15 @@ fn run_shipper(
     // server's pull.
     // Up to `attempts` tries, with a pause that doubles between them.
     // Events queue in the channel while this runs.
+    // A closed sink sends no manifest: its server has stopped, and its
+    // manifest could replace a running server's.
     let push_manifest = |attempts: u32| {
         for attempt in 0..attempts {
             if attempt > 0 {
                 thread::sleep(MANIFEST_RETRY_PAUSE * (1 << (attempt - 1).min(4)));
+            }
+            if closed.load(Ordering::SeqCst) {
+                return false;
             }
             match signed_post(&agent, &cfg, "manifest", &manifest_json) {
                 Ok(()) => return true,
@@ -407,16 +424,13 @@ fn run_shipper(
                 Err(_) => break,
             }
         }
-        let closing = closed.load(Ordering::SeqCst);
-        if closing && batch.is_empty() {
-            return;
-        }
+
         // A batch waiting on a failed manifest retries it in full. The
         // manifest is also sent again every `REASSERT_INTERVAL`, idle or
         // not, since a replica on another release can replace it or disable
         // the relay. That refresh tries once, so it cannot hold up the
         // batches behind it.
-        if !closing && manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+        if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
             manifest_ok = push_manifest(1);
             manifest_sent_at = Instant::now();
         }
@@ -855,10 +869,55 @@ mod tests {
             assert!(Instant::now() < deadline, "the held batch was not sent");
             thread::sleep(Duration::from_millis(10));
         }
+        // A closed sink takes no new event.
+        sink.push(&customer_event("987-65-4321"));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
         while captured.recv_timeout(Duration::from_millis(50)).is_ok() {}
         assert!(
             captured.recv_timeout(REASSERT_INTERVAL * 3).is_err(),
-            "a closed shipper still sends its manifest"
+            "a closed shipper still sends its manifest or events"
+        );
+        assert_eq!(sink.pushed.load(Ordering::Relaxed), 1);
+        drop(sink);
+    }
+
+    /// A batch refused with 409 after the sink closed does not send the
+    /// manifest again: it would replace a running server's.
+    #[test]
+    fn a_closed_shipper_sends_no_manifest_after_a_refused_push() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        static SINK: std::sync::OnceLock<Arc<SyncRelaySink>> = std::sync::OnceLock::new();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/push") {
+                // The server stops while the push is out.
+                SINK.get().expect("sink").close();
+                409
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "closed-409".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        let _ = SINK.set(Arc::clone(&sink));
+        expect_requests(&captured, 1);
+        sink.push(&customer_event("123-45-6789"));
+        let (line, _) = expect_requests(&captured, 1).remove(0);
+        assert!(line.contains("/sync/push"), "{line}");
+        let later: Vec<String> = std::iter::from_fn(|| {
+            captured
+                .recv_timeout(Duration::from_millis(500))
+                .ok()
+                .map(|(line, _)| line)
+        })
+        .collect();
+        assert!(
+            later.iter().all(|line| !line.contains("/sync/manifest")),
+            "{later:?}"
         );
         drop(sink);
     }

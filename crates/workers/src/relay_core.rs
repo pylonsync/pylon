@@ -257,12 +257,19 @@ impl EventRing {
         if since < self.floor {
             return None;
         }
-        if self.events.is_empty() {
+        // Coverage starts at the oldest event above the floor: an event
+        // below it arrived late and says nothing about the seqs after it.
+        let Some(first) = self
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .find(|&seq| seq > self.floor)
+        else {
             return Some(Vec::new());
-        }
-        // A cursor older than (oldest - 1) has a gap the ring can't
-        // cover. oldest-1 is fine: the client already has `oldest-1`.
-        if since + 1 < self.oldest_seq() {
+        };
+        // A cursor older than (first - 1) has a gap the ring can't cover.
+        // first-1 is fine: the client already has `first-1`.
+        if since + 1 < first {
             return None;
         }
         Some(self.events.iter().filter(|e| e.seq > since).collect())
@@ -707,8 +714,13 @@ mod tests {
         assert!(ring.since(2).is_none(), "events 3-5 were dropped");
         assert!(ring.since(4).is_none(), "event 5 was dropped");
         assert_eq!(ring.since(5).map(|v| v.len()), Some(0));
-        // A delayed event below the floor is still taken for live delivery.
+        // A delayed event below the floor is still taken for live delivery,
+        // and does not make the ring look as if it covers the seqs after it.
+        assert!(ring.push(ev(8)).is_some());
+        assert!(ring.since(5).is_none(), "6 and 7 are missing");
         assert!(ring.push(ev(4)).is_some());
+        assert!(ring.since(5).is_none(), "a late 4 does not cover 6 and 7");
+        assert!(ring.push(ev(7)).is_some());
         assert!(ring.push(ev(6)).is_some());
         assert_eq!(ring.since(5).unwrap()[0].seq, 6);
 
