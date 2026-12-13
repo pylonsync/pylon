@@ -128,6 +128,13 @@ public actor SyncEngine {
         var overflowed = false
     }
     private var connectionHold: ConnectionHold?
+    /// A connection is open (between `openConnection` and
+    /// `closeConnection`).
+    private var connectionOpen = false
+    /// `pullStarts` when the open connection's `sync-ready` arrived; nil
+    /// before it does. A pull numbered above it started after the server
+    /// registered the connection.
+    private var connectionReadyAt: Int?
     /// The current connection's wait for `sync-ready`.
     private var syncReadyWaiter: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)?
     private static let connectionHoldMaxEvents = 10_000
@@ -170,6 +177,16 @@ public actor SyncEngine {
     /// never apply. The next pull delivers them from the log. Parity with
     /// the TS engine's `catchUpRequired`.
     private var catchUpRequired = false
+    /// Only a pull with a start number above this lifts `catchUpRequired`.
+    /// A pull that started before an unreadable frame may not hold the
+    /// change that frame carried. See `requireCatchUp`.
+    private var catchUpAfter = 0
+    /// Pulls started, and the start number of the newest that succeeded.
+    /// A pull numbered above a mark started after the mark was taken.
+    private var pullStarts = 0
+    private var lastSucceededPullStart = 0
+    /// The catch-up pull an unreadable frame started, while it runs.
+    private var catchUpPullTask: Task<Void, Never>?
     /// Failed pulls in a row, for the retry backoff.
     private var pullFailureCount = 0
     private var pullRetryTask: Task<Void, Never>? = nil
@@ -508,8 +525,9 @@ public actor SyncEngine {
     public func syncNow() async -> Bool {
         guard running else { return false }
         // Writes made before the session resolved wait for it; the
-        // automatic identity retry does not run in the background.
-        if identityPending { await refreshResolvedSession() }
+        // automatic identity retry does not run in the background. That
+        // covers a session that never resolved (an offline cold start).
+        if identityPending || !lastSeenTenantObserved { await refreshResolvedSession() }
         syncNowInProgress = true
         await push()
         syncNowInProgress = false
@@ -604,6 +622,8 @@ public actor SyncEngine {
         // drains + replays it; this backstop discards whatever remains
         // on a failed pull (the next pull re-fetches those events).
         let holdOwner = UUID()
+        pullStarts += 1
+        let pullStart = pullStarts
         // An overlapping older pull's buffered frames carry over: this pull
         // now owns the hold and replays them when it lands.
         pullHold = pullHold ?? []
@@ -637,6 +657,9 @@ public actor SyncEngine {
             var snapshotAfter: String? = nil
             var nextSince = sinceParam
             var pages = 0
+            // The server said there is nothing more. False when a guard
+            // below stopped paging first.
+            var readToEnd = false
             while pages < 10_000 {
                 pages += 1
                 let since = snapshotAfter != nil ? sinceParam : nextSince
@@ -683,6 +706,7 @@ public actor SyncEngine {
                 } else if resp.has_more && advanced {
                     snapshotAfter = nil // delta tail — `since` advances per response
                 } else {
+                    readToEnd = !resp.has_more
                     break
                 }
             }
@@ -696,16 +720,24 @@ public actor SyncEngine {
             // replay isn't re-held.
             // Only the pull that owns the hold settles it: an older pull that
             // lands after a newer one failed must not lift the newer fence.
+            if readToEnd { lastSucceededPullStart = max(lastSucceededPullStart, pullStart) }
             if pullHoldOwner == holdOwner {
-                catchUpRequired = false
                 pullFailureCount = 0
                 pullRetryTask?.cancel()
                 pullRetryTask = nil
                 let held = pullHold ?? []
                 pullHold = nil
                 pullHoldOwner = nil
-                for change in held {
-                    await applyLiveEvent(change)
+                if pullStart > catchUpAfter {
+                    catchUpRequired = false
+                    for change in held {
+                        await applyLiveEvent(change)
+                    }
+                } else if running, !suspended {
+                    // This pull started before the frame that set the
+                    // fence, so it may not hold that frame's change. The
+                    // held events stay in the log for the next pull.
+                    Task { [weak self] in await self?.pull() }
                 }
             }
             lastPullStartedFromZero = startedFromZero
@@ -714,7 +746,8 @@ public actor SyncEngine {
             // flips the signal back to false).
             markInitialSyncSettled()
             markSynced()
-            return true
+            // What it read applied, but pages remain: not caught up.
+            return readToEnd
         } catch let error as PylonError {
             // Settle any in-flight page apply before acting on the
             // error — the 410 path wipes the replica, and an apply
@@ -1419,6 +1452,10 @@ public actor SyncEngine {
     private func consume(socket: PylonWebSocket, generation: UInt64) async {
         do {
             for try await message in socket.messages() {
+                // A buffered frame from a closed connection: its fence is
+                // gone, and the frame could move the cursor past a change
+                // the replica lacks.
+                guard generation == transportGeneration else { break }
                 switch message {
                 case .text(let text):
                     await handleTextFrame(text)
@@ -1483,6 +1520,8 @@ public actor SyncEngine {
     private func consumeSse(stream: PylonEventStream, generation: UInt64) async {
         do {
             for try await event in stream.messages() {
+                // See `consume(socket:generation:)`.
+                guard generation == transportGeneration else { break }
                 await handleTextFrame(event)
             }
         } catch {
@@ -1502,13 +1541,17 @@ public actor SyncEngine {
     /// pull and release them.
     private func openConnection(generation: UInt64) {
         endSyncReadyWait()
+        connectionOpen = true
+        connectionReadyAt = nil
         connectionHold = ConnectionHold(generation: generation)
-        Task { [weak self] in await self?.runConnectionPull(generation: generation) }
+        Task { [weak self] in await self?.runConnectionPull(generation: generation, waitForReady: true) }
     }
 
     /// The connection closed: drop the fence. Held events are above the
     /// cursor; the next connection's pull delivers them.
     private func closeConnection() {
+        connectionOpen = false
+        connectionReadyAt = nil
         connectionHold = nil
         endSyncReadyWait()
     }
@@ -1520,26 +1563,48 @@ public actor SyncEngine {
         waiter.continuation.resume()
     }
 
-    private func runConnectionPull(generation: UInt64) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            syncReadyWaiter = (generation, continuation)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: SyncEngine.syncReadyTimeoutNanos)
-                await self?.endSyncReadyWait(generation: generation)
+    private func connectionIsCurrent(_ generation: UInt64) -> Bool {
+        running && connectionOpen && generation == transportGeneration
+    }
+
+    /// Pull until a pull that started after `sync-ready` (or after the wait
+    /// for it ran out) has succeeded, then apply the held frames.
+    private func runConnectionPull(generation: UInt64, waitForReady: Bool) async {
+        if waitForReady {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                syncReadyWaiter = (generation, continuation)
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: SyncEngine.syncReadyTimeoutNanos)
+                    await self?.endSyncReadyWait(generation: generation)
+                }
             }
         }
-        guard connectionHold?.generation == generation else { return }
-        let ok = await pull()
-        // A newer connection owns the fence now.
+        while true {
+            guard connectionIsCurrent(generation) else { return }
+            let mark = pullStarts
+            // A pull started from here on starts after the mark. Another
+            // pull that started after it and succeeded counts too.
+            if lastSucceededPullStart <= mark { await pull() }
+            guard connectionIsCurrent(generation) else { return }
+            if lastSucceededPullStart <= mark {
+                // The held events are above the cursor; a later pull reads
+                // them from the log.
+                connectionHold = nil
+                requireCatchUp(after: mark)
+                // A pull that lost the hold to a newer one schedules no
+                // retry; make sure one is coming.
+                if pullHoldOwner == nil, pullRetryTask == nil { schedulePullRetry() }
+                return
+            }
+            // `sync-ready` arrived while that pull ran, so the pull may have
+            // started before the server registered the connection.
+            if let readyAt = connectionReadyAt, readyAt > mark { continue }
+            break
+        }
         guard let hold = connectionHold, hold.generation == generation else { return }
         connectionHold = nil
-        if !ok {
-            // The pull's retry delivers the held events from the log.
-            catchUpRequired = true
-            return
-        }
         if hold.overflowed {
-            catchUpRequired = true
+            requireCatchUp(after: pullStarts)
             await pull()
             return
         }
@@ -1549,32 +1614,67 @@ public actor SyncEngine {
         }
     }
 
-    /// Hold a live change while the connection is being set up. Returns
-    /// false when no fence is up.
-    private func holdForConnection(_ change: ChangeEvent, bytes: Int) -> Bool {
-        guard var hold = connectionHold else { return false }
-        if !hold.overflowed {
-            hold.events.append(change)
-            hold.bytes += bytes
-            if hold.events.count > SyncEngine.connectionHoldMaxEvents
-                || hold.bytes > SyncEngine.connectionHoldMaxBytes {
-                hold.overflowed = true
-                hold.events = []
-                hold.bytes = 0
-            }
+    /// The open connection's `sync-ready` frame.
+    private func onSyncReady() {
+        guard connectionOpen, connectionReadyAt == nil else { return }
+        connectionReadyAt = pullStarts
+        if syncReadyWaiter != nil {
+            endSyncReadyWait()
+            return
         }
-        connectionHold = hold
+        // A fence still up re-pulls on its own (see `runConnectionPull`).
+        if connectionHold != nil { return }
+        // The wait ran out and the fence came down before the server
+        // registered the connection. A change committed in between reached
+        // neither that pull nor this connection: fence again and pull.
+        let generation = transportGeneration
+        connectionHold = ConnectionHold(generation: generation)
+        Task { [weak self] in await self?.runConnectionPull(generation: generation, waitForReady: false) }
+    }
+
+    /// Stop applying live frames until a pull started after pull number
+    /// `mark` succeeds.
+    private func requireCatchUp(after mark: Int) {
+        catchUpRequired = true
+        catchUpAfter = max(catchUpAfter, mark)
+    }
+
+    /// Hold a live change while the connection is being set up. Returns
+    /// false when no fence is up. Mutates the stored hold in place, so the
+    /// events array is not copied per frame.
+    private func holdForConnection(_ change: ChangeEvent, bytes: Int) -> Bool {
+        guard connectionHold != nil else { return false }
+        if connectionHold!.overflowed { return true }
+        connectionHold!.events.append(change)
+        connectionHold!.bytes += bytes
+        if connectionHold!.events.count > SyncEngine.connectionHoldMaxEvents
+            || connectionHold!.bytes > SyncEngine.connectionHoldMaxBytes {
+            connectionHold!.overflowed = true
+            connectionHold!.events = []
+            connectionHold!.bytes = 0
+        }
         return true
     }
 
     /// A live frame could not be read. Later frames must not move the
-    /// cursor past it: stop applying them and catch up through a pull.
+    /// cursor past it: stop applying them and catch up through a pull that
+    /// starts after it. One catch-up pull at a time: a pull already out
+    /// starts the next when it lands (see `pull()`).
     private func onMalformedFrame() {
-        connectionHold?.overflowed = true
-        catchUpRequired = true
-        if running, !suspended {
-            Task { [weak self] in await self?.pull() }
+        if connectionHold != nil {
+            connectionHold!.overflowed = true
+            connectionHold!.events = []
         }
+        requireCatchUp(after: pullStarts)
+        guard running, !suspended, catchUpPullTask == nil, pullHoldOwner == nil else { return }
+        catchUpPullTask = Task { [weak self] in
+            await self?.pull()
+            await self?.endCatchUpPull()
+        }
+    }
+
+    private func endCatchUpPull() {
+        catchUpPullTask = nil
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —
@@ -1590,7 +1690,7 @@ public actor SyncEngine {
             return
         }
         if parsed.type == "sync-ready" {
-            endSyncReadyWait()
+            onSyncReady()
             return
         }
         // Change-shaped, but not a whole change; or neither a change nor a

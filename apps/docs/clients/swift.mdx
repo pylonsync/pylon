@@ -354,6 +354,10 @@ Run on every manifest change. Add to your build script.
 
 WAL mode for concurrent reads while writes happen. All access serialized through a `DispatchQueue` so async callers don't hold a sync lock across `await`.
 
+The write queue saves changes as deltas (`IncrementalMutationQueuePersistence.saveChanges`): an entry this build cannot decode stays in the table, and only a wipe on an identity change deletes it. The queue saves nothing until it has read the stored queue. A write made during that read returns after the read and its save. If the read fails, writes stay in memory for that session.
+
+A custom backend can conform to `MutationQueuePersistence` only (`saveAll` and `loadAll`). The queue then writes the whole queue each time, one save at a time, in order.
+
 ## Background and foreground
 
 iOS suspends an app a few seconds after it goes to the background, and its sockets close. The sync engine follows the app's lifecycle so that the user does not see stale data when they come back:

@@ -1,5 +1,6 @@
 import XCTest
 import PylonClient
+import SQLite3
 @testable import PylonSync
 
 /// The queue reads its stored entries before it saves anything, and keeps
@@ -26,8 +27,24 @@ final class MutationQueueHydrateTests: XCTestCase {
         PendingMutation(id: id, change: ClientChange(entity: "A", row_id: id, kind: .delete, op_id: id))
     }
 
+    private func change(_ id: String) -> ClientChange {
+        ClientChange(entity: "A", row_id: id, kind: .delete)
+    }
+
     private func waitForLoad(_ store: SlowStore) async throws {
         for _ in 0..<200 where !(await store.loading) { try await Task.sleep(nanoseconds: 5_000_000) }
+    }
+
+    /// Add a write from another task (it returns only after the read) and
+    /// wait until the queue holds it.
+    private func addDuringRead(_ queue: MutationQueue, _ row: String) async throws -> Task<String, Never> {
+        let before = await queue.all().count
+        let change = self.change(row)
+        let task = Task { await queue.add(change) }
+        for _ in 0..<200 where await queue.all().count == before {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return task
     }
 
     func testAWriteAddedDuringTheReadIsSavedAfterTheStoredOnes() async throws {
@@ -36,11 +53,12 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.attachPersistence(store)
         let hydration = Task { await queue.hydrate() }
         try await waitForLoad(store)
-        let added = await queue.add(ClientChange(entity: "A", row_id: "new", kind: .delete))
+        let add = try await addDuringRead(queue, "new")
         let early = await store.saves
         XCTAssertEqual(early, [], "nothing is saved before the stored queue is read")
         await store.finishLoad(.success([stored("old")]))
         await hydration.value
+        let added = await add.value
         let order = await queue.pending().map(\.id)
         XCTAssertEqual(order, ["old", added])
         let last = await store.saves.last
@@ -53,11 +71,44 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.attachPersistence(store)
         let hydration = Task { await queue.hydrate() }
         try await waitForLoad(store)
-        let added = await queue.add(ClientChange(entity: "A", row_id: "new", kind: .delete))
+        let add = try await addDuringRead(queue, "new")
         await store.finishLoad(.success([]))
         await hydration.value
+        let added = await add.value
         let last = await store.saves.last
         XCTAssertEqual(last, [added])
+    }
+
+    func testAWriteAddedDuringTheReadReturnsAfterItIsSaved() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        let add = try await addDuringRead(queue, "new")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let saves = await store.saves
+        XCTAssertEqual(saves, [], "the write is not on disk yet")
+        await store.finishLoad(.success([]))
+        let added = await add.value
+        let last = await store.saves.last
+        XCTAssertEqual(last, [added], "add returned after its save")
+        await hydration.value
+    }
+
+    func testAWriteAddedDuringTheReadOnTheConstructorPathWaitsForTheRead() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue(persistence: store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        let add = try await addDuringRead(queue, "new")
+        let early = await store.saves
+        XCTAssertEqual(early, [])
+        await store.finishLoad(.success([stored("old")]))
+        await hydration.value
+        let added = await add.value
+        let last = await store.saves.last
+        XCTAssertEqual(last, ["old", added])
     }
 
     func testAFailedReadLeavesTheStoredQueueAlone() async throws {
@@ -67,8 +118,83 @@ final class MutationQueueHydrateTests: XCTestCase {
         try await waitForLoad(store)
         await store.finishLoad(.failure(URLError(.cannotOpenFile)))
         await hydration.value
-        _ = await queue.add(ClientChange(entity: "A", row_id: "new", kind: .delete))
+        _ = await queue.add(change("new"))
         let saves = await store.saves
         XCTAssertEqual(saves, [])
+    }
+
+    func testAWipeAfterAFailedReadClearsTheStoredQueue() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue(persistence: store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.failure(URLError(.cannotOpenFile)))
+        await hydration.value
+        _ = await queue.add(change("old identity"))
+        await queue.wipeAll()
+        let afterWipe = await store.saves.last
+        XCTAssertEqual(afterWipe, [])
+        // Saves work again: the store now matches the queue.
+        let added = await queue.add(change("new identity"))
+        let last = await store.saves.last
+        XCTAssertEqual(last, [added])
+    }
+
+    /// The first save is slow; later ones are fast.
+    actor SlowFirstSave: MutationQueuePersistence {
+        private var first = true
+        private(set) var stored: [String] = []
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            if first {
+                first = false
+                try await Task.sleep(nanoseconds: 30_000_000)
+            }
+            stored = mutations.map(\.id)
+        }
+    }
+
+    func testFullSnapshotSavesLandInTheOrderTheyWereMade() async throws {
+        let store = SlowFirstSave()
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        let a = change("a")
+        let first = Task { await queue.add(a) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let b = await queue.add(change("b"))
+        let firstId = await first.value
+        let stored = await store.stored
+        XCTAssertEqual(stored, [firstId, b])
+    }
+
+    func testAStoredEntryThisBuildCannotReadSurvivesTheReadAndLaterSaves() async throws {
+        let path = NSTemporaryDirectory() + "pylon_queue_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let disk = try SQLitePersistence(path: path)
+        try await disk.saveAll([stored("readable")])
+        // A payload from another build that this one cannot decode.
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        var insert: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO mutations (id, payload) VALUES ('future', '{\"v\":2}')", -1, &insert, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(insert), SQLITE_DONE)
+        sqlite3_finalize(insert)
+        sqlite3_close(db)
+
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let loaded = await queue.all().map(\.id)
+        XCTAssertEqual(loaded, ["readable"])
+        _ = await queue.add(change("new"))
+        await queue.remove("readable")
+
+        var check: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &check), SQLITE_OK)
+        defer { sqlite3_close(check) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(check, "SELECT id FROM mutations WHERE id = 'future'", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW, "the unreadable entry is still stored")
     }
 }

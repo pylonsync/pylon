@@ -103,27 +103,24 @@ final class AppLifecycleTests: XCTestCase {
 
     final class Socket: PylonWebSocket, @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: AsyncThrowingStream<WSMessage, Error>.Continuation?
+        private let stream: AsyncThrowingStream<WSMessage, Error>
+        private let continuation: AsyncThrowingStream<WSMessage, Error>.Continuation
         private var closed = false
+        init() { (stream, continuation) = AsyncThrowingStream<WSMessage, Error>.makeStream() }
         var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
         func connect() async throws {}
         func send(text: String) async throws {}
         func send(binary: Data) async throws {}
-        func messages() -> AsyncThrowingStream<WSMessage, Error> {
-            AsyncThrowingStream { c in
-                self.lock.lock()
-                self.continuation = c
-                let alreadyClosed = self.closed
-                self.lock.unlock()
-                if alreadyClosed { c.finish() }
-            }
-        }
+        func messages() -> AsyncThrowingStream<WSMessage, Error> { stream }
         func close() {
             lock.lock()
             closed = true
-            let c = continuation
             lock.unlock()
-            c?.finish()
+            continuation.finish()
+        }
+        /// Send a text frame to the engine.
+        func deliver(_ text: String) {
+            continuation.yield(.text(text))
         }
     }
 
@@ -416,10 +413,19 @@ final class AppLifecycleTests: XCTestCase {
         let sockets = Sockets()
         let engine = await makeEngine(server, sockets, persistence: persistence)
         await engine.start()
+        // Lift the connection fence: sync-ready, then the connection's pull.
+        let pullsBefore = await server.pulls
+        try await waitUntil("the socket is read") { sockets.last != nil }
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await waitUntil("the connection pull runs") { await server.pulls > pullsBefore }
+        try await Task.sleep(nanoseconds: 20_000_000)
         let saved = try await persistence.inner.loadCursor()?.last_seq ?? 0
+        let batchesBefore = persistence.batches
         persistence.failNextBatch = true
         await engine.handleTextFrame(#"{"seq":5,"entity":"Todo","row_id":"t5","kind":"insert","data":{"id":"t5"}}"#)
         await engine.waitForPersistIdle()
+        XCTAssertGreaterThan(persistence.batches, batchesBefore, "the row write ran")
+        XCTAssertFalse(persistence.failNextBatch, "and failed")
         await engine.enterBackground()
         let after = try await persistence.inner.loadCursor()?.last_seq ?? 0
         XCTAssertEqual(after, saved, "the row did not reach disk, so the cursor stays")
@@ -543,6 +549,24 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertTrue(ok)
         let pending = await engine.mutations.pending().count
         XCTAssertEqual(pending, 0)
+        await engine.stop()
+    }
+
+    func testSyncNowResolvesASessionThatNeverResolvedAtStartup() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        await server.setMeFails(true)
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        let write = Task { try? await engine.insert("Todo", ["title": .string("held for the session")]) }
+        try await waitUntil("the write is queued") { await engine.mutations.pending().count == 1 }
+        await engine.enterBackground()
+        await server.setMeFails(false)
+        let ok = await engine.syncNow()
+        XCTAssertTrue(ok)
+        let pending = await engine.mutations.pending().count
+        XCTAssertEqual(pending, 0)
+        write.cancel()
         await engine.stop()
     }
 }

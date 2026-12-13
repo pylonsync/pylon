@@ -14,7 +14,7 @@ import PylonClient
 ///
 /// All access funnels through a serial dispatch queue so calls from any
 /// async context are safe without holding a sync lock across `await`.
-public final class SQLitePersistence: SyncPersistence, @unchecked Sendable {
+public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueuePersistence, @unchecked Sendable {
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "pylon.sync.sqlite")
     private let path: String
@@ -240,6 +240,37 @@ public final class SQLitePersistence: SyncPersistence, @unchecked Sendable {
         }
     }
 
+    public func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+        try await withQueue {
+            try self.exec("BEGIN")
+            do {
+                for m in upserts {
+                    let payload = try self.encoder.encode(m)
+                    guard let s = String(data: payload, encoding: .utf8) else { continue }
+                    try self.execStatement(
+                        "INSERT OR REPLACE INTO mutations (id, payload) VALUES (?, ?)"
+                    ) { stmt in
+                        sqlite3_bind_text(stmt, 1, m.id, -1, Self.SQLITE_TRANSIENT)
+                        sqlite3_bind_text(stmt, 2, s, -1, Self.SQLITE_TRANSIENT)
+                    }
+                }
+                for id in removedIds {
+                    try self.execStatement("DELETE FROM mutations WHERE id = ?") { stmt in
+                        sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
+                    }
+                }
+                try self.exec("COMMIT")
+            } catch {
+                try? self.exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    /// Every stored mutation this build can decode. A payload it cannot
+    /// decode is skipped and stays stored: the queue saves deltas, so only
+    /// a wipe deletes it. A read error throws rather than return part of
+    /// the queue.
     public func loadAll() async throws -> [PendingMutation] {
         try await withQueue {
             var stmt: OpaquePointer?
@@ -248,7 +279,10 @@ public final class SQLitePersistence: SyncPersistence, @unchecked Sendable {
             }
             defer { sqlite3_finalize(stmt) }
             var result: [PendingMutation] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while true {
+                let step = sqlite3_step(stmt)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW else { throw self.lastError() }
                 guard let cStr = sqlite3_column_text(stmt, 0) else { continue }
                 let raw = Data(String(cString: cStr).utf8)
                 if let m = try? self.decoder.decode(PendingMutation.self, from: raw) {

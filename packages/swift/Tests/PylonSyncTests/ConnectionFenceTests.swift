@@ -13,6 +13,30 @@ final class ConnectionFenceTests: XCTestCase {
         var failNextPull = false
         func setFailNextPull() { failNextPull = true }
         var head: Int64 { Int64(log.count) }
+        private(set) var pulls = 0
+        /// Runs once, after the next pull has read the log and before it
+        /// answers.
+        private var afterRead: (@Sendable () async -> Void)?
+        func setAfterRead(_ hook: (@Sendable () async -> Void)?) { afterRead = hook }
+        /// The next pull waits this long, then fails with a 503.
+        private var slowFailure: UInt64?
+        func setSlowFailure(nanos: UInt64) { slowFailure = nanos }
+        /// Every pull takes this long.
+        private var pullDelay: UInt64 = 0
+        func setPullDelay(nanos: UInt64) { pullDelay = nanos }
+        /// Answer pulls with `has_more` and a cursor that does not move.
+        private var stuck = false
+        func setStuck() { stuck = true }
+        /// While set, /api/auth/me waits for `openMe()`.
+        private var meGated = false
+        private var meWaiters: [CheckedContinuation<Void, Never>] = []
+        func gateMe() { meGated = true }
+        func openMe() {
+            meGated = false
+            let waiters = meWaiters
+            meWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
 
         /// Append a change and return its frame text.
         func insert(_ id: String) -> String {
@@ -25,21 +49,41 @@ final class ConnectionFenceTests: XCTestCase {
             return String(decoding: data, as: UTF8.self)
         }
 
-        func handle(_ req: URLRequest) throws -> (Int, Data) {
+        func handle(_ req: URLRequest) async throws -> (Int, Data) {
+            let unavailable = Data(#"{"error":{"code":"SYNC_LOG_UNAVAILABLE","message":"retry"}}"#.utf8)
             switch req.url?.path ?? "" {
             case "/api/sync/pull":
+                pulls += 1
+                if pullDelay > 0 { try await Task.sleep(nanoseconds: pullDelay) }
                 if failNextPull {
                     failNextPull = false
-                    return (503, Data(#"{"error":{"code":"SYNC_LOG_UNAVAILABLE","message":"retry"}}"#.utf8))
+                    return (503, unavailable)
+                }
+                if let nanos = slowFailure {
+                    slowFailure = nil
+                    try await Task.sleep(nanoseconds: nanos)
+                    return (503, unavailable)
                 }
                 let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems
                 let since = Int(items?.first(where: { $0.name == "since" })?.value ?? "0") ?? 0
+                if stuck {
+                    let body: [String: Any] = [
+                        "changes": [], "cursor": ["last_seq": since], "has_more": true,
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: body))
+                }
                 let body: [String: Any] = [
                     "changes": Array(log.dropFirst(since)),
                     "cursor": ["last_seq": log.count], "has_more": false,
                 ]
-                return (200, try JSONSerialization.data(withJSONObject: body))
+                let data = try JSONSerialization.data(withJSONObject: body)
+                if let hook = afterRead {
+                    afterRead = nil
+                    await hook()
+                }
+                return (200, data)
             default:
+                if meGated { await withCheckedContinuation { meWaiters.append($0) } }
                 return (200, Data(#"{"user_id":"u1","tenant_id":null,"is_admin":false,"roles":[]}"#.utf8))
             }
         }
@@ -56,6 +100,14 @@ final class ConnectionFenceTests: XCTestCase {
         func messages() -> AsyncThrowingStream<WSMessage, Error> { stream }
         func close() { continuation.finish() }
         func deliver(_ text: String) { continuation.yield(.text(text)) }
+    }
+
+    private func waitUntil(_ what: String, _ condition: () async -> Bool) async throws {
+        for _ in 0..<500 {
+            if await condition() { return }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTFail("timed out waiting for \(what)")
     }
 
     final class Sockets: @unchecked Sendable {
@@ -194,5 +246,143 @@ final class ConnectionFenceTests: XCTestCase {
         let cut = bytes.firstIndex(of: 0xC3)! + 1
         XCTAssertEqual(parser.feed(bytes.subdata(in: 0..<cut)), [])
         XCTAssertEqual(parser.feed(bytes.subdata(in: cut..<bytes.count)), [#"{"title":"café"}"#])
+    }
+
+    func testSyncReadyAfterTheWaitRanOutFencesAgain() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        // The wait runs out and its pull finishes before the server
+        // registers the socket.
+        try await settle(2_300)
+        // Reaches neither that pull nor the socket.
+        _ = await server.insert("t1")
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        let live = await server.insert("t2")
+        sockets.last!.deliver(live)
+        try await settle(200)
+        let t1 = await row(engine, "t1")
+        let t2 = await row(engine, "t2")
+        XCTAssertTrue(t1)
+        XCTAssertTrue(t2)
+        let cursor = await engine.currentCursor().last_seq
+        let head = await server.head
+        XCTAssertEqual(cursor, head)
+        await engine.stop()
+    }
+
+    func testSyncReadyWhileTheFallbackPullIsOutPullsAgain() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        // After the fallback pull reads the log, a change commits and the
+        // server registers the socket, before the pull answers.
+        await server.setAfterRead { [sockets] in
+            _ = await server.insert("t1")
+            sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await settle(2_300)
+        let live = await server.insert("t2")
+        sockets.last!.deliver(live)
+        try await settle(200)
+        let t1 = await row(engine, "t1")
+        let t2 = await row(engine, "t2")
+        XCTAssertTrue(t1)
+        XCTAssertTrue(t2)
+        let cursor = await engine.currentCursor().last_seq
+        let head = await server.head
+        XCTAssertEqual(cursor, head)
+        await engine.stop()
+    }
+
+    func testAFrameBufferedOnAClosedConnectionDoesNotApply() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        let socket = sockets.last!
+        // t1 is held by the fence. The receive loop then stops on a session
+        // refresh with t2 queued behind it, and the app goes away.
+        let held = await server.insert("t1")
+        socket.deliver(held)
+        await server.gateMe()
+        socket.deliver(#"{"type":"session-changed"}"#)
+        let buffered = await server.insert("t2")
+        socket.deliver(buffered)
+        try await settle()
+        await engine.enterBackground()
+        await server.openMe()
+        try await settle()
+        let cursor = await engine.currentCursor().last_seq
+        XCTAssertEqual(cursor, 0, "no frame from the closed connection moved the cursor")
+        // Coming back delivers both.
+        await engine.enterForeground()
+        try await settle(100)
+        let t1 = await row(engine, "t1")
+        let t2 = await row(engine, "t2")
+        XCTAssertTrue(t1)
+        XCTAssertTrue(t2)
+        await engine.stop()
+    }
+
+    func testAFailedConnectionPullOverlappedByASuccessfulOneReleasesTheFence() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        // The connection's pull fails after a manual pull, started later,
+        // has succeeded.
+        await server.setSlowFailure(nanos: 100_000_000)
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle(20)
+        _ = await server.insert("t1")
+        await engine.pull()
+        try await settle(200)
+        let live = await server.insert("t2")
+        sockets.last!.deliver(live)
+        try await settle(100)
+        let t2 = await row(engine, "t2")
+        XCTAssertTrue(t2, "live frames apply again")
+        let cursor = await engine.currentCursor().last_seq
+        let head = await server.head
+        XCTAssertEqual(cursor, head)
+        await engine.stop()
+    }
+
+    func testManyUnreadableFramesShareOneCatchUpPull() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        // All 50 arrive while the first catch-up pull is out.
+        await server.setPullDelay(nanos: 100_000_000)
+        let before = await server.pulls
+        for i in 0..<50 { sockets.last!.deliver("{\"seq\":\(i + 1),") }
+        try await settle(500)
+        let pulls = await server.pulls - before
+        // The first, and one more that starts after the last frame.
+        XCTAssertLessThanOrEqual(pulls, 2)
+        await engine.stop()
+    }
+
+    func testAPullStoppedBeforeTheLastPageReportsFailure() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        _ = await server.insert("t1")
+        await server.setStuck()
+        let ok = await engine.pull()
+        XCTAssertFalse(ok)
+        await engine.stop()
     }
 }
