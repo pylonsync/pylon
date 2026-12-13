@@ -106,6 +106,12 @@ public actor SyncEngine {
     private var suspended = false
     /// Highest lifecycle notification applied. See `applyLifecycle`.
     private var lifecycleSequence: UInt64 = 0
+    /// Numbers lifecycle notifications for every observer this engine
+    /// has, so one from an observer of an earlier `start()` is older than
+    /// any from the current one.
+    nonisolated let lifecycleCounter = LifecycleCounter()
+    /// Startup has read the saved cursor (or there is no persistence).
+    private var persistenceLoaded = false
     /// `syncNow()` is running: a push does not start its own catch-up pull.
     private var syncNowInProgress = false
     /// The pending backoff reconnect. Cancelled when the transport closes
@@ -317,6 +323,7 @@ public actor SyncEngine {
         guard !running else { return }
         running = true
         stopped = false
+        persistenceLoaded = false
         // Before the first await: a background notification during the
         // startup requests must not be missed.
         if config.followsAppLifecycle, lifecycle == nil {
@@ -356,6 +363,7 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
+                persistenceLoaded = true
             } catch {
                 // Persistence init failures degrade to memory-only.
             }
@@ -400,9 +408,11 @@ public actor SyncEngine {
 
     /// Save the cursor once queued row writes are on disk. After a failed
     /// row write the cursor stays frozen, so a restart pulls the gap again.
+    /// Before startup has read the saved cursor, the in-memory one is
+    /// zero and must not replace it.
     private func saveCursorUnlessDegraded() async {
         await waitForPersistIdle()
-        if let persistence, !persistDegraded {
+        if let persistence, persistenceLoaded, !persistDegraded {
             try? await persistence.saveCursor(cursor)
         }
     }
@@ -457,6 +467,8 @@ public actor SyncEngine {
             reconnectTask?.cancel()
             reconnectTask = nil
             await pull()
+            // A foreground step can connect during the pull.
+            guard running, !suspended, sseStream == nil else { return }
             await connectSse()
         case .poll:
             await pull()
@@ -470,11 +482,13 @@ public actor SyncEngine {
     @discardableResult
     public func syncNow() async -> Bool {
         guard running else { return false }
+        // Writes made before the session resolved wait for it; the
+        // automatic identity retry does not run in the background.
+        if identityPending { await refreshResolvedSession() }
         syncNowInProgress = true
         await push()
         syncNowInProgress = false
-        await pull()
-        let pulled = !catchUpRequired
+        let pulled = await pull()
         await saveCursorUnlessDegraded()
         let unsent = await mutations.pending()
         return pulled && unsent.isEmpty
@@ -526,8 +540,10 @@ public actor SyncEngine {
 
     /// Pull changes from the server. Detects identity flips (token /
     /// tenant) and resets the replica before pulling under the new
-    /// identity.
-    public func pull() async {
+    /// identity. Returns `true` when this pull read the server to its head
+    /// and applied what it read.
+    @discardableResult
+    public func pull() async -> Bool {
         let tokenNow = await client.currentToken()
         if lastSeenTokenObserved && lastSeenToken != tokenNow {
             lastSeenToken = tokenNow
@@ -646,7 +662,7 @@ public actor SyncEngine {
             }
             if let pending = pendingApply { await pending.value }
             // Cut short by a reset: nothing here describes the new replica.
-            if epoch != replicaEpoch { return }
+            if epoch != replicaEpoch { return false }
             // Pull landed cleanly → replay the frames held during it, in
             // arrival order. Each one re-checks the seq gate against the
             // now-advanced cursor, so frames the pull already delivered
@@ -672,6 +688,7 @@ public actor SyncEngine {
             // flips the signal back to false).
             markInitialSyncSettled()
             markSynced()
+            return true
         } catch let error as PylonError {
             // Settle any in-flight page apply before acting on the
             // error — the 410 path wipes the replica, and an apply
@@ -697,7 +714,7 @@ public actor SyncEngine {
                     // snapshot it runs covers everything the buffer held.
                     pullHold = nil
                     await resetReplica()
-                    await pull()
+                    return await pull()
                 } else {
                     let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
                     Task {
@@ -714,6 +731,7 @@ public actor SyncEngine {
             if let pending = pendingApply { await pending.value }
             if pullHoldOwner == holdOwner { schedulePullRetry() }
         }
+        return false
     }
 
     /// Retry a failed pull with exponential backoff from
@@ -1022,10 +1040,13 @@ public actor SyncEngine {
             if maxApplied > cursor.last_seq, !syncNowInProgress, !suspended {
                 Task { await self.pull() }
             }
+            // A caller may be waiting on these ops, so this retry runs in
+            // the background too.
             if inFlightDedupe {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 250_000_000)
-                    await self?.pushUnlessStopped()
+                    guard let self, await !self.stopped else { return }
+                    await self.push()
                 }
             }
         } catch let err as PylonError {

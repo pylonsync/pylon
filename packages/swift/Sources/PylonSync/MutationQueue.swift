@@ -88,6 +88,11 @@ public protocol MutationQueuePersistence: Sendable {
 public actor MutationQueue {
     private var queue: [PendingMutation] = []
     private var persistence: MutationQueuePersistence?
+    /// True while the stored queue has not been read. A save writes the
+    /// whole queue in place of what is stored, so it waits for
+    /// `hydrate()`. After a failed read it stays true: the queue lives in
+    /// memory only and the stored entries stay for the next launch.
+    private var savesBlocked = false
     /// Callers waiting for a mutation's outcome, by op id.
     private var waiters: [String: [CheckedContinuation<Void, Error>]] = [:]
     /// Mutations added with `trackOutcome: true` whose caller has not
@@ -102,24 +107,38 @@ public actor MutationQueue {
 
     public func attachPersistence(_ p: MutationQueuePersistence) {
         self.persistence = p
+        savesBlocked = true
     }
 
     /// Load any persisted mutations from the backend. Call once at startup.
+    /// Stored entries go ahead of writes added while the read was out
+    /// (they are older, and the queue sends in order); an entry in both
+    /// keeps its live value.
     public func hydrate() async {
         guard let persistence else { return }
+        let loaded: [PendingMutation]
         do {
-            let loaded = try await persistence.loadAll()
-            let existing = Set(queue.map(\.id))
-            var mergedAny = false
-            for m in loaded where !existing.contains(m.id) {
-                queue.append(m)
-                mergedAny = true
-            }
-            if mergedAny { await flush() }
+            loaded = try await persistence.loadAll()
         } catch {
-            // Broken storage shouldn't take down the app — degrade to
-            // memory-only mode silently. App can inspect logs to diagnose.
+            // Keep running on a memory-only queue; a save now would replace
+            // the stored entries with this session's.
+            savesBlocked = true
+            return
         }
+        var live: [String: PendingMutation] = [:]
+        for m in queue where live[m.id] == nil { live[m.id] = m }
+        var seen = Set<String>()
+        var merged: [PendingMutation] = []
+        for m in loaded where seen.insert(m.id).inserted {
+            merged.append(live[m.id] ?? m)
+        }
+        for m in queue where seen.insert(m.id).inserted {
+            merged.append(m)
+        }
+        queue = merged
+        savesBlocked = false
+        // Always: writes added while the read was out were not saved.
+        await flush()
     }
 
     /// Append a mutation. Returns the `op_id` for caller bookkeeping.
@@ -306,7 +325,7 @@ public actor MutationQueue {
     }
 
     private func flush() async {
-        guard let persistence else { return }
+        guard let persistence, !savesBlocked else { return }
         let snapshot = queue
         do {
             try await persistence.saveAll(snapshot)

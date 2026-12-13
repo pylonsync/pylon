@@ -16,6 +16,11 @@ final class AppLifecycleTests: XCTestCase {
         var pushRequests = 0
         var pushedRows: [String] = []
         var seq: Int64 = 0
+        /// The next push answers that its ops are still in flight.
+        var nextPushInFlight = false
+        var meFails = false
+        func setNextPushInFlight() { nextPushInFlight = true }
+        func setMeFails(_ value: Bool) { meFails = value }
 
         var pullSinces: [Int64] = []
         /// While set, a pull waits here until `openGate()`.
@@ -59,6 +64,14 @@ final class AppLifecycleTests: XCTestCase {
                 return (200, Data(#"{"changes":[],"cursor":{"last_seq":\#(seq)},"has_more":false}"#.utf8))
             case "/api/sync/push":
                 let parsed = try JSONDecoder().decode(PushRequest.self, from: req.httpBody ?? Data())
+                if nextPushInFlight {
+                    nextPushInFlight = false
+                    let results = parsed.changes.map { ["op_id": $0.op_id ?? "", "status": "pending"] }
+                    let body: [String: Any] = [
+                        "applied": 0, "errors": [], "results": results, "cursor": ["last_seq": seq],
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: body))
+                }
                 var results: [[String: Any]] = []
                 for change in parsed.changes {
                     seq += 1
@@ -71,6 +84,7 @@ final class AppLifecycleTests: XCTestCase {
                 ]
                 return (200, try JSONSerialization.data(withJSONObject: body))
             default:
+                if meFails, req.url?.path == "/api/auth/me" { throw URLError(.notConnectedToInternet) }
                 return (200, Data(#"{"user_id":"u1","tenant_id":null,"is_admin":false,"roles":[]}"#.utf8))
             }
         }
@@ -352,6 +366,126 @@ final class AppLifecycleTests: XCTestCase {
         await engine.enterBackground()
         let after = try await persistence.inner.loadCursor()?.last_seq ?? 0
         XCTAssertEqual(after, saved, "the row did not reach disk, so the cursor stays")
+        await engine.stop()
+    }
+
+    /// SQLite persistence whose first row load waits for `open()`.
+    final class SlowStartPersistence: SyncPersistence, @unchecked Sendable {
+        let inner: SQLitePersistence
+        private let lock = NSLock()
+        private var waiter: CheckedContinuation<Void, Never>?
+        private var released = false
+        init(path: String) throws { inner = try SQLitePersistence(path: path) }
+        func open() {
+            lock.lock()
+            released = true
+            let w = waiter
+            waiter = nil
+            lock.unlock()
+            w?.resume()
+        }
+        func loadAllRows() async throws -> [String: [Row]] {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if released { lock.unlock(); c.resume(); return }
+                waiter = c
+                lock.unlock()
+            }
+            return try await inner.loadAllRows()
+        }
+        func loadCursor() async throws -> SyncCursor? { try await inner.loadCursor() }
+        func saveCursor(_ cursor: SyncCursor) async throws { try await inner.saveCursor(cursor) }
+        func persist(_ change: ChangeEvent) async throws { try await inner.persist(change) }
+        func clearRows() async throws { try await inner.clearRows() }
+        func persistBatch(_ changes: [ChangeEvent], cursor: SyncCursor?) async throws {
+            try await inner.persistBatch(changes, cursor: cursor)
+        }
+        func saveAll(_ mutations: [PendingMutation]) async throws { try await inner.saveAll(mutations) }
+        func loadAll() async throws -> [PendingMutation] { try await inner.loadAll() }
+    }
+
+    func testBackgroundDuringStartupKeepsTheSavedCursor() async throws {
+        let path = NSTemporaryDirectory() + "pylon_lifecycle_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let persistence = try SlowStartPersistence(path: path)
+        try await persistence.inner.saveCursor(SyncCursor(last_seq: 77))
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets, persistence: persistence)
+        let starting = Task { await engine.start() }
+        // The app goes to the background while startup reads the disk.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await engine.enterBackground()
+        persistence.open()
+        await starting.value
+        let saved = try await persistence.inner.loadCursor()?.last_seq
+        XCTAssertEqual(saved, 77)
+        await engine.stop()
+    }
+
+    func testLifecycleNumbersCarryAcrossARestart() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        await engine.applyLifecycle(.background, sequence: engine.lifecycleCounter.next())
+        await engine.applyLifecycle(.foreground, sequence: engine.lifecycleCounter.next())
+        await engine.stop()
+        await engine.start()
+        // The observer of this start numbers from the same counter.
+        await engine.applyLifecycle(.background, sequence: engine.lifecycleCounter.next())
+        XCTAssertTrue(sockets.last?.isClosed ?? false)
+        await engine.stop()
+    }
+
+    func testOverlappingSyncNowCallsReportTheirOwnPulls() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        await engine.enterBackground()
+        await server.setPullFails(true)
+        async let first = engine.syncNow()
+        async let second = engine.syncNow()
+        let results = await [first, second]
+        XCTAssertEqual(results, [false, false])
+        await engine.stop()
+    }
+
+    func testAWriteTheServerStillHasInFlightFinishesInTheBackground() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        await engine.enterBackground()
+        await server.setNextPushInFlight()
+        let write = Task { try await engine.insert("Todo", ["title": .string("from a background task")]) }
+        try await waitUntil("the server answers in flight") { await server.pushRequests >= 1 }
+        try await waitUntil("the write settles", timeout: 2) {
+            await engine.mutations.pending().count == 0
+        }
+        let pushed = await server.pushedRows.count
+        XCTAssertEqual(pushed, 1)
+        // Not awaited: without the retry the write never settles.
+        write.cancel()
+        await engine.stop()
+    }
+
+    func testSyncNowResolvesAPendingSessionBeforeItPushes() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        await server.setMeFails(true)
+        await engine.client.setSession(token: "tok-2") // rotation; the refresh fails
+        await engine.pull()
+        _ = try? await engine.insert("Todo", ["title": .string("held for the session")])
+        await engine.enterBackground()
+        await server.setMeFails(false)
+        let ok = await engine.syncNow()
+        XCTAssertTrue(ok)
+        let pending = await engine.mutations.pending().count
+        XCTAssertEqual(pending, 0)
         await engine.stop()
     }
 }

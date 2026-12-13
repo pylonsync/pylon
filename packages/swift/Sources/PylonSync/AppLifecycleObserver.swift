@@ -31,7 +31,7 @@ final class AppLifecycleObserver: @unchecked Sendable {
         // Numbers transitions in the order the system posts them. The work
         // for each runs later, on other threads; the engine drops a
         // transition older than the last one it applied.
-        let sequence = Counter()
+        let sequence = engine.lifecycleCounter
         let center = NotificationCenter.default
         var tokens: [NSObjectProtocol] = []
         for name in Self.backgroundNotifications {
@@ -158,7 +158,7 @@ final class AppLifecycleObserver: @unchecked Sendable {
 }
 
 /// Hands out increasing numbers across threads.
-private final class Counter: @unchecked Sendable {
+final class LifecycleCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value: UInt64 = 0
 
