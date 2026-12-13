@@ -60,7 +60,7 @@ final class LocalStoreTests: XCTestCase {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
         store.confirmDelete("Note", id: "n1", seq: 5)
-        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "before edit"])
+        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "before edit"], prevSeq: 6)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "before edit")
     }
 
@@ -71,6 +71,19 @@ final class LocalStoreTests: XCTestCase {
         store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
         store.applyReconcileBatch("Note", upserts: [["id": "n1", "title": "re-created"]], removalIds: [], tombstoneSeq: 6)
         store.confirmDelete("Note", id: "n1", seq: 5)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
+    }
+
+    /// Parity with "a rollback keeps a row the server re-created after the
+    /// snapshot was taken".
+    func testARollbackKeepsARowReCreatedAfterTheSnapshot() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "old"]))
+        let prevSeq = store.serverSeq("Note", id: "n1")
+        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
+        store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
+        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "re-created"]))
+        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "old"], prevSeq: prevSeq)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
     }
 

@@ -99,6 +99,10 @@ export interface PendingMutation {
    *  the value the server actually holds. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
   prevRow?: Row | null;
+  /** The row's server seq when `prevRow` was captured (`LocalStore.serverSeq`,
+   *  0 = no server write seen yet). A rollback keeps a row the server wrote
+   *  after this. `undefined` = written by an older client. */
+  prevSeq?: number;
 }
 
 /** One write as the outbox shows it. */
@@ -560,6 +564,7 @@ export class MutationQueue {
     createdAt?: number,
     autoBaseSeq?: boolean,
     queuedAt?: number,
+    prevSeq?: number,
   ): string {
     const id =
       typeof change.op_id === "string" && change.op_id.length > 0
@@ -578,6 +583,7 @@ export class MutationQueue {
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
     if (autoBaseSeq) entry.autoBaseSeq = true;
+    if (prevSeq !== undefined) entry.prevSeq = prevSeq;
     this.enqueue(entry);
     if (this.persistence && id !== change.op_id) this.local.add(id);
     // Before the stored queue is read, an add needs no record: the read
@@ -670,7 +676,8 @@ export class MutationQueue {
    * removed in the same persistence write, so a reload never sees both.
    * The new write keeps the original's owner and `createdAt`. `prevRow`
    * is the row before the caller re-applied the write locally, for the
-   * rollback if the server rejects it again. Returns the new op id.
+   * rollback if the server rejects it again; `prevSeq` is its server seq.
+   * Returns the new op id.
    *
    * The server forgets a rejected op id (it never applied it), so the new
    * id cannot be applied alongside the old one.
@@ -683,6 +690,7 @@ export class MutationQueue {
     baseEpoch?: string | null,
     autoBaseSeq?: boolean,
     owner?: string | null,
+    prevSeq?: number,
   ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
@@ -713,6 +721,7 @@ export class MutationQueue {
       createdAt: m.createdAt,
       queuedAt: this.nextQueuedAt(),
     };
+    if (prevSeq !== undefined) entry.prevSeq = prevSeq;
     // The replacement is the signed-in user's write (a guest's write
     // retried after sign-in becomes the account's).
     const nextOwner = owner !== undefined ? owner : m.owner;

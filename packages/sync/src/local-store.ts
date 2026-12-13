@@ -74,6 +74,29 @@ export class LocalStore {
     return this.rowSeqs.get(entity)?.get(id);
   }
 
+  /** The fetch cursor of the last reconcile that wrote each row. Kept
+   *  apart from `rowSeqs` (the base for conflict checks): the cursor can
+   *  be past the row's real version. */
+  private reconciledAt = new Map<string, Map<string, number>>();
+
+  private recordReconciledAt(entity: string, id: string, cursor: number): void {
+    let map = this.reconciledAt.get(entity);
+    if (!map) {
+      map = new Map();
+      this.reconciledAt.set(entity, map);
+    }
+    if ((map.get(id) ?? -1) < cursor) map.set(id, cursor);
+  }
+
+  /** The latest log position at which this client saw the server's
+   *  version of the row: a change event or a reconcile fetch. 0 = none. */
+  serverSeq(entity: string, id: string): number {
+    return Math.max(
+      this.rowSeqs.get(entity)?.get(id) ?? 0,
+      this.reconciledAt.get(entity)?.get(id) ?? 0,
+    );
+  }
+
   private recordRowSeq(entity: string, id: string, seq: number): void {
     let map = this.rowSeqs.get(entity);
     if (!map) {
@@ -174,8 +197,7 @@ export class LocalStore {
    *  queued). */
   confirmDelete(entity: string, id: string, seq: number, opts: { keepGuard?: boolean } = {}): void {
     const guarded = this.optimisticTombstones.get(entity)?.has(id) === true;
-    const rowSeq = this.rowSeq(entity, id);
-    const removed = (rowSeq === undefined || rowSeq <= seq) && this.tables.get(entity)?.delete(id) === true;
+    const removed = this.serverSeq(entity, id) <= seq && this.tables.get(entity)?.delete(id) === true;
     this.recordTombstone(entity, id, seq);
     if (opts.keepGuard && guarded) {
       if (!this.optimisticTombstones.has(entity)) this.optimisticTombstones.set(entity, new Set());
@@ -192,9 +214,7 @@ export class LocalStore {
    *  a delete is live. */
   private deletedByServer(entity: string, id: string): boolean {
     const tombSeq = this.tombstones.get(entity)?.get(id);
-    if (tombSeq === undefined) return false;
-    const rowSeq = this.rowSeq(entity, id);
-    return rowSeq === undefined || rowSeq <= tombSeq;
+    return tombSeq !== undefined && this.serverSeq(entity, id) <= tombSeq;
   }
 
   private isTombstoned(entity: string, id: string, at_seq?: number): boolean {
@@ -479,8 +499,13 @@ export class LocalStore {
    * server tombstone is present we drop the row and let the canonical
    * state stand; the failed mutation's own optimistic fence is cleared
    * regardless so a later legitimate re-create of the id isn't blocked.
+   *
+   * `prevSeq` is the row's `serverSeq` when `prev` was captured. When the
+   * server wrote the row after that, `prev` is older than the server's
+   * row, and the current row stays. Without `prevSeq` (a write from an
+   * older client), a row re-created after a server delete stays.
    */
-  restoreRow(entity: string, id: string, prev: Row | null): void {
+  restoreRow(entity: string, id: string, prev: Row | null, prevSeq?: number): void {
     // The failed mutation's own optimistic fence always clears.
     this.optimisticTombstones.get(entity)?.delete(id);
     if (this.deletedByServer(entity, id)) {
@@ -491,9 +516,22 @@ export class LocalStore {
       this.notify(entity);
       return;
     }
-    if (prev) {
+    const writtenSince =
+      prevSeq !== undefined
+        ? this.serverSeq(entity, id) > prevSeq
+        : this.tombstones.get(entity)?.has(id) === true;
+    if (writtenSince) {
+      this.notify(entity);
+      return;
+    }
+    this.putRow(entity, id, prev);
+  }
+
+  /** Set the row (or remove it, for `null`) and notify. */
+  private putRow(entity: string, id: string, row: Row | null): void {
+    if (row) {
       if (!this.tables.has(entity)) this.tables.set(entity, new Map());
-      this.tables.get(entity)!.set(id, prev);
+      this.tables.get(entity)!.set(id, row);
     } else {
       this.tables.get(entity)?.delete(id);
     }
@@ -525,11 +563,12 @@ export class LocalStore {
     if (this.isTombstoned(entity, id, serverSeq)) {
       return false;
     }
-    // Recorded before restoreRow, which keeps a row newer than a server delete.
+    // The tombstone check above leaves no server delete at or after
+    // `serverSeq`, so the snapshot is the row now.
+    this.putRow(entity, id, serverRow);
     if (serverSeq !== undefined) {
       this.recordRowSeq(entity, id, serverSeq);
     }
-    this.restoreRow(entity, id, serverRow);
     return true;
   }
 
@@ -586,8 +625,7 @@ export class LocalStore {
       if (this.isTombstoned(entity, id, tombstoneSeq + 1)) continue;
       const merged = { ...row, id };
       table.set(id, merged);
-      // The row as the server had it at the fetch cursor.
-      this.recordRowSeq(entity, id, tombstoneSeq);
+      this.recordReconciledAt(entity, id, tombstoneSeq);
       this.touch(entity, id);
       applied.push({ id, row: merged });
     }
@@ -643,6 +681,7 @@ export class LocalStore {
     this.versions.clear();
     this.rowVersions.clear();
     this.rowSeqs.clear();
+    this.reconciledAt.clear();
     this.tables.clear();
     this.tombstones.clear();
     this.optimisticTombstones.clear();

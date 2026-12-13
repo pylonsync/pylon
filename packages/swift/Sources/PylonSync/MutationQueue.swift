@@ -48,6 +48,11 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// rejected (see `SyncEngine.failPushedMutation`). `nil` for inserts and
     /// for updates whose target was itself an un-acked insert.
     public var prevRow: Row?
+    /// The row's server seq when `prevRow` was captured
+    /// (`LocalStore.serverSeq`, 0 = no server write seen yet). A rollback
+    /// keeps a row the server wrote after this. `nil` = written by an older
+    /// client. Parity with TS `PendingMutation.prevSeq`.
+    public var prevSeq: Int64?
 
     public enum Status: String, Sendable, Codable, Hashable {
         case pending
@@ -268,6 +273,7 @@ public actor MutationQueue {
     public func add(
         _ change: ClientChange,
         prevRow: Row? = nil,
+        prevSeq: Int64? = nil,
         trackOutcome: Bool = false,
         owner: String? = nil,
         ownerKnown: Bool = false,
@@ -277,6 +283,7 @@ public actor MutationQueue {
         var changeWithOp = change
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
+        entry.prevSeq = prevSeq
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true

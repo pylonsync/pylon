@@ -623,8 +623,51 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     const store = engine.store;
     store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
     store.confirmDelete("Note", "n1", 5);
-    store.restoreRow("Note", "n1", { id: "n1", title: "before edit" });
+    store.restoreRow("Note", "n1", { id: "n1", title: "before edit" }, 6);
     expect(store.get("Note", "n1")).toMatchObject({ title: "before edit" });
+  });
+
+  test("a rollback keeps a row the server re-created after the snapshot was taken", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "old" }, timestamp: "" });
+    const prevSeq = store.serverSeq("Note", "n1");
+    store.optimisticUpdate("Note", "n1", { title: "mine" });
+    store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
+    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "re-created" }, timestamp: "" });
+    store.restoreRow("Note", "n1", { id: "n1", title: "old" }, prevSeq);
+    expect(store.get("Note", "n1")).toMatchObject({ title: "re-created" });
+  });
+
+  test("a rejected edit rolls back on a row a reconcile wrote at a later cursor", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        return jsonResponse({
+          applied: 0, deduped: 0,
+          results: [{
+            op_id: c.op_id, entity: "Note", row_id: "n1", kind: "update", status: "error",
+            server_seq: 7, server_row: { id: "n1", title: "server" },
+            error: { code: "CONFLICT", message: "Row Note/n1 was modified at seq 7 (base_seq 5)" },
+          }],
+          errors: ["update Note/n1: Row Note/n1 was modified at seq 7 (base_seq 5)"],
+          cursor: { last_seq: 10 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid", transport: "poll", pollInterval: 60_000,
+      persist: false, multiTab: false, conflictDetection: true,
+    });
+    await engine.start();
+    engine.store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "" });
+    engine.store.applyReconcileInMemory("Note", [{ id: "n1", title: "a" }], [], 10);
+    await engine.update("Note", "n1", { title: "mine" }, { baseSeq: 5 }).catch(() => {});
+    expect(engine.store.get("Note", "n1")).toMatchObject({ title: "server" });
   });
 
   test("a conflict snapshot newer than a confirmed delete puts the row back", () => {

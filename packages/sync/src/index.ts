@@ -997,6 +997,7 @@ export class SyncEngine {
     // restores the refreshed row rather than stale pre-resync data.
     const before = this.store.get(entity, rowId);
     const prev = before ? { ...before } : null;
+    const prevSeq = this.store.serverSeq(entity, rowId);
     let refreshedBaseSeq: number | null | undefined;
     let refreshedBaseEpoch: string | null | undefined;
     let isAutoBase = false;
@@ -1038,6 +1039,7 @@ export class SyncEngine {
       refreshedBaseEpoch,
       isAutoBase,
       current,
+      kind === "insert" ? undefined : prevSeq,
     );
     const change = this.mutations.get(newId)!.change;
     if (kind === "insert") {
@@ -1699,6 +1701,7 @@ export class SyncEngine {
             op.createdAt,
             op.autoBaseSeq,
             op.queuedAt,
+            op.prevSeq,
           );
         }
         const opIds = ops.map((op) => op.id);
@@ -5472,7 +5475,7 @@ export class SyncEngine {
           m.change.base_seq !== undefined &&
           curRowSeq > m.change.base_seq;
         if (!liveAdvanced) {
-          this.store.restoreRow(entity, row_id, m.prevRow);
+          this.store.restoreRow(entity, row_id, m.prevRow, m.prevSeq);
         }
       }
     }
@@ -5600,6 +5603,7 @@ export class SyncEngine {
     // failPushedMutation). Clone — the live row is mutated in place.
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
+    const prevSeq = this.store.serverSeq(entity, id);
     this.store.optimisticUpdate(entity, id, data);
     const autoStamped =
       opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
@@ -5619,6 +5623,8 @@ export class SyncEngine {
       this.currentOwner() === undefined,
       undefined,
       autoStamped,
+      undefined,
+      prevSeq,
     );
     await this.sendAndAwait(opId);
   }
@@ -5635,6 +5641,7 @@ export class SyncEngine {
     // it back (and clear the optimistic tombstone).
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
+    const prevSeq = this.store.serverSeq(entity, id);
     this.store.optimisticDelete(entity, id);
     const autoStamped =
       opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
@@ -5653,6 +5660,8 @@ export class SyncEngine {
       this.currentOwner() === undefined,
       undefined,
       autoStamped,
+      undefined,
+      prevSeq,
     );
     await this.sendAndAwait(opId);
   }

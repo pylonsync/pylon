@@ -119,6 +119,22 @@ public final class LocalStore: @unchecked Sendable {
     /// TS `rowSeqs`.
     private var rowSeqs: [String: [String: Int64]] = [:]
 
+    /// The fetch cursor of the last reconcile that wrote each row. Kept
+    /// apart from `rowSeqs`: the cursor can be past the row's real version.
+    /// Mirrors the TS `reconciledAt`.
+    private var reconciledAt: [String: [String: Int64]] = [:]
+
+    /// The latest log position at which this client saw the server's
+    /// version of the row: a change event or a reconcile fetch. 0 = none.
+    /// Mirrors the TS `serverSeq`.
+    public func serverSeq(_ entity: String, id: String) -> Int64 {
+        withLock { serverSeqLocked(entity: entity, id: id) }
+    }
+
+    private func serverSeqLocked(entity: String, id: String) -> Int64 {
+        max(rowSeqs[entity]?[id] ?? 0, reconciledAt[entity]?[id] ?? 0)
+    }
+
     private func recordRowSeqLocked(entity: String, id: String, seq: Int64) {
         if let existing = rowSeqs[entity]?[id], existing >= seq { return }
         rowSeqs[entity, default: [:]][id] = seq
@@ -129,8 +145,7 @@ public final class LocalStore: @unchecked Sendable {
     /// a delete is live. Mirrors the TS `deletedByServer`.
     private func deletedByServerLocked(entity: String, id: String) -> Bool {
         guard let tomb = tombstones[entity]?[id] else { return false }
-        guard let rowSeq = rowSeqs[entity]?[id] else { return true }
-        return rowSeq <= tomb
+        return serverSeqLocked(entity: entity, id: id) <= tomb
     }
 
     private func applyChangeLocked(_ change: ChangeEvent) {
@@ -288,6 +303,7 @@ public final class LocalStore: @unchecked Sendable {
         tombstones.removeAll()
         optimisticTombstones.removeAll()
         rowSeqs.removeAll()
+        reconciledAt.removeAll()
         let listeners = Array(self.listeners.values)
         lock.unlock()
         for l in listeners { l() }
@@ -332,8 +348,9 @@ public final class LocalStore: @unchecked Sendable {
                 var merged = row
                 merged["id"] = .string(id)
                 tables[entity]?[id] = merged
-                // The row as the server had it at the fetch cursor.
-                recordRowSeqLocked(entity: entity, id: id, seq: tombstoneSeq)
+                if (reconciledAt[entity]?[id] ?? -1) < tombstoneSeq {
+                    reconciledAt[entity, default: [:]][id] = tombstoneSeq
+                }
                 snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .insert, data: merged, timestamp: ""))
             }
             for id in removalIds {
@@ -360,7 +377,7 @@ public final class LocalStore: @unchecked Sendable {
         lock.lock()
         let guarded = optimisticTombstones[entity]?.contains(id) == true
         var removed = false
-        if (rowSeqs[entity]?[id] ?? Int64.min) <= seq {
+        if serverSeqLocked(entity: entity, id: id) <= seq {
             removed = tables[entity]?.removeValue(forKey: id) != nil
         }
         recordTombstoneLocked(entity: entity, id: id, seq: seq)
@@ -402,17 +419,29 @@ public final class LocalStore: @unchecked Sendable {
     /// and the restore is authoritative. `prev == nil` removes the row (the
     /// pre-mutation state was "absent"). Persists the restored value so it
     /// survives the optimistic delete's on-disk tombstone.
-    public func restoreRow(_ entity: String, id: String, prev: Row?) {
+    /// `prevSeq` is the row's `serverSeq` when `prev` was captured. When the
+    /// server wrote the row after that, `prev` is older than the server's
+    /// row, and the current row stays. Without `prevSeq` (a write from an
+    /// older client), a row re-created after a server delete stays.
+    public func restoreRow(_ entity: String, id: String, prev: Row?, prevSeq: Int64? = nil) {
         let (snapshot, listeners, persist) = withLock {
-            () -> (ChangeEvent, [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?) in
+            () -> (ChangeEvent?, [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?) in
             // The failed mutation's own optimistic fence always clears.
             optimisticTombstones[entity]?.remove(id)
-            let snap: ChangeEvent
+            let writtenSince: Bool
+            if let prevSeq {
+                writtenSince = serverSeqLocked(entity: entity, id: id) > prevSeq
+            } else {
+                writtenSince = tombstones[entity]?[id] != nil
+            }
+            let snap: ChangeEvent?
             if deletedByServerLocked(entity: entity, id: id) {
                 // The server removed this row while the rejected push was in
                 // flight; its delete outranks the local rollback.
                 tables[entity]?.removeValue(forKey: id)
                 snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: "")
+            } else if writtenSince {
+                snap = nil
             } else if let prev {
                 if tables[entity] == nil { tables[entity] = [:] }
                 var row = prev
@@ -426,6 +455,6 @@ public final class LocalStore: @unchecked Sendable {
             return (snap, Array(self.listeners.values), persistFn)
         }
         for l in listeners { l() }
-        if let persist { Task.detached { await persist(snapshot) } }
+        if let persist, let snapshot { Task.detached { await persist(snapshot) } }
     }
 }

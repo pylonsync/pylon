@@ -1274,7 +1274,7 @@ public actor SyncEngine {
         case .insert:
             store.rollbackOptimisticInsert(m.change.entity, id: m.change.row_id)
         case .update, .delete:
-            store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow)
+            store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow, prevSeq: m.prevSeq)
         }
         await mutations.markFailed(m.id, error: error, code: code)
     }
@@ -1323,9 +1323,11 @@ public actor SyncEngine {
         // Snapshot the row BEFORE the optimistic apply so a permanent
         // rejection can restore it.
         let prev = store.get(entity, id: id)
+        let prevSeq = store.serverSeq(entity, id: id)
         store.optimisticUpdate(entity, id: id, data)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .update, data: data), prevRow: prev, trackOutcome: true,
+            ClientChange(entity: entity, row_id: id, kind: .update, data: data), prevRow: prev, prevSeq: prevSeq,
+            trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known)
         try await sendAndAwait(opId)
@@ -1336,9 +1338,11 @@ public actor SyncEngine {
     /// rejects the delete.
     public func delete(_ entity: String, id: String) async throws {
         let prev = store.get(entity, id: id)
+        let prevSeq = store.serverSeq(entity, id: id)
         store.optimisticDelete(entity, id: id)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .delete), prevRow: prev, trackOutcome: true,
+            ClientChange(entity: entity, row_id: id, kind: .delete), prevRow: prev, prevSeq: prevSeq,
+            trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known)
         try await sendAndAwait(opId)
