@@ -51,6 +51,17 @@ fn manifest() -> AppManifest {
                 "indexes": []
             },
             {
+                "name": "Bare",
+                "fields": [{ "name": "note", "type": "string", "optional": true, "unique": false }],
+                "indexes": [],
+                "crdt": false
+            },
+            {
+                "name": "_Draft",
+                "fields": [{ "name": "title", "type": "string", "optional": false, "unique": false }],
+                "indexes": []
+            },
+            {
                 "name": "_Scratch",
                 "fields": [{ "name": "note", "type": "string", "optional": false, "unique": false }],
                 "indexes": [],
@@ -217,6 +228,18 @@ fn run(server: &Server, postgres: bool) {
     at = server.expect(at, postgres, &[("Doc", ChangeKind::Insert)]);
     assert_eq!(rt.list("_Scratch").unwrap().len(), 1);
 
+    // An insert without data inserts an empty row (defaults apply).
+    let (committed, _) =
+        DataStore::transact(rt.as_ref(), &[json!({ "op": "insert", "entity": "Bare" })]).unwrap();
+    assert!(committed);
+    at = server.expect(at, postgres, &[("Bare", ChangeKind::Insert)]);
+
+    // A CRDT merge of an internal entity takes no change number.
+    let draft = rt.insert("_Draft", &json!({ "title": "d" })).unwrap();
+    let update = rt.crdt_snapshot("_Draft", &draft).unwrap().unwrap();
+    DataStore::crdt_apply_update(rt.as_ref(), "_Draft", &draft, &update, &|_| Ok(())).unwrap();
+    at = server.expect(at, postgres, &[]);
+
     // transact: one transaction, one event per row.
     let (committed, _) = DataStore::transact(
         rt.as_ref(),
@@ -261,7 +284,7 @@ fn postgres_runtime_writes_are_logged_and_broadcast_once() {
         return;
     };
     let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
-    for table in ["Doc", "Member", "Note", "_Scratch"] {
+    for table in ["Doc", "Member", "Note", "Bare", "_Draft", "_Scratch"] {
         adapter
             .exec_raw(&format!("DROP TABLE IF EXISTS \"{table}\" CASCADE"))
             .unwrap();

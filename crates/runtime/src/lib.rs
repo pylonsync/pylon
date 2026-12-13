@@ -37,6 +37,7 @@ pub mod llm;
 pub mod log;
 pub mod log_ring;
 pub mod retention;
+pub mod sealing_bus;
 mod search_reconcile;
 
 /// What [`Runtime::prune_crdt_snapshots`] removed, per entity.
@@ -1368,6 +1369,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Whether any entity declares an `encrypted()` field.
+    pub(crate) fn has_encrypted_fields(&self) -> bool {
+        !self.encrypted_fields.is_empty()
+    }
+
+    /// Whether `entity`'s change events carry sealed fields.
+    pub(crate) fn seals_entity(&self, entity: &str) -> bool {
+        self.encrypted_fields.contains_key(entity)
+    }
+
     /// Encrypt the encrypted fields of `event`'s rows in place, as the
     /// entity tables store them. Events of entities without encrypted
     /// fields are left as they are.
@@ -1401,31 +1412,47 @@ impl Runtime {
     }
 
     /// Decrypt the encrypted fields of an event read back from the log
-    /// (see [`Runtime::log_sealed`]). A value that fails to decrypt stays
-    /// as ciphertext, as on a table read.
+    /// (see [`Runtime::log_sealed`]). `None` when a value does not
+    /// decrypt: read rules run on the event's rows, and ciphertext in
+    /// place of a value could change their result. Readers treat the log
+    /// as unreadable from that event on.
     pub(crate) fn open_logged_event(
         &self,
         mut event: pylon_sync::ChangeEvent,
-    ) -> pylon_sync::ChangeEvent {
-        let (Some(fields), Some(key)) = (
-            self.encrypted_fields.get(&event.entity),
-            &self.encryption_key,
-        ) else {
-            return event;
+    ) -> Option<pylon_sync::ChangeEvent> {
+        let Some(fields) = self.encrypted_fields.get(&event.entity) else {
+            return Some(event);
+        };
+        let rows = [event.data.as_mut(), event.prev_data.as_mut()];
+        let sealed = rows.iter().flatten().any(|row| {
+            fields.iter().any(|f| {
+                row.get(f)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(encryption::looks_encrypted)
+            })
+        });
+        if !sealed {
+            return Some(event);
+        }
+        let Some(key) = &self.encryption_key else {
+            tracing::error!(
+                "[encryption] A logged {} event holds encrypted values, and no key is configured",
+                event.entity
+            );
+            return None;
         };
         let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        for row in [event.data.as_mut(), event.prev_data.as_mut()]
-            .into_iter()
-            .flatten()
-        {
+        for row in rows.into_iter().flatten() {
             if let Err(e) = encryption::decrypt_row_fields(key, &event.entity, row, &field_refs) {
-                tracing::warn!(
-                    "[encryption] Failed to decrypt a logged {} event: {e}",
+                tracing::error!(
+                    "[encryption] Cannot decrypt logged event {} of {}: {e}",
+                    event.seq,
                     event.entity
                 );
+                return None;
             }
         }
-        event
+        Some(event)
     }
 
     /// Create the durable change log and its head row if they are missing,
@@ -1512,7 +1539,9 @@ impl Runtime {
                         let Some(ev) = pg_row_to_change_event(r) else {
                             continue;
                         };
-                        let ev = self.open_logged_event(ev);
+                        let Some(ev) = self.open_logged_event(ev) else {
+                            break 'pages;
+                        };
                         bytes += pylon_sync::event_bytes(&ev);
                         if bytes > max_bytes && !newest_first.is_empty() {
                             break 'pages;
@@ -1557,7 +1586,15 @@ impl Runtime {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
                     if let Some(ev) = pg_row_to_change_event(&r) {
-                        out.push(self.open_logged_event(ev));
+                        out.push(self.open_logged_event(ev).ok_or_else(|| {
+                            pylon_http::DataError {
+                                code: "CHANGE_LOG_DECRYPT_FAILED".into(),
+                                message: format!(
+                                    "logged event {} does not decrypt",
+                                    r.get::<_, i64>(0)
+                                ),
+                            }
+                        })?);
                     }
                 }
                 Ok(out)
@@ -1826,10 +1863,11 @@ impl Runtime {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
+        // Newest first: an event that does not decrypt ends the load.
         pylon_sync::newest_within(
             rows.flatten()
                 .flatten()
-                .map(|event| self.open_logged_event(event)),
+                .map_while(|event| self.open_logged_event(event)),
             max_bytes,
         )
     }
@@ -1861,12 +1899,10 @@ impl Runtime {
                 change_log_row_map,
             )
             .ok()?;
-        Some(
-            rows.flatten()
-                .flatten()
-                .map(|event| self.open_logged_event(event))
-                .collect(),
-        )
+        rows.flatten()
+            .flatten()
+            .map(|event| self.open_logged_event(event))
+            .collect()
     }
 
     /// Filesystem path to the SQLite database, if this runtime is file-backed.

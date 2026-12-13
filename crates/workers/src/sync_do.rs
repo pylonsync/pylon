@@ -388,7 +388,13 @@ impl PylonSync {
                 *self.filter.borrow_mut() = Some(filter);
                 Response::from_json(&serde_json::json!({ "ok": true }))
             }
-            Err(e) => Response::error(format!("bad manifest payload: {e}"), 400),
+            // An older manifest's read rules are not the sender's: deliver
+            // nothing until a manifest is accepted.
+            Err(e) => {
+                let _ = self.state.storage().delete(MANIFEST_KEY).await;
+                *self.filter.borrow_mut() = None;
+                Response::error(format!("bad manifest payload: {e}"), 400)
+            }
         }
     }
 

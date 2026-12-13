@@ -25,10 +25,11 @@
 //! deliberately doesn't, and the relay must not diverge from the
 //! surface it replaces or the dual-write diff never converges).
 //!
-//! Known divergence, fail-closed: policies using `exists(...)` need a
-//! `PolicyDataResolver` (a database). The DO installs none, so those
-//! policies deny. Apps with `exists()` read policies are not
-//! relay-eligible yet; the dual-write diff surfaces this immediately.
+//! An app whose replicated entities have read rules the relay cannot
+//! evaluate as the machine does (`exists(...)`, which needs a database;
+//! encrypted fields, which arrive sealed; sync scopes, which the relay
+//! does not check) is refused: [`pylon_router::relay_limits`] runs on the
+//! machine before it starts the sink and here on each manifest payload.
 
 use pylon_auth::AuthContext;
 use pylon_cluster::{Envelope, RelayFrame};
@@ -69,6 +70,15 @@ impl RelayFilter {
         let parsed: Payload =
             serde_json::from_str(payload).map_err(|e| format!("manifest payload: {e}"))?;
         let engine = PolicyEngine::from_manifest(&parsed.manifest);
+        // The origin refuses to start a relay for such an app; a payload
+        // that gets here anyway is refused too.
+        let limits = pylon_router::relay_limits(&parsed.manifest, &engine);
+        if !limits.is_empty() {
+            return Err(format!(
+                "the relay cannot filter this app's changes: {}",
+                limits.join("; ")
+            ));
+        }
         let auth_user = parsed
             .auth_user
             .unwrap_or_else(|| parsed.manifest.auth.user.clone());
@@ -340,6 +350,34 @@ mod tests {
             field_type: "string".into(),
             ..Default::default()
         }
+    }
+
+    /// A read rule the relay cannot evaluate as the machine does is
+    /// refused, so the DO delivers nothing for that app.
+    #[test]
+    fn a_manifest_the_relay_cannot_filter_is_refused() {
+        let mut owner = field("ownerId");
+        owner.server_only = true;
+        owner.encrypted = true;
+        let manifest = AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Note".into(),
+                fields: vec![field("title"), owner],
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "not-mine".into(),
+                entity: Some("Note".into()),
+                allow_read: Some("data.ownerId != auth.userId".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let payload = serde_json::json!({ "manifest": manifest }).to_string();
+        let err = RelayFilter::from_manifest_payload(&payload)
+            .err()
+            .expect("refused");
+        assert!(err.contains("Note.ownerId"), "{err}");
     }
 
     fn manifest_payload() -> String {

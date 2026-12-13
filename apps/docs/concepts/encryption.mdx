@@ -210,9 +210,12 @@ working until they're rewritten.
 4. When a pass reports `"rotated":0` and `"failed":0`, every value uses
    the new key. Remove `PYLON_ENCRYPTION_PREVIOUS_KEYS` and redeploy.
 
-The change log and the sync relay also store encrypted values as
-ciphertext. A pass re-encrypts the values in the change log too, and
-`log_events_scanned` counts the logged events it checked.
+The change log, the sync relay and the cluster bus between machines
+also hold encrypted values as ciphertext. A logged event that no
+configured key decrypts is not served: sync reads report the log as
+unavailable until the key is configured again. A rotation pass
+re-encrypts the values in the change log too, and `log_events_scanned`
+counts the logged events it checked.
 
 A pass replaces a value only if it still holds the ciphertext it read,
 so it never overwrites a concurrent write. Values no configured key can

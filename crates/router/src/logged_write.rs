@@ -471,6 +471,9 @@ enum TransactOp<'a> {
     },
 }
 
+static EMPTY_ROW: std::sync::LazyLock<serde_json::Value> =
+    std::sync::LazyLock::new(|| serde_json::json!({}));
+
 fn parse_transact_ops(ops: &[serde_json::Value]) -> Result<Vec<TransactOp<'_>>, DataError> {
     let invalid = |message: String| DataError {
         code: "TX_INVALID_OP".into(),
@@ -492,9 +495,10 @@ fn parse_transact_ops(ops: &[serde_json::Value]) -> Result<Vec<TransactOp<'_>>, 
                     .ok_or_else(|| invalid(format!("a {kind} op needs \"data\"")))
             };
             Ok(match kind {
+                // An insert without `data` inserts an empty row.
                 "insert" => TransactOp::Insert {
                     entity,
-                    data: data()?,
+                    data: op.get("data").unwrap_or(&EMPTY_ROW),
                 },
                 "update" => TransactOp::Update {
                     entity,

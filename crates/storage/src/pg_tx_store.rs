@@ -1275,23 +1275,10 @@ impl<'a> DataStore for PgTxStore<'a> {
                     })
                 })
                 .collect();
+            // A missing row is not written, and no doc is written for it:
+            // its result is `None`, as for one update.
             let corrections = match &crdt {
-                Some(hook) => {
-                    if found.len() < rows.len() {
-                        // Same orphan guard as one update: no doc is
-                        // written for a row that doesn't exist.
-                        let missing = rows.iter().find(|row| !before.contains_key(&row.id));
-                        return Err(DataError {
-                            code: "ENTITY_NOT_FOUND".into(),
-                            message: format!(
-                                "Update on {entity}/{} found no row — refusing to commit a \
-                                 CRDT snapshot that would orphan.",
-                                missing.map(|row| row.id.as_str()).unwrap_or_default()
-                            ),
-                        });
-                    }
-                    hook.before_update_many(tx, entity, &found)?
-                }
+                Some(hook) => hook.before_update_many(tx, entity, &found)?,
                 None => vec![None; found.len()],
             };
             // The hook saw the values as given; SQL takes them as stored.
@@ -1330,8 +1317,10 @@ impl<'a> DataStore for PgTxStore<'a> {
                 .collect())
         })?;
         if crdt.is_some() {
-            for row in rows {
-                self.record_crdt_touched(entity, &row.id);
+            for (row, written) in rows.iter().zip(&written) {
+                if written.is_some() {
+                    self.record_crdt_touched(entity, &row.id);
+                }
             }
         }
         Ok(written)

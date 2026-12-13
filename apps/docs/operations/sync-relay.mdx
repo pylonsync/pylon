@@ -43,7 +43,7 @@ PYLON_SYNC_RELAY_PUBLIC_WS_URL=<wss url> # default: derived from the relay URL
 PYLON_SYNC_RELAY_TOKEN_TTL_SECS=900      # relay auth blob lifetime
 ```
 
-With both set, the machine does three things:
+With both set, and when the relay can run the app's read rules (see [Limits](#limits)), the machine does three things:
 
 - **Pushes its manifest to the DO at boot.** The DO compiles its `PolicyEngine` from the manifest. Until the manifest arrives, the DO delivers nothing (it fails closed).
 - **Pushes every committed change event.** Each push is batched, HMAC-signed, and fire-and-forget with one retry. The disk log stays the source of truth, so a dropped push degrades to a catch-up read, never data loss.
@@ -72,7 +72,13 @@ That is the whole client change (TS and Swift both take `relay: true`). Before e
 ## Limits
 
 - **Change events only.** Rooms, CRDT row subscriptions, and reactive queries use the machine's own WS. Apps that use those features keep the direct connection.
-- **`exists(...)` read policies deny at the relay.** The DO has no database to resolve them against, so it fails closed. Apps whose synced entities use `exists()` in read policies are not relay-eligible yet.
+- **Some read rules cannot run at the relay.** The relay is not used when a synced entity has:
+  - a read rule that uses `exists(...)`. The DO has no database to resolve it.
+  - a read rule that reads an `encrypted()` field. The DO receives encrypted fields as ciphertext.
+  - a `syncScope`. The DO checks read rules only.
+
+  The server then sends no events to the relay, and `/api/sync/relay-token` answers 404. Clients with `relay: true` sync over the server's own WebSocket. At boot, the server logs a `[sync-relay] not used` warning that names each rule. The DO also refuses such a manifest and delivers nothing.
+- **No events before the manifest.** The server sends no events until the DO accepts its manifest. Clients get the events of that time from `/api/sync/pull`.
 - **Deep history stays on the machine.** A reconnect cursor older than the DO's ring closes with code `4410`. The engine's normal `/api/sync/pull` catch-up (which runs on every reconnect anyway) covers the gap.
 - Role changes made mid-connection take effect when the blob expires, not immediately.
 

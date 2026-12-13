@@ -96,7 +96,7 @@ fn available_port() -> u16 {
     panic!("no free 4-port block");
 }
 
-fn start_server() -> u16 {
+fn start_server(manifest: AppManifest) -> u16 {
     let port = available_port();
     static ENV: std::sync::Once = std::sync::Once::new();
     ENV.call_once(|| unsafe {
@@ -108,7 +108,7 @@ fn start_server() -> u16 {
         std::env::set_var("PYLON_SYNC_RELAY_SECRET", SECRET);
         std::env::set_var("PYLON_SYNC_RELAY_APP", "relaytoken");
     });
-    let rt = Arc::new(Runtime::in_memory(manifest()).unwrap());
+    let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
     std::thread::spawn(move || {
         let fn_ops: std::sync::Arc<dyn pylon_router::FnOps> = std::sync::Arc::new(NoopFnOps);
         let _ = pylon_runtime::server::start_server_for_test_with_fn_ops(rt, port, fn_ops);
@@ -149,7 +149,7 @@ fn get(port: u16, path: &str) -> (u16, String) {
 
 #[test]
 fn anonymous_token_mints_and_verifies_with_the_shared_secret() {
-    let port = start_server();
+    let port = start_server(manifest());
     let (status, body) = get(port, "/api/sync/relay-token");
     assert_eq!(status, 200, "body: {body}");
     let parsed: serde_json::Value = serde_json::from_str(&body).expect("json body");
@@ -192,4 +192,28 @@ fn anonymous_token_mints_and_verifies_with_the_shared_secret() {
         pylon_auth::relay_blob::verify(SECRET, "other-app", token, now),
         Err(pylon_auth::relay_blob::RelayBlobError::WrongApp)
     );
+}
+
+/// An app whose read rules the relay cannot run gets no relay token, so
+/// its clients sync over the server's own WebSocket.
+#[test]
+fn an_app_the_relay_cannot_filter_gets_no_token() {
+    let manifest: AppManifest = serde_json::from_value(serde_json::json!({
+        "manifest_version": 1, "name": "relaytoken", "version": "0.1.0",
+        "entities": [
+            { "name": "Doc", "fields": [{ "name": "orgId", "type": "string",
+              "optional": false, "unique": false }], "indexes": [] },
+            { "name": "OrgMember", "fields": [
+              { "name": "orgId", "type": "string", "optional": false, "unique": false },
+              { "name": "userId", "type": "string", "optional": false, "unique": false }],
+              "indexes": [] }
+        ],
+        "routes": [], "queries": [], "actions": [],
+        "policies": [{ "name": "members", "entity": "Doc",
+          "allowRead": "exists(OrgMember where orgId == data.orgId and userId == auth.userId)" }]
+    }))
+    .unwrap();
+    let port = start_server(manifest);
+    let (status, body) = get(port, "/api/sync/relay-token");
+    assert_eq!(status, 404, "body: {body}");
 }

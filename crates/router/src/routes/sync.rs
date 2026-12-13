@@ -206,6 +206,18 @@ fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
         );
     };
     let manifest = ctx.store.manifest();
+    // The server does not ship this app's changes to the relay (see
+    // `relay_limits`); clients sync over the server's WebSocket.
+    if !crate::relay_limits(manifest, ctx.policy_engine).is_empty() {
+        return (
+            404,
+            json_error_safe(
+                "NOT_FOUND",
+                "No sync relay configured",
+                "the sync relay cannot filter this app's changes as the server does",
+            ),
+        );
+    }
     let app = std::env::var("PYLON_SYNC_RELAY_APP")
         .ok()
         .filter(|s| !s.is_empty())

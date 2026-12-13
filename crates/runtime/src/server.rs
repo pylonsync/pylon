@@ -938,6 +938,7 @@ fn start_server(
         Arc<dyn pylon_cluster::ClusterBus>,
         Option<Arc<crate::pg_bus::PgBus>>,
     ) = build_cluster_bus(&runtime.manifest().name);
+    let cluster_bus = crate::sealing_bus::SealingBus::wrap(cluster_bus, &runtime);
     // Messages between shards on different machines travel on the bus too.
     if let Some(host) = &wasm_shards {
         host.attach_bus(Arc::clone(&cluster_bus));

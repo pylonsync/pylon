@@ -650,3 +650,20 @@ fn an_event_without_encrypted_values_logs_without_a_key() {
         .unwrap();
     assert!(events[0].seq > 0);
 }
+
+/// A logged event whose values no configured key opens is not served:
+/// read rules would run on ciphertext. The read reports the log as
+/// unreadable, which the sync engine retries.
+#[test]
+fn a_logged_event_that_does_not_decrypt_is_not_served() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-old-key.db");
+    let path = path.to_str().unwrap();
+    let first = {
+        let rt = open_with_keys(path, OLD_KEY, "");
+        log_insert_and_update(&rt, "abababababababababababababababababababab")[0].seq
+    };
+    let rt = open_with_keys(path, NEW_KEY, "");
+    assert!(rt.sqlite_change_log_pull_range(first - 1, 10).is_none());
+}

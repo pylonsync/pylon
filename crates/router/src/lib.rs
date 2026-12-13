@@ -2810,6 +2810,29 @@ pub fn is_replicated_entity(manifest: &pylon_kernel::AppManifest, entity: &str) 
         .is_some_and(|e| e.sync && !e.name.starts_with('_'))
 }
 
+/// Why the sync relay cannot filter this app's changes as the server
+/// does (see [`pylon_policy::PolicyEngine::relay_limits`]), for every
+/// entity whose changes reach clients. Empty when it can.
+pub fn relay_limits(
+    manifest: &pylon_kernel::AppManifest,
+    engine: &pylon_policy::PolicyEngine,
+) -> Vec<String> {
+    manifest
+        .entities
+        .iter()
+        .filter(|entity| is_replicated_entity(manifest, &entity.name))
+        .flat_map(|entity| {
+            let encrypted: Vec<String> = entity
+                .fields
+                .iter()
+                .filter(|field| field.encrypted)
+                .map(|field| field.name.clone())
+                .collect();
+            engine.relay_limits(&entity.name, &encrypted)
+        })
+        .collect()
+}
+
 /// Raw CRDT history cannot apply field-level projection. Keep private
 /// entities on JSON replication, including documents saved under older schemas.
 pub fn supports_crdt_replication(
@@ -2835,6 +2858,7 @@ mod credential_projection_tests {
         assert_eq!(store_failure_status("ENTITY_NOT_FOUND"), 404);
         assert_eq!(store_failure_status("INVALID_ID"), 400);
         assert_eq!(store_failure_status("SQLITE_BUSY"), 503);
+        assert_eq!(store_failure_status("PG_TX_QUERY_FAILED"), 503);
         assert_eq!(store_failure_status("CHANGE_LOG_WRITE_FAILED"), 500);
         assert_eq!(store_failure_status(CHANGE_CAPTURE_FAILED), 500);
     }
@@ -3414,8 +3438,11 @@ pub(crate) fn store_failure_status(code: &str) -> u16 {
         "FIELD_TOO_LONG" | "UNKNOWN_FIELD" | "UNKNOWN_COLUMN" | "VECTOR_INVALID"
         | "READONLY_FIELD" | "FORBIDDEN_FIELD" => 400,
         code if code.starts_with("INVALID_") || code.starts_with("PG_INVALID_") => 400,
+        // PG_TX_QUERY_FAILED: a lost connection, deadlock, lock timeout or
+        // overload (`pylon_storage::pg_tx_store::classify_pg_error`).
         "SQLITE_BUSY"
         | "MUTATION_BUSY"
+        | "PG_TX_QUERY_FAILED"
         | "PG_POOL_TIMEOUT"
         | "PG_CONNECT_FAILED"
         | "CHANGE_LOG_CLOSED"

@@ -1429,11 +1429,12 @@ impl DataStore for Runtime {
                         message: format!("post-update snapshot {entity}/{row_id}: {e}"),
                     })?;
                     let post_row = read_row(tx)?.ok_or_else(orphan)?;
-                    let mut events = vec![pylon_sync::ChangeRecord::Update {
+                    // An internal entity's merge is not logged.
+                    let mut events = self.logged_changes(vec![pylon_sync::ChangeRecord::Update {
                         row: post_row,
                         prev: pre_row,
                     }
-                    .into_event(entity, row_id)];
+                    .into_event(entity, row_id)]);
                     prepare(&mut events);
                     self.log_sealed(&mut events, |events| {
                         pylon_storage::change_log::pg_append(tx, events)
@@ -1614,11 +1615,12 @@ impl DataStore for Runtime {
                         code: "ENTITY_NOT_FOUND".into(),
                         message: format!("{entity}/{row_id} is gone after the merge"),
                     })?;
-                let mut events = vec![pylon_sync::ChangeRecord::Update {
+                // An internal entity's merge is not logged.
+                let mut events = self.logged_changes(vec![pylon_sync::ChangeRecord::Update {
                     row: post_row,
                     prev: pre_row,
                 }
-                .into_event(entity, row_id)];
+                .into_event(entity, row_id)]);
                 prepare(&mut events);
                 self.sqlite_log_changes(&conn, &mut events)
                     .map_err(crate::data_err_to_runtime)?;

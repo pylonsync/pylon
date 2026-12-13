@@ -78,6 +78,14 @@ bounded replay ring for WebSocket reconnects.
   into the JSON envelope, so a single pubsub channel handles every
   payload shape.
 
+Change events cross the bus with `encrypted()` fields sealed, as they are
+in the change log. The Postgres bus keeps envelopes in
+`_pylon_cluster_outbox` and the relay bus keeps them in Durable Object
+storage, so neither holds plaintext. The receiving machine decrypts an
+event before it logs or delivers it, and drops an event that none of its
+keys decrypt. Give every machine the same `PYLON_ENCRYPTION_KEY` and
+`PYLON_ENCRYPTION_PREVIOUS_KEYS`.
+
 ## Shared sync state
 
 Postgres provides one global sequence for all changes. It also stores
@@ -199,6 +207,11 @@ while more than one machine serves the project.
 
 SQLite projects stay on one application machine. Switch the project to
 Postgres before you request replicas.
+
+Browsers connect to the sync relay only when it can run the app's read
+rules. A synced entity with an `exists(...)` read rule, a read rule on an
+`encrypted()` field, or a `syncScope` keeps clients on the machines' own
+WebSockets. See [Sync relay limits](/operations/sync-relay#limits).
 
 ## Backend choice
 

@@ -85,24 +85,8 @@ pub(crate) fn build_persistent_change_log(
     // when PYLON_SYNC_RELAY_URL + _SECRET are set, every
     // locally-committed event also ships to the relay. Dual-write —
     // the machine's own WS/SSE fan-out is untouched.
-    {
-        let manifest = runtime.manifest();
-        if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&manifest.name) {
-            // `app` inside the signed manifest binds this policy payload
-            // to its target app so a captured manifest push can't be
-            // replayed to another app's DO to swap its policies.
-            let manifest_json = serde_json::json!({
-                "app": &cfg.app,
-                "manifest": &*manifest,
-                "auth_user": &manifest.auth.user,
-            })
-            .to_string();
-            // The relay stores the events it receives: encrypted fields
-            // go sealed. They are server-only, so no subscriber gets them.
-            let sealer = Arc::clone(runtime);
-            let sink = crate::sync_relay::SyncRelaySink::start(cfg, manifest_json, move |event| {
-                sealer.seal_event(event)
-            });
+    if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&runtime.manifest().name) {
+        if let Some(sink) = start_relay(runtime, cfg) {
             change_log_builder = change_log_builder.with_sink(sink);
         }
     }
@@ -134,6 +118,46 @@ pub(crate) fn build_persistent_change_log(
     }
 
     Ok(change_log)
+}
+
+/// Start shipping committed events to the sync relay. `None` when the
+/// relay cannot filter this app's changes as the server does (it would
+/// deliver a different set of changes, or grant access through a negated
+/// rule it cannot resolve): no event goes to the relay,
+/// `/api/sync/relay-token` answers 404, and clients sync over the server's
+/// own WebSocket.
+fn start_relay(
+    runtime: &Arc<Runtime>,
+    cfg: crate::sync_relay::RelayConfig,
+) -> Option<Arc<crate::sync_relay::SyncRelaySink>> {
+    let manifest = runtime.manifest();
+    let limits = pylon_router::relay_limits(manifest, &PolicyEngine::from_manifest(manifest));
+    if !limits.is_empty() {
+        tracing::warn!(
+            "[sync-relay] not used: the relay cannot filter this app's changes as the \
+             server does: {}. Clients sync over this server's WebSocket. See \
+             https://docs.pylonsync.com/operations/sync-relay",
+            limits.join("; ")
+        );
+        return None;
+    }
+    // `app` inside the signed manifest binds this policy payload to its
+    // target app so a captured manifest push can't be replayed to another
+    // app's DO to swap its policies.
+    let manifest_json = serde_json::json!({
+        "app": &cfg.app,
+        "manifest": manifest,
+        "auth_user": &manifest.auth.user,
+    })
+    .to_string();
+    // The relay stores the events it receives: encrypted fields go
+    // sealed. They are server-only, so no subscriber gets them.
+    let sealer = Arc::clone(runtime);
+    Some(crate::sync_relay::SyncRelaySink::start(
+        cfg,
+        manifest_json,
+        move |event| sealer.seal_event(event),
+    ))
 }
 
 /// Log an insert event for every row of `entity` and publish them.
@@ -482,5 +506,35 @@ mod pg_cluster_bus_url_tests {
             !err.contains("secret"),
             "error must redact credentials: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay for an app whose read rule reads an encrypted field does
+    /// not start: the relay would compare ciphertext.
+    #[test]
+    fn a_relay_that_cannot_filter_the_app_is_not_used() {
+        let manifest: pylon_kernel::AppManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1, "name": "relay-refused", "version": "1",
+            "entities": [{
+                "name": "Note",
+                "fields": [{ "name": "ownerId", "type": "string", "optional": false,
+                             "unique": false, "encrypted": true, "serverOnly": true }],
+                "indexes": []
+            }],
+            "routes": [], "queries": [], "actions": [],
+            "policies": [{ "name": "own", "entity": "Note", "allow": "data.ownerId == auth.userId" }]
+        }))
+        .unwrap();
+        let runtime = Arc::new(Runtime::in_memory(manifest).unwrap());
+        let cfg = crate::sync_relay::RelayConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            secret: "s".into(),
+            app: "relay-refused".into(),
+        };
+        assert!(start_relay(&runtime, cfg).is_none());
     }
 }

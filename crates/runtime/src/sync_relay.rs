@@ -48,6 +48,14 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 /// One retry after a short pause, then drop the batch. The relay ring
 /// is a cache of the log; persistence lives on the machine.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// Tries per manifest push, with a pause that doubles from
+/// `MANIFEST_RETRY_PAUSE` between them.
+const MANIFEST_ATTEMPTS: u32 = 5;
+const MANIFEST_RETRY_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(2)
+};
 
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -245,12 +253,13 @@ fn run_shipper(
         .timeout(Duration::from_secs(10))
         .build();
 
-    // Manifest first — the DO fails closed (denies every frame) until
-    // it has policies, so a lost manifest push means no delivery, not
-    // a leak. Retry a few times; deliveries queued meanwhile still
-    // land in the DO's ring for catch-up once the manifest arrives.
+    // Manifest first. Until the DO accepts this server's manifest it may
+    // hold an older one, whose read rules are not this server's, so no
+    // event is sent until it does: the events of a batch sent without it
+    // are dropped and counted as failed. Clients get them from the
+    // server's pull.
     let push_manifest = |manifest_ok: &mut bool| {
-        for attempt in 0..5u32 {
+        for attempt in 0..MANIFEST_ATTEMPTS {
             match signed_post(&agent, &cfg, "manifest", &manifest_json) {
                 Ok(()) => {
                     *manifest_ok = true;
@@ -258,7 +267,7 @@ fn run_shipper(
                 }
                 Err(e) => {
                     tracing::warn!("[sync-relay] manifest push attempt {attempt} failed: {e}");
-                    thread::sleep(Duration::from_secs(2 << attempt.min(4)));
+                    thread::sleep(MANIFEST_RETRY_PAUSE * (1 << attempt.min(4)));
                 }
             }
         }
@@ -295,6 +304,15 @@ fn run_shipper(
         // — otherwise these events ring but never fan out.
         if !manifest_ok {
             push_manifest(&mut manifest_ok);
+        }
+        if !manifest_ok {
+            tracing::warn!(
+                "[sync-relay] {} event(s) not sent: the relay has not accepted the manifest",
+                batch.len()
+            );
+            failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            batch.clear();
+            continue;
         }
         // `app` inside the signed body binds this push to its target
         // app: the DO rejects it if the routed `?app=` differs, so a
@@ -376,14 +394,20 @@ mod tests {
         })
     }
 
-    /// Capture `n` requests, one connection each, in order.
-    /// Accept requests on `listener` and send each body on the returned
+    /// Accept requests on `listener`, answer each with `status(request
+    /// line)`, and send each request line and body on the returned
     /// channel; see [`expect_requests`].
-    fn capture_requests(listener: TcpListener) -> std::sync::mpsc::Receiver<String> {
+    fn capture_requests(
+        listener: TcpListener,
+        status: fn(&str) -> u16,
+    ) -> std::sync::mpsc::Receiver<(String, String)> {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || loop {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let request_line = request_line.trim_end().to_string();
             let mut content_len = 0usize;
             loop {
                 let mut line = String::new();
@@ -401,16 +425,24 @@ mod tests {
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body).unwrap();
             let mut stream = reader.into_inner();
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
-            if tx.send(String::from_utf8(body).unwrap()).is_err() {
+            let code = status(&request_line);
+            let _ = write!(stream, "HTTP/1.1 {code} X\r\ncontent-length: 0\r\n\r\n");
+            if tx
+                .send((request_line, String::from_utf8(body).unwrap()))
+                .is_err()
+            {
                 break;
             }
         });
         rx
     }
 
-    /// The bodies of the next `n` requests, failing after 10 seconds.
-    fn expect_requests(rx: &std::sync::mpsc::Receiver<String>, n: usize) -> Vec<String> {
+    /// The request lines and bodies of the next `n` requests, failing
+    /// after 10 seconds.
+    fn expect_requests(
+        rx: &std::sync::mpsc::Receiver<(String, String)>,
+        n: usize,
+    ) -> Vec<(String, String)> {
         (0..n)
             .map(|i| {
                 rx.recv_timeout(Duration::from_secs(10))
@@ -473,7 +505,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured = capture_requests(listener);
+        let captured = capture_requests(listener, |_| 200);
         let cfg = RelayConfig {
             base_url: format!("http://{addr}"),
             secret: "relay-secret".into(),
@@ -483,10 +515,52 @@ mod tests {
         let sink = SyncRelaySink::start(cfg, "{}".into(), move |event| sealer.seal_event(event));
         sink.push(&customer_event("123-45-6789"));
 
-        let bodies = expect_requests(&captured, 2);
+        let bodies: Vec<String> = expect_requests(&captured, 2)
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect();
         assert!(!bodies[1].contains("123-45-6789"), "{}", bodies[1]);
         assert!(bodies[1].contains("enc:v2:"), "{}", bodies[1]);
         assert!(bodies[1].contains("Ann"), "{}", bodies[1]);
+    }
+
+    /// A relay that refuses the manifest gets no events: it may hold an
+    /// older manifest whose read rules are not this server's.
+    #[test]
+    fn no_event_is_sent_before_the_relay_accepts_the_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/manifest") {
+                400
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "refused".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        sink.push(&customer_event("123-45-6789"));
+        // The first push of the manifest, then the retry before the batch.
+        let requests = expect_requests(&captured, 2 * MANIFEST_ATTEMPTS as usize);
+        assert!(
+            requests
+                .iter()
+                .all(|(line, _)| line.contains("/sync/manifest")),
+            "{requests:?}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.failed.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the batch was not dropped"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(captured.try_recv().is_err());
     }
 
     /// An event that cannot be sealed is not sent.

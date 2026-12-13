@@ -2313,15 +2313,25 @@ fn many_row_writes_in_a_mutation_match_one_at_a_time_on_postgres() {
     );
     assert_eq!(doc_title(&rt, &ids[1]), "b3");
 
-    // A missing row of a CRDT entity fails the call, as one update does,
-    // and the other rows' docs are not written.
-    let err = rt
-        .run_in_pg_mutation_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
-            store.update_many("Note", &[patch(&ids[0], "a3"), patch("no-such-note", "x")])
-        })
-        .unwrap_err();
-    assert_eq!(err.code, "ENTITY_NOT_FOUND", "{err}");
-    assert_eq!(doc_title(&rt, &ids[0]), "a2");
+    // A missing row of a CRDT entity answers false, as one update does
+    // and as on SQLite; the other rows are written, and no doc is written
+    // for the missing one. Repeated ids (one at a time) answer the same.
+    for rows in [
+        vec![patch(&ids[0], "a3"), patch("no-such-note", "x")],
+        vec![
+            patch(&ids[0], "a3"),
+            patch("no-such-note", "x"),
+            patch(&ids[0], "a3"),
+        ],
+    ] {
+        let written = rt
+            .run_in_pg_mutation_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
+                store.update_many("Note", &rows)
+            })
+            .unwrap();
+        assert!(written[0] && !written[1], "{written:?}");
+        assert_eq!(doc_title(&rt, &ids[0]), "a3");
+    }
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let orphans: i64 = client
         .query_one(
