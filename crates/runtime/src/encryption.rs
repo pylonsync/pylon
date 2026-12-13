@@ -360,6 +360,9 @@ pub struct RotationReport {
     pub skipped_changed: u64,
     /// Values no configured key could decrypt. Left unchanged.
     pub failed: u64,
+    /// Logged events of entities with encrypted fields that were checked.
+    /// Their values count in `rotated` and `failed` too.
+    pub log_events_scanned: u64,
 }
 
 /// Bind the (entity, field [, row_id]) tuple as additional

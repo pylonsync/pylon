@@ -697,8 +697,9 @@ fn start_server(
                 Arc::new(move |_job| match rt_rotate.rotate_encrypted_fields(500) {
                     Ok(report) => {
                         tracing::info!(
-                            "[encryption] rotation pass: {} rows scanned, {} rotated, {} changed concurrently, {} failed",
+                            "[encryption] rotation pass: {} rows scanned, {} logged events scanned, {} rotated, {} changed concurrently, {} failed",
                             report.rows_scanned,
+                            report.log_events_scanned,
                             report.rotated,
                             report.skipped_changed,
                             report.failed

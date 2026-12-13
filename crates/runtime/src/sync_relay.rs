@@ -106,8 +106,13 @@ impl RelayConfig {
 
 /// The sink handed to `ChangeLog::with_sink`. `push` is try_send +
 /// return — full channel drops the event and bumps the counter.
+type Seal = dyn Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send + Sync;
+
 pub struct SyncRelaySink {
     sender: SyncSender<ChangeEvent>,
+    /// Prepares an event for the relay, which stores it: encrypted fields
+    /// are sealed. An error drops the event.
+    seal: Box<Seal>,
     pub dropped: Arc<AtomicU64>,
     pub pushed: Arc<AtomicU64>,
     pub failed: Arc<AtomicU64>,
@@ -125,7 +130,18 @@ impl std::fmt::Debug for SyncRelaySink {
 
 impl ChangeLogSink for SyncRelaySink {
     fn push(&self, event: &ChangeEvent) {
-        match self.sender.try_send(event.clone()) {
+        let mut event = event.clone();
+        if let Err(e) = (self.seal)(&mut event) {
+            // The relay's catch-up read covers a dropped push.
+            tracing::warn!(
+                "[sync-relay] not sending a {} event: {}",
+                event.entity,
+                e.message
+            );
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.sender.try_send(event) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -139,7 +155,11 @@ impl SyncRelaySink {
     /// the env doesn't configure a relay. `manifest_json` is the
     /// serialized `{"manifest":..., "auth_user":...}` payload pushed
     /// once at boot so the DO can build its `PolicyEngine`.
-    pub fn start(cfg: RelayConfig, manifest_json: String) -> Arc<Self> {
+    pub fn start(
+        cfg: RelayConfig,
+        manifest_json: String,
+        seal: impl Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         let (tx, rx) = sync_channel::<ChangeEvent>(CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let pushed = Arc::new(AtomicU64::new(0));
@@ -158,6 +178,7 @@ impl SyncRelaySink {
         );
         Arc::new(Self {
             sender: tx,
+            seal: Box::new(seal),
             dropped,
             pushed,
             failed,
@@ -355,6 +376,125 @@ mod tests {
         })
     }
 
+    /// Capture `n` requests, one connection each, in order.
+    fn capture_requests(listener: TcpListener, n: usize) -> thread::JoinHandle<Vec<String>> {
+        thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..n {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(": ") {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+                bodies.push(String::from_utf8(body).unwrap());
+            }
+            bodies
+        })
+    }
+
+    fn customer_event(ssn: &str) -> ChangeEvent {
+        ChangeEvent {
+            seq: 1,
+            entity: "Customer".into(),
+            row_id: "c1".into(),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({"id": "c1", "name": "Ann", "ssn": ssn})),
+            prev_data: None,
+            timestamp: "2026-12-12T00:00:00Z".into(),
+        }
+    }
+
+    /// The relay stores what it receives, so an encrypted field goes
+    /// sealed with the runtime's key.
+    #[test]
+    fn the_relay_gets_encrypted_fields_sealed() {
+        let field = |name: &str, encrypted: bool| pylon_kernel::ManifestField {
+            name: name.into(),
+            field_type: "string".into(),
+            optional: true,
+            unique: false,
+            crdt: None,
+            server_only: encrypted,
+            readonly: false,
+            default: None,
+            enum_values: None,
+            encrypted,
+            sync_omit: false,
+            max_length: None,
+            unsearchable: false,
+        };
+        let manifest = pylon_kernel::AppManifest {
+            manifest_version: 1,
+            name: "relay-seal".into(),
+            version: "0.1.0".into(),
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Customer".into(),
+                fields: vec![field("name", false), field("ssn", true)],
+                sync: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut rt = crate::Runtime::in_memory(manifest).unwrap();
+        rt.encryption_key = Some(
+            crate::encryption::EncryptionKey::from_raw(
+                "7777777777777777777777777777777777777777777777777777777777777777",
+            )
+            .unwrap(),
+        );
+        let rt = Arc::new(rt);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, 2);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "seal".into(),
+        };
+        let sealer = Arc::clone(&rt);
+        let sink = SyncRelaySink::start(cfg, "{}".into(), move |event| sealer.seal_event(event));
+        sink.push(&customer_event("123-45-6789"));
+
+        let bodies = captured.join().unwrap();
+        assert!(!bodies[1].contains("123-45-6789"), "{}", bodies[1]);
+        assert!(bodies[1].contains("enc:v2:"), "{}", bodies[1]);
+        assert!(bodies[1].contains("Ann"), "{}", bodies[1]);
+    }
+
+    /// An event that cannot be sealed is not sent.
+    #[test]
+    fn an_event_that_cannot_be_sealed_is_dropped() {
+        let cfg = RelayConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            secret: "s".into(),
+            app: "seal".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| {
+            Err(pylon_http::DataError {
+                code: "ENCRYPTION_NOT_CONFIGURED".into(),
+                message: "no key".into(),
+            })
+        });
+        sink.push(&customer_event("123-45-6789"));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn from_env_requires_both_url_and_secret() {
         // Uses explicit values rather than env mutation (tests run in
@@ -378,7 +518,7 @@ mod tests {
             secret: "relay-secret".into(),
             app: "my app".into(),
         };
-        let sink = SyncRelaySink::start(cfg, r#"{"manifest":{}}"#.to_string());
+        let sink = SyncRelaySink::start(cfg, r#"{"manifest":{}}"#.to_string(), |_| Ok(()));
 
         // First request off the wire is the boot manifest push.
         let (line, headers, body) = manifest_capture.join().unwrap();

@@ -97,7 +97,12 @@ pub(crate) fn build_persistent_change_log(
                 "auth_user": &manifest.auth.user,
             })
             .to_string();
-            let sink = crate::sync_relay::SyncRelaySink::start(cfg, manifest_json);
+            // The relay stores the events it receives: encrypted fields
+            // go sealed. They are server-only, so no subscriber gets them.
+            let sealer = Arc::clone(runtime);
+            let sink = crate::sync_relay::SyncRelaySink::start(cfg, manifest_json, move |event| {
+                sealer.seal_event(event)
+            });
             change_log_builder = change_log_builder.with_sink(sink);
         }
     }

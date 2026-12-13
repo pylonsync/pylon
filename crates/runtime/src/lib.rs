@@ -1355,24 +1355,43 @@ impl Runtime {
         }
         let mut sealed = events.to_vec();
         for event in &mut sealed {
-            if !self.encrypted_fields.contains_key(&event.entity) {
-                continue;
-            }
-            for row in [event.data.as_mut(), event.prev_data.as_mut()]
-                .into_iter()
-                .flatten()
-            {
-                *row = self.maybe_encrypt_row(&event.entity, row).map_err(|e| {
-                    pylon_http::DataError {
-                        code: e.code,
-                        message: e.message,
-                    }
-                })?;
-            }
+            self.seal_event(event)?;
         }
         append(&mut sealed)?;
         for (event, logged) in events.iter_mut().zip(&sealed) {
             event.seq = logged.seq;
+        }
+        Ok(())
+    }
+
+    /// Encrypt the encrypted fields of `event`'s rows in place, as the
+    /// entity tables store them. Events of entities without encrypted
+    /// fields are left as they are.
+    pub(crate) fn seal_event(
+        &self,
+        event: &mut pylon_sync::ChangeEvent,
+    ) -> Result<(), pylon_http::DataError> {
+        if !self.encrypted_fields.contains_key(&event.entity) {
+            return Ok(());
+        }
+        let fields = &self.encrypted_fields[&event.entity];
+        for row in [event.data.as_mut(), event.prev_data.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            // A row with no encrypted value needs no key, as on a write.
+            let has_value = fields
+                .iter()
+                .any(|f| row.get(f).is_some_and(|v| !v.is_null()));
+            if !has_value {
+                continue;
+            }
+            *row =
+                self.maybe_encrypt_row(&event.entity, row)
+                    .map_err(|e| pylon_http::DataError {
+                        code: e.code,
+                        message: e.message,
+                    })?;
         }
         Ok(())
     }
@@ -3166,7 +3185,169 @@ impl Runtime {
                 }
             }
         }
+        self.rotate_change_log(&key, batch, &mut report)?;
         Ok(report)
+    }
+
+    /// Re-encrypt the sealed fields of logged events (see
+    /// [`Runtime::log_sealed`]) that are not sealed with the current key.
+    /// A log row changes only here and in pruning, so it is replaced
+    /// whole; a row pruned meanwhile updates nothing.
+    fn rotate_change_log(
+        &self,
+        key: &encryption::EncryptionKey,
+        batch: usize,
+        report: &mut encryption::RotationReport,
+    ) -> Result<(), RuntimeError> {
+        if self.encrypted_fields.is_empty() || self.is_in_memory {
+            return Ok(());
+        }
+        let entities: Vec<String> = self.encrypted_fields.keys().cloned().collect();
+        let mut after = 0i64;
+        loop {
+            let rows = self.change_log_payloads(&entities, after, batch)?;
+            let Some(&(last, ..)) = rows.last() else {
+                break;
+            };
+            after = last;
+            let read = rows.len();
+            for (seq, entity, mut data, mut prev) in rows {
+                report.log_events_scanned += 1;
+                let Some(fields) = self.encrypted_fields.get(&entity) else {
+                    continue;
+                };
+                let mut changed = false;
+                for row in [data.as_mut(), prev.as_mut()].into_iter().flatten() {
+                    changed |= rotate_sealed_values(key, &entity, fields, row, report)?;
+                }
+                if changed {
+                    self.replace_change_log_payload(seq, data.as_ref(), prev.as_ref())?;
+                }
+            }
+            if read < batch {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `(seq, entity, data, prev_data)` of logged events of `entities`
+    /// with `seq > after`, as stored.
+    #[allow(clippy::type_complexity)]
+    fn change_log_payloads(
+        &self,
+        entities: &[String],
+        after: i64,
+        limit: usize,
+    ) -> Result<
+        Vec<(
+            i64,
+            String,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+        )>,
+        RuntimeError,
+    > {
+        let failed = |e: String| RuntimeError {
+            code: "CHANGE_LOG_READ_FAILED".into(),
+            message: e,
+        };
+        if let Some(pg) = self.pg_backend() {
+            return pg
+                .store
+                .with_client(|c| {
+                    c.query(
+                        "SELECT seq, entity, data, prev_data FROM pylon_change_log \
+                         WHERE seq > $1 AND entity = ANY($2) ORDER BY seq LIMIT $3",
+                        &[&after, &entities, &(limit as i64)],
+                    )
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                            .collect()
+                    })
+                    .map_err(|e| pylon_http::DataError {
+                        code: "CHANGE_LOG_READ_FAILED".into(),
+                        message: e.to_string(),
+                    })
+                })
+                .map_err(data_err_to_runtime);
+        }
+        let conn = self.lock_read_conn()?;
+        let placeholders = (0..entities.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT seq, entity, data, prev_data FROM _pylon_change_log \
+             WHERE seq > ?1 AND entity IN ({placeholders}) ORDER BY seq LIMIT ?2"
+        );
+        let mut params: Vec<&dyn rusqlite::types::ToSql> = vec![&after];
+        let limit = limit as i64;
+        params.push(&limit);
+        for entity in entities {
+            params.push(entity);
+        }
+        let mut stmt = conn.prepare(&sql).map_err(|e| failed(e.to_string()))?;
+        let decode = |bytes: Option<Vec<u8>>| -> rusqlite::Result<Option<serde_json::Value>> {
+            bytes
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+        };
+        let rows = stmt
+            .query_map(params.as_slice(), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    decode(r.get(2)?)?,
+                    decode(r.get(3)?)?,
+                ))
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| failed(e.to_string()))
+    }
+
+    fn replace_change_log_payload(
+        &self,
+        seq: i64,
+        data: Option<&serde_json::Value>,
+        prev: Option<&serde_json::Value>,
+    ) -> Result<(), RuntimeError> {
+        let failed = |e: String| RuntimeError {
+            code: "CHANGE_LOG_WRITE_FAILED".into(),
+            message: e,
+        };
+        if let Some(pg) = self.pg_backend() {
+            return pg
+                .store
+                .with_client(|c| {
+                    c.execute(
+                        "UPDATE pylon_change_log SET data = $2, prev_data = $3 WHERE seq = $1",
+                        &[&seq, &data, &prev],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| pylon_http::DataError {
+                        code: "CHANGE_LOG_WRITE_FAILED".into(),
+                        message: e.to_string(),
+                    })
+                })
+                .map_err(data_err_to_runtime);
+        }
+        let encode = |v: Option<&serde_json::Value>| {
+            v.map(serde_json::to_vec)
+                .transpose()
+                .map_err(|e| failed(e.to_string()))
+        };
+        let (data, prev) = (encode(data)?, encode(prev)?);
+        self.lock_conn_pub()?
+            .execute(
+                "UPDATE _pylon_change_log SET data = ?2, prev_data = ?3 WHERE seq = ?1",
+                rusqlite::params![seq, data, prev],
+            )
+            .map_err(|e| failed(e.to_string()))?;
+        Ok(())
     }
 
     /// Rows in id order as stored: encrypted fields stay ciphertext and
@@ -6164,6 +6345,50 @@ fn json_to_sql_typed(
 /// double-normalized path) passes through unchanged. Text that doesn't
 /// parse (hand-written legacy rows) stays a string rather than erroring
 /// the whole read.
+/// Re-encrypt the values of `fields` in `row` that are not sealed with
+/// the current key, binding them to `row`'s id as a write does. Returns
+/// whether any value changed. A value no configured key opens is counted
+/// in `failed` and left as it is.
+fn rotate_sealed_values(
+    key: &encryption::EncryptionKey,
+    entity: &str,
+    fields: &[String],
+    row: &mut serde_json::Value,
+    report: &mut encryption::RotationReport,
+) -> Result<bool, RuntimeError> {
+    let id = row.get("id").and_then(|v| v.as_str()).map(str::to_string);
+    let Some(obj) = row.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for field in fields {
+        let Some(old) = obj.get(field).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !key.needs_rotation(old) {
+            continue;
+        }
+        let plain = match key.decrypt(old, entity, field, id.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("[encryption] cannot rotate a logged {entity}.{field}: {e}");
+                report.failed += 1;
+                continue;
+            }
+        };
+        let new = key
+            .encrypt(&plain, entity, field, id.as_deref())
+            .map_err(|e| RuntimeError {
+                code: "ENCRYPTION_FAILED".into(),
+                message: e.to_string(),
+            })?;
+        obj.insert(field.clone(), serde_json::Value::String(new));
+        report.rotated += 1;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn parse_json_fields_in_row(
     ent: &pylon_kernel::ManifestEntity,
     row: &mut serde_json::Value,
