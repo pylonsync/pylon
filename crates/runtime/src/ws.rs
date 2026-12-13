@@ -422,6 +422,8 @@ const WS_READ_TIMEOUT: Duration = Duration::from_millis(200);
 /// at this rate are probably misconfigured.
 const PER_CLIENT_OUTBOUND_DEPTH: usize = 256;
 
+pub use pylon_sync::SYNC_READY_FRAME;
+
 /// A queued payload. Shared data becomes an owned WebSocket message only
 /// when the writer removes it from the queue.
 #[derive(Debug)]
@@ -505,7 +507,13 @@ impl Shard {
         token: Option<String>,
         base_roles: Vec<String>,
     ) -> ClientSocket {
-        let (outbound_tx, outbound_rx) = mpsc::sync_channel(PER_CLIENT_OUTBOUND_DEPTH);
+        // One slot more than the change budget, for the ready frame.
+        let (outbound_tx, outbound_rx) = mpsc::sync_channel(PER_CLIENT_OUTBOUND_DEPTH + 1);
+        // First frame, queued before the client joins the fan-out map, so
+        // it precedes every change this socket gets. A client starts its
+        // catch-up pull when it arrives: an event committed before then
+        // is in the pull, and one committed after reaches this socket.
+        let _ = outbound_tx.try_send(OutboundMessage::Text(Arc::from(SYNC_READY_FRAME)));
         let handle = Arc::new(WsClient {
             socket: Mutex::new(ws),
             outbound_tx,
@@ -3494,13 +3502,48 @@ mod tests {
 
     fn queued_client(shard: &Shard, id: u64) -> ClientSocket {
         let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
-        shard.add(
+        let client = shard.add(
             id,
             WebSocket::from_raw_socket(stream, Role::Server, None),
             AuthContext::admin(),
             None,
             Vec::new(),
-        )
+        );
+        take_ready_frame(&client);
+        client
+    }
+
+    /// Remove the ready frame every new client gets first.
+    fn take_ready_frame(client: &ClientSocket) {
+        let rx = client.outbound_rx.lock().unwrap();
+        match rx.as_ref().expect("receiver").try_recv() {
+            Ok(OutboundMessage::Text(text)) => assert_eq!(&*text, SYNC_READY_FRAME),
+            _ => panic!("the first queued frame is not the ready frame"),
+        }
+    }
+
+    /// A new socket's first frame says it is registered for changes, and
+    /// it comes before any change.
+    #[test]
+    fn a_new_client_gets_the_ready_frame_before_any_change() {
+        let shard = Shard::new();
+        let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let client = shard.add(
+            1,
+            WebSocket::from_raw_socket(stream, Role::Server, None),
+            AuthContext::admin(),
+            None,
+            Vec::new(),
+        );
+        shard.broadcast(&Arc::from(r#"{"seq":1}"#));
+        let rx = client.outbound_rx.lock().unwrap();
+        let rx = rx.as_ref().unwrap();
+        let texts: Vec<String> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(OutboundMessage::Text(text)) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(texts, [SYNC_READY_FRAME, r#"{"seq":1}"#]);
     }
 
     #[test]
@@ -4254,6 +4297,7 @@ mod tests {
                 Some(session.token.clone()),
                 Vec::new(),
             );
+            take_ready_frame(&client);
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
             hub.subscriptions.subscribe(0, "Doc", "private");
             assert!(hub.revalidate_all_clients().is_empty());
@@ -4951,6 +4995,10 @@ mod tests {
         });
 
         let mut client_ws = WebSocket::from_raw_socket(client_tcp, Role::Client, None);
+        match client_ws.read().expect("read ready") {
+            Message::Text(text) => assert_eq!(text, SYNC_READY_FRAME),
+            other => panic!("expected the ready frame, got {other:?}"),
+        }
         client_ws
             .send(Message::Text(r#"{"type":"ping"}"#.into()))
             .expect("send ping");
@@ -4999,6 +5047,7 @@ mod tests {
                 None,
                 Vec::new(),
             );
+            take_ready_frame(&client);
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
             receivers.push(rx);
         }
@@ -5063,6 +5112,7 @@ mod tests {
             None,
             Vec::new(),
         );
+        take_ready_frame(&client);
         let rx = client.outbound_rx.lock().unwrap().take().unwrap();
         let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
             entities: vec![pylon_kernel::ManifestEntity {

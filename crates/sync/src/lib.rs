@@ -2,6 +2,13 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+/// The first frame on every live sync connection (server WebSocket, SSE
+/// stream, relay socket). It is sent once the connection is registered
+/// for change fan-out, before any change: every change committed after a
+/// client sees it reaches that connection, so a pull started then misses
+/// nothing.
+pub const SYNC_READY_FRAME: &str = r#"{"type":"sync-ready"}"#;
+
 // ---------------------------------------------------------------------------
 // Change events — the append-only log entries
 // ---------------------------------------------------------------------------

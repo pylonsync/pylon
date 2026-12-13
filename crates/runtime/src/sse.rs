@@ -174,17 +174,20 @@ impl SseShard {
                 }
             })
             .abort_handle();
-        clients.insert(
-            id,
-            SseClient {
-                tx,
-                bytes: Arc::new(tokio::sync::Semaphore::new(CLIENT_QUEUE_BYTES)),
-                writer,
-                auth,
-                #[cfg(test)]
-                timeout,
-            },
-        );
+        let client = SseClient {
+            tx,
+            bytes: Arc::new(tokio::sync::Semaphore::new(CLIENT_QUEUE_BYTES)),
+            writer,
+            auth,
+            #[cfg(test)]
+            timeout,
+        };
+        // First frame, queued under the map lock before the client joins
+        // the fan-out: it precedes every change this stream gets. See
+        // `crate::ws::SYNC_READY_FRAME`.
+        let ready: Arc<str> = Arc::from(format!("data: {}\n\n", crate::ws::SYNC_READY_FRAME));
+        client.enqueue(&ready);
+        clients.insert(id, client);
     }
 
     #[allow(dead_code)]
@@ -952,6 +955,14 @@ mod tests {
         assert_eq!(bytes, expected.as_bytes());
     }
 
+    /// Every new stream's first frame.
+    fn read_ready(stream: &mut TcpStream) {
+        read_frame(
+            stream,
+            &format!("data: {}\n\n", crate::ws::SYNC_READY_FRAME),
+        );
+    }
+
     #[test]
     fn hub_shares_framed_payloads_across_all_shards() {
         let manifest = Arc::new(AppManifest {
@@ -1050,6 +1061,7 @@ mod tests {
             None,
             Some(Duration::from_secs(1)),
         );
+        read_ready(&mut healthy_reader);
         let huge: Arc<str> = Arc::from("x".repeat(16 * 1024 * 1024));
         assert!(shard
             .clients
@@ -1168,6 +1180,9 @@ mod tests {
                 None,
                 Some(Duration::from_secs(1)),
             );
+        }
+        for reader in [&mut old_reader, &mut new_reader, &mut other_reader] {
+            read_ready(reader);
         }
         shard.broadcast_change(
             &tenant_event(),
@@ -1322,6 +1337,9 @@ mod tests {
             );
             readers.push(reader);
         }
+        for reader in &mut readers {
+            read_ready(reader);
+        }
 
         let policy = PolicyEngine::from_manifest(&AppManifest {
             policies: vec![pylon_kernel::ManifestPolicy {
@@ -1377,6 +1395,7 @@ mod tests {
             None,
             Some(Duration::from_secs(1)),
         );
+        read_ready(&mut reader);
 
         let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
             entities: vec![pylon_kernel::ManifestEntity {

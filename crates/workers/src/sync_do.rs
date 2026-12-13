@@ -788,6 +788,9 @@ impl PylonSync {
             .put(&format!("conn:{id}"), claims_json)
             .await;
         self.conns.borrow_mut().insert(id, claims.clone());
+        // Registered for fan-out, with no await before the replay below:
+        // the ready frame comes first.
+        let _ = pair.server.send_with_str(pylon_sync::SYNC_READY_FRAME);
 
         // Cursor catch-up before live frames.
         if let Some(since) = since {
