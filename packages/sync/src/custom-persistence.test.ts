@@ -603,6 +603,67 @@ test("a failed read keeps a server change that arrived after a copy was shown", 
   }
 });
 
+test("a copy of a delete that another tab sent no longer blocks the server's row", async () => {
+  const { leader, followerMem, mem } = await followerOverStoredQueue();
+  mem.queued = [
+    {
+      id: "op-del",
+      change: { entity: "Workout", row_id: "w-x", kind: "delete", op_id: "op-del" },
+      status: "pending",
+      owner: null,
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ];
+  engine = makeEngine(followerMem);
+  try {
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-x", kind: "insert",
+      data: { id: "w-x", title: "Kept" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    expect(engine.store.get("Workout", "w-x")).toBeFalsy();
+    // The leader sent the delete and the server rejected it; the stored
+    // queue no longer holds it when this tab claims the queue.
+    mem.queued = [];
+    await tabInternals(engine).takeQueueStorage();
+    engine.store.applyChange({
+      seq: 2, entity: "Workout", row_id: "w-x", kind: "update",
+      data: { id: "w-x", title: "Server" }, timestamp: "2026-01-01T00:00:01Z",
+    });
+    expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "Server" });
+    expect(engine.outbox().pending).toEqual([]);
+  } finally {
+    leader.stop();
+  }
+});
+
+test("after a restart whose queue read fails, this engine's own edits stay on screen", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let failReads = false;
+  mem.mutationPersistence = () => ({
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      if (failReads) throw new Error("read failed");
+      return inner.loadAll();
+    },
+  });
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached" }]]));
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  await engine.update("Workout", "w1", { title: "Edited offline" }).catch(() => {});
+  expect(engine.store.get("Workout", "w1")).toMatchObject({ title: "Edited offline" });
+  await engine.stop();
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached" }]]));
+  failReads = true;
+  await engine.start();
+  expect(engine.outbox().pending).toHaveLength(1);
+  expect(engine.store.get("Workout", "w1")).toMatchObject({ title: "Edited offline" });
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

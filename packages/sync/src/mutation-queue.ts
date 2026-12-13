@@ -270,6 +270,9 @@ export class MutationQueue {
   /** Ids `mirror()` added: entries another tab stored. A follower does
    *  not forward them (see `forwardable`). */
   private mirrored = new Set<string>();
+  /** Copies the last read dropped because they were no longer stored
+   *  (see `takeDroppedCopies`). */
+  private droppedCopies: PendingMutation[] = [];
   /** A read of the stored queue failed this run. Later reads are skipped
    *  until a wipe saves (see `hydrate`). */
   private readFailed = false;
@@ -453,6 +456,7 @@ export class MutationQueue {
     if (!persistence) return settled;
     const attachment = this.attachment;
     const generation = this.readGeneration;
+    this.droppedCopies = [];
     // This read is still the current one: same backend, same run.
     const current = () => this.attachment === attachment && this.readGeneration === generation;
     this.holdSavesForStorage();
@@ -510,7 +514,10 @@ export class MutationQueue {
       for (const [id, m] of live) {
         if (storedIds.has(id)) continue;
         // A copy of a stored entry that is gone: it was sent or wiped.
-        if (this.mirrored.has(id)) continue;
+        if (this.mirrored.has(id)) {
+          this.droppedCopies.push(m);
+          continue;
+        }
         merged.push({ entry: m, at: queueTime(m) });
         // Added before storage attached, or during the read.
         this.dirty.set(id, ++this.changeCount);
@@ -628,6 +635,14 @@ export class MutationQueue {
    *  itself (or, when it cannot read them, leaves for the next run). */
   forwardable(entries: PendingMutation[] = this.pending()): PendingMutation[] {
     return entries.filter((m) => !this.mirrored.has(m.id));
+  }
+
+  /** The copies the last read dropped because another tab had sent or
+   *  wiped them. Each call returns them once. */
+  takeDroppedCopies(): PendingMutation[] {
+    const dropped = this.droppedCopies;
+    this.droppedCopies = [];
+    return dropped;
   }
 
   /** `mirror()` added this entry: another tab stored it. */

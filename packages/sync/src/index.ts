@@ -1102,9 +1102,9 @@ export class SyncEngine {
    *  written offline vanished from the screen on reload (it was still
    *  queued and still reached the server later). Oldest first, so an
    *  update of a row inserted offline finds the row. */
-  private reapplyPendingWrites(): void {
+  private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
     // In queue order, the order the server gets them.
-    for (const m of this.mutations.pending()) {
+    for (const m of pending) {
       const { entity, row_id: rowId, kind, data } = m.change;
       if (kind === "insert") {
         if (!this.store.get(entity, rowId)) {
@@ -2014,9 +2014,28 @@ export class SyncEngine {
     // A later claim reads the queue itself; a demotion hands it over.
     if (read !== this.queueReads || !this.queueWriter) return;
     this.settleStoredOutcomes(settled);
-    // A failed read added nothing to show; the rows on screen stay as they
-    // are, with any server change since the copies were shown.
-    if (this.mutations.storageRead()) this.reapplyPendingWrites();
+    if (this.mutations.storageRead()) {
+      this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
+      this.reapplyPendingWrites();
+    } else {
+      // A failed read added nothing. This tab's own writes go back over
+      // the rows loaded from the replica; the held copies are not applied
+      // again over server changes that arrived since they were shown.
+      this.reapplyPendingWrites(this.mutations.forwardable());
+    }
+  }
+
+  /** Copies of stored writes that another tab sent or wiped while this
+   *  tab showed them. Their deletes stop blocking server changes, and the
+   *  server's rows for their entities replace what this tab shows. */
+  private releaseDroppedCopies(dropped: PendingMutation[]): void {
+    if (dropped.length === 0) return;
+    const entities = new Set<string>();
+    for (const m of dropped) {
+      entities.add(m.change.entity);
+      if (m.change.kind === "delete") this.store.clearOptimisticDelete(m.change.entity, m.change.row_id);
+    }
+    void this.reconcile([...entities]);
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`

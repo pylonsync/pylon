@@ -502,6 +502,12 @@ export class LocalStore {
     return true;
   }
 
+  /** Drop the guard an optimistic delete set, when that delete leaves the
+   *  queue unsent. The row is not touched. */
+  clearOptimisticDelete(entity: string, id: string): void {
+    this.optimisticTombstones.get(entity)?.delete(id);
+  }
+
   /** Apply an optimistic delete. Block any incoming insert/update
    *  for this id until the server's authoritative delete arrives. */
   optimisticDelete(entity: string, id: string): void {
