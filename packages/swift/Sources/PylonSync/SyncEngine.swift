@@ -372,6 +372,10 @@ public actor SyncEngine {
             lifecycle = AppLifecycleObserver(engine: self)
         }
 
+        // A write made before the queue's storage is read is saved by its
+        // hydrate, and returns only then.
+        var queueStored = false
+        if persistence != nil { await mutations.holdSavesForStorage() }
         if let persistence {
             do {
                 let cached = try await persistence.loadAllRows()
@@ -405,11 +409,13 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
+                queueStored = true
                 persistenceLoaded = true
             } catch {
                 // Persistence init failures degrade to memory-only.
             }
         }
+        if !queueStored { await mutations.releaseSaves() }
 
         await refreshResolvedSession()
         // Re-enter loading until the FIRST pull lands rows (or the fallback
@@ -713,6 +719,9 @@ public actor SyncEngine {
             if let pending = pendingApply { await pending.value }
             // Cut short by a reset: nothing here describes the new replica.
             if epoch != replicaEpoch { return false }
+            // Pages remain: this pull did not catch up, so it fails (and is
+            // retried) instead of lifting the fences.
+            if !readToEnd { throw PullStoppedEarly() }
             // Pull landed cleanly → replay the frames held during it, in
             // arrival order. Each one re-checks the seq gate against the
             // now-advanced cursor, so frames the pull already delivered
@@ -720,7 +729,7 @@ public actor SyncEngine {
             // replay isn't re-held.
             // Only the pull that owns the hold settles it: an older pull that
             // lands after a newer one failed must not lift the newer fence.
-            if readToEnd { lastSucceededPullStart = max(lastSucceededPullStart, pullStart) }
+            lastSucceededPullStart = max(lastSucceededPullStart, pullStart)
             if pullHoldOwner == holdOwner {
                 pullFailureCount = 0
                 pullRetryTask?.cancel()
@@ -733,11 +742,11 @@ public actor SyncEngine {
                     for change in held {
                         await applyLiveEvent(change)
                     }
-                } else if running, !suspended {
+                } else {
                     // This pull started before the frame that set the
                     // fence, so it may not hold that frame's change. The
                     // held events stay in the log for the next pull.
-                    Task { [weak self] in await self?.pull() }
+                    startCatchUpPull()
                 }
             }
             lastPullStartedFromZero = startedFromZero
@@ -746,8 +755,7 @@ public actor SyncEngine {
             // flips the signal back to false).
             markInitialSyncSettled()
             markSynced()
-            // What it read applied, but pages remain: not caught up.
-            return readToEnd
+            return true
         } catch let error as PylonError {
             // Settle any in-flight page apply before acting on the
             // error — the 410 path wipes the replica, and an apply
@@ -808,8 +816,16 @@ public actor SyncEngine {
         pullRetryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            await self.pullUnlessStopped()
+            await self.retryFired()
         }
+    }
+
+    /// The scheduled retry is no longer pending once it runs.
+    private func retryFired() async {
+        // Replaced by a newer retry while this one hopped to the actor.
+        guard !Task.isCancelled else { return }
+        pullRetryTask = nil
+        await pullUnlessStopped()
     }
 
     // MARK: - Reconcile (phantom-row sweep)
@@ -1590,7 +1606,9 @@ public actor SyncEngine {
                 // The held events are above the cursor; a later pull reads
                 // them from the log.
                 connectionHold = nil
-                requireCatchUp(after: mark)
+                // A pull still out may have read the log before the
+                // dropped frames: only one numbered after them lifts it.
+                requireCatchUp(after: pullStarts)
                 // A pull that lost the hold to a newer one schedules no
                 // retry; make sure one is coming.
                 if pullHoldOwner == nil, pullRetryTask == nil { schedulePullRetry() }
@@ -1666,15 +1684,27 @@ public actor SyncEngine {
             connectionHold!.events = []
         }
         requireCatchUp(after: pullStarts)
-        guard running, !suspended, catchUpPullTask == nil, pullHoldOwner == nil else { return }
+        guard pullHoldOwner == nil else { return }
+        startCatchUpPull()
+    }
+
+    /// Start the catch-up pull unless one is already out.
+    private func startCatchUpPull() {
+        guard running, !suspended, catchUpPullTask == nil else { return }
         catchUpPullTask = Task { [weak self] in
             await self?.pull()
             await self?.endCatchUpPull()
         }
     }
 
+    /// The catch-up pull finished. If it could not lift the fence (it lost
+    /// the hold to another pull, or started too early) and no other pull
+    /// or retry is out, start another.
     private func endCatchUpPull() {
         catchUpPullTask = nil
+        guard catchUpRequired, pullHoldOwner == nil, pullRetryTask == nil,
+              lastSucceededPullStart <= catchUpAfter else { return }
+        startCatchUpPull()
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —
@@ -2240,6 +2270,9 @@ private func looksLikeChange(_ object: Any?) -> Bool {
     guard let dict = object as? [String: Any] else { return false }
     return dict["seq"] is NSNumber && dict["entity"] is String && dict["kind"] is String
 }
+
+/// A pull stopped paging before the server's last page.
+private struct PullStoppedEarly: Error {}
 
 private struct WSEnvelope: Decodable {
     let seq: Int64?

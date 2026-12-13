@@ -26,7 +26,7 @@ final class ConnectionFenceTests: XCTestCase {
         func setPullDelay(nanos: UInt64) { pullDelay = nanos }
         /// Answer pulls with `has_more` and a cursor that does not move.
         private var stuck = false
-        func setStuck() { stuck = true }
+        func setStuck(_ on: Bool = true) { stuck = on }
         /// While set, /api/auth/me waits for `openMe()`.
         private var meGated = false
         private var meWaiters: [CheckedContinuation<Void, Never>] = []
@@ -383,6 +383,85 @@ final class ConnectionFenceTests: XCTestCase {
         await server.setStuck()
         let ok = await engine.pull()
         XCTAssertFalse(ok)
+        await engine.stop()
+    }
+
+    func testAPullStoppedBeforeTheLastPageKeepsTheFence() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        _ = await server.insert("t0")
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        await server.setStuck()
+        let lost = await server.insert("t1")
+        sockets.last!.deliver(String(lost.prefix(12)))
+        try await settle()
+        let live = await server.insert("t2")
+        sockets.last!.deliver(live)
+        try await settle()
+        let t2 = await row(engine, "t2")
+        XCTAssertFalse(t2, "held: the catch-up pull did not reach the last page")
+        await server.setStuck(false)
+        await engine.pull()
+        let t1 = await row(engine, "t1")
+        let t2After = await row(engine, "t2")
+        XCTAssertTrue(t1)
+        XCTAssertTrue(t2After)
+        await engine.stop()
+    }
+
+    func testFramesDroppedByAFailedConnectionPullNeedAPullStartedAfterThem() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        // The connection's pull fails after the manual pull has read the
+        // log but before it answers; t1's frame arrives in between and is
+        // dropped with the connection's hold.
+        await server.setSlowFailure(nanos: 50_000_000)
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle(10)
+        let socket = sockets.last!
+        await server.setAfterRead {
+            let frame = await server.insert("t1")
+            socket.deliver(frame)
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        await engine.pull()
+        let live = await server.insert("t2")
+        socket.deliver(live)
+        try await settle(200)
+        let t1 = await row(engine, "t1")
+        let cursor = await engine.currentCursor().last_seq
+        XCTAssertTrue(t1 || cursor == 0, "the cursor never moves past a change the replica lacks")
+        await engine.stop()
+    }
+
+    func testACatchUpPullThatLostTheHoldStartsAnother() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        let socket = sockets.last!
+        // The catch-up pull for the first unreadable frame is slow.
+        await server.setAfterRead { try? await Task.sleep(nanoseconds: 200_000_000) }
+        socket.deliver(#"{"seq":1,"#)
+        try await settle(20)
+        // A manual pull lands first and lifts the fence; a second
+        // unreadable frame arrives while the slow pull is still out.
+        await engine.pull()
+        socket.deliver(#"{"seq":2,"#)
+        try await settle(400)
+        let live = await server.insert("t1")
+        socket.deliver(live)
+        try await settle(100)
+        let t1 = await row(engine, "t1")
+        XCTAssertTrue(t1, "live frames apply again")
         await engine.stop()
     }
 }

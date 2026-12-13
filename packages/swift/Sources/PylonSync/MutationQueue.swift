@@ -104,8 +104,14 @@ public actor MutationQueue {
     /// only, leaving the stored entries for the next launch, until a wipe
     /// replaces them (`wipeAll`).
     private var savesBlocked = false
-    /// Ids added, changed or removed while saves were blocked.
+    /// Ids added, changed or removed while a read was pending.
     private var unsaved = Set<String>()
+    /// For tests: how many ids wait for the read's save.
+    var unsavedCount: Int { unsaved.count }
+    /// Ids whose last delta write failed; the next save writes them again.
+    private var retryIds = Set<String>()
+    /// A full snapshot write failed; the next save is a full snapshot.
+    private var fullSaveNeeded = false
     /// `wipeAll` ran while saves were blocked: the stored entries go too.
     private var wipePending = false
     /// The stored queue is being read (or is about to be). A change made
@@ -136,6 +142,24 @@ public actor MutationQueue {
         hydrationPending = true
     }
 
+    /// Hold saves until storage is attached and read. The engine calls it
+    /// at the start of `start()`: a write made while the replica loads is
+    /// saved by `hydrate()`, and `add` returns only then.
+    public func holdSavesForStorage() {
+        savesBlocked = true
+        hydrationPending = true
+    }
+
+    /// No storage came after `holdSavesForStorage()`: the queue lives in
+    /// memory, and writes waiting on the read are released.
+    public func releaseSaves() {
+        guard hydrationPending else { return }
+        unsaved.removeAll()
+        wipePending = false
+        savesBlocked = false
+        finishHydration()
+    }
+
     /// Load any persisted mutations from the backend. Call once at startup.
     /// Stored entries go ahead of writes added while the read was out
     /// (they are older, and the queue sends in order); an entry in both
@@ -145,10 +169,13 @@ public actor MutationQueue {
         savesBlocked = true
         hydrationPending = true
         defer { finishHydration() }
+        // A restart reads what this queue's earlier saves wrote.
+        await lastSave?.value
         let loaded: [PendingMutation]
         do {
             loaded = try await persistence.loadAll()
         } catch {
+            unsaved.removeAll()
             // A wipe asked for during the read still has to reach the disk.
             if wipePending { await saveWipe() }
             return
@@ -159,6 +186,9 @@ public actor MutationQueue {
         }
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
+        // Every live entry may be missing from disk: it was added before
+        // storage attached, or during the read.
+        unsaved.formUnion(live.keys)
         var seen = Set<String>()
         var merged: [PendingMutation] = []
         for m in loaded where seen.insert(m.id).inserted {
@@ -331,7 +361,7 @@ public actor MutationQueue {
     public func wipeAll() async {
         let dropped = queue
         queue.removeAll()
-        if savesBlocked, persistence != nil {
+        if savesBlocked {
             // Before or during the read, the wipe lands when the read
             // settles. After a failed read, nothing is pending: write it now.
             if hydrationPending {
@@ -406,26 +436,66 @@ public actor MutationQueue {
     /// writes them again). While saves are blocked, records the ids and
     /// returns once the read and the save after it finish.
     private func flush(upserts: [PendingMutation]? = nil, removedIds: [String] = []) async {
-        guard let persistence else { return }
         if savesBlocked {
+            // Only a pending read saves these later. After a failed read
+            // the queue is memory-only and nothing is recorded.
+            guard hydrationPending else { return }
             for m in upserts ?? [] { unsaved.insert(m.id) }
             for id in removedIds { unsaved.insert(id) }
             await waitForHydration()
             return
         }
+        guard let persistence else { return }
+        let (upserts, removedIds) = withEarlierFailures(upserts, removedIds)
         let write: @Sendable () async throws -> Void
-        if let upserts, let delta = persistence as? IncrementalMutationQueuePersistence {
-            write = { try await delta.saveChanges(upserts: upserts, removedIds: removedIds) }
+        let retryOnFailure: Set<String>?
+        if let delta = upserts, let incremental = persistence as? IncrementalMutationQueuePersistence {
+            let removed = removedIds
+            write = { try await incremental.saveChanges(upserts: delta, removedIds: removed) }
+            retryOnFailure = Set(delta.map(\.id)).union(removedIds)
         } else {
             let snapshot = queue
             write = { try await persistence.saveAll(snapshot) }
+            retryOnFailure = nil
         }
         let previous = lastSave
         let save = Task {
             await previous?.value
-            try? await write()
+            do {
+                try await write()
+            } catch {
+                // The entries stay queued in memory; the next save writes
+                // them again.
+                self.noteFailedSave(retryOnFailure)
+            }
         }
         lastSave = save
         await save.value
+    }
+
+    /// Add what earlier failed saves did not store. After a failed full
+    /// snapshot the next save is a full snapshot (`nil` upserts).
+    private func withEarlierFailures(
+        _ upserts: [PendingMutation]?, _ removedIds: [String]
+    ) -> ([PendingMutation]?, [String]) {
+        if fullSaveNeeded {
+            fullSaveNeeded = false
+            retryIds.removeAll()
+            return (nil, removedIds)
+        }
+        guard let upserts, !retryIds.isEmpty else { return (upserts, removedIds) }
+        let extra = retryIds.subtracting(upserts.map(\.id)).subtracting(removedIds)
+        retryIds.removeAll()
+        let kept = queue.filter { extra.contains($0.id) }
+        let keptIds = Set(kept.map(\.id))
+        return (upserts + kept, removedIds + extra.filter { !keptIds.contains($0) })
+    }
+
+    private func noteFailedSave(_ ids: Set<String>?) {
+        if let ids {
+            retryIds.formUnion(ids)
+        } else {
+            fullSaveNeeded = true
+        }
     }
 }

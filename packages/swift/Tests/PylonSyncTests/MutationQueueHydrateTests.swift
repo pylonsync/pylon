@@ -197,4 +197,130 @@ final class MutationQueueHydrateTests: XCTestCase {
         defer { sqlite3_finalize(stmt) }
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW, "the unreadable entry is still stored")
     }
+
+    /// Delta saves; the first one fails.
+    actor FlakyDeltaStore: IncrementalMutationQueuePersistence {
+        private(set) var stored: [String: PendingMutation] = [:]
+        private var failNext = true
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            stored = Dictionary(uniqueKeysWithValues: mutations.map { ($0.id, $0) })
+        }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            if failNext {
+                failNext = false
+                throw NSError(domain: "disk busy", code: 5)
+            }
+            for m in upserts { stored[m.id] = m }
+            for id in removedIds { stored[id] = nil }
+        }
+        func loadAll() async throws -> [PendingMutation] { Array(stored.values) }
+    }
+
+    func testAFailedDeltaWriteIsWrittenAgainByTheNextSave() async throws {
+        let store = FlakyDeltaStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let a = await queue.add(change("a"))
+        let b = await queue.add(change("b"))
+        let ids = await store.stored.keys.sorted()
+        XCTAssertEqual(ids, [a, b].sorted())
+    }
+
+    func testAWriteAddedBeforeStorageAttachesIsSavedByTheRead() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue()
+        let early = await queue.add(change("before storage"))
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.success([]))
+        await hydration.value
+        let last = await store.saves.last
+        XCTAssertEqual(last, [early])
+    }
+
+    func testAWriteHeldForStorageReturnsAfterTheReadAndItsSave() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue()
+        await queue.holdSavesForStorage()
+        let add = try await addDuringRead(queue, "early")
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.success([]))
+        await hydration.value
+        let id = await add.value
+        let last = await store.saves.last
+        XCTAssertEqual(last, [id])
+    }
+
+    func testReleasedSavesLetAHeldWriteReturn() async throws {
+        let queue = MutationQueue()
+        await queue.holdSavesForStorage()
+        let add = try await addDuringRead(queue, "memory only")
+        await queue.releaseSaves()
+        _ = await add.value
+        let pending = await queue.pending().count
+        XCTAssertEqual(pending, 1)
+    }
+
+    /// The second save takes 50 ms; the read returns what was saved.
+    actor SlowSaveStore: MutationQueuePersistence {
+        private(set) var stored: [PendingMutation] = []
+        private var saves = 0
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            saves += 1
+            if saves == 2 { try await Task.sleep(nanoseconds: 50_000_000) }
+            stored = mutations
+        }
+        func loadAll() async throws -> [PendingMutation] { stored }
+    }
+
+    func testAReadAfterARemovalSeesTheRemoval() async throws {
+        let store = SlowSaveStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let id = await queue.add(change("a"))
+        // The removal's save is still out when the queue reads again.
+        let removal = Task { await queue.remove(id) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        await queue.hydrate()
+        await removal.value
+        let left = await queue.all().count
+        XCTAssertEqual(left, 0)
+    }
+
+    func testAFailedReadKeepsNoRecordOfLaterWrites() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.failure(NSError(domain: "read", code: 1)))
+        await hydration.value
+        for i in 0..<100 {
+            let id = await queue.add(change("w\(i)"))
+            await queue.markApplied(id)
+        }
+        await queue.clear()
+        let recorded = await queue.unsavedCount
+        XCTAssertEqual(recorded, 0)
+    }
+
+    func testSQLiteKeepsTheQueueOrderWhenAnEntryChanges() async throws {
+        let path = NSTemporaryDirectory() + "pylon_queue_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let disk = try SQLitePersistence(path: path)
+        var first = stored("first")
+        first.ownerPending = true
+        try await disk.saveAll([first, stored("second")])
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        await queue.stampPendingOwner("u1")
+        let reread = try await disk.loadAll().map(\.id)
+        XCTAssertEqual(reread, ["first", "second"])
+    }
 }

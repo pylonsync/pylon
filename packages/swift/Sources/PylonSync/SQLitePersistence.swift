@@ -248,7 +248,10 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
                     let payload = try self.encoder.encode(m)
                     guard let s = String(data: payload, encoding: .utf8) else { continue }
                     try self.execStatement(
-                        "INSERT OR REPLACE INTO mutations (id, payload) VALUES (?, ?)"
+                        // Update in place: the row keeps its rowid, which
+                        // is the queue's order.
+                        "INSERT INTO mutations (id, payload) VALUES (?, ?) "
+                            + "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload"
                     ) { stmt in
                         sqlite3_bind_text(stmt, 1, m.id, -1, Self.SQLITE_TRANSIENT)
                         sqlite3_bind_text(stmt, 2, s, -1, Self.SQLITE_TRANSIENT)
@@ -274,7 +277,8 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
     public func loadAll() async throws -> [PendingMutation] {
         try await withQueue {
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(self.db, "SELECT payload FROM mutations", -1, &stmt, nil) == SQLITE_OK else {
+            // Rowid order is the order the queue stored them in.
+            guard sqlite3_prepare_v2(self.db, "SELECT payload FROM mutations ORDER BY rowid", -1, &stmt, nil) == SQLITE_OK else {
                 throw self.lastError()
             }
             defer { sqlite3_finalize(stmt) }
