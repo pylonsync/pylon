@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use pylon_auth::{AuthContext, SessionStore};
+use pylon_auth::AuthContext;
 use pylon_policy::{PolicyEngine, PolicyResult};
 
 pub use crate::request_auth::AuthEnricher;
@@ -3797,7 +3797,7 @@ mod tests {
         fn hdr(name: &str, value: &str) -> crate::http_transport::Header {
             crate::http_transport::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
         }
-        let sessions = Arc::new(SessionStore::new());
+        let sessions = Arc::new(pylon_auth::SessionStore::new());
         let cookie_session = sessions.create("user-cookie".into());
         let bearer_session = sessions.create("user-bearer".into());
         let auth = AuthResolver {
@@ -4915,7 +4915,7 @@ mod tests {
 
         let hub = make_test_hub();
         let auth = Arc::new(AuthResolver {
-            sessions: Arc::new(SessionStore::new()),
+            sessions: Arc::new(pylon_auth::SessionStore::new()),
             api_keys: Arc::new(pylon_auth::api_key::ApiKeyStore::new()),
             admin_token: None,
             jwt_secret: None,

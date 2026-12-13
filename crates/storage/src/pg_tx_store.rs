@@ -1147,32 +1147,29 @@ impl<'a> DataStore for PgTxStore<'a> {
             .as_ref()
             .expect("entity_is_crdt implies hook present")
             .clone();
-        let updated = self.with_tx(|tx| -> Result<UpdatedRow, DataError> {
+        let updated = self.with_tx(|tx| -> Result<Option<UpdatedRow>, DataError> {
             // The doc's lock before the row's, as every CRDT write takes them.
             lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            // No row: nothing is written, and no document is created for
+            // a row that does not exist. As on SQLite, the update reports
+            // that no row matched.
             let Some(before) = tx_lock_row(tx, entity, id)? else {
-                // Same orphan guard as Runtime::update — refuse to
-                // commit a snapshot for a row that doesn't exist.
-                return Err(DataError {
-                    code: "ENTITY_NOT_FOUND".into(),
-                    message: format!(
-                        "Update on {entity}/{id} found no row — refusing to commit a CRDT \
-                         snapshot that would orphan."
-                    ),
-                });
+                return Ok(None);
             };
             let corrections = hook.before_update(tx, entity, id, &before, data)?;
             let mut after = tx_update_locked(tx, manifest, entity, id, &stored, &before)?;
             if let (Some(corrections), Some(written)) = (&corrections, &after) {
                 after = tx_update_locked(tx, manifest, entity, id, corrections, written)?;
             }
-            Ok(UpdatedRow {
+            Ok(Some(UpdatedRow {
                 before: Some(before),
                 after,
-            })
+            }))
         })?;
-        self.record_crdt_touched(entity, id);
-        Ok(Some(updated))
+        if updated.is_some() {
+            self.record_crdt_touched(entity, id);
+        }
+        Ok(updated)
     }
 
     fn insert_many(
@@ -1343,6 +1340,18 @@ impl<'a> DataStore for PgTxStore<'a> {
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
         self.delete_returning(entity, id)
             .map(|(deleted, _)| deleted)
+    }
+
+    /// Takes the locks an update takes, in its order: the row's CRDT doc,
+    /// then the row.
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        let crdt = self.entity_is_crdt(entity);
+        self.with_tx(|tx| {
+            if crdt {
+                lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            }
+            tx_lock_row(tx, entity, id)
+        })
     }
 
     /// Locks as an update does (the row's CRDT doc, then the row) before

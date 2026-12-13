@@ -872,155 +872,61 @@ impl DataStore for Runtime {
         Runtime::aggregate(self, entity, spec).map_err(into_data_error)
     }
 
+    /// Logged and broadcast when the runtime's writes are captured (see
+    /// [`Runtime::capture_changes`]).
     fn transact(
         &self,
         ops: &[serde_json::Value],
     ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
-        // Apply static field defaults (.default()/.defaultNow()) to insert ops
-        // up front, so the batched mutation path (what `ctx.db.insert` inside a
-        // mutation routes through) reaches parity with `Runtime::insert`. The tx
-        // path historically skipped this, so a mutation insert relying on a
-        // defaulted field hit `NOT NULL constraint failed`. Dynamic defaults
-        // (the `.owner()` `$auth` sentinel) are stamped later by the owner hook,
-        // and `apply_field_defaults` deliberately leaves those alone. Both the
-        // Postgres and SQLite paths below consume the defaulted ops.
-        let manifest = self.manifest();
-        let defaulted: Vec<serde_json::Value> = ops
-            .iter()
-            .map(|op| {
-                if op.get("op").and_then(|v| v.as_str()) != Some("insert") {
-                    return op.clone();
+        let captured = ops.iter().find_map(|op| {
+            let entity = op.get("entity").and_then(|v| v.as_str())?;
+            self.capture_for(entity)
+        });
+        if let Some(targets) = captured {
+            let (log, notifier) = targets?;
+            return match pylon_router::transact_logged(self, log.as_ref(), ops) {
+                Ok(done) => {
+                    pylon_router::broadcast_events(notifier.as_ref(), self, &done.events);
+                    Ok((true, done.results))
                 }
-                let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-                let Some(data) = op.get("data") else {
-                    return op.clone();
-                };
-                if !crate::entity_has_any_default(manifest, entity) {
-                    return op.clone();
-                }
-                let mut next = op.clone();
-                if let Some(obj) = next.as_object_mut() {
-                    obj.insert(
-                        "data".into(),
-                        crate::apply_field_defaults(manifest, entity, data),
-                    );
-                }
-                next
-            })
-            .collect();
-        let ops = &defaulted[..];
-
-        // Postgres mode: delegate to the runtime-layer wrapper that
-        // adds CRDT projection + sidecar maintenance for crdt:true
-        // entities. The storage layer's transact (PostgresDataStore::
-        // transact) only knows about FTS — codex flagged that
-        // /api/transact would silently desync CRDT state.
-        if let Some(pg) = self.pg_backend() {
-            return self.pg_transact_with_crdt(pg, ops);
+                Err(pylon_router::TransactError::Failed(results)) => Ok((false, results)),
+                Err(
+                    pylon_router::TransactError::Invalid(e) | pylon_router::TransactError::Store(e),
+                ) => Err(e),
+            };
         }
-        let conn = self.lock_conn_pub().map_err(into_data_error)?;
-        // BEGIN failure is non-recoverable for this request: if we
-        // ignore the error and continue, every subsequent op runs in
-        // undefined transaction state (autocommit-or-not depending on
-        // why BEGIN failed). The next caller would inherit the same
-        // unknown state. Surface immediately.
-        crate::begin_write(&conn).map_err(|e| DataError {
-            code: "SQLITE_BEGIN_FAILED".into(),
-            message: format!("BEGIN failed: {e}"),
-        })?;
-        let mut results: Vec<serde_json::Value> = Vec::new();
-        let mut rollback = false;
+        self.transact_direct(ops)
+    }
 
-        for op in ops {
-            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-
-            match op_type {
-                "insert" => {
-                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
-                    match self.insert_with_conn(&conn, entity, &data) {
-                        Ok(id) => {
-                            results.push(serde_json::json!({"op": "insert", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "insert", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                "update" => {
-                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
-                    match self.update_with_conn(&conn, entity, id, &data) {
-                        Ok(_) => {
-                            results.push(serde_json::json!({"op": "update", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "update", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                "delete" => {
-                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    match self.delete_with_conn(&conn, entity, id) {
-                        Ok(_) => {
-                            results.push(serde_json::json!({"op": "delete", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "delete", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    results.push(serde_json::json!({"op": op_type, "error": "unknown operation"}));
-                }
-            }
-        }
-
-        // Surface COMMIT/ROLLBACK errors. A swallowed COMMIT failure is
-        // the worst possible outcome: the caller sees Ok((true, ...))
-        // but the data isn't durable. A swallowed ROLLBACK leaves the
-        // connection's transaction open, so the next caller on this
-        // same connection inherits an in-progress tx. Mirrors the
-        // `FnCallError` handling around line 3717 of this file
-        // (SQLite mutation tx) — same error class, same response.
-        if rollback {
-            if let Err(e) = self.rollback_write(&conn) {
-                return Err(DataError {
-                    code: "SQLITE_ROLLBACK_FAILED".into(),
-                    message: format!(
-                        "ROLLBACK failed: {e}; connection may be in inconsistent state. Operator may need to restart the runtime."
-                    ),
-                });
-            }
-        } else if let Err(commit_err) = conn.execute("COMMIT", []) {
-            // Best-effort cleanup: try to ROLLBACK so the failed tx
-            // doesn't bleed into the next request on this connection.
-            // If ROLLBACK also fails the connection is hosed —
-            // surface a louder error so the operator sees it.
-            if let Err(rollback_err) = self.rollback_write(&conn) {
-                tracing::warn!(
-                    "[transact] ROLLBACK after COMMIT failure also failed: {rollback_err}"
-                );
-                return Err(DataError {
-                    code: "SQLITE_ROLLBACK_FAILED".into(),
-                    message: format!(
-                        "COMMIT failed: {commit_err}; ROLLBACK also failed: {rollback_err}; connection may be in inconsistent state. Operator may need to restart the runtime."
-                    ),
-                });
-            }
-            return Err(DataError {
-                code: "SQLITE_COMMIT_FAILED".into(),
-                message: format!("COMMIT failed: {commit_err}"),
-            });
-        }
-
-        Ok((!rollback, results))
+    /// The CRDT route publishes and broadcasts the merge's event itself
+    /// (`crdt_apply_update_logged`). Called on the runtime directly, the
+    /// merge is published and broadcast here when the runtime's writes are
+    /// captured.
+    fn crdt_apply_update(
+        &self,
+        entity: &str,
+        row_id: &str,
+        update: &[u8],
+        authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
+    ) -> Result<Vec<u8>, DataError> {
+        let Some(targets) = self.capture_for(entity) else {
+            return self
+                .crdt_apply_update_logged(entity, row_id, update, authorize, &|_| {})
+                .map(|(snapshot, _)| snapshot);
+        };
+        let (log, notifier) = targets?;
+        let prepare = |events: &mut [pylon_sync::ChangeEvent]| log.prepare(events);
+        let (snapshot, events) =
+            self.crdt_apply_update_logged(entity, row_id, update, authorize, &prepare)?;
+        pylon_router::publish_crdt_merge(
+            &log,
+            notifier.as_ref(),
+            entity,
+            row_id,
+            &snapshot,
+            events,
+        );
+        Ok(snapshot)
     }
 
     /// Bridge the typed `SearchQuery` / `SearchResult` shapes to the
@@ -1727,6 +1633,154 @@ impl DataStore for Runtime {
             self.crdt_store().evict(entity, row_id);
         }
         result
+    }
+}
+
+impl Runtime {
+    /// [`DataStore::transact`] without change capture. Insert ops take
+    /// static field defaults (`.default()`, `.defaultNow()`) first, as
+    /// [`Runtime::insert`] does; the owner hook stamps `.owner()` later.
+    fn transact_direct(
+        &self,
+        ops: &[serde_json::Value],
+    ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+        let manifest = self.manifest();
+        let defaulted: Vec<serde_json::Value> = ops
+            .iter()
+            .map(|op| {
+                if op.get("op").and_then(|v| v.as_str()) != Some("insert") {
+                    return op.clone();
+                }
+                let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(data) = op.get("data") else {
+                    return op.clone();
+                };
+                if !crate::entity_has_any_default(manifest, entity) {
+                    return op.clone();
+                }
+                let mut next = op.clone();
+                if let Some(obj) = next.as_object_mut() {
+                    obj.insert(
+                        "data".into(),
+                        crate::apply_field_defaults(manifest, entity, data),
+                    );
+                }
+                next
+            })
+            .collect();
+        let ops = &defaulted[..];
+
+        // Postgres mode: delegate to the runtime-layer wrapper that
+        // adds CRDT projection + sidecar maintenance for crdt:true
+        // entities. The storage layer's transact (PostgresDataStore::
+        // transact) only knows about FTS — codex flagged that
+        // /api/transact would silently desync CRDT state.
+        if let Some(pg) = self.pg_backend() {
+            return self.pg_transact_with_crdt(pg, ops);
+        }
+        let conn = self.lock_conn_pub().map_err(into_data_error)?;
+        // BEGIN failure is non-recoverable for this request: if we
+        // ignore the error and continue, every subsequent op runs in
+        // undefined transaction state (autocommit-or-not depending on
+        // why BEGIN failed). The next caller would inherit the same
+        // unknown state. Surface immediately.
+        crate::begin_write(&conn).map_err(|e| DataError {
+            code: "SQLITE_BEGIN_FAILED".into(),
+            message: format!("BEGIN failed: {e}"),
+        })?;
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        let mut rollback = false;
+
+        for op in ops {
+            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+
+            match op_type {
+                "insert" => {
+                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
+                    match self.insert_with_conn(&conn, entity, &data) {
+                        Ok(id) => {
+                            results.push(serde_json::json!({"op": "insert", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "insert", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                "update" => {
+                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
+                    match self.update_with_conn(&conn, entity, id, &data) {
+                        Ok(_) => {
+                            results.push(serde_json::json!({"op": "update", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "update", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                "delete" => {
+                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    match self.delete_with_conn(&conn, entity, id) {
+                        Ok(_) => {
+                            results.push(serde_json::json!({"op": "delete", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "delete", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    results.push(serde_json::json!({"op": op_type, "error": "unknown operation"}));
+                }
+            }
+        }
+
+        // Surface COMMIT/ROLLBACK errors. A swallowed COMMIT failure is
+        // the worst possible outcome: the caller sees Ok((true, ...))
+        // but the data isn't durable. A swallowed ROLLBACK leaves the
+        // connection's transaction open, so the next caller on this
+        // same connection inherits an in-progress tx. Mirrors the
+        // `FnCallError` handling around line 3717 of this file
+        // (SQLite mutation tx) — same error class, same response.
+        if rollback {
+            if let Err(e) = self.rollback_write(&conn) {
+                return Err(DataError {
+                    code: "SQLITE_ROLLBACK_FAILED".into(),
+                    message: format!(
+                        "ROLLBACK failed: {e}; connection may be in inconsistent state. Operator may need to restart the runtime."
+                    ),
+                });
+            }
+        } else if let Err(commit_err) = conn.execute("COMMIT", []) {
+            // Best-effort cleanup: try to ROLLBACK so the failed tx
+            // doesn't bleed into the next request on this connection.
+            // If ROLLBACK also fails the connection is hosed —
+            // surface a louder error so the operator sees it.
+            if let Err(rollback_err) = self.rollback_write(&conn) {
+                tracing::warn!(
+                    "[transact] ROLLBACK after COMMIT failure also failed: {rollback_err}"
+                );
+                return Err(DataError {
+                    code: "SQLITE_ROLLBACK_FAILED".into(),
+                    message: format!(
+                        "COMMIT failed: {commit_err}; ROLLBACK also failed: {rollback_err}; connection may be in inconsistent state. Operator may need to restart the runtime."
+                    ),
+                });
+            }
+            return Err(DataError {
+                code: "SQLITE_COMMIT_FAILED".into(),
+                message: format!("COMMIT failed: {commit_err}"),
+            });
+        }
+
+        Ok((!rollback, results))
     }
 }
 
@@ -3880,8 +3934,10 @@ unsafe impl<'a> Sync for TxStore<'a> {}
 unsafe impl<'a> Send for TxStore<'a> {}
 
 impl<'a> DataStore for TxStore<'a> {
+    /// Only the changes of entities the change log keeps
+    /// ([`crate::Runtime::logs_entity`]).
     fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
-        self.changes.take()
+        Ok(self.runtime.logged_changes(self.changes.take()?))
     }
 
     fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
@@ -3970,6 +4026,21 @@ impl<'a> DataStore for TxStore<'a> {
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
         self.update_returning(entity, id, data)
             .map(|written| written.is_some())
+    }
+
+    /// The held write transaction keeps other writers out between the
+    /// read and the update.
+    fn update_if_matches(
+        &self,
+        entity: &str,
+        id: &str,
+        expected: &serde_json::Value,
+        data: &serde_json::Value,
+    ) -> Result<bool, DataError> {
+        match self.read(entity, id)? {
+            Some(row) if crate::row_matches(&row, expected) => self.update(entity, id, data),
+            _ => Ok(false),
+        }
     }
 
     fn update_returning(
@@ -4824,8 +4895,10 @@ fn runtime_err_to_data(e: crate::RuntimeError) -> DataError {
 }
 
 impl<'a> DataStore for PgBufferedTxStore<'a> {
+    /// Only the changes of entities the change log keeps
+    /// ([`crate::Runtime::logs_entity`]).
     fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
-        self.changes.take()
+        Ok(self.runtime.logged_changes(self.changes.take()?))
     }
 
     fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
@@ -4933,6 +5006,25 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
         self.update_returning(entity, id, data)
             .map(|written| written.is_some())
+    }
+
+    /// The row stays locked from the comparison to the end of the
+    /// transaction.
+    fn update_if_matches(
+        &self,
+        entity: &str,
+        id: &str,
+        expected: &serde_json::Value,
+        data: &serde_json::Value,
+    ) -> Result<bool, DataError> {
+        let Some(mut row) = self.inner.lock_row(entity, id)? else {
+            return Ok(false);
+        };
+        self.normalize(entity, &mut row);
+        if !crate::row_matches(&row, expected) {
+            return Ok(false);
+        }
+        self.update(entity, id, data)
     }
 
     fn update_returning(

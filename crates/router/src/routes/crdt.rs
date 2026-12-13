@@ -264,23 +264,47 @@ pub fn apply_crdt_update(
     };
     deps.plugin_hooks
         .after_update(entity, row_id, &hook_data, auth);
-    let events = deps.change_log.publish(events);
+    let change_seq = publish_crdt_merge(
+        deps.change_log,
+        deps.notifier,
+        entity,
+        row_id,
+        &snapshot,
+        events,
+    );
+    Ok(CrdtApplied {
+        snapshot,
+        change_seq,
+    })
+}
+
+/// Publish a committed CRDT merge and deliver it: the binary frame of
+/// `snapshot` (the document the merge committed, not a later read) to CRDT
+/// subscribers, and the merge's JSON event to the others. Returns the
+/// event's number; `None` when the merge logged no event.
+pub fn publish_crdt_merge(
+    change_log: &pylon_sync::ChangeLog,
+    notifier: &dyn crate::ChangeNotifier,
+    entity: &str,
+    row_id: &str,
+    snapshot: &[u8],
+    events: Vec<pylon_sync::ChangeEvent>,
+) -> Option<u64> {
+    let events = change_log.publish(events);
     let event = events.first();
     // The merged row, so the broadcast can re-check each subscriber's
     // row-level read rule.
     let row_after = event.and_then(|e| e.data.as_ref());
     // The revocation tombstone's number is just below the JSON event's,
     // so a client that moves its cursor to it still pulls the event.
-    let revocation_seq = event.map_or_else(|| deps.change_log.current_seq(), |e| e.seq - 1);
-    deps.notifier
-        .notify_crdt(entity, row_id, &snapshot, row_after, revocation_seq);
+    let revocation_seq = event.map_or_else(|| change_log.current_seq(), |e| e.seq - 1);
+    notifier.notify_crdt(entity, row_id, snapshot, row_after, revocation_seq);
     // Non-CRDT subscribers (`db.useQuery`, `/api/sync/pull`) read the
     // materialized columns from the JSON event; they don't decode the
-    // binary frame. The policy gate and the plugin `before_update` hook
-    // ran above.
-    let change_seq = event.map(|event| {
+    // binary frame.
+    event.map(|event| {
         crate::broadcast_change_event(
-            deps.notifier,
+            notifier,
             event.seq,
             entity,
             row_id,
@@ -289,10 +313,6 @@ pub fn apply_crdt_update(
             event.prev_data.as_ref(),
         );
         event.seq
-    });
-    Ok(CrdtApplied {
-        snapshot,
-        change_seq,
     })
 }
 

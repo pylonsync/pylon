@@ -37,9 +37,12 @@ pub(super) struct ServerContext {
     pub(super) session_store: Arc<SessionStore>,
     pub(super) policy_engine: Arc<PolicyEngine>,
     pub(super) change_log: Arc<ChangeLog>,
+    /// Delivers change events to WebSocket and SSE subscribers, reactive
+    /// queries and other machines. Routes and the runtime's captured
+    /// writes use it; the runtime holds only a weak reference.
+    pub(super) change_notifier: Arc<dyn pylon_router::ChangeNotifier>,
     pub(super) ws_hub: Arc<WsHub>,
     pub(super) sse_hub: Arc<SseHub>,
-    pub(super) cluster_bus: Arc<dyn pylon_cluster::ClusterBus>,
     pub(super) reactive_registry: Arc<crate::reactive::ReactiveRegistry>,
     pub(super) shared_manifest: Arc<pylon_kernel::AppManifest>,
     pub(super) magic_codes: Arc<pylon_auth::MagicCodeStore>,

@@ -30,7 +30,9 @@ pub use routes::sync::{
 /// The declarative function auth gate, re-exported for the runtime's SSE
 /// fast path — `/api/fn/:name` with `Accept: text/event-stream` bypasses
 /// the router dispatch, so it must run the exact same gate itself.
-pub use routes::crdt::{apply_crdt_update, CrdtApplied, CrdtApplyDeps, CrdtApplyError};
+pub use routes::crdt::{
+    apply_crdt_update, publish_crdt_merge, CrdtApplied, CrdtApplyDeps, CrdtApplyError,
+};
 pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuthGate};
 pub use routes::rooms::{check_room_access, row_room, RoomDenied};
 
@@ -2385,19 +2387,7 @@ pub(crate) fn emit_change_seq_header(ctx: &RouterContext, seq: u64) {
     ctx.add_response_header("X-Pylon-Change-Seq", seq.to_string());
 }
 
-pub(crate) fn broadcast_change(
-    notifier: &dyn ChangeNotifier,
-    seq: u64,
-    entity: &str,
-    row_id: &str,
-    kind: ChangeKind,
-    data: Option<&serde_json::Value>,
-) {
-    broadcast_change_event(notifier, seq, entity, row_id, kind, data, None);
-}
-
-/// Variant of `broadcast_change` that also threads the pre-update
-/// row snapshot through. For Update events whose visibility flips
+/// Broadcast a change with the pre-update row snapshot. For Update events whose visibility flips
 /// across the read-policy boundary, the per-subscriber filter uses
 /// `prev_data` to synthesize a Delete tombstone for clients whose
 /// policy passed pre but denies post. Insert/Delete events ignore
@@ -2834,6 +2824,65 @@ pub fn supports_crdt_replication(
                 && definition.sync
                 && !definition.has_private_fields()
         })
+}
+
+#[cfg(test)]
+mod credential_projection_tests {
+    use super::*;
+
+    #[test]
+    fn store_failures_map_to_their_cause() {
+        assert_eq!(store_failure_status("ENTITY_NOT_FOUND"), 404);
+        assert_eq!(store_failure_status("INVALID_ID"), 400);
+        assert_eq!(store_failure_status("SQLITE_BUSY"), 503);
+        assert_eq!(store_failure_status("CHANGE_LOG_WRITE_FAILED"), 500);
+        assert_eq!(store_failure_status(CHANGE_CAPTURE_FAILED), 500);
+    }
+
+    /// Credential fields declared without `serverOnly`, and listed in
+    /// `expose`, still never reach a client: on the owned, borrowed and
+    /// large-row projection paths.
+    #[test]
+    fn credential_fields_never_leave_the_server() {
+        let mut fields = vec!["email", "totpSecret", "totpBackupCodes", "password_hash"];
+        let filler: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+        fields.extend(filler.iter().map(String::as_str));
+        let manifest: pylon_kernel::AppManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1, "name": "t", "version": "1",
+            "entities": [{
+                "name": "User",
+                "fields": fields.iter().map(|name| serde_json::json!({
+                    "name": name, "type": "string", "optional": true, "unique": false
+                })).collect::<Vec<_>>(),
+                "indexes": []
+            }],
+            "routes": [], "queries": [], "actions": [], "policies": []
+        }))
+        .unwrap();
+        let mut auth_user = manifest.auth.user.clone();
+        auth_user.expose = vec![
+            "email".into(),
+            "totpSecret".into(),
+            "totpBackupCodes".into(),
+        ];
+        for width in [4, fields.len()] {
+            let mut row = serde_json::Map::new();
+            row.insert("id".into(), "u1".into());
+            for name in &fields[..width] {
+                row.insert((*name).into(), "value".into());
+            }
+            let row = serde_json::Value::Object(row);
+            for projected in [
+                project_row_for_replication(&manifest, &auth_user, "User", row.clone()),
+                project_row_for_replication_ref(&manifest, &auth_user, "User", &row),
+            ] {
+                assert_eq!(projected["email"], "value", "{projected}");
+                for secret in ["totpSecret", "totpBackupCodes", "password_hash"] {
+                    assert!(projected.get(secret).is_none(), "{secret} in {projected}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3277,24 +3326,17 @@ fn is_privileged_user_field(
     entity_def: Option<&pylon_kernel::ManifestEntity>,
     field_name: &str,
 ) -> bool {
-    matches!(
-        field_name,
-        "passwordHash"
-            | "password_hash"
-            | "emailVerified"
-            | "email_verified"
-            | "totpSecret"
-            | "totp_secret"
-            | "totpVerified"
-            | "totp_verified"
-            | "totpBackupCodes"
-            | "totp_backup_codes"
-    ) || manifest
-        .auth
-        .user
-        .admin_field
-        .as_deref()
-        .is_some_and(|af| !af.is_empty() && af == field_name)
+    CREDENTIAL_USER_FIELDS.contains(&field_name)
+        || matches!(
+            field_name,
+            "emailVerified" | "email_verified" | "totpVerified" | "totp_verified"
+        )
+        || manifest
+            .auth
+            .user
+            .admin_field
+            .as_deref()
+            .is_some_and(|af| !af.is_empty() && af == field_name)
         || manifest.auth.user.hide.iter().any(|h| h == field_name)
         || field_name.starts_with('_')
         || entity_def.is_some_and(|def| {
@@ -3362,10 +3404,41 @@ pub fn is_public_field(manifest: &pylon_kernel::AppManifest, entity: &str, field
         && (entity != manifest.auth.user.entity || public_user_field(field, &manifest.auth.user))
 }
 
+/// The HTTP status for a store error code: 404 for a missing row or
+/// entity, 400 for input the store rejected, 503 for a busy or
+/// unreachable database or change log (a retry can succeed), and 500 for
+/// anything else.
+pub(crate) fn store_failure_status(code: &str) -> u16 {
+    match code {
+        "ENTITY_NOT_FOUND" | "ROW_NOT_FOUND" | "NOT_FOUND" | "RELATION_NOT_FOUND" => 404,
+        "FIELD_TOO_LONG" | "UNKNOWN_FIELD" | "UNKNOWN_COLUMN" | "VECTOR_INVALID"
+        | "READONLY_FIELD" | "FORBIDDEN_FIELD" => 400,
+        code if code.starts_with("INVALID_") || code.starts_with("PG_INVALID_") => 400,
+        "SQLITE_BUSY"
+        | "MUTATION_BUSY"
+        | "PG_POOL_TIMEOUT"
+        | "PG_CONNECT_FAILED"
+        | "CHANGE_LOG_CLOSED"
+        | "SYNC_LOG_UNAVAILABLE" => 503,
+        _ => 500,
+    }
+}
+
+/// `User` fields that hold credentials. No client reads them, whatever
+/// the field's flags or the `expose` list say.
+const CREDENTIAL_USER_FIELDS: [&str; 6] = [
+    "passwordHash",
+    "password_hash",
+    "totpSecret",
+    "totp_secret",
+    "totpBackupCodes",
+    "totp_backup_codes",
+];
+
 fn public_user_field(field: &str, config: &pylon_kernel::ManifestAuthUserConfig) -> bool {
     field == "id"
         || ((config.expose.is_empty() || config.expose.iter().any(|name| name == field))
-            && field != "passwordHash"
+            && !CREDENTIAL_USER_FIELDS.contains(&field)
             && !field.starts_with('_')
             && !config.hide.iter().any(|name| name == field))
 }
@@ -9170,7 +9243,7 @@ mod user_projection_tests {
 mod consolidation_tests {
     use super::*;
     use crate::mutate::{apply_mutation, MutationCtx, MutationOp};
-    use auth_gate_tests::{empty_manifest, with_ctx, with_ctx_hooks};
+    use auth_gate_tests::{empty_manifest, with_ctx};
     use pylon_auth::AuthContext;
     use pylon_sync::{ChangeKind, ChangeLog};
 

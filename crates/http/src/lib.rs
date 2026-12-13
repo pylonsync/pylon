@@ -148,6 +148,17 @@ pub trait DataStore: Send + Sync {
         })
     }
 
+    /// Read a row and lock it until the write transaction ends, so no
+    /// other transaction can change it in between. `None` when no row has
+    /// `id`. Only a transaction store that can lock a row implements this;
+    /// others fail closed.
+    fn lock_row(&self, _entity: &str, _id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        Err(DataError {
+            code: "ROW_LOCK_UNSUPPORTED".into(),
+            message: "This store cannot lock a row".into(),
+        })
+    }
+
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError>;
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError>;

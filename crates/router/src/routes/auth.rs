@@ -2167,7 +2167,7 @@ pub(crate) fn handle(
             ),
         ) {
             Ok(id) => id,
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         };
 
         // Mint + send a verification code immediately so the user has
@@ -4192,7 +4192,7 @@ pub(crate) fn handle(
             &stamp_user_fields(ctx, serde_json::json!({"passwordHash": new_hash})),
         ) {
             Ok(_) => {}
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         }
         // P1 fix (codex Wave-2): revoke ALL other sessions on
         // password change — better-auth pattern. A stolen session
@@ -4303,7 +4303,7 @@ pub(crate) fn handle(
             ),
         ) {
             Ok(_) => {}
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         }
         return Some((
             200,
@@ -7618,7 +7618,7 @@ pub(crate) fn handle(
             &user_id,
             &serde_json::json!({"passwordHash": new_hash}),
         ) {
-            return Some((400, json_error(&e.code, &e.message)));
+            return Some(store_failure(&e));
         }
         // Revoke ALL existing sessions — same posture as password change.
         let revoked = ctx.session_store.revoke_all_for_user(&user_id);
@@ -8925,4 +8925,13 @@ fn oidc_token_exchange(
         );
     }
     (200, value.to_string())
+}
+
+/// The response for a failed store write: 404 or 400 when the request
+/// caused it, 503 when a retry can succeed, 500 otherwise.
+fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
+    (
+        crate::store_failure_status(&e.code),
+        json_error(&e.code, &e.message),
+    )
 }

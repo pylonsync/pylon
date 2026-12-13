@@ -115,6 +115,9 @@ pub(crate) fn build_persistent_change_log(
     // out-of-band SQL, or an in-memory database. Each entity is listed and
     // logged in one transaction.
     for entity in runtime.manifest().entities.iter() {
+        if !runtime.logs_entity(&entity.name) {
+            continue;
+        }
         let seen = persisted
             && if runtime.is_postgres() {
                 runtime.pg_change_log_has_entity(&entity.name)

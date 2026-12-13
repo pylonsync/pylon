@@ -377,34 +377,46 @@ mod tests {
     }
 
     /// Capture `n` requests, one connection each, in order.
-    fn capture_requests(listener: TcpListener, n: usize) -> thread::JoinHandle<Vec<String>> {
-        thread::spawn(move || {
-            let mut bodies = Vec::new();
-            for _ in 0..n {
-                let (stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(": ") {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_len = v.parse().unwrap_or(0);
-                        }
+    /// Accept requests on `listener` and send each body on the returned
+    /// channel; see [`expect_requests`].
+    fn capture_requests(listener: TcpListener) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || loop {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(": ") {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.parse().unwrap_or(0);
                     }
                 }
-                let mut body = vec![0u8; content_len];
-                reader.read_exact(&mut body).unwrap();
-                let mut stream = reader.into_inner();
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
-                bodies.push(String::from_utf8(body).unwrap());
             }
-            bodies
-        })
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            if tx.send(String::from_utf8(body).unwrap()).is_err() {
+                break;
+            }
+        });
+        rx
+    }
+
+    /// The bodies of the next `n` requests, failing after 10 seconds.
+    fn expect_requests(rx: &std::sync::mpsc::Receiver<String>, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                rx.recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|_| panic!("the relay received {i} of {n} requests"))
+            })
+            .collect()
     }
 
     fn customer_event(ssn: &str) -> ChangeEvent {
@@ -461,7 +473,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let captured = capture_requests(listener, 2);
+        let captured = capture_requests(listener);
         let cfg = RelayConfig {
             base_url: format!("http://{addr}"),
             secret: "relay-secret".into(),
@@ -471,7 +483,7 @@ mod tests {
         let sink = SyncRelaySink::start(cfg, "{}".into(), move |event| sealer.seal_event(event));
         sink.push(&customer_event("123-45-6789"));
 
-        let bodies = captured.join().unwrap();
+        let bodies = expect_requests(&captured, 2);
         assert!(!bodies[1].contains("123-45-6789"), "{}", bodies[1]);
         assert!(bodies[1].contains("enc:v2:"), "{}", bodies[1]);
         assert!(bodies[1].contains("Ann"), "{}", bodies[1]);

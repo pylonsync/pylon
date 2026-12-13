@@ -22,7 +22,7 @@
 //! Per-op envelopes (`/api/sync/push`, `/api/batch`) map this
 //! directly to their wire shape.
 
-use crate::{broadcast_change_with_crdt, ChangeNotifier, PluginHookOps, RouterContext};
+use crate::{ChangeNotifier, PluginHookOps, RouterContext};
 use pylon_auth::AuthContext;
 use pylon_http::DataStore;
 use pylon_policy::{PolicyEngine, PolicyResult};

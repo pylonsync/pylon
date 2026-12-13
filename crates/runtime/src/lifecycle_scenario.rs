@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
-use pylon_sync::{ChangeEvent, ChangeLog, ChangeRecord, PullError, SyncCursor};
+use pylon_sync::{ChangeEvent, ChangeLog, PullError, SyncCursor};
 use tempfile::TempDir;
 
 use crate::Runtime;

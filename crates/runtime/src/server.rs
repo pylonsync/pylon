@@ -959,6 +959,10 @@ fn start_server(
         // revoked mid-session stops receiving frames immediately.
         .with_policy(Arc::clone(&policy_engine)),
     );
+    // Writes made on the runtime itself (auth routes, the org store) are
+    // logged and broadcast like entity API writes.
+    let change_notifier = Arc::clone(&fn_notifier);
+    runtime.capture_changes(&change_log, &change_notifier);
     // Room events that start outside an HTTP request (a WS close, the
     // idle sweep) go through this notifier, so they reach the same room
     // subscribers, on every machine, as the /api/rooms routes.
@@ -1954,9 +1958,9 @@ fn start_server(
         session_store,
         policy_engine,
         change_log,
+        change_notifier,
         ws_hub,
         sse_hub,
-        cluster_bus,
         reactive_registry,
         shared_manifest,
         magic_codes,

@@ -41,8 +41,46 @@ fn manifest(crdt: bool) -> AppManifest {
     }
 }
 
-fn exercise(stores: Vec<Runtime>) {
+struct Quiet;
+
+impl pylon_router::ChangeNotifier for Quiet {
+    fn notify(&self, _event: &pylon_sync::ChangeEvent) {}
+    fn notify_presence(&self, _json: &str) {}
+}
+
+/// Give each runtime a change log and notifier, as a server does, so its
+/// writes go through `Runtime::capture_changes`. The returned values keep
+/// them alive.
+fn capture(stores: &[Arc<Runtime>], postgres: bool) -> Vec<Box<dyn std::any::Any>> {
+    let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
+    for rt in stores {
+        let head = rt.bootstrap_change_log().unwrap();
+        let store: Arc<dyn pylon_sync::ChangeLogStore> = if postgres {
+            Arc::new(pylon_runtime::change_log_store::PgChangeLogStore::new(
+                Arc::clone(rt),
+            ))
+        } else {
+            Arc::new(pylon_runtime::change_log_store::SqliteChangeLogStore::new(
+                Arc::clone(rt),
+            ))
+        };
+        let log = Arc::new(
+            pylon_sync::ChangeLog::new()
+                .with_initial_seq(head.seq)
+                .with_gap_floor(head.gap_floor)
+                .with_store(store),
+        );
+        let notifier: Arc<dyn pylon_router::ChangeNotifier> = Arc::new(Quiet);
+        rt.capture_changes(&log, &notifier);
+        held.push(Box::new(log));
+        held.push(Box::new(notifier));
+    }
+    held
+}
+
+fn exercise(stores: Vec<Runtime>, captured: Option<bool>) {
     let stores: Vec<_> = stores.into_iter().map(Arc::new).collect();
+    let _held = captured.map(|postgres| capture(&stores, postgres));
     let original = json!({"totpSecret":"test-seed", "totpBackupCodes":["hash-a", "hash-b"]});
     for distinct in [false, true] {
         let id = stores[0].insert("BackupUser", &original).unwrap();
@@ -130,13 +168,14 @@ fn exercise(stores: Vec<Runtime>) {
 
 #[test]
 fn sqlite_backup_codes_are_atomic_across_connections() {
-    for crdt in [false, true] {
+    for (crdt, captured) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.db");
         exercise(
             (0..4)
                 .map(|_| Runtime::open(path.to_str().unwrap(), manifest(crdt)).unwrap())
                 .collect(),
+            captured.then_some(false),
         );
     }
 }
@@ -145,7 +184,7 @@ fn sqlite_backup_codes_are_atomic_across_connections() {
 #[ignore = "requires an isolated PYLON_TEST_PG_URL database"]
 fn postgres_backup_codes_are_atomic_across_pools() {
     let url = std::env::var("PYLON_TEST_PG_URL").expect("isolated PostgreSQL URL");
-    for crdt in [false, true] {
+    for (crdt, captured) in [(false, false), (true, false), (false, true), (true, true)] {
         let manifest = manifest(crdt);
         let mut adapter =
             pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
@@ -158,6 +197,7 @@ fn postgres_backup_codes_are_atomic_across_pools() {
             (0..4)
                 .map(|_| Runtime::open_postgres(&url, manifest.clone()).unwrap())
                 .collect(),
+            captured.then_some(true),
         );
     }
 }

@@ -7,7 +7,7 @@ use pylon_http::HttpMethod;
 
 use crate::datastore::{
     CacheAdapter, EmailAdapter, PluginHooksAdapter, PubSubAdapter, RuntimeOpenApiGenerator,
-    ShardOpsAdapter, WsSseNotifier,
+    ShardOpsAdapter,
 };
 use crate::server::context::{AuthedRequest, RequestMeta, ServerContext};
 use crate::server::*;
@@ -254,10 +254,6 @@ pub(super) fn handle_studio_and_router(
     let session_store = &ctx.session_store;
     let pe = &ctx.policy_engine;
     let cl = &ctx.change_log;
-    let wh = &ctx.ws_hub;
-    let sh = &ctx.sse_hub;
-    let cb = &ctx.cluster_bus;
-    let rr = &ctx.reactive_registry;
     let sm = &ctx.shared_manifest;
     let mc = &ctx.magic_codes;
     let pr = &ctx.plugin_reg;
@@ -756,14 +752,7 @@ pub(super) fn handle_studio_and_router(
             // Plugin handled the route.
             (s, b, "application/json".into(), false, Vec::new())
         } else {
-            let notifier = WsSseNotifier::with_cluster_bus(
-                Arc::clone(wh),
-                Arc::clone(sh),
-                rt.manifest().auth.user.clone(),
-                Arc::clone(cb),
-            )
-            .with_reactive(Arc::clone(rr))
-            .with_policy(Arc::clone(pe));
+            let notifier = ctx.change_notifier.as_ref();
             let _ = &sm; // sm is plumbed through for future use; hubs own projection now
             let openapi_gen = RuntimeOpenApiGenerator {
                 manifest: rt.manifest(),
@@ -815,7 +804,7 @@ pub(super) fn handle_studio_and_router(
                 saml: sml.as_ref(),
                 policy_engine: &pe,
                 change_log: &cl,
-                notifier: &notifier,
+                notifier,
                 rooms: rm.as_ref(),
                 cache: &cache_adapter,
                 pubsub: &pubsub_adapter,
