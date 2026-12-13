@@ -418,10 +418,9 @@ public actor SyncEngine {
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
                 // Disk holds server rows only: show the queued writes over
-                // them, in queue order (writes made before the read come
-                // after the stored ones).
+                // them, in queue order (`queuedAt`).
                 for m in await mutations.pending() {
-                    store.applyPendingWrite(opId: m.id, change: m.change)
+                    store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt)
                 }
                 queueStored = true
                 persistenceLoaded = true
@@ -973,13 +972,14 @@ public actor SyncEngine {
             let sessionBefore = sessionSignature()
             let epochBefore = replicaEpoch
             let serverRows: [Row]
+            let truncated: Bool
             nextReconcileWatch += 1
             let watch = nextReconcileWatch
             reconcileWatches[watch] = (entity: entity, touched: [])
             // Read after the fetch, with no suspension before the apply below.
             defer { reconcileWatches[watch] = nil }
             do {
-                serverRows = try await fetchEntityRows(entity)
+                (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError {
                 if err.httpStatus == 403 || err.httpStatus == 404 {
                     dropEntity(entity, tombstoneSeq: tombstoneSeq)
@@ -1016,9 +1016,13 @@ public actor SyncEngine {
                 if local == nil || local! != row { upserts.append(row) }
             }
             var removalIds: [String] = []
-            for id in store.reconcileIds(entity) {
-                if touched.contains(id) { continue }
-                if !serverIds.contains(id) { removalIds.append(id) }
+            // An incomplete fetch updates rows and removes none: a row it
+            // did not reach may still exist. Parity with the TS engine.
+            if !truncated {
+                for id in store.reconcileIds(entity) {
+                    if touched.contains(id) { continue }
+                    if !serverIds.contains(id) { removalIds.append(id) }
+                }
             }
             if upserts.isEmpty && removalIds.isEmpty { continue }
             store.applyReconcileBatch(entity, upserts: upserts, removalIds: removalIds, tombstoneSeq: tombstoneSeq)
@@ -1032,7 +1036,8 @@ public actor SyncEngine {
     /// only on replication fetches, and each page is a full round trip, so
     /// the page size directly divides sweep latency (parity with the TS
     /// engine's fetchEntityRows).
-    private func fetchEntityRows(_ entity: String) async throws -> [Row] {
+    /// `truncated`: the page cap ran out while the server had more rows.
+    private func fetchEntityRows(_ entity: String) async throws -> (rows: [Row], truncated: Bool) {
         var out: [Row] = []
         var after: String? = nil
         for _ in 0..<20 {
@@ -1042,10 +1047,10 @@ public actor SyncEngine {
             let page = try await client.listCursor(
                 entity, after: after, limit: 1000, replication: true, as: Row.self)
             out.append(contentsOf: page.data)
-            guard page.has_more, let next = page.next_cursor else { break }
+            guard page.has_more, let next = page.next_cursor else { return (out, false) }
             after = next
         }
-        return out
+        return (out, true)
     }
 
     /// Drop every (unprotected) local row for an entity that became
@@ -1306,7 +1311,7 @@ public actor SyncEngine {
             change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
         return id
     }
@@ -1322,7 +1327,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 
@@ -1336,7 +1341,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 

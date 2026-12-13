@@ -959,6 +959,16 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("writes outside the queue apply over a queued write that has no queue time", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "queued" } } });
+    store.optimisticUpdate("Note", "n1", { title: "later" });
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "later" });
+    store.optimisticDelete("Note", "n1");
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

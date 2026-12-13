@@ -255,13 +255,14 @@ export class LocalStore {
 
   /**
    * Show a queued write over its row. Applying the same op id again
-   * replaces the earlier copy. Writes apply in queue order (`queuedAt`).
+   * replaces the earlier copy. Writes apply in queue order (`queuedAt`;
+   * without one, now).
    */
   applyPendingWrite(m: QueuedWrite): void {
     const { entity, row_id: id, kind, data } = m.change;
     this.addWrite(entity, id, {
       opId: m.id,
-      order: m.queuedAt ?? Number.MAX_SAFE_INTEGER,
+      order: m.queuedAt ?? Date.now(),
       kind,
       ...(data ? { data } : {}),
       queued: true,

@@ -42,6 +42,9 @@ final class SyncEngineParityP1Tests: XCTestCase {
         /// applies nothing.
         var replaySeq: Int64?
         func replayNextPush(at seq: Int64) { replaySeq = seq }
+        /// Entities whose cursor fetch always reports another page.
+        var endless: Set<String> = []
+        func pageForever(_ entity: String) { endless.insert(entity) }
         /// Pushed writes that set this field are rejected per op.
         var deniedField: String?
         func denyWrites(setting field: String) { deniedField = field }
@@ -152,7 +155,10 @@ final class SyncEngineParityP1Tests: XCTestCase {
                 if method == "GET", path.hasPrefix("/api/entities/"), path.hasSuffix("/cursor") {
                     let entity = String(path.dropFirst("/api/entities/".count).dropLast("/cursor".count))
                     let data = (rows[entity] ?? [:]).values.map { anyJSON(.object($0)) }
-                    let resp: [String: Any] = ["data": data, "has_more": false, "next_cursor": NSNull()]
+                    let more = endless.contains(entity)
+                    let resp: [String: Any] = [
+                        "data": data, "has_more": more, "next_cursor": more ? "next" as Any : NSNull(),
+                    ]
                     return (200, try JSONSerialization.data(withJSONObject: resp))
                 }
                 return (404, Data("{}".utf8))
@@ -398,17 +404,50 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
-    /// Applying the queue again in queue order puts its writes in that
-    /// order, whatever order they were first applied in.
-    func testApplyingTheQueueAgainUsesQueueOrder() {
+    /// Queued writes apply in queue order (`queuedAt`), whatever order
+    /// they are applied in.
+    func testQueuedWritesApplyInQueueOrder() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a"]))
-        store.applyPendingWrite(opId: "op_new", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "new"]))
-        store.applyPendingWrite(opId: "op_old", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "old"]))
-        for op in [("op_old", "old"), ("op_new", "new")] {
-            store.applyPendingWrite(opId: op.0, change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string(op.1)]))
-        }
+        store.applyPendingWrite(opId: "op_new", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "new"]), queuedAt: 2)
+        store.applyPendingWrite(opId: "op_old", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "old"]), queuedAt: 1)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
+    }
+
+    /// Applying the queue again keeps a newer write made outside the queue
+    /// on top.
+    func testApplyingTheQueueAgainKeepsANewerUnqueuedWrite() {
+        let store = LocalStore()
+        let insert = ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "queued"])
+        let queuedAt = Date().timeIntervalSince1970 * 1000 - 1000
+        store.applyPendingWrite(opId: "op_i", change: insert, queuedAt: queuedAt)
+        store.optimisticDelete("Note", id: "n1")
+        store.applyPendingWrite(opId: "op_i", change: insert, queuedAt: queuedAt)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "writes outside the queue apply over a queued write that
+    /// has no queue time".
+    func testUnqueuedWritesApplyOverAQueuedWriteWithNoQueueTime() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "queued"]))
+        store.optimisticUpdate("Note", id: "n1", ["title": "later"])
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "later"])
+        store.optimisticDelete("Note", id: "n1")
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// A reconcile whose fetch ran out of pages removes no row. Parity with
+    /// the TS truncated fetch.
+    func testATruncatedReconcileRemovesNoRow() async throws {
+        let server = Server()
+        await server.pageForever("Big")
+        let (engine, _) = await makeEngine(server)
+        await engine.refreshResolvedSession()
+        let store = await engine.store
+        store.applyChange(ChangeEvent(seq: 1, entity: "Big", row_id: "b1", kind: .insert, data: ["x": 1]))
+        await engine.reconcile(["Big"])
+        XCTAssertNotNil(store.get("Big", id: "b1"))
     }
 
     // MARK: P1-3 — a transient push failure retries with backoff

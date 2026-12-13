@@ -542,13 +542,33 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         final class Seen: @unchecked Sendable { var ids: [String] = [] }
         let seen = Seen()
-        let add = Task { await queue.add(self.change("a"), onQueued: { seen.ids.append($0) }) }
+        let add = Task { await queue.add(self.change("a"), onQueued: { seen.ids.append($0.id) }) }
         try await Task.sleep(nanoseconds: 20_000_000)
         let pending = await queue.pending().map(\.id)
         XCTAssertEqual(seen.ids, pending, "registered while the save waits")
         await disk.release()
         let id = await add.value
         XCTAssertEqual(seen.ids, [id])
+    }
+
+    /// Writes get increasing queue times; a stored entry without one
+    /// takes the time of the stored entry before it.
+    func testQueueTimesFollowTheQueue() async throws {
+        var timed = stored("timed")
+        timed.queuedAt = 100
+        let disk = GatedSnapshotStore([stored("legacy0"), timed, stored("legacy")])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let a = await queue.add(change("a"))
+        let b = await queue.add(change("b"))
+        let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
+        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.0"])
+        let all = await queue.pending()
+        let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
+        XCTAssertGreaterThan(ta, 100)
+        XCTAssertGreaterThan(tb, ta)
     }
 
     func testTwoFailedWipesStillRemoveTheFirstWipesEntries() async throws {

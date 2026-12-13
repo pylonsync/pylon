@@ -43,6 +43,12 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
+    /// When the entry entered the queue, in ms since the epoch. The queue
+    /// is kept in this order, and the store applies the writes in it.
+    /// Missing on entries queued by an older client; reading the stored
+    /// queue gives those the time of the stored entry before them. Parity
+    /// with TS `PendingMutation.queuedAt`.
+    public var queuedAt: Double?
     /// The row as the app showed it before the write, for update/delete.
     /// `nil` for inserts and for writes on a row that was not shown.
     public var prevRow: Row?
@@ -219,12 +225,17 @@ public actor MutationQueue {
         for m in queue where live[m.id] == nil { live[m.id] = m }
         var merged: [PendingMutation] = []
         var seen = Set<String>()
+        var latest: Double = 0
         for m in loaded where seen.insert(m.id).inserted {
             let current = live[m.id]
             // Removed here while saves were held: the next save deletes it.
             if current == nil, dirty[m.id] != nil { continue }
-            merged.append(current ?? m)
+            var entry = current ?? m
+            if entry.queuedAt == nil { entry.queuedAt = latest }
+            latest = max(latest, entry.queuedAt ?? 0)
+            merged.append(entry)
         }
+        lastQueuedAt = max(lastQueuedAt, latest)
         for m in queue where seen.insert(m.id).inserted {
             merged.append(m)
             // Added before storage attached, or during the read.
@@ -270,12 +281,13 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
-        onQueued: (@Sendable (String) -> Void)? = nil
+        onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
         var changeWithOp = change
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
+        entry.queuedAt = nextQueuedAt()
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
@@ -286,9 +298,17 @@ public actor MutationQueue {
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
-        onQueued?(id)
+        onQueued?(entry)
         await flush(upserts: [entry])
         return id
+    }
+
+    private var lastQueuedAt: Double = 0
+
+    /// Now in ms, after every time handed out so far.
+    private func nextQueuedAt() -> Double {
+        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, lastQueuedAt.nextUp)
+        return lastQueuedAt
     }
 
     public func pending() -> [PendingMutation] {
