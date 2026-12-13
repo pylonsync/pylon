@@ -499,29 +499,45 @@ test("a leader reads the session when a follower asks", async () => {
   expect(sessionReads).toBe(before + 1);
 });
 
-test("a leader whose first read of the stored queue fails reads it again and saves", async () => {
+test("a leader that cannot read the stored queue keeps writes in memory and leaves the stored ones alone", async () => {
   const mem = new MemoryPersistenceWithQueue();
   mem.identity = null;
+  const old: PendingMutation = {
+    id: "op-old",
+    change: { entity: "Workout", row_id: "w-old", kind: "insert", data: { id: "w-old" }, op_id: "op-old" },
+    status: "pending",
+    owner: null,
+  };
+  mem.queued = [old];
   const inner = mem.mutationPersistence();
-  let reads = 0;
+  let saves = 0;
   mem.mutationPersistence = () => ({
-    saveAll: inner.saveAll,
+    saveAll: async (rows) => {
+      saves += 1;
+      await inner.saveAll(rows);
+    },
     loadAll: async () => {
-      reads += 1;
-      if (reads === 1) throw new Error("read failed");
-      return inner.loadAll();
+      throw new Error("read failed");
     },
   });
   globalThis.fetch = offlineFetch();
   engine = makeEngine(mem);
   await engine.start();
   const tab = tabInternals(engine);
-  tab.mutations.add({ entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" } });
-  await new Promise((r) => setTimeout(r, 100));
-  expect(mem.queued).toEqual([]);
-  await until(() => mem.queued.length === 1);
-  expect(mem.queued.map((m) => m.change.row_id)).toEqual(["w1"]);
-}, 10_000);
+  await engine.insert("Workout", { title: "Now" });
+  // A follower's forwarded write is confirmed, since nothing will store it.
+  tab.hooks.onMutationsForwarded([
+    {
+      id: "mut_follower",
+      change: { entity: "Workout", row_id: "w2", kind: "insert", data: { id: "w2" }, op_id: "mut_follower" },
+      status: "pending",
+    },
+  ]);
+  await until(() => tab.sent.some((m) => m.type === "mutations-stored"));
+  expect(tab.sent).toContainEqual({ type: "mutations-stored", opIds: ["mut_follower"] });
+  expect(saves).toBe(0);
+  expect(mem.queued).toEqual([old]);
+});
 
 test("a tab that takes over the stored queue settles writes the earlier leader saw rejected", async () => {
   const mem = new MemoryPersistenceWithQueue();

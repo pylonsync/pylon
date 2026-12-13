@@ -871,13 +871,17 @@ export class SyncEngine {
     }
     const uploads = this.uploads.list();
     const byTime = (a: OutboxItem, b: OutboxItem) => a.createdAt - b.createdAt;
+    // Another user's queued writes stay queued (push drops or holds them)
+    // but are not shown.
+    const visible = (m: PendingMutation) =>
+      m.owner === undefined || m.ownerPending === true || m.owner === owner;
     const value: Outbox = {
       pending: [
-        ...byCreatedAt(this.mutations.pending().slice()).map((m) => toOutboxItem(m, owner)),
+        ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "pending").map(uploadOutboxItem),
       ].sort(byTime),
       failed: [
-        ...this.mutations.failed().map((m) => toOutboxItem(m, owner)),
+        ...this.mutations.failed().filter(visible).map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "failed").map(uploadOutboxItem),
       ].sort(byTime),
     };
@@ -1965,8 +1969,6 @@ export class SyncEngine {
   /** This tab writes the stored queue. A follower's writes are saved by
    *  the leader. */
   private queueWriter = false;
-  /** Failed reads of the stored queue in a row (see `readStoredQueue`). */
-  private queueReadFailures = 0;
 
   /**
    * This tab writes the stored queue now (it leads, or runs alone): claim
@@ -1978,7 +1980,6 @@ export class SyncEngine {
     const storage = this.queueStorage;
     if (storage) {
       this.mutations.attachPersistence(storage);
-      this.queueReadFailures = 0;
       await this.readStoredQueue();
     } else {
       this.mutations.releaseSaves();
@@ -1991,25 +1992,29 @@ export class SyncEngine {
     });
   }
 
-  /** Read the stored queue and settle and show what it holds. A failed
-   *  read is tried again after 1 second, doubling up to 30 seconds, while
-   *  this tab writes the queue: saves wait for a read. */
+  /**
+   * Read the stored queue and settle and show what it holds. When the read
+   * fails, this run keeps the queue in memory only, as with an adapter
+   * that stores no queue: the stored entries stay as they are for the
+   * next run, and nothing read later can reorder the writes sent since.
+   */
   private async readStoredQueue(): Promise<void> {
     this.settleStoredOutcomes(await this.mutations.hydrate());
     this.reapplyPendingWrites();
     if (this.mutations.storageRead() || !this.queueWriter) return;
-    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.queueReadFailures, 5));
-    this.queueReadFailures += 1;
-    this.later(delay, () => {
-      if (this.queueWriter && !this.mutations.storageRead()) void this.readStoredQueue();
-    });
+    this.queueStorage = null;
+    void this.mutations.detachPersistence();
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`
    *  if this tab stops writing it first. Without a backend there is
    *  nothing to wait for. */
   private whenStored(opIds: string[]): Promise<boolean> {
-    return this.queueStorage ? this.mutations.storedAll(opIds) : Promise.resolve(true);
+    if (!this.queueStorage) return Promise.resolve(true);
+    // A failed read during the wait leaves this run without storage.
+    return this.mutations
+      .storedAll(opIds)
+      .then((stored) => stored || (this.queueWriter && this.queueStorage === null));
   }
 
   /**

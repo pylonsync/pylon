@@ -455,7 +455,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "newer-seq-13" });
   });
 
-  test("outbox hides conflict serverRow snapshots when signed in as a different account", async () => {
+  test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -524,8 +524,8 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     currentUser = "bob";
     await engine.notifySessionChanged();
     expect(engine.session.resolved()?.userId).toBe("bob");
-    expect(engine.outbox().failed).toHaveLength(1);
-    expect(engine.outbox().failed[0]!.serverRow).toBeUndefined();
+    // Alice's write stays queued but is not shown to bob.
+    expect(engine.outbox().failed).toHaveLength(0);
   });
 
   test("consecutive auto-based edits to the same row advance base_seq across sequential push requests", async () => {
