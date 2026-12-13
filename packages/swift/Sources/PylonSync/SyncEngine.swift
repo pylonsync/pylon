@@ -270,7 +270,8 @@ public actor SyncEngine {
     /// Requests that arrived while a reconcile was running. Drained by the
     /// running call before it returns, so no requested entity is dropped.
     private var pendingScopedReconcile: Set<String> = []
-    private var pendingFullReconcile = false
+    /// Readable from tests, which wait for a full sweep to queue.
+    private(set) var pendingFullReconcile = false
     private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastPullStartedFromZero = false
 
@@ -1126,6 +1127,11 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
+                        // A replayed delete brings no change event to clear
+                        // its guard.
+                        if m.change.kind == .delete, let seq = r.seq {
+                            store.confirmDelete(m.change.entity, id: m.change.row_id, seq: seq)
+                        }
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
                     case "pending":

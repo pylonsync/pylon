@@ -1716,9 +1716,10 @@ export class SyncEngine {
       onSessionCheckRequested: () => {
         void this.refreshResolvedSession();
       },
-      onMutationsAcked: (opIds: string[]) => {
+      onMutationsAcked: (opIds: string[], deletes: ConfirmedDelete[] = []) => {
         this.mutations.markAppliedMany(opIds);
         this.mutations.clear();
+        for (const d of deletes) this.store.confirmDelete(d.entity, d.rowId, d.seq);
       },
       onMutationsQueued: (opIds: string[]) => {
         // The leader's push failed transiently; the writes stay queued
@@ -4972,6 +4973,7 @@ export class SyncEngine {
       // the correct status on each mutation by id, never by position.
       // Test: `push_partial_failure_maps_results_by_op_id`.
       const appliedIds: string[] = [];
+      const confirmedDeletes: ConfirmedDelete[] = [];
       const appliedPredecessors: Array<{
         entity: string;
         rowId: string;
@@ -5013,6 +5015,11 @@ export class SyncEngine {
           if (r.status === "applied" || r.status === "replayed" || r.status === "deduped") {
             appliedIds.push(m.id);
             this.forwardedOpIds.delete(m.id);
+            if (m.change.kind === "delete" && typeof r.seq === "number") {
+              // A replayed delete brings no change event to clear its guard.
+              this.store.confirmDelete(m.change.entity, m.change.row_id, r.seq);
+              confirmedDeletes.push({ entity: m.change.entity, rowId: m.change.row_id, seq: r.seq });
+            }
             if (typeof r.seq === "number") {
               if (r.seq > maxAppliedSeq) maxAppliedSeq = r.seq;
               // Do not let a later op's acknowledgement advance an earlier
@@ -5209,7 +5216,7 @@ export class SyncEngine {
         }
       }
       if (ackedOpIds.length > 0) {
-        this.broadcastToTabs({ type: "mutations-acked", opIds: ackedOpIds });
+        this.broadcastToTabs({ type: "mutations-acked", opIds: ackedOpIds, deletes: confirmedDeletes });
       }
       if (failedOps.length > 0) {
         this.broadcastToTabs({ type: "mutations-failed", ops: failedOps });
@@ -6354,6 +6361,9 @@ const MIN_PULL_RETRY_MS = 250;
 /** How long a follower tab's insert/update/delete waits for the leader's
  *  verdict before it resolves as queued. */
 const FOLLOWER_OUTCOME_TIMEOUT_MS = 5_000;
+
+/** A delete the server applied, as `mutations-acked` sends it. */
+type ConfirmedDelete = { entity: string; rowId: string; seq: number };
 
 /** A rejected write, as `mutations-failed` sends it to other tabs. */
 type WriteFailure = {

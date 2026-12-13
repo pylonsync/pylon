@@ -214,9 +214,16 @@ final class ReconcileRaceTests: XCTestCase {
                 if ghostFetches.value == 1, let engine = box.get() {
                     user.set("u2")
                     await engine.refreshResolvedSession()
-                    // A full sweep asked for while this fetch runs.
+                    // A full sweep asked for while this fetch runs; the fetch
+                    // returns once it is queued.
                     Task { await engine.reconcile() }
-                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    var queued = false
+                    for _ in 0..<400 {
+                        queued = await engine.pendingFullReconcile
+                        if queued { break }
+                        try? await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    XCTAssertTrue(queued, "full sweep queued")
                 }
                 let resp: [String: Any] = ["data": [], "has_more": false, "next_cursor": NSNull()]
                 return (200, try JSONSerialization.data(withJSONObject: resp))
@@ -238,6 +245,55 @@ final class ReconcileRaceTests: XCTestCase {
         box.set(engine)
         await engine.reconcile(["Ghost"])
         XCTAssertEqual(ghostFetches.value, 2)
+    }
+
+    /// Parity with "a delete the server confirms as replayed does not block
+    /// a later insert of the id" in conflict-detection.test.ts.
+    func testADeleteConfirmedAsReplayedDoesNotBlockALaterInsert() async throws {
+        let mock = MockTransport()
+        mock.setHandler { req in
+            switch req.url?.path ?? "" {
+            case "/api/auth/me":
+                let body: [String: Any] = ["user_id": "u1", "tenant_id": NSNull(), "is_admin": false, "roles": []]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            case "/api/sync/pull":
+                let resp: [String: Any] = ["changes": [], "cursor": ["last_seq": 0], "has_more": false]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            case "/api/sync/push":
+                let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                let change = (body?["changes"] as? [[String: Any]])?.first ?? [:]
+                let result: [String: Any] = [
+                    "op_id": change["op_id"] ?? "", "entity": "Note", "row_id": "n1", "kind": "delete",
+                    "status": "replayed", "seq": 5,
+                ]
+                let resp: [String: Any] = [
+                    "applied": 0, "deduped": 1, "errors": [], "results": [result], "cursor": ["last_seq": 5],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            default:
+                return (404, Data("{}".utf8))
+            }
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
+        let engine = await SyncEngine(config: cfg, client: client)
+        await engine.refreshResolvedSession()
+        let store = await engine.store
+        store.applyChange(ChangeEvent(
+            seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("a")], timestamp: ""))
+        try await engine.delete("Note", id: "n1")
+        await engine.push()
+        store.applyChange(ChangeEvent(
+            seq: 6, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("again")], timestamp: ""))
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "again")
     }
 
     func testAFetchThatAReplicaResetInterruptedIsNotApplied() async throws {

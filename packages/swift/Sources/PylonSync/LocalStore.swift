@@ -329,6 +329,14 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
+    /// The server confirmed a delete of this row at `seq`. The row stays
+    /// removed, and the delete's guard gives way to a server tombstone:
+    /// older events stay out, a later insert of the id goes in. Mirrors the
+    /// TS `confirmDelete`.
+    public func confirmDelete(_ entity: String, id: String, seq: Int64) {
+        _ = revokeRow(entity, id: id, tombstoneSeq: seq)
+    }
+
     /// Per-subscriber row revocation: the server signaled that this client
     /// lost read access to one row. ALWAYS records the tombstone (even when
     /// the row is not in memory) so a stale insert/update that arrives after

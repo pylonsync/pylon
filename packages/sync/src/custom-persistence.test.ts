@@ -214,6 +214,7 @@ test("an offline write resolves only after the queue is on disk", async () => {
 
 type Hooks = {
   onDemote(): void;
+  onMutationsAcked(opIds: string[], deletes?: { entity: string; rowId: string; seq: number }[]): void;
   onLatePromote(): void;
   onMutationsQueued(opIds: string[]): void;
   onMutationsStored(opIds: string[]): void;
@@ -709,6 +710,26 @@ test("a follower restarted with a failed queue read keeps its own edits on scree
   } finally {
     leader.stop();
   }
+});
+
+test("a follower whose delete the leader reports confirmed takes a later insert of the id", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  engine.store.applyChange({
+    seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
+  });
+  const id = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
+  engine.store.optimisticDelete("Workout", "w-x");
+  tab.hooks.onMutationsAcked([id], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  engine.store.applyChange({
+    seq: 6, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x", title: "again" }, timestamp: "",
+  });
+  expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "again" });
 });
 
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {

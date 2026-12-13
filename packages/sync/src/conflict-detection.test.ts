@@ -560,6 +560,44 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(queue.get(retried)?.owner).toBe("rep1");
   });
 
+  test("a delete the server confirms as replayed does not block a later insert of the id", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      }
+      if (url.includes("/api/sync/push")) {
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        return jsonResponse({
+          applied: 0,
+          deduped: 1,
+          errors: [],
+          results: [{ op_id: c.op_id, entity: c.entity, row_id: c.row_id, kind: c.kind, status: "replayed", seq: 5 }],
+          cursor: { last_seq: 5 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid",
+      transport: "poll",
+      pollInterval: 60_000,
+      persist: false,
+      multiTab: false,
+    });
+    await engine.start();
+    engine.store.applyChange({
+      seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "",
+    });
+    await engine.delete("Note", "n1");
+    expect(engine.outbox().pending).toHaveLength(0);
+    engine.store.applyChange({
+      seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "again" }, timestamp: "",
+    });
+    expect(engine.store.get("Note", "n1")).toMatchObject({ title: "again" });
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
