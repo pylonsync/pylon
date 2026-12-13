@@ -524,6 +524,20 @@ pub trait DataStore: Send + Sync {
         })
     }
 
+    /// Run `f` with its writes in one write transaction. A store with a
+    /// change log logs and broadcasts their changes, as for single writes.
+    /// The default returns NOT_SUPPORTED without running `f`: the store has
+    /// no transactions.
+    fn write_atomically(
+        &self,
+        _f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "this store has no write transactions".into(),
+        })
+    }
+
     /// The change events of this transaction's entity writes so far, and
     /// clears them. Each write method of a transaction store records its
     /// event as it writes. An error means a write's event could not be

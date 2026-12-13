@@ -173,6 +173,10 @@ public actor SyncEngine {
     private var sseStream: SSEStream?
     private var sseTask: Task<Void, Never>?
     private var wsConnected = false
+    /// Set when `/api/sync/relay-token` answers 404: the server does not
+    /// use a relay for this app, so this engine syncs over the server's
+    /// socket. Parity with the TS engine's `relayUnavailable`.
+    private var relayUnavailable = false
 
     // Reconcile state (TS parity). `observedEntities` are entities the UI has
     // queried (even if empty locally) so reconcile sweeps server rows in a
@@ -1006,19 +1010,38 @@ public actor SyncEngine {
         return components.url ?? config.baseURL
     }
 
-    /// Relay mode: `GET /api/sync/relay-token` → the relay ws URL (with
-    /// the `since` cursor) plus the signed blob. `nil` on any failure
-    /// (the caller backs off like a failed connect). The blob is
-    /// returned separately, NOT baked into the URL — it travels in the
-    /// `bearer.<blob>` subprotocol so the credential stays out of
-    /// proxy/CDN access logs. Mirrors the TS transport's getRelayTarget.
-    private func fetchRelayTarget() async -> (url: URL, blob: String)? {
-        guard let minted = try? await client.syncRelayToken() else { return nil }
+    /// Where a relay-mode socket connects. Mirrors the TS transport's
+    /// `getRelayTarget` results.
+    enum RelayTarget: Equatable {
+        /// The relay ws URL (with the `since` cursor) and the signed blob.
+        /// The blob travels in the `bearer.<blob>` subprotocol, not the
+        /// URL, so the credential stays out of proxy/CDN access logs.
+        case relay(url: URL, blob: String)
+        /// The server does not use a relay for this app: connect to the
+        /// server's own socket.
+        case origin
+        /// The token fetch failed: back off like a failed connect.
+        case retry
+    }
+
+    /// Relay mode: `GET /api/sync/relay-token`. A 404 selects the server's
+    /// socket for the rest of this engine's life.
+    func fetchRelayTarget() async -> RelayTarget {
+        if relayUnavailable { return .origin }
+        let minted: PylonClient.RelayTokenResponse
+        do {
+            minted = try await client.syncRelayToken()
+        } catch PylonError.http(status: 404, _, _) {
+            relayUnavailable = true
+            return .origin
+        } catch {
+            return .retry
+        }
         let sep = minted.url.contains("?") ? "&" : "?"
         guard let url = URL(string: "\(minted.url)\(sep)since=\(cursor.last_seq)") else {
-            return nil
+            return .retry
         }
-        return (url, minted.token)
+        return .relay(url: url, blob: minted.token)
     }
 
     private func connectWs() async {
@@ -1030,21 +1053,21 @@ public actor SyncEngine {
         await refreshResolvedSession()
         let url: URL
         let token: String?
-        if config.relay {
-            // Relay mode: mint a fresh signed connect target for THIS
-            // attempt. The blob rides the bearer subprotocol (the
-            // factory prefixes `bearer.`), so the machine session token
-            // never reaches the relay and the blob never hits the URL.
-            guard let target = await fetchRelayTarget() else {
-                wsConnected = false
-                scheduleReconnect()
-                return
-            }
-            url = target.url
-            token = target.blob
-        } else {
+        // Relay mode: mint a fresh signed connect target for THIS attempt.
+        // The blob rides the bearer subprotocol (the factory prefixes
+        // `bearer.`), so the machine session token never reaches the relay
+        // and the blob never hits the URL.
+        switch config.relay ? await fetchRelayTarget() : .origin {
+        case let .relay(relayURL, blob):
+            url = relayURL
+            token = blob
+        case .origin:
             url = deriveWsURL()
             token = await client.currentToken()
+        case .retry:
+            wsConnected = false
+            scheduleReconnect()
+            return
         }
         transportGeneration &+= 1
         let generation = transportGeneration

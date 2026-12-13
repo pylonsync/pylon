@@ -661,6 +661,19 @@ impl DataStore for Runtime {
     /// SQLite: `f` writes through a [`TxStore`] on the held write
     /// connection. Postgres: through a [`PgBufferedTxStore`] with the CRDT
     /// hook. Both are the stores function mutations write through.
+    fn write_atomically(
+        &self,
+        f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        let Some(targets) = self.capture_targets() else {
+            return self.in_transaction(f);
+        };
+        let (log, notifier) = targets?;
+        let ((), events) = pylon_router::write_logged(self, &log, &mut *f)?;
+        pylon_router::broadcast_events(notifier.as_ref(), self, &events);
+        Ok(())
+    }
+
     fn in_transaction(
         &self,
         f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
@@ -4032,6 +4045,12 @@ impl<'a> DataStore for TxStore<'a> {
 
     /// The held write transaction keeps other writers out between the
     /// read and the update.
+    /// `BEGIN IMMEDIATE` holds the database write lock for the whole
+    /// transaction, so the row cannot change before it ends.
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        self.read(entity, id)
+    }
+
     fn update_if_matches(
         &self,
         entity: &str,
@@ -5019,14 +5038,18 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         expected: &serde_json::Value,
         data: &serde_json::Value,
     ) -> Result<bool, DataError> {
+        match self.lock_row(entity, id)? {
+            Some(row) if crate::row_matches(&row, expected) => self.update(entity, id, data),
+            _ => Ok(false),
+        }
+    }
+
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
         let Some(mut row) = self.inner.lock_row(entity, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         self.normalize(entity, &mut row);
-        if !crate::row_matches(&row, expected) {
-            return Ok(false);
-        }
-        self.update(entity, id, data)
+        Ok(Some(row))
     }
 
     fn update_returning(

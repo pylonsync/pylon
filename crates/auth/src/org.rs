@@ -42,7 +42,7 @@
 
 use std::sync::Arc;
 
-use pylon_http::DataStore;
+use pylon_http::{DataError, DataStore};
 use pylon_kernel::ManifestAuthOrgConfig;
 use serde::{Deserialize, Serialize};
 
@@ -182,6 +182,9 @@ pub enum AcceptError {
     AlreadyMember,
     /// The invite contains a role that is no longer declared by the app.
     InvalidRole,
+    /// The store refused a write; nothing was written. Holds the store's
+    /// error code.
+    Store(String),
 }
 
 impl std::fmt::Display for AcceptError {
@@ -193,6 +196,7 @@ impl std::fmt::Display for AcceptError {
             Self::EmailMismatch => "invite email doesn't match this account",
             Self::AlreadyMember => "user is already a member of this org",
             Self::InvalidRole => "invite role is not declared by this app",
+            Self::Store(_) => "the store could not accept the invite",
         })
     }
 }
@@ -236,18 +240,6 @@ impl OrgStore {
         roles
     }
 
-    /// The invite's `acceptedAt`, in Unix milliseconds.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn accepted_at_ms(&self, invite_id: &str) -> Option<u64> {
-        self.store
-            .get_by_id(&self.cfg.invite_entity, invite_id)
-            .ok()
-            .flatten()?
-            .get("acceptedAt")
-            .and_then(|v| v.as_str())
-            .and_then(parse_rfc3339_millis)
-    }
-
     /// Whether the invite entity declares `field`.
     #[cfg(not(target_arch = "wasm32"))]
     fn invite_declares(&self, field: &str) -> bool {
@@ -283,25 +275,23 @@ impl OrgStore {
             "createdBy": creator_id,
             "createdAt": now_iso,
         });
-        let id = match self.store.insert(&self.cfg.entity, &payload) {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::warn!("[org] create failed: {} {}", e.code, e.message);
-                return None;
-            }
-        };
-        // Seed Owner membership.
-        let member_payload = serde_json::json!({
-            "orgId": id,
-            "userId": creator_id,
-            "role": OrgRole::Owner.as_str(),
-            "joinedAt": now_iso,
+        // The org and its Owner membership commit together.
+        let mut id = String::new();
+        let written = self.store.write_atomically(&mut |tx| {
+            id = tx.insert(&self.cfg.entity, &payload)?;
+            tx.insert(
+                &self.cfg.member_entity,
+                &serde_json::json!({
+                    "orgId": id,
+                    "userId": creator_id,
+                    "role": OrgRole::Owner.as_str(),
+                    "joinedAt": now_iso,
+                }),
+            )?;
+            Ok(())
         });
-        if let Err(e) = self.store.insert(&self.cfg.member_entity, &member_payload) {
-            // Roll back the org row so we don't leave a name-claimed
-            // org with no members.
-            let _ = self.store.delete(&self.cfg.entity, &id);
-            tracing::warn!("[org] member seed failed: {} {}", e.code, e.message);
+        if let Err(e) = written {
+            tracing::warn!("[org] create failed: {} {}", e.code, e.message);
             return None;
         }
         Some(Org {
@@ -640,13 +630,24 @@ impl OrgStore {
     }
 
     fn find_member_row(&self, org_id: &str, user_id: &str) -> Option<serde_json::Value> {
-        self.store
+        self.member_row_in(self.store.as_ref(), org_id, user_id)
+            .ok()
+            .flatten()
+    }
+
+    fn member_row_in(
+        &self,
+        store: &dyn DataStore,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        Ok(store
             .query_filtered(
                 &self.cfg.member_entity,
                 &serde_json::json!({ "orgId": org_id, "userId": user_id }),
-            )
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
+            )?
+            .into_iter()
+            .next())
     }
 
     fn delete_member_row(&self, m: &Membership) -> Option<()> {
@@ -843,16 +844,14 @@ impl OrgStore {
             .collect()
     }
 
-    /// Shared accept step: checks expiry, accepted-at, email, and existing
-    /// membership, stamps `acceptedAt`, then inserts the membership.
+    /// Shared accept step, in one write transaction: locks the invite and
+    /// checks that it is the row the caller matched, not accepted, not
+    /// expired, and addressed to `accepting_email`; locks the org so its
+    /// memberships change one accept at a time; checks the user is not a
+    /// member; then stamps `acceptedAt` and inserts the membership.
     ///
-    /// Accepts run one at a time in this process ([`ACCEPT_LOCK`]), and the
-    /// invite is re-read under the lock, so two concurrent accepts of one
-    /// invite cannot both pass the checks. Machines that share a Postgres
-    /// database do not share the lock. Across machines the stamp read-back
-    /// below is the only guard, and the stamp write is not a compare-and-set:
-    /// a second machine's write that lands after this machine's read-back
-    /// replaces the stamp, and both machines create a membership.
+    /// Of two concurrent accepts of one invite, on any machines, one
+    /// writes and the other answers `AlreadyAccepted`.
     #[cfg(not(target_arch = "wasm32"))]
     fn accept_row(
         &self,
@@ -860,19 +859,52 @@ impl OrgStore {
         accepting_user_id: &str,
         accepting_email: &str,
     ) -> Result<Membership, AcceptError> {
-        let _guard = ACCEPT_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let invite_id = row
+        let mut outcome = Err(AcceptError::NotFound);
+        let written = self.store.write_atomically(&mut |tx| {
+            outcome = self.accept_in(tx, row, accepting_user_id, accepting_email);
+            match outcome {
+                Ok(_) => Ok(()),
+                // Nothing of a refused accept is kept.
+                Err(_) => Err(DataError {
+                    code: "INVITE_NOT_ACCEPTED".into(),
+                    message: "the invite was not accepted".into(),
+                }),
+            }
+        });
+        match written {
+            Ok(()) => outcome,
+            Err(_) if outcome.is_err() => outcome,
+            Err(e) => {
+                tracing::warn!("[org] invite accept failed: {} {}", e.code, e.message);
+                Err(AcceptError::Store(e.code))
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn accept_in(
+        &self,
+        store: &dyn DataStore,
+        matched: &serde_json::Value,
+        accepting_user_id: &str,
+        accepting_email: &str,
+    ) -> Result<Membership, AcceptError> {
+        let store_error = |e: DataError| {
+            tracing::warn!("[org] invite accept failed: {} {}", e.code, e.message);
+            AcceptError::Store(e.code)
+        };
+        let invite_id = matched
             .get("id")
             .and_then(|v| v.as_str())
             .ok_or(AcceptError::NotFound)?;
-        let row = self
-            .store
-            .get_by_id(&self.cfg.invite_entity, invite_id)
-            .ok()
-            .flatten()
+        let row = store
+            .lock_row(&self.cfg.invite_entity, invite_id)
+            .map_err(store_error)?
             .ok_or(AcceptError::NotFound)?;
+        // An accept by token matched the token against this hash.
+        if row.get("tokenHash") != matched.get("tokenHash") {
+            return Err(AcceptError::NotFound);
+        }
         let invite = row_to_invite(&row, &self.declared_roles).ok_or(AcceptError::InvalidRole)?;
         if invite.accepted_at.is_some() {
             return Err(AcceptError::AlreadyAccepted);
@@ -883,57 +915,40 @@ impl OrgStore {
         if invite.email != accepting_email.to_lowercase() {
             return Err(AcceptError::EmailMismatch);
         }
-        if self.role_of(&invite.org_id, accepting_user_id).is_some() {
+        store
+            .lock_row(&self.cfg.entity, &invite.org_id)
+            .map_err(store_error)?
+            .ok_or(AcceptError::NotFound)?;
+        if self
+            .member_row_in(store, &invite.org_id, accepting_user_id)
+            .map_err(store_error)?
+            .is_some()
+        {
             return Err(AcceptError::AlreadyMember);
         }
-        // Stamp acceptedAt before creating the membership, then re-read it.
-        // The read-back is compared as a point in time: the store may
-        // rewrite the string (a datetime field is stored as UTC with
-        // milliseconds).
-        let now_ms = now_millis();
-        let now = now_ms / 1000;
-        let stamp = iso_millis(now_ms);
-        let records_acceptor = self.invite_declares("acceptedByUserId");
+        let now = now_secs();
+        let stamp = iso(now);
         let mut accept_patch = serde_json::json!({ "acceptedAt": stamp });
-        if records_acceptor {
+        if self.invite_declares("acceptedByUserId") {
             accept_patch["acceptedByUserId"] = accepting_user_id.into();
         }
-        let updated = self
-            .store
+        if !store
             .update(&self.cfg.invite_entity, &invite.id, &accept_patch)
-            .unwrap_or(false);
-        if !updated {
-            return Err(AcceptError::NotFound);
-        }
-        if self.accepted_at_ms(&invite.id) != Some(now_ms) {
-            // An accept on another machine won.
-            return Err(AcceptError::AlreadyAccepted);
-        }
-        let membership_payload = serde_json::json!({
-            "orgId": invite.org_id,
-            "userId": accepting_user_id,
-            "role": invite.role.as_str(),
-            "joinedAt": stamp,
-        });
-        if self
-            .store
-            .insert(&self.cfg.member_entity, &membership_payload)
-            .is_err()
+            .map_err(store_error)?
         {
-            // Give the invite back so the user can accept it again, unless
-            // another machine's accept has replaced this stamp.
-            if self.accepted_at_ms(&invite.id) != Some(now_ms) {
-                return Err(AcceptError::NotFound);
-            }
-            let mut release = serde_json::json!({ "acceptedAt": serde_json::Value::Null });
-            if records_acceptor {
-                release["acceptedByUserId"] = serde_json::Value::Null;
-            }
-            let _ = self
-                .store
-                .update(&self.cfg.invite_entity, &invite.id, &release);
             return Err(AcceptError::NotFound);
         }
+        store
+            .insert(
+                &self.cfg.member_entity,
+                &serde_json::json!({
+                    "orgId": invite.org_id,
+                    "userId": accepting_user_id,
+                    "role": invite.role.as_str(),
+                    "joinedAt": stamp,
+                }),
+            )
+            .map_err(store_error)?;
         Ok(Membership {
             org_id: invite.org_id,
             user_id: accepting_user_id.to_string(),
@@ -1059,32 +1074,6 @@ fn now_iso() -> String {
     iso(now_secs())
 }
 
-/// Serializes invite accepts in this process. See `OrgStore::accept_row`.
-#[cfg(not(target_arch = "wasm32"))]
-static ACCEPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(not(target_arch = "wasm32"))]
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn iso_millis(unix_millis: u64) -> String {
-    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_millis as i64)
-        .unwrap_or_else(chrono::Utc::now);
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_rfc3339_millis(s: &str) -> Option<u64> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-}
-
 fn iso(unix_seconds: u64) -> String {
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(unix_seconds as i64, 0)
         .unwrap_or_else(chrono::Utc::now);
@@ -1156,6 +1145,7 @@ mod tests {
         // entity -> (id -> row)
         rows: Mutex<HashMap<String, HashMap<String, serde_json::Value>>>,
         next_id: Mutex<u64>,
+        tx: Mutex<()>,
     }
 
     impl InMemStore {
@@ -1175,6 +1165,7 @@ mod tests {
                 manifest,
                 rows: Mutex::new(HashMap::new()),
                 next_id: Mutex::new(0),
+                tx: Mutex::new(()),
             })
         }
     }
@@ -1247,6 +1238,22 @@ mod tests {
                 }
             }
             Ok(true)
+        }
+        /// One transaction at a time; a failed one restores the rows.
+        fn write_atomically(
+            &self,
+            f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+        ) -> Result<(), DataError> {
+            let _tx = self.tx.lock().unwrap();
+            let before = self.rows.lock().unwrap().clone();
+            let result = f(self);
+            if result.is_err() {
+                *self.rows.lock().unwrap() = before;
+            }
+            result
+        }
+        fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+            self.get_by_id(entity, id)
         }
         fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
             Ok(self

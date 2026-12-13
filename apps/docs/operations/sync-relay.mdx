@@ -55,7 +55,7 @@ With both set, and when the relay can run the app's read rules (see [Limits](#li
 init({ baseUrl, relay: true });
 ```
 
-That is the whole client change (TS and Swift both take `relay: true`). Before each socket attempt, the engine fetches a fresh token from `/api/sync/relay-token` and dials the relay with that token and its current cursor. The DO replays the ring tail past that cursor before sending live frames. Everything else (pull, push, mutations, auth) still talks to `baseUrl`.
+That is the whole client change (TS and Swift both take `relay: true`). Before each socket attempt, the engine fetches a fresh token from `/api/sync/relay-token` and dials the relay with that token and its current cursor. The DO replays the ring tail past that cursor before sending live frames. Everything else (pull, push, mutations, auth) still talks to `baseUrl`. When `/api/sync/relay-token` answers 404 (no relay is configured, or the relay cannot run the app's read rules), the engine connects to the server's own socket instead and keeps using it until the page reloads. Other errors are retried against the relay.
 
 ## Security model
 

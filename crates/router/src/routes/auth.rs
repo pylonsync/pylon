@@ -5714,15 +5714,16 @@ pub(crate) fn handle(
                     )
                 }
                 Err(e) => {
-                    let code = match e {
+                    let code = match &e {
                         pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                         pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                         pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
                         pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                         pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
                         pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                        pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                     };
-                    (400, json_error(code, &e.to_string()))
+                    (accept_error_status(&e), json_error(code, &e.to_string()))
                 }
             },
         );
@@ -5766,11 +5767,12 @@ pub(crate) fn handle(
                         redirect(ctx, format!("{base}/?invite=already_accepted"))
                     }
                     Err(e) => {
-                        let code = match e {
+                        let code = match &e {
                             pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                             pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                             pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                             pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                             // Handled above; kept for exhaustiveness.
                             pylon_auth::org::AcceptError::AlreadyAccepted
                             | pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_ACCEPTED",
@@ -5814,15 +5816,16 @@ pub(crate) fn handle(
                         ));
                     }
                     Err(e) => {
-                        let code = match e {
+                        let code = match &e {
                             pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                             pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                             pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
                             pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                             pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
                             pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                         };
-                        return Some((400, json_error(code, &e.to_string())));
+                        return Some((accept_error_status(&e), json_error(code, &e.to_string())));
                     }
                 }
             }
@@ -8934,4 +8937,13 @@ fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
         crate::store_failure_status(&e.code),
         json_error(&e.code, &e.message),
     )
+}
+
+/// A refused accept is 400; a store failure is classified by its code
+/// ([`crate::store_failure_status`]).
+fn accept_error_status(e: &pylon_auth::org::AcceptError) -> u16 {
+    match e {
+        pylon_auth::org::AcceptError::Store(code) => crate::store_failure_status(code),
+        _ => 400,
+    }
 }

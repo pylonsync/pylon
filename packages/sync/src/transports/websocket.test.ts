@@ -222,6 +222,20 @@ describe("WebSocketTransport", () => {
     expect(fakeSockets[0].protocols).toBe("bearer.blob1");
   });
 
+  test("relay target \"origin\" dials the server socket with the machine token", async () => {
+    const { host } = makeHost({
+      getToken: () => "tok_abc",
+      getRelayTarget: async () => "origin" as const,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+    expect(fakeSockets[0].url).toBe("ws://stub.invalid/api/sync/ws");
+    expect(fakeSockets[0].protocols).toBe("bearer.tok_abc");
+  });
+
   test("relay mint failure backs off instead of dialing", async () => {
     const { host } = makeHost({ getRelayTarget: async () => null });
     t = new WebSocketTransport(host);

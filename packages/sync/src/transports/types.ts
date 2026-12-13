@@ -90,11 +90,12 @@ export interface TransportHost {
    *  attempt — the ws `url` (with the `since` cursor) plus the signed
    *  auth `blob`. The transport sends the blob in the `bearer.<blob>`
    *  subprotocol, exactly like the machine token, so the credential
-   *  stays out of the URL (and out of proxy logs). `null` = the token
-   *  fetch failed; the transport backs off and retries like any failed
-   *  connect. When present, this replaces `wsUrl`/derivation and the
-   *  machine bearer token. */
-  getRelayTarget?(): Promise<{ url: string; blob: string } | null>;
+   *  stays out of the URL (and out of proxy logs). `"origin"` = the
+   *  server does not use a relay for this app; the transport connects to
+   *  the server's own socket (`wsUrl` and the machine token). `null` =
+   *  the token fetch failed; the transport backs off and retries like
+   *  any failed connect. */
+  getRelayTarget?(): Promise<{ url: string; blob: string } | "origin" | null>;
 
   /** Is this tab the multi-tab leader. Followers don't open their own
    *  transport — they mirror the leader's broadcasts. Transports check

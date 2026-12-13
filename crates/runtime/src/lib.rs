@@ -3812,11 +3812,6 @@ impl Runtime {
         events
     }
 
-    /// Whether writes to `entity` are logged by [`Runtime::capture_changes`].
-    fn captures(&self, entity: &str) -> bool {
-        self.change_capture.get().is_some() && self.logs_entity(entity)
-    }
-
     /// Run `write` with its change events in one write transaction, then
     /// publish and broadcast them. `None` when this runtime's writes to
     /// `entity` are not captured: the caller writes directly. Fails when
@@ -3841,9 +3836,15 @@ impl Runtime {
         &self,
         entity: &str,
     ) -> Option<Result<CaptureTargets, pylon_http::DataError>> {
-        if !self.captures(entity) {
+        if !self.logs_entity(entity) {
             return None;
         }
+        self.capture_targets()
+    }
+
+    /// The change log and notifier this runtime's writes go to; `None`
+    /// when no server captures them. Fails when that server is gone.
+    pub(crate) fn capture_targets(&self) -> Option<Result<CaptureTargets, pylon_http::DataError>> {
         let capture = self.change_capture.get()?;
         Some(match (capture.log.upgrade(), capture.notifier.upgrade()) {
             (Some(log), Some(notifier)) => Ok((log, notifier)),
@@ -6622,11 +6623,13 @@ fn change_capture_closed() -> pylon_http::DataError {
 
 /// True when every field of the object `expected` has the same value in
 /// `row`. A non-object `expected` matches nothing.
+/// Whether `row` holds every field of `expected`. An expected null
+/// matches a field the row does not have.
 pub(crate) fn row_matches(row: &serde_json::Value, expected: &serde_json::Value) -> bool {
     expected.as_object().is_some_and(|fields| {
         fields
             .iter()
-            .all(|(key, value)| row.get(key) == Some(value))
+            .all(|(key, value)| row.get(key).unwrap_or(&serde_json::Value::Null) == value)
     })
 }
 

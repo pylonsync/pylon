@@ -557,6 +557,9 @@ export class SyncEngine {
    * — like a memory-only client — instead of silently losing rows.
    */
   private persistDegraded = false;
+  /** Set when `/api/sync/relay-token` answers 404: the server does not use
+   *  a relay for this app, so this engine syncs over the server's socket. */
+  private relayUnavailable = false;
 
   readonly store: LocalStore;
   readonly mutations: MutationQueue;
@@ -4179,9 +4182,12 @@ export class SyncEngine {
    *  before each socket attempt. The machine authenticates + enriches
    *  this caller and mints the blob the relay's policy filter runs
    *  against — fetching per-connect is what bounds revoked-role
-   *  staleness to the token TTL. Returns null on any failure; the
-   *  transport treats that as a failed connect and backs off. */
-  private async fetchRelayTarget(): Promise<{ url: string; blob: string } | null> {
+   *  staleness to the token TTL. Returns "origin" once the machine
+   *  answers 404 (no relay for this app), and from then on. Returns null
+   *  on any other failure; the transport treats that as a failed connect
+   *  and backs off. */
+  private async fetchRelayTarget(): Promise<{ url: string; blob: string } | "origin" | null> {
+    if (this.relayUnavailable) return "origin";
     try {
       const headers: Record<string, string> = {};
       const token =
@@ -4196,6 +4202,10 @@ export class SyncEngine {
           signal,
         });
         this.observeBearerVerdict(res, token);
+        if (res.status === 404) {
+          this.relayUnavailable = true;
+          return "origin";
+        }
         if (!res.ok) return null;
         const body = (await res.json()) as { token?: string; url?: string };
         if (!body.token || !body.url) return null;

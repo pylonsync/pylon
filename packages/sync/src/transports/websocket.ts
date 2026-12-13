@@ -68,6 +68,10 @@ export class WebSocketTransport implements Transport {
             this.scheduleReconnect();
             return;
           }
+          if (target === "origin") {
+            this.connectTo(this.host.wsUrl ?? this.deriveWsUrl(), this.host.getToken());
+            return;
+          }
           this.connectTo(target.url, target.blob);
         })
         .catch(() => {
