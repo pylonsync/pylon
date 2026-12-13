@@ -1247,6 +1247,10 @@ export class SyncEngine {
     const shouldPersist =
       this.config.persist !== false &&
       (this.config.persistence != null || typeof indexedDB !== "undefined");
+    // A write made before the queue's storage is read is saved by its
+    // hydrate, and confirmed only then.
+    this.mutations.holdSavesForStorage();
+    let queueStored = false;
     if (shouldPersist) {
       try {
         if (this.config.persistence) {
@@ -1362,6 +1366,7 @@ export class SyncEngine {
           if (mqPersistence) {
             this.mutations.attachPersistence(mqPersistence);
             await this.mutations.hydrate();
+            queueStored = true;
             this.reapplyPendingWrites();
           }
           if (persistence instanceof IndexedDBPersistence) {
@@ -1384,6 +1389,7 @@ export class SyncEngine {
         // IndexedDB not available — continue without persistence.
       }
     }
+    if (!queueStored) this.mutations.releaseSaves();
     // Always flip `_hydrated` true by this point — even when persist
     // was off or IndexedDB threw. useQuery's loading semantics depend
     // on it; leaving false would pin every app with persist:false
@@ -2425,10 +2431,16 @@ export class SyncEngine {
     // Writes made before the session resolved wait for it; the automatic
     // identity retry does not run in the background. That covers a
     // session that never resolved (an offline cold start).
+    const pushBefore = this.inFlightPush;
     if (this.identityPending || !this.session.hasObserved()) {
       await this.refreshResolvedSession();
     }
-    if (this.mutations.pending().length > 0) await this.push();
+    // Resolving the first session starts a push of the held writes; a
+    // second request now would resend the batch at once, ahead of that
+    // push's retry backoff.
+    const pushStarted = this.inFlightPush !== pushBefore ? this.inFlightPush : null;
+    if (pushStarted) await pushStarted;
+    else if (this.mutations.pending().length > 0) await this.push();
     const pulled = await this.pullStartedAfter(this.pullStarts);
     return pulled && this.mutations.pending().length === 0;
   }
@@ -2493,7 +2505,9 @@ export class SyncEngine {
         // The held events are above the cursor; the pull's retry reads
         // them from the log. The reconcile waits for that pull.
         this.connectionHold = null;
-        this.requireCatchUp(mark);
+        // A pull already queued may have read the log before the dropped
+        // frames: only one numbered after them lifts the fence.
+        this.requireCatchUp(this.pullStarts);
         this.reconcileAfterCatchUp = generation;
         return false;
       }
@@ -3040,6 +3054,8 @@ export class SyncEngine {
       // to the snapshot path.
       let snapshotAfter: string | undefined;
       let hasMore = false;
+      // The server reported more pages but the cursor did not move.
+      let stoppedEarly = false;
       let firstPass = true;
       let nextSince = this.cursor.last_seq;
       // Adaptive page size: a small first page paints quickly, then each
@@ -3135,8 +3151,12 @@ export class SyncEngine {
         // `snapshot_after` is only set when the server is mid-snapshot.
         snapshotAfter = resp.snapshot_after ?? undefined;
         hasMore = !snapshotAfter && resp.has_more && advanced;
+        stoppedEarly = !snapshotAfter && resp.has_more && !advanced;
       }
       if (pendingApply) await pendingApply;
+      // Pages remain: this pull did not catch up, so it fails (and is
+      // retried) instead of lifting the fences.
+      if (stoppedEarly) throw new Error("the pull stopped before the last page");
       if (replacedRows && !snapshotCompleted) this.sweepNeeded = true;
       // Clear the resync circuit breaker ONLY on a successful DELTA
       // pull — one that started from a real, non-zero cursor the server

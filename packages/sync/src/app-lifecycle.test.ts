@@ -239,3 +239,27 @@ test("syncNow resolves a session that never resolved at startup", async () => {
   expect(await env.engine.syncNow()).toBe(true);
   expect(env.engine.pendingCount()).toBe(0);
 });
+
+test("syncNow sends a held batch once when the first session resolves", async () => {
+  env = await createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const inner = globalThis.fetch;
+  let failMe = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (failMe && String(input).includes("/api/auth/me")) throw new TypeError("network down");
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  await env.engine.start();
+  await env.flush(20);
+  void env.engine.insert("Todo", { title: "held for the session" });
+  await env.flush(20);
+  await env.engine.enterBackground();
+  failMe = false;
+  const before = env.server.pushRequestCount;
+  env.server.primeNextPushOutcome({ kind: "status", status: 429 });
+  await env.engine.syncNow();
+  expect(env.server.pushRequestCount - before).toBe(1);
+});

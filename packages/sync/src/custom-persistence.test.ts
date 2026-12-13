@@ -250,3 +250,25 @@ test("a follower's write resolves only after the queue is on disk", async () => 
   await write;
   expect(mem.queued.length).toBe(1);
 });
+
+test("a write made while the replica opens is saved", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  let opened!: () => void;
+  mem.open = () => new Promise<void>((r) => {
+    opened = r;
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  const starting = engine.start();
+  let resolved = false;
+  const write = engine.insert("Workout", { title: "Before the disk opened" }).then(() => {
+    resolved = true;
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(resolved).toBe(false);
+  opened();
+  await starting;
+  await write;
+  expect(mem.queued.length).toBe(1);
+});

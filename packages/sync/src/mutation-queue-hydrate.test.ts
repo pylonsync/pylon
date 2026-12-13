@@ -162,3 +162,124 @@ test("the read's save keeps a write another tab stored during the read", async (
   expect((await shared.loadAll()).map((m) => m.id).sort()).toEqual(["other tab", "this tab"]);
   db.connection?.close();
 });
+
+test("a read after a removal sees the removal", async () => {
+  let stored: PendingMutation[] = [{ id: "a", change: change("a"), status: "pending" }];
+  const queue = new MutationQueue({
+    loadAll: async () => stored.map((m) => ({ ...m })),
+    saveAll: async (rows) => {
+      await new Promise((r) => setTimeout(r, 30));
+      stored = rows;
+    },
+  });
+  await queue.hydrate();
+  queue.remove("a");
+  // A restart of the same queue while the removal is still being saved.
+  await queue.hydrate();
+  expect(queue.get("a")).toBeUndefined();
+});
+
+test("a failed read keeps no record of later writes", async () => {
+  const { store, load } = slowStore();
+  const queue = new MutationQueue(store);
+  const hydration = queue.hydrate();
+  load(new Error("disk read failed"));
+  await hydration;
+  for (let i = 0; i < 100; i++) {
+    const id = queue.add(change(`w${i}`));
+    queue.markApplied(id);
+  }
+  queue.clear();
+  expect((queue as unknown as { unsaved: Set<string> }).unsaved.size).toBe(0);
+});
+
+test("a failed delta write is written again by the next save", async () => {
+  const stored = new Map<string, PendingMutation>();
+  let failNext = true;
+  const queue = new MutationQueue({
+    loadAll: async () => [...stored.values()],
+    saveAll: async (rows) => {
+      stored.clear();
+      for (const m of rows) stored.set(m.id, m);
+    },
+    saveChanges: async (upserts, removed) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("disk busy");
+      }
+      for (const m of upserts) stored.set(m.id, m);
+      for (const id of removed) stored.delete(id);
+    },
+  });
+  await queue.hydrate();
+  queue.add(change("a"));
+  await queue.saved();
+  queue.add(change("b"));
+  await queue.saved();
+  expect([...stored.keys()].sort()).toEqual(["a", "b"]);
+});
+
+test("saves held for storage confirm a write only after the read and its save", async () => {
+  const { store, load, saves } = slowStore();
+  const queue = new MutationQueue();
+  // The engine holds saves while its replica opens.
+  queue.holdSavesForStorage();
+  queue.add(change("early"));
+  let done = false;
+  const confirmed = queue.saved().then(() => {
+    done = true;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(done).toBe(false);
+  queue.attachPersistence(store);
+  const hydration = queue.hydrate();
+  load([]);
+  await hydration;
+  await confirmed;
+  expect(saves.at(-1)?.map((m) => m.id)).toEqual(["early"]);
+});
+
+test("released saves confirm at once when no storage comes", async () => {
+  const queue = new MutationQueue();
+  queue.holdSavesForStorage();
+  queue.add(change("memory only"));
+  queue.releaseSaves();
+  await queue.saved();
+  expect(queue.pending()).toHaveLength(1);
+});
+
+test("a write added before storage attaches is saved by the read", async () => {
+  const { store, load, saves } = slowStore();
+  const queue = new MutationQueue();
+  queue.add(change("before storage"));
+  queue.attachPersistence(store);
+  const hydration = queue.hydrate();
+  load([]);
+  await hydration;
+  await queue.saved();
+  expect(saves.at(-1)?.map((m) => m.id)).toEqual(["before storage"]);
+});
+
+test("writes made in the same millisecond keep their order through IndexedDB", async () => {
+  const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import("./persistence");
+  const db = new IndexedDBPersistence(`order-${crypto.randomUUID()}`);
+  await db.open();
+  const disk = new IndexedDBMutationPersistence(db);
+  const queue = new MutationQueue(disk);
+  await queue.hydrate();
+  const now = Date.now;
+  Date.now = () => 1_800_000_000_000;
+  const made: string[] = [];
+  try {
+    for (let i = 0; i < 20; i++) {
+      made.push(queue.add({ entity: "A", row_id: "r", kind: "update", data: { n: i } }));
+    }
+  } finally {
+    Date.now = now;
+  }
+  await queue.saved();
+  const reloaded = new MutationQueue(disk);
+  await reloaded.hydrate();
+  expect(reloaded.pending().map((m) => m.id)).toEqual(made);
+  db.connection?.close();
+});

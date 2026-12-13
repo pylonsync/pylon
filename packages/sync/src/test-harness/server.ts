@@ -571,6 +571,8 @@ export class TestServer {
 
   /** Send the next change broadcast as cut-off text. */
   corruptNextBroadcast = false;
+  /** Delta pulls report more pages without moving the cursor. */
+  stuckPulls = false;
 
   /** Replace the hook that runs before `/api/sync/pull` answers. */
   setBeforePull(hook: BeforePullHook | undefined): void {

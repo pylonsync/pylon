@@ -291,3 +291,25 @@ test("sync-ready that arrives while the fallback pull is out pulls again", async
   expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
   expect(cursorOf(env)).toBe(env.server.currentSeq());
 });
+
+test("a pull that stops before the last page does not lift the fence", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  // A cursor above 0, so later pulls are delta pulls.
+  env.server.insert("Todo", { id: "t0" });
+  await env.engine.start();
+  await env.flush();
+  env.server.stuckPulls = true;
+  env.server.corruptNextBroadcast = true;
+  env.server.insert("Todo", { id: "t1", title: "lost on the wire" });
+  await env.flush(50);
+  env.server.insert("Todo", { id: "t2", title: "later" });
+  await env.flush(50);
+  expect(env.engine.store.get("Todo", "t2")).toBeNull();
+  expect(cursorOf(env)).toBeLessThan(env.server.currentSeq() - 1);
+  env.server.stuckPulls = false;
+  await env.engine.pull();
+  await env.flush(50);
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+  expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
+});

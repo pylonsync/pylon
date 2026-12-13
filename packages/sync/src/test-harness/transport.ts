@@ -274,6 +274,12 @@ async function handle(
     }
     server.pullUrls.push(url);
     const since = Number(new URL(url, "http://test").searchParams.get("since") ?? "0");
+    if (server.stuckPulls && since > 0) {
+      return {
+        status: 200,
+        body: { changes: [], cursor: { last_seq: since }, has_more: true },
+      };
+    }
     if (server.snapshotMode) {
       const params = new URL(url, "http://test").searchParams;
       const after = params.get("snapshot_after");
