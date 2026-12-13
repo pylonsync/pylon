@@ -116,7 +116,7 @@ impl DurableObject for PylonSync {
 
     async fn fetch(&mut self, req: Request) -> Result<Response> {
         let mut req = req;
-        self.hydrate().await;
+        self.hydrate().await?;
         let path = req.path();
         let method = req.method();
         match (method, path.as_str()) {
@@ -136,7 +136,7 @@ impl DurableObject for PylonSync {
         ws: worker::WebSocket,
         msg: worker::WebSocketIncomingMessage,
     ) -> Result<()> {
-        self.hydrate().await;
+        self.hydrate().await?;
         let text = match msg {
             worker::WebSocketIncomingMessage::String(s) => s,
             worker::WebSocketIncomingMessage::Binary(_) => return Ok(()),
@@ -221,9 +221,12 @@ impl PylonSync {
     /// Restore filter, rings, and connection claims after a hibernation
     /// wake. Storage layout: `mf` (manifest payload string),
     /// `e:{seq:020}` (event JSON), `conn:{id}` (claims JSON).
-    async fn hydrate(&self) {
+    /// Load the DO's state from storage once per wake. A failed listing is
+    /// an error, and the request fails: serving it from empty state would
+    /// answer an old cursor as current.
+    async fn hydrate(&self) -> Result<()> {
         if *self.hydrated.borrow() {
-            return;
+            return Ok(());
         }
         // Flag flips only AFTER the awaited loads below complete — set
         // early and a concurrent handler could observe an empty ring /
@@ -234,10 +237,7 @@ impl PylonSync {
         if let Ok(Some(_)) = storage.get::<Option<String>>(DISABLED_KEY).await {
             *self.disabled.borrow_mut() = true;
         }
-        let ring_floor = match storage.get::<Option<u64>>(RING_FLOOR_KEY).await {
-            Ok(Some(floor)) => floor,
-            _ => 0,
-        };
+
         if let Ok(payload) = storage.get::<String>(MANIFEST_KEY).await {
             match RelayFilter::from_manifest_payload(&payload) {
                 Ok(f) => {
@@ -248,9 +248,8 @@ impl PylonSync {
                 Err(e) => worker::console_log!("[pylon-sync] stored manifest unusable: {e}"),
             }
         }
-        let Ok(map) = storage.list().await else {
-            return;
-        };
+        let map = storage.list().await?;
+        let ring_floor: RefCell<u64> = RefCell::new(0);
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
         let conns: RefCell<Vec<(String, RelayAuthClaims)>> = RefCell::new(Vec::new());
@@ -258,7 +257,11 @@ impl PylonSync {
             let Some(key_str) = key.as_string() else {
                 return;
             };
-            if parse_event_key(&key_str).is_some() {
+            if key_str == RING_FLOOR_KEY {
+                if let Ok(floor) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *ring_floor.borrow_mut() = floor;
+                }
+            } else if parse_event_key(&key_str).is_some() {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
                     if let Ok(ev) = serde_json::from_str::<ChangeEvent>(&s) {
                         events.borrow_mut().push(ev);
@@ -278,7 +281,7 @@ impl PylonSync {
                 }
             }
         });
-        *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor);
+        *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
             let mut conn_map = self.conns.borrow_mut();
@@ -287,6 +290,7 @@ impl PylonSync {
             }
         }
         *self.hydrated.borrow_mut() = true;
+        Ok(())
     }
 
     fn root_secret(&self) -> Option<String> {

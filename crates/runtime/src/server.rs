@@ -2203,6 +2203,10 @@ fn start_server(
     // write them, so the next process has them.
     crate::log_ring::flush();
 
+    // Stop the sync relay threads. Function runners can hold the change
+    // log after this server stops, and its relay state must not outlive it.
+    server_ctx.change_log.close_sinks();
+
     // Force-checkpoint the WAL so the next boot doesn't have to recover
     // any uncommitted journal pages. The wedge we hit on dev.db.jobs.db
     // came from skipping this step on abrupt termination — for graceful

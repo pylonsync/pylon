@@ -40,7 +40,7 @@
 //! A server whose read rules the relay cannot run sends `disable`
 //! instead of a manifest and ships no events ([`disable_relay`]).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -78,11 +78,12 @@ const REASSERT_INTERVAL: Duration = if cfg!(test) {
 /// ones, so clients reconnect and sync over the server's own socket.
 ///
 /// A background thread sends `disable` at start and every
-/// [`REASSERT_INTERVAL`] after, until this value is dropped. Attach it to
-/// the change log as a sink so it stops with the server; it ships no events.
+/// [`REASSERT_INTERVAL`] after, until [`ChangeLogSink::close`] or a drop.
+/// Attach it to the change log as a sink, so the server's shutdown stops
+/// it; it ships no events.
 #[derive(Debug)]
 pub struct RelayDisabler {
-    _stop: SyncSender<()>,
+    stop: std::sync::Mutex<Option<SyncSender<()>>>,
 }
 
 impl RelayDisabler {
@@ -106,12 +107,22 @@ impl RelayDisabler {
                 }
             })
             .expect("spawn pylon-sync-relay-disable thread");
-        Self { _stop: stop }
+        Self {
+            stop: std::sync::Mutex::new(Some(stop)),
+        }
     }
 }
 
 impl ChangeLogSink for RelayDisabler {
     fn push(&self, _event: &ChangeEvent) {}
+
+    fn close(&self) {
+        // Dropping the sender ends the thread's wait.
+        self.stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
 }
 
 #[derive(Clone)]
@@ -175,6 +186,9 @@ type Seal = dyn Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send
 
 pub struct SyncRelaySink {
     sender: SyncSender<ChangeEvent>,
+    /// Set by [`ChangeLogSink::close`]: the shipper sends what it holds,
+    /// then stops, and sends no more manifests.
+    closed: Arc<AtomicBool>,
     /// Prepares an event for the relay, which stores it: encrypted fields
     /// are sealed. An error drops the event.
     seal: Box<Seal>,
@@ -213,6 +227,10 @@ impl ChangeLogSink for SyncRelaySink {
             }
         }
     }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
 }
 
 impl SyncRelaySink {
@@ -231,10 +249,21 @@ impl SyncRelaySink {
         let failed = Arc::new(AtomicU64::new(0));
         let pushed_clone = Arc::clone(&pushed);
         let failed_clone = Arc::clone(&failed);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_clone = Arc::clone(&closed);
         let cfg_for_log = cfg.clone();
         thread::Builder::new()
             .name("pylon-sync-relay".into())
-            .spawn(move || run_shipper(rx, cfg, manifest_json, pushed_clone, failed_clone))
+            .spawn(move || {
+                run_shipper(
+                    rx,
+                    cfg,
+                    manifest_json,
+                    pushed_clone,
+                    failed_clone,
+                    closed_clone,
+                )
+            })
             .expect("spawn pylon-sync-relay thread");
         tracing::warn!(
             "[sync-relay] pushing change events to {} (app {})",
@@ -243,6 +272,7 @@ impl SyncRelaySink {
         );
         Arc::new(Self {
             sender: tx,
+            closed,
             seal: Box::new(seal),
             dropped,
             pushed,
@@ -323,6 +353,7 @@ fn run_shipper(
     manifest_json: String,
     pushed: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
 ) {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
@@ -376,12 +407,16 @@ fn run_shipper(
                 Err(_) => break,
             }
         }
+        let closing = closed.load(Ordering::SeqCst);
+        if closing && batch.is_empty() {
+            return;
+        }
         // A batch waiting on a failed manifest retries it in full. The
         // manifest is also sent again every `REASSERT_INTERVAL`, idle or
         // not, since a replica on another release can replace it or disable
         // the relay. That refresh tries once, so it cannot hold up the
         // batches behind it.
-        if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+        if !closing && manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
             manifest_ok = push_manifest(1);
             manifest_sent_at = Instant::now();
         }
@@ -787,14 +822,45 @@ mod tests {
             assert_eq!(body["reasons"][0], "Doc read rule uses exists()");
         }
 
-        // A server that stopped stops disabling the relay: another server
-        // for the same app may use it.
-        drop(disabler);
+        // A server that stopped stops disabling the relay, even while
+        // something else still holds its change log: another server for
+        // the same app may use the relay.
+        disabler.close();
         while captured.recv_timeout(Duration::from_millis(50)).is_ok() {}
         assert!(
             captured.recv_timeout(REASSERT_INTERVAL * 3).is_err(),
-            "a dropped disabler still sends disable"
+            "a closed disabler still sends disable"
         );
+        drop(disabler);
+    }
+
+    /// A closed shipper sends the events it holds, then no more manifests,
+    /// so a stopped server's manifest cannot replace another server's.
+    #[test]
+    fn a_closed_shipper_sends_no_more_manifests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "closed".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        expect_requests(&captured, 1);
+        sink.push(&customer_event("123-45-6789"));
+        sink.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.pushed.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the held batch was not sent");
+            thread::sleep(Duration::from_millis(10));
+        }
+        while captured.recv_timeout(Duration::from_millis(50)).is_ok() {}
+        assert!(
+            captured.recv_timeout(REASSERT_INTERVAL * 3).is_err(),
+            "a closed shipper still sends its manifest"
+        );
+        drop(sink);
     }
 
     /// A refresh that fails while a batch waits retries the manifest in

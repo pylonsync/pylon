@@ -158,16 +158,17 @@ impl RelayFilter {
 #[derive(Default)]
 pub struct EventRing {
     events: std::collections::VecDeque<ChangeEvent>,
-    /// Events at or below this seq were dropped by [`EventRing::clear`]:
-    /// a cursor below it cannot be served from the ring, and such events
-    /// are not accepted again.
+    /// Events at or below this seq may have been dropped by
+    /// [`EventRing::clear`]: a cursor below it cannot be served from the
+    /// ring. Events below it are still accepted and delivered live; a
+    /// replica can deliver an older seq after a newer one.
     floor: u64,
 }
 
 impl EventRing {
     pub fn hydrate(events: Vec<ChangeEvent>, floor: u64) -> Self {
         let mut events = events;
-        events.retain(|e| e.seq > floor);
+
         events.sort_by_key(|e| e.seq);
         let mut ring = Self {
             events: events.into(),
@@ -218,9 +219,7 @@ impl EventRing {
         if self.events.len() >= RING_CAPACITY && event.seq < self.oldest_seq() {
             return None;
         }
-        if event.seq <= self.floor {
-            return None;
-        }
+
         // Duplicate (machine retry re-push, or a peer echo).
         if self.events.iter().any(|e| e.seq == event.seq) {
             return None;
@@ -708,13 +707,14 @@ mod tests {
         assert!(ring.since(2).is_none(), "events 3-5 were dropped");
         assert!(ring.since(4).is_none(), "event 5 was dropped");
         assert_eq!(ring.since(5).map(|v| v.len()), Some(0));
-        assert!(ring.push(ev(4)).is_none(), "below the floor");
+        // A delayed event below the floor is still taken for live delivery.
+        assert!(ring.push(ev(4)).is_some());
         assert!(ring.push(ev(6)).is_some());
         assert_eq!(ring.since(5).unwrap()[0].seq, 6);
 
         // The floor survives a restart.
         let ring = EventRing::hydrate(vec![ev(4), ev(6)], 5);
         assert!(ring.since(4).is_none());
-        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.since(5).unwrap().len(), 1);
     }
 }

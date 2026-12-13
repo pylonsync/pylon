@@ -553,6 +553,11 @@ pub struct ChangeLog {
 /// (bounded-channel `try_send` and drop-on-full is the expected shape).
 pub trait ChangeLogSink: Send + Sync + std::fmt::Debug {
     fn push(&self, event: &ChangeEvent);
+
+    /// The server is shutting down: stop background work. Events pushed
+    /// before this call may still be sent. Called by
+    /// [`ChangeLog::close_sinks`].
+    fn close(&self) {}
 }
 
 /// Identity of the original mutation that completed an `op_id`. Used on
@@ -828,6 +833,14 @@ impl ChangeLog {
     /// Its events must be numbered by write transactions.
     pub fn has_store(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// Stop every sink's background work. The server calls this when it
+    /// shuts down; something else can hold the log after that.
+    pub fn close_sinks(&self) {
+        for sink in &self.sinks {
+            sink.close();
+        }
     }
 
     /// Lifetime token for non-persistent in-memory logs (`None` when backed by
