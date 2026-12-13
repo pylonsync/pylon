@@ -186,7 +186,8 @@ test("a failed read keeps no record of later writes", async () => {
   load(new Error("disk read failed"));
   await hydration;
   for (let i = 0; i < 100; i++) {
-    const id = queue.add(change(`w${i}`));
+    // Made here (no op_id), as the engine's own writes are.
+    const id = queue.add({ entity: "A", row_id: `w${i}`, kind: "delete" });
     queue.markApplied(id);
   }
   queue.clear();
@@ -516,4 +517,120 @@ test("overlapping saves keep queue order when the first fails", async () => {
   const reloaded = new MutationQueue(disk.store);
   await reloaded.hydrate();
   expect(reloaded.pending().map((m) => m.id)).toEqual([a, b]);
+});
+
+/** A delta store over a Map; write `n` (1-based) runs `before[n]` first
+ *  (a delay, or a throw). */
+function scriptedStore(before: Record<number, () => Promise<void>>): {
+  store: MutationQueuePersistence;
+  stored: Map<string, PendingMutation>;
+} {
+  const stored = new Map<string, PendingMutation>();
+  let writes = 0;
+  return {
+    stored,
+    store: {
+      loadAll: async () => [...stored.values()].map((m) => ({ ...m })),
+      saveAll: async (rows) => {
+        writes += 1;
+        await before[writes]?.();
+        stored.clear();
+        for (const m of rows) stored.set(m.id, m);
+      },
+      saveChanges: async (upserts, removed) => {
+        writes += 1;
+        await before[writes]?.();
+        for (const m of upserts) stored.set(m.id, m);
+        for (const id of removed) stored.delete(id);
+      },
+    },
+  };
+}
+
+const wait = (ms: number) => () => new Promise<void>((r) => setTimeout(r, ms));
+const fail = (ms: number) => async () => {
+  await new Promise((r) => setTimeout(r, ms));
+  throw new Error("disk busy");
+};
+const own = (row: string) => ({ entity: "A", row_id: row, kind: "delete" as const });
+
+test("a write made during a save is still saved after the engine stops", async () => {
+  const disk = scriptedStore({ 1: wait(30) });
+  const queue = new MutationQueue(disk.store);
+  const a = queue.add(own("a"));
+  const b = queue.add(own("b"));
+  queue.stop();
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual([a, b]);
+});
+
+test("a write made during a failed save is tried at once, not after the retry", async () => {
+  const disk = scriptedStore({ 1: fail(30) });
+  const queue = new MutationQueue(disk.store);
+  const a = queue.add(own("a"));
+  await new Promise((r) => setTimeout(r, 5));
+  const b = queue.add(own("b"));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual([a, b]);
+});
+
+test("a forwarded write applied before its save is removed from storage", async () => {
+  const disk = scriptedStore({ 1: wait(30) });
+  const queue = new MutationQueue(disk.store);
+  queue.add(own("busy"));
+  // Another tab stored this write and forwarded it.
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  disk.stored.set("mut_other_tab", { id: "mut_other_tab", change: forwarded, status: "pending" });
+  queue.add(forwarded);
+  queue.markApplied("mut_other_tab");
+  queue.clear();
+  await queue.saved();
+  expect(disk.stored.has("mut_other_tab")).toBe(false);
+});
+
+test("a wipe that lands after the backend changes does not unlock the new backend", async () => {
+  const first = scriptedStore({ 1: wait(30) });
+  const second = scriptedStore({});
+  second.stored.set("theirs", { id: "theirs", change: own("theirs"), status: "pending" });
+  const queue = new MutationQueue(first.store);
+  queue.clearAll();
+  await new Promise((r) => setTimeout(r, 5));
+  queue.attachPersistence({ ...second.store, saveChanges: undefined });
+  await new Promise((r) => setTimeout(r, 50));
+  queue.add(own("new"));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(second.stored.has("theirs")).toBe(true);
+});
+
+test("saved() returns once the caller's own changes are saved", async () => {
+  const disk = scriptedStore({ 1: wait(30), 2: wait(400) });
+  const queue = new MutationQueue(disk.store);
+  queue.add(own("a"));
+  const started = Date.now();
+  const first = queue.saved();
+  await new Promise((r) => setTimeout(r, 5));
+  queue.add(own("b"));
+  await first;
+  expect(Date.now() - started).toBeLessThan(200);
+});
+
+test("a wipe keeps a write another tab made in the same millisecond after it", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const now = Date.now;
+  Date.now = () => 1_800_000_000_000;
+  try {
+    disk.fail(1);
+    queue.clearAll();
+    await queue.saved();
+    disk.stored.set("other tab", {
+      id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
+    });
+  } finally {
+    Date.now = now;
+  }
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["other tab"]);
 });
