@@ -303,7 +303,7 @@ test("hydration preserves live entry identity and deduplicates stored IDs in ord
   queue.add(makeChange("live"));
   const live = queue.get("live");
   release([
-    { id: "live", change: makeChange("live"), status: "failed" },
+    { id: "live", change: makeChange("live"), status: "pending" },
     { id: "saved", change: makeChange("saved"), status: "pending" },
     { id: "saved", change: makeChange("saved"), status: "failed" },
   ]);
