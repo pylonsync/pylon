@@ -362,6 +362,8 @@ iOS suspends an app a few seconds after it goes to the background, and its socke
 - **Coming back:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
 - **Network back:** when the device goes from no network to a network, the engine connects again at once.
 
+An app launched in the background (background app refresh, a silent push) starts in the background state and opens no live connection. While the app is in the background, the engine makes no automatic retries; `syncNow()` still runs.
+
 This is on by default on iOS, iPadOS, tvOS, visionOS and watchOS. To call the steps yourself, turn it off:
 
 ```swift

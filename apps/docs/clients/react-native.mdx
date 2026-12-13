@@ -87,7 +87,7 @@ const engine = createSyncEngine("https://your-app.com", {
 Now:
 
 - The replica snapshot + cursor are persisted to AsyncStorage (durable across cold launches)
-- The mutation queue is persisted (offline writes survive app kill)
+- Queued writes are saved to AsyncStorage, apart from the replica rows, and survive an app kill
 - App startup hydrates from the persisted replica first, then catches up via pull
 
 The RN replica persistence mirrors the crash-safety model of the web client's IndexedDB path. The engine writes the replica before the cursor advances. A crash mid-pull cannot leave the cursor ahead of durable state.
@@ -111,7 +111,7 @@ The sync engine continues to work offline — mutations queue locally and ship w
 
 `init()` connects the sync engine to `AppState` and NetInfo:
 
-- **Background:** the engine sends queued writes and closes the live connection. iOS gives a backgrounded app a few seconds before it suspends it; writes that do not finish stay queued on disk.
+- **Background:** the engine sends queued writes and closes the live connection. `useSyncStatus()` reports `offline`. An app launched in the background (a background task or a silent push) starts in this state. iOS gives a backgrounded app a few seconds before it suspends it; writes that do not finish stay queued on disk.
 - **Foreground:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
 - **Network back:** when NetInfo reports a connection after none, the engine connects again at once.
 
@@ -121,7 +121,7 @@ To call the steps yourself, pass `followsAppLifecycle: false` to `init()` and ca
 
 ### Sync while the app is in the background
 
-The engine does not sync while the app is suspended. To refresh data from a background fetch task or a silent push, call `db.sync.syncNow()`. It sends queued writes and pulls once, and resolves `true` when the pull succeeded and no write is still waiting.
+The engine does not sync while the app is suspended. To refresh data from a background fetch task or a silent push, call `db.sync.syncNow()`. It waits for a startup still in progress, sends queued writes, and pulls once. It resolves `true` when the pull reached the server and succeeded and no write is still waiting.
 
 ```ts
 import * as BackgroundTask from "expo-background-task";

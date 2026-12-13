@@ -295,6 +295,8 @@ On startup, the engine loads every entity row and the cursor, then catches up vi
 
 For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
 
+A custom `ReplicaPersistence` stores queued writes when it implements `mutationPersistence()`, which returns a `MutationQueuePersistence` (`saveAll` and `loadAll`). Without it, queued writes stay in memory and an app kill loses them. `AsyncStorageReplicaPersistence` implements it.
+
 ## Resetting
 
 ```typescript

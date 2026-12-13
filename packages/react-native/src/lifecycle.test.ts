@@ -7,8 +7,12 @@ let appStateListener: ((state: string) => void) | null = null;
 let netListener: ((state: { isConnected: boolean | null }) => void) | null = null;
 let removed = 0;
 
+let currentState = "active";
 mock.module("react-native", () => ({
   AppState: {
+    get currentState() {
+      return currentState;
+    },
     addEventListener: (_: string, fn: (state: string) => void) => {
       appStateListener = fn;
       return { remove: () => void (removed += 1) };
@@ -48,4 +52,19 @@ test("app state and network changes drive the engine", () => {
 
   stop();
   expect(removed).toBe(2);
+});
+
+test("an app that starts in the background puts the engine there", () => {
+  currentState = "background";
+  const calls: string[] = [];
+  const stop = followAppLifecycle({
+    enterBackground: async () => void calls.push("background"),
+    enterForeground: async () => void calls.push("foreground"),
+    networkBecameAvailable: () => void calls.push("network"),
+  });
+  expect(calls).toEqual(["background"]);
+  appStateListener!("active");
+  expect(calls).toEqual(["background", "foreground"]);
+  stop();
+  currentState = "active";
 });

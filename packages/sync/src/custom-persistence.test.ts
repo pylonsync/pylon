@@ -13,6 +13,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   SyncEngine,
+  type MutationQueuePersistence,
+  type PendingMutation,
   type ReplicaPersistence,
   type Row,
   type SyncCursor,
@@ -63,6 +65,20 @@ class MemoryPersistence implements ReplicaPersistence {
     this.entities.clear();
     this.cursor = null;
     return true;
+  }
+}
+
+/** An adapter that also stores queued writes. */
+class MemoryPersistenceWithQueue extends MemoryPersistence {
+  queued: PendingMutation[] = [];
+
+  mutationPersistence(): MutationQueuePersistence {
+    return {
+      saveAll: async (mutations) => {
+        this.queued = mutations.map((m) => ({ ...m }));
+      },
+      loadAll: async () => this.queued.map((m) => ({ ...m })),
+    };
   }
 }
 
@@ -142,4 +158,22 @@ test("applied changes persist through the adapter", async () => {
   engine = makeEngine(mem);
   await engine.start();
   expect(engine.store.list("Workout").some((r) => r.id === "w9")).toBe(true);
+});
+
+test("queued writes survive a restart through the adapter", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  await engine.insert("Workout", { title: "Offline Session" });
+  expect(engine.pendingCount()).toBe(1);
+  expect(mem.queued.length).toBe(1);
+
+  // The OS kills the app; the next launch is offline too.
+  await engine.stop();
+  engine = makeEngine(mem);
+  await engine.start();
+  expect(engine.pendingCount()).toBe(1);
+  expect(engine.store.list("Workout").some((r) => r.title === "Offline Session")).toBe(true);
 });

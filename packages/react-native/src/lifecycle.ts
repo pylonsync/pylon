@@ -30,6 +30,10 @@ export function followAppLifecycle(engine: LifecycleEngine): () => void {
     if (connected === false && now) engine.networkBecameAvailable();
     connected = now;
   });
+  // A listener gets changes only. An app launched in the background (a
+  // background task, a silent push), or one that went there during
+  // startup, is already there.
+  if (AppState.currentState === "background") void engine.enterBackground();
   return () => {
     appState.remove();
     unsubscribeNetwork();

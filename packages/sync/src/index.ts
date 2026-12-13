@@ -1185,8 +1185,18 @@ export class SyncEngine {
   }
 
   /** Start the sync engine. Loads persisted data, pulls updates, then connects for real-time. */
-  async start(): Promise<void> {
-    if (this.running) return;
+  start(): Promise<void> {
+    if (this.running) return this.starting ?? Promise.resolve();
+    this.starting = this.startInner();
+    return this.starting;
+  }
+
+  /** The startup run by the last `start()`, for callers that need it done. */
+  private starting: Promise<void> | null = null;
+  /** Leader pulls that finished cleanly. `syncNow()` compares it. */
+  private completedPulls = 0;
+
+  private async startInner(): Promise<void> {
     this.running = true;
     this.setConnectionStatus("connecting");
     warnIfMisconfigured(this.config.baseUrl);
@@ -1303,17 +1313,19 @@ export class SyncEngine {
           const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import(
             "./persistence"
           );
-          // The durable mutation queue rides the IDB connection; a custom
-          // ReplicaPersistence (RN/Tauri) doesn't carry one, so the queue
-          // stays in-memory there — pending offline writes survive within
-          // the session but not across a force-kill. Durable queues for
-          // custom adapters are a follow-up (MutationQueuePersistence is
-          // already an interface).
-          if (persistence instanceof IndexedDBPersistence) {
-            const mqPersistence = new IndexedDBMutationPersistence(persistence);
+          // The queue is stored with the IndexedDB replica, or by the
+          // adapter's own `mutationPersistence()`. An adapter without one
+          // keeps queued writes in memory only.
+          const mqPersistence =
+            persistence instanceof IndexedDBPersistence
+              ? new IndexedDBMutationPersistence(persistence)
+              : (persistence.mutationPersistence?.() ?? null);
+          if (mqPersistence) {
             this.mutations.attachPersistence(mqPersistence);
             await this.mutations.hydrate();
             this.reapplyPendingWrites();
+          }
+          if (persistence instanceof IndexedDBPersistence) {
             // Queued files live in their own database (see upload-queue.ts).
             await this.uploads.attachStore(new IndexedDBUploadStore(this.config.appName));
           }
@@ -2309,6 +2321,10 @@ export class SyncEngine {
     this.suspended = true;
     this.transport?.stop();
     this.cancelPullRetry();
+    // The server can change rows while the connection is closed; on
+    // return the automatic reconcile runs if it is due.
+    this.offlineSinceMatch = true;
+    this.setConnectionStatus("offline");
     if (this.mutations.pending().length > 0) await this.push();
   }
 
@@ -2319,6 +2335,7 @@ export class SyncEngine {
   async enterForeground(): Promise<void> {
     if (!this.running || !this.suspended) return;
     this.suspended = false;
+    this.setConnectionStatus("connecting");
     await this.refreshResolvedSession();
     await this.pull();
     if (this.mutations.pending().length > 0) await this.push();
@@ -2338,20 +2355,24 @@ export class SyncEngine {
 
   /**
    * Send queued writes and pull once. For work the app runs while in the
-   * background (a background fetch task or a silent push). Resolves
-   * `true` when the pull succeeded and no write is still waiting.
+   * background (a background fetch task or a silent push). Waits for a
+   * startup still in progress. Resolves `true` when a pull reached the
+   * server and succeeded and no write is still waiting.
    */
   async syncNow(): Promise<boolean> {
+    await this.starting?.catch(() => {});
     if (!this.running) return false;
     if (this.mutations.pending().length > 0) await this.push();
+    const before = this.completedPulls;
     await this.pull();
-    return !this.catchUpRequired && this.mutations.pending().length === 0;
+    return this.completedPulls > before && this.mutations.pending().length === 0;
   }
 
   /** Stop the sync engine. */
   stop(): void {
     this.running = false;
     this.suspended = false;
+    this.starting = null;
     this.cancelPendingReconcile();
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
@@ -2928,6 +2949,7 @@ export class SyncEngine {
         if (held.length > 0) await this.enqueueApply(held);
       }
       this.pullFailureCount = 0;
+      this.completedPulls += 1;
       if (startedFromZero) {
         this.recoveryGeneration += 1;
       }
@@ -4080,6 +4102,8 @@ export class SyncEngine {
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
     this.identityRetryTimer = setTimeout(() => {
       this.identityRetryTimer = null;
+      // enterForeground() refreshes the session.
+      if (this.suspended) return;
       void this.refreshResolvedSession().then(() => {
         if (this.identityPending || !this.session.hasObserved()) {
           this.scheduleIdentityRetry();
@@ -4850,18 +4874,19 @@ export class SyncEngine {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
       this.pushRetryTimer = null;
-      if (this.running) void this.push();
+      // A backgrounded engine pushes on foreground or from syncNow().
+      if (this.running && !this.suspended) void this.push();
     }, ms);
     this.pushRetryTimer = timer;
     this.retryTimers.add(timer);
   }
 
-  /** Run `fn` after `ms` unless the engine stops first. A retry from a
-   *  stopped engine would otherwise still reach the network. */
+  /** Run `fn` after `ms` unless the engine stops or goes to the
+   *  background first. */
   private later(ms: number, fn: () => void): void {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
-      if (this.running) fn();
+      if (this.running && !this.suspended) fn();
     }, ms);
     this.retryTimers.add(timer);
   }

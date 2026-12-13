@@ -39,6 +39,11 @@ export interface ReplicaPersistence {
    * at once; without it the engine writes row by row, then the cursor.
    */
   saveBatch?(changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean>;
+  /**
+   * Optional: where to store queued writes, so they survive a restart.
+   * `IndexedDBPersistence` stores them in its own database instead.
+   */
+  mutationPersistence?(): MutationQueuePersistence;
 }
 
 // ---------------------------------------------------------------------------
