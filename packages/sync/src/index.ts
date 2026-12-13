@@ -3201,8 +3201,12 @@ export class SyncEngine {
       } else {
         // This pull started before the frame that set the fence, so it
         // may not hold that frame's change. The held events stay in the
-        // log for the pull that lifts the fence.
+        // log for the next pull, which lifts the fence. It starts after
+        // this one ends: a pull() call now would return this pull.
         this.pullHold = null;
+        this.later(0, () => {
+          if (this.running && !this.suspended) void this.pull();
+        });
       }
       this.pullFailureCount = 0;
       this.lastSucceededPullStart = Math.max(this.lastSucceededPullStart, pullStart);

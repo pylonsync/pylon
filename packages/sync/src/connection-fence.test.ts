@@ -313,3 +313,36 @@ test("a pull that stops before the last page does not lift the fence", async () 
   expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
   expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
 });
+
+test("a pull already out when the connection pull fails is followed by one that lifts the fence", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const registration = gate();
+  env.server.registrationGate = registration.promise;
+  await env.engine.start();
+  await env.flush();
+  // The connection's pull fails. Another pull starts before the failure
+  // is handled (and cancels the failed pull's retry); it reads the log
+  // slowly.
+  const engine = env.engine as unknown as {
+    pullStartedAfter: (mark: number, live: () => boolean) => Promise<boolean>;
+  };
+  const inner = engine.pullStartedAfter.bind(env.engine);
+  const slowPull = gate();
+  engine.pullStartedAfter = async (mark, live) => {
+    engine.pullStartedAfter = inner;
+    const ok = await inner(mark, live);
+    onPull(env!, 1, () => slowPull.promise);
+    void env!.engine.pull();
+    await new Promise((r) => setTimeout(r, 10));
+    return ok;
+  };
+  env.server.primeNextPullStatus(503);
+  registration.open();
+  await env.flush(50);
+  slowPull.open();
+  await env.flush(50);
+  env.server.insert("Todo", { id: "t1", title: "live" });
+  await env.flush(50);
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+});

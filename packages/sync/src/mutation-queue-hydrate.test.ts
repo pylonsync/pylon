@@ -216,7 +216,8 @@ test("a failed delta write is written again by the next save", async () => {
   await queue.saved();
   queue.add(change("b"));
   await queue.saved();
-  expect([...stored.keys()].sort()).toEqual(["a", "b"]);
+  // Queue order: the older write first.
+  expect([...stored.keys()]).toEqual(["a", "b"]);
 });
 
 test("saves held for storage confirm a write only after the read and its save", async () => {
@@ -282,4 +283,117 @@ test("writes made in the same millisecond keep their order through IndexedDB", a
   await reloaded.hydrate();
   expect(reloaded.pending().map((m) => m.id)).toEqual(made);
   db.connection?.close();
+});
+
+/** A delta store over a Map (insertion order); `fail` fails the next
+ *  `n` writes. */
+function mapStore(): {
+  store: MutationQueuePersistence;
+  stored: Map<string, PendingMutation>;
+  fail: (n: number) => void;
+  writes: () => number;
+} {
+  const stored = new Map<string, PendingMutation>();
+  let failures = 0;
+  let writes = 0;
+  const check = () => {
+    writes += 1;
+    if (failures > 0) {
+      failures -= 1;
+      throw new Error("disk busy");
+    }
+  };
+  return {
+    stored,
+    fail: (n) => {
+      failures = n;
+    },
+    writes: () => writes,
+    store: {
+      loadAll: async () => [...stored.values()].map((m) => ({ ...m })),
+      saveAll: async (rows) => {
+        check();
+        stored.clear();
+        for (const m of rows) stored.set(m.id, m);
+      },
+      saveChanges: async (upserts, removed) => {
+        check();
+        for (const m of upserts) stored.set(m.id, m);
+        for (const id of removed) stored.delete(id);
+      },
+    },
+  };
+}
+
+test("a failed save is retried without another write", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  disk.fail(1);
+  queue.add(change("a"));
+  await queue.saved();
+  expect(disk.stored.size).toBe(0);
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["a"]);
+});
+
+test("a failed wipe is retried without deleting a write stored since", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  queue.add(change("old user"));
+  await queue.saved();
+  disk.fail(1);
+  queue.clearAll();
+  await queue.saved();
+  // Another tab stores a write before the retry.
+  disk.stored.set("other tab", { id: "other tab", change: change("other tab"), status: "pending" });
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["other tab"]);
+});
+
+test("the read does not write back entries that are already stored", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  queue.add(change("a"));
+  await queue.saved();
+  const before = disk.writes();
+  // A restart of the same queue.
+  queue.holdSavesForStorage();
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(disk.writes()).toBe(before);
+});
+
+test("a write removed while saves are held stays removed after the read", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const id = queue.add(change("dismissed"));
+  await queue.saved();
+  queue.holdSavesForStorage();
+  queue.remove(id);
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(queue.get(id)).toBeUndefined();
+  expect(disk.stored.has(id)).toBe(false);
+});
+
+test("released saves stay blocked for a backend that was never read", async () => {
+  const disk = mapStore();
+  disk.stored.set("stored", { id: "stored", change: change("stored"), status: "pending" });
+  const queue = new MutationQueue();
+  queue.attachPersistence({ ...disk.store, loadAll: async () => Promise.reject(new Error("read failed")) });
+  await queue.hydrate();
+  // A later start fails before it reads the queue again.
+  queue.holdSavesForStorage();
+  queue.releaseSaves();
+  queue.add(change("new"));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["stored"]);
 });
