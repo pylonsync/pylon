@@ -8,7 +8,7 @@ description: "Use @pylonsync/react-native with an Expo SQLite offline replica an
 - **AsyncStorage-backed durable replica:** the local sync replica survives app kills (via `AsyncStorageReplicaPersistence`, enabled by default)
 - **AsyncStorage bridge:** auth tokens + client id persist correctly on iOS / Android
 - **`useNetworkStatus`** hook for offline-aware UI
-- **Foreground/background lifecycle handling:** sync pauses when backgrounded, catches up on resume
+- **App lifecycle:** the live connection closes in the background and reconnects on resume
 
 ## Install
 
@@ -109,14 +109,34 @@ The sync engine continues to work offline — mutations queue locally and ship w
 
 ## Foreground / background
 
-The engine listens for `AppState` changes:
+`init()` connects the sync engine to `AppState` and NetInfo:
 
-- **Background** → pause WebSocket; mutations still queue locally
-- **Foreground** → reconnect, pull missed changes, drain the queue
+- **Background:** the engine sends queued writes and closes the live connection. iOS gives a backgrounded app a few seconds before it suspends it; writes that do not finish stay queued on disk.
+- **Foreground:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
+- **Network back:** when NetInfo reports a connection after none, the engine connects again at once.
 
-Subscriptions to multiplayer shards close on background and re-subscribe on foreground (with the `crdt-subscribe` re-send the engine does on every reconnect, so binary CRDT frames keep arriving).
+The iOS `inactive` state (app switcher, incoming call) is not a background and changes nothing. On reconnect the engine sends `crdt-subscribe` again for open CRDT documents.
 
-For long-lived background sync (e.g. push-notification-triggered fetch), use the standalone `engine.pull()` from your background task handler.
+To call the steps yourself, pass `followsAppLifecycle: false` to `init()` and call `db.sync.enterBackground()`, `db.sync.enterForeground()` and `db.sync.networkBecameAvailable()`.
+
+### Sync while the app is in the background
+
+The engine does not sync while the app is suspended. To refresh data from a background fetch task or a silent push, call `db.sync.syncNow()`. It sends queued writes and pulls once, and resolves `true` when the pull succeeded and no write is still waiting.
+
+```ts
+import * as BackgroundTask from "expo-background-task";
+import * as TaskManager from "expo-task-manager";
+import { db } from "@pylonsync/react-native";
+
+TaskManager.defineTask("pylon-sync", async () => {
+  const ok = await db.sync.syncNow();
+  return ok
+    ? BackgroundTask.BackgroundTaskResult.Success
+    : BackgroundTask.BackgroundTaskResult.Failed;
+});
+```
+
+The operating system decides when a background task runs.
 
 ## Higher-level offline store
 

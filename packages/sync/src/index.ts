@@ -660,6 +660,12 @@ export class SyncEngine {
   private catchUpRequired = false;
 
   /**
+   * Between `enterBackground()` and `enterForeground()`: the live
+   * connection is closed and does not reconnect.
+   */
+  private suspended = false;
+
+  /**
    * Serialized channel for outbound network ops (pull, push, reconcile,
    * refresh, resetReplica). Replaces the per-op `inFlightX` mutexes +
    * the fire-and-forget `void refreshResolvedSession()` calls that used
@@ -1964,13 +1970,7 @@ export class SyncEngine {
       return;
     }
     if (this.onlineHandler) return;
-    this.onlineHandler = () => {
-      if (!this.running) return;
-      // Network returned (cellular/Wi-Fi handoff or airplane mode off):
-      // probe any open WS immediately (or wake a backoff sleep) and pull.
-      this.transport?.probe?.();
-      void this.pull();
-    };
+    this.onlineHandler = () => this.networkBecameAvailable();
     window.addEventListener("online", this.onlineHandler);
   }
 
@@ -2297,9 +2297,61 @@ export class SyncEngine {
     });
   }
 
+  /**
+   * The app is going to the background (React Native `AppState`
+   * "background"). Closes the live connection, cancels a pending pull
+   * retry, and sends queued writes. The connection stays closed until
+   * `enterForeground()`. `@pylonsync/react-native` calls this for you.
+   * Parity with the Swift engine's `enterBackground()`.
+   */
+  async enterBackground(): Promise<void> {
+    if (!this.running || this.suspended) return;
+    this.suspended = true;
+    this.transport?.stop();
+    this.cancelPullRetry();
+    if (this.mutations.pending().length > 0) await this.push();
+  }
+
+  /**
+   * The app is back in the foreground. Pulls what changed while it was
+   * away, sends queued writes, and connects again at once.
+   */
+  async enterForeground(): Promise<void> {
+    if (!this.running || !this.suspended) return;
+    this.suspended = false;
+    await this.refreshResolvedSession();
+    await this.pull();
+    if (this.mutations.pending().length > 0) await this.push();
+    if (this.running && !this.suspended) this.transport?.start();
+  }
+
+  /**
+   * The network came back: check the live connection at once (or end a
+   * reconnect backoff) and pull. Browsers call this on `online`;
+   * `@pylonsync/react-native` calls it from NetInfo.
+   */
+  networkBecameAvailable(): void {
+    if (!this.running || this.suspended) return;
+    this.transport?.probe?.();
+    void this.pull();
+  }
+
+  /**
+   * Send queued writes and pull once. For work the app runs while in the
+   * background (a background fetch task or a silent push). Resolves
+   * `true` when the pull succeeded and no write is still waiting.
+   */
+  async syncNow(): Promise<boolean> {
+    if (!this.running) return false;
+    if (this.mutations.pending().length > 0) await this.push();
+    await this.pull();
+    return !this.catchUpRequired && this.mutations.pending().length === 0;
+  }
+
   /** Stop the sync engine. */
   stop(): void {
     this.running = false;
+    this.suspended = false;
     this.cancelPendingReconcile();
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
@@ -4757,7 +4809,7 @@ export class SyncEngine {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
       this.pullRetryTimer = null;
-      if (this.running) void this.pull();
+      if (this.running && !this.suspended) void this.pull();
     }, ms);
     this.pullRetryTimer = timer;
     this.retryTimers.add(timer);
@@ -5439,7 +5491,8 @@ export class SyncEngine {
       pollIntervalMs: this.config.pollInterval,
       getToken: () => this.currentToken() ?? undefined,
       isLeader: () => this.isMultiTabLeader,
-      isRunning: () => this.running,
+      // A backgrounded engine reconnects nothing until enterForeground().
+      isRunning: () => this.running && !this.suspended,
       onChangeEvent: (ev) => {
         void this.enqueueApply([ev]);
       },
