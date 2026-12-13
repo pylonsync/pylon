@@ -204,6 +204,7 @@ test("reconcile single-row fallback stops if reset happens during persistence", 
 test("1000 queued writes and acknowledgements persist linear entry counts", async () => {
   const persistence = new IndexedDBMutationPersistence(await disk());
   const queue = new MutationQueue(persistence);
+  await queue.hydrate();
   const saveChanges = persistence.saveChanges.bind(persistence);
   let puts = 0;
   let deletes = 0;
@@ -236,6 +237,7 @@ test("1000 queued writes and acknowledgements persist linear entry counts", asyn
 test("incremental writes preserve failures and owners across hydration and reset", async () => {
   const persistence = new IndexedDBMutationPersistence(await disk());
   const queue = new MutationQueue(persistence);
+  await queue.hydrate();
   const failed = queue.add({ entity: "A", row_id: "1", kind: "delete" }, { id: "1" }, undefined, true);
   const pending = queue.add({ entity: "A", row_id: "2", kind: "delete" }, null, undefined, true);
   queue.stampPendingOwner("owner-1");

@@ -279,7 +279,9 @@ describe("pending writes after a reload", () => {
     await disk.saveRow("Knock", "k-old", { id: "k-old", door: "1", outcome: "no answer" });
     const { IndexedDBMutationPersistence } = await import("./persistence");
     const now = Date.now();
-    await new IndexedDBMutationPersistence(disk).saveAll([
+    const seed = new IndexedDBMutationPersistence(disk);
+    await seed.claim();
+    await seed.saveAll([
       {
         id: "op-insert",
         change: { entity: "Knock", row_id: "k-new", kind: "insert", data: { id: "k-new", door: "2", outcome: "sold" }, op_id: "op-insert" },

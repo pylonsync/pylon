@@ -109,7 +109,9 @@ describe("mutation owner and the bearer token", () => {
     await disk.open();
     await disk.saveIdentity("u1");
     await disk.saveCursor({ last_seq: 1 });
-    await new IndexedDBMutationPersistence(disk).saveAll([
+    const seed = new IndexedDBMutationPersistence(disk);
+    await seed.claim();
+    await seed.saveAll([
       {
         id: "op-1",
         change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, op_id: "op-1" },

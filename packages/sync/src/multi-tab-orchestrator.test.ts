@@ -33,6 +33,7 @@ function makeRig(opts: { isLeader?: boolean } = {}) {
       onResetReceived: record("reset"),
       onSessionReceived: record("session"),
       onMutationsForwarded: record("mutationsForwarded"),
+      onMutationsStored: record("mutationsStored"),
       onMutationsAcked: record("mutationsAcked"),
       onMutationsFailed: record("mutationsFailed"),
       onMutationsQueued: record("mutationsQueued"),

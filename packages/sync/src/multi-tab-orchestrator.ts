@@ -81,6 +81,9 @@ export interface MultiTabOrchestratorHooks {
   /** Follower → leader: ops the follower wants pushed. Only fires
    *  when this tab is leader. */
   onMutationsForwarded(ops: PendingMutation[]): void;
+  /** Leader → follower: op_ids the leader has saved in the stored
+   *  queue. */
+  onMutationsStored(opIds: string[]): void;
   /** Leader → follower: op_ids that were successfully pushed. */
   onMutationsAcked(opIds: string[]): void;
   /** Leader → follower: op_ids that failed server-side validation. */
@@ -408,6 +411,11 @@ export class MultiTabOrchestrator {
         if (!this._isLeader) return;
         const ops = msg.ops as PendingMutation[] | undefined;
         if (Array.isArray(ops)) this.hooks.onMutationsForwarded(ops);
+        break;
+      }
+      case "mutations-stored": {
+        const opIds = msg.opIds as string[] | undefined;
+        if (Array.isArray(opIds)) this.hooks.onMutationsStored(opIds);
         break;
       }
       case "mutations-acked": {

@@ -23,6 +23,7 @@ import {
   toOutboxItem,
   type Outbox,
   type OutboxItem,
+  type MutationQueuePersistence,
   type PendingMutation,
 } from "./mutation-queue";
 import { MultiTabOrchestrator } from "./multi-tab-orchestrator";
@@ -85,6 +86,7 @@ export {
   MutationQueue,
   MutationRejectedError,
   type MutationQueuePersistence,
+  QueueWriterChangedError,
   type Outbox,
   type OutboxItem,
   type PendingMutation,
@@ -1130,6 +1132,7 @@ export class SyncEngine {
     this.store = new LocalStore();
     this.mutations = new MutationQueue();
     this.mutations.setChangeListener(() => this.store.notify(OUTBOX_CHANNEL));
+    this.mutations.setStorageLostListener(() => this.onQueueStorageLost());
     this.uploads = new UploadManager(
       {
         transport: () => ({
@@ -1180,6 +1183,7 @@ export class SyncEngine {
     // promote/demote) only matter when multiTab is enabled.
     if (this.config.multiTab === false) {
       this.isMultiTabLeader = true;
+      this.queueWriter = true;
     }
     // Dev HUD hook: in dev (the server injects `__PYLON_DEV__` into the page),
     // publish a tiny read-only status probe the floating dev overlay polls for
@@ -1254,7 +1258,7 @@ export class SyncEngine {
     // queue is read, so it cannot replace what another engine stored.
     this.mutations.holdSavesForStorage();
     this.mutations.resume();
-    let queueStored = false;
+    this.queueStorage = null;
     if (shouldPersist) {
       try {
         if (this.config.persistence) {
@@ -1347,15 +1351,10 @@ export class SyncEngine {
           return persistChange(persistence, change);
         };
 
-        // Hydrate the mutation queue from disk. Any offline writes
-        // queued before the tab was closed come back as pending here.
-        //
-        // Invariant: hydrated offline mutations reach the server
-        // before reconcile inspects local state. Test:
-        // `hydrated_offline_mutations_survive_startup_reconcile`.
-        // Without an explicit push here, WS-only mode (no polling)
-        // would let pull+reconcile sweep the optimistic ghosts before
-        // push() ever fires.
+        // The mutation queue's backend. The leader reads it after the
+        // election (`takeQueueStorage`): offline writes queued before the
+        // tab was closed come back as pending, and are pushed before the
+        // first pull, so reconcile cannot sweep their optimistic rows.
         try {
           const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import(
             "./persistence"
@@ -1367,26 +1366,12 @@ export class SyncEngine {
             persistence instanceof IndexedDBPersistence
               ? new IndexedDBMutationPersistence(persistence)
               : (persistence.mutationPersistence?.() ?? null);
-          if (mqPersistence) {
-            this.mutations.attachPersistence(mqPersistence);
-            // Writes another tab saw rejected: undo them here too.
-            for (const m of await this.mutations.hydrate()) this.rollBackRejected(m);
-            queueStored = true;
-            this.reapplyPendingWrites();
-          }
+          // Read and written after the election, by the leader only.
+          this.queueStorage = mqPersistence;
           if (persistence instanceof IndexedDBPersistence) {
             // Queued files live in their own database (see upload-queue.ts).
             await this.uploads.attachStore(new IndexedDBUploadStore(this.config.appName));
           }
-          // The hydrated offline writes are drained in the leader path
-          // below (after `initMultiTab` settles), NOT here. We're still
-          // pre-election at this point, so `isMultiTabLeader` is false
-          // and a push() now would hit the follower branch — broadcasting
-          // the batch to a not-yet-constructed orchestrator (a silent
-          // no-op) and stranding every offline write until an unrelated
-          // mutation happened to fire push() again. The drain moved to
-          // the leader path so it runs once we actually own the network.
-          // Test: `hydrated offline writes are pushed once leader-elected`.
         } catch {
           // Queue persistence optional — memory-only still works.
         }
@@ -1394,7 +1379,6 @@ export class SyncEngine {
         // IndexedDB not available — continue without persistence.
       }
     }
-    if (!queueStored) this.mutations.releaseSaves();
     // Always flip `_hydrated` true by this point — even when persist
     // was off or IndexedDB threw. useQuery's loading semantics depend
     // on it; leaving false would pin every app with persist:false
@@ -1419,6 +1403,21 @@ export class SyncEngine {
     await electionPromise;
 
     if (!this.isMultiTabLeader) {
+      // The leader writes the stored queue; this tab's writes stay in
+      // memory until the leader confirms it saved them.
+      this.queueWriter = false;
+      void this.mutations.detachPersistence();
+      this.mutations.releaseSaves();
+      // Show the writes waiting in the stored queue, as the leader does.
+      // They go to the leader with this tab's own writes below.
+      if (this.queueStorage) {
+        try {
+          this.mutations.mirror(await this.queueStorage.loadAll());
+          this.reapplyPendingWrites();
+        } catch {
+          // They show once the leader's pushes apply.
+        }
+      }
       // Follower path: rely on the leader's broadcasts for session +
       // applied changes. The broker is wired to forward inbound
       // messages into the engine. The sessionPromise we kicked off
@@ -1457,7 +1456,11 @@ export class SyncEngine {
       return;
     }
 
-    // Leader path. If any subscribeCrdt / subscribeReactive call came
+    // Leader path. Read the stored queue: offline writes from an earlier
+    // run show again, and are pushed below.
+    await this.takeQueueStorage();
+
+    // If any subscribeCrdt / subscribeReactive call came
     // in before start() (or before initMultiTab settled), it took the
     // default-follower branch and tried to broadcast to a not-yet-
     // running broker. Now that we know we ARE the leader, populate
@@ -1659,6 +1662,8 @@ export class SyncEngine {
         void this.applySessionTransition(resolved, /* broadcast */ false);
       },
       onMutationsForwarded: (ops: PendingMutation[]) => {
+        const settled = this.answerSettledForwards(ops);
+        ops = ops.filter((op) => !settled.has(op.id));
         for (const op of ops) {
           // Track that this op originated on a follower tab so the leader
           // delegates `onConflict` firing to the originating tab instead of
@@ -1682,7 +1687,17 @@ export class SyncEngine {
             op.queuedAt,
           );
         }
-        void this.pushNew(ops.map((op) => op.id));
+        const opIds = ops.map((op) => op.id);
+        // The tab that made these writes confirms them once they are
+        // saved. A tab that lost the stored queue meanwhile confirms
+        // them when it claims the queue back (`takeQueueStorage`).
+        void this.mutations.saved().then(() => {
+          if (this.queueWriter) this.broadcastToTabs({ type: "mutations-stored", opIds });
+        });
+        void this.pushNew(opIds);
+      },
+      onMutationsStored: (opIds: string[]) => {
+        this.mutations.confirmSaved(opIds);
       },
       onMutationsAcked: (opIds: string[]) => {
         this.mutations.markAppliedMany(opIds);
@@ -1907,6 +1922,101 @@ export class SyncEngine {
     this.subscriptions.seedFromLocalInterest();
   }
 
+  /**
+   * A follower forwards its pending writes again after a leader change.
+   * For writes this tab already has an outcome for (the earlier leader
+   * saved it, then closed before it told the follower), send the outcome
+   * instead of queueing the write. Returns their ids.
+   */
+  private answerSettledForwards(ops: PendingMutation[]): Set<string> {
+    const settled = new Set<string>();
+    const acked: string[] = [];
+    const failed: {
+      opId: string;
+      error: string;
+      code?: string;
+      serverSeq?: number;
+      serverRow?: Row | null;
+      resyncRequired?: boolean;
+    }[] = [];
+    for (const op of ops) {
+      const m = this.mutations.get(op.id);
+      if (m?.status === "applied") {
+        acked.push(m.id);
+      } else if (m?.status === "failed") {
+        failed.push({
+          opId: m.id,
+          error: m.error ?? "The server rejected the write.",
+          code: m.errorCode,
+          serverSeq: m.serverSeq,
+          serverRow: m.serverRow,
+          resyncRequired: m.resyncRequired,
+        });
+      } else {
+        continue;
+      }
+      settled.add(op.id);
+    }
+    if (acked.length > 0) this.broadcastToTabs({ type: "mutations-acked", opIds: acked });
+    if (failed.length > 0) this.broadcastToTabs({ type: "mutations-failed", ops: failed });
+    return settled;
+  }
+
+  /** The queue backend, when the replica has one. Only the leader reads
+   *  and writes it (see `takeQueueStorage`). */
+  private queueStorage: MutationQueuePersistence | null = null;
+  /** This tab writes the stored queue. A follower's writes are saved by
+   *  the leader. */
+  private queueWriter = false;
+
+  /**
+   * This tab writes the stored queue now (it leads, or runs alone): claim
+   * it, read it, and show its pending writes. Once the queue is saved,
+   * every write in it is confirmed, here and in the tabs that made them.
+   */
+  private async takeQueueStorage(): Promise<void> {
+    this.queueWriter = true;
+    const storage = this.queueStorage;
+    if (storage) {
+      this.mutations.attachPersistence(storage);
+      await this.mutations.hydrate();
+      this.reapplyPendingWrites();
+    } else {
+      this.mutations.releaseSaves();
+    }
+    void this.mutations.saved().then(() => {
+      if (!this.queueWriter) return;
+      this.mutations.confirmAllSaved();
+      const opIds = this.mutations.pending().map((m) => m.id);
+      if (opIds.length > 0) this.broadcastToTabs({ type: "mutations-stored", opIds });
+    });
+  }
+
+  /** Another tab claimed the stored queue (two tabs led for a moment). A
+   *  leader claims it back after a second, by when the election has
+   *  settled; a follower sends its pending writes to the leader. */
+  private onQueueStorageLost(): void {
+    this.queueWriter = false;
+    if (!this.isMultiTabLeader) {
+      const pending = this.mutations.pending();
+      if (pending.length > 0) this.broadcastToTabs({ type: "mutations", ops: pending });
+      return;
+    }
+    this.later(QUEUE_RECLAIM_MS, () => {
+      if (this.isMultiTabLeader && !this.queueWriter) void this.takeQueueStorage();
+    });
+  }
+
+  /** Resolves once the stored queue holds this write: this tab's save
+   *  when it writes the queue, otherwise the leader's confirmation. */
+  private async writeSaved(opId: string): Promise<void> {
+    if (this.queueWriter) {
+      await this.mutations.saved();
+      if (this.queueWriter) return;
+    }
+    await this.mutations.savedElsewhere(opId);
+  }
+
   /** Late promotion: the previous leader dropped while we were
    *  running as a follower. Take over network ops now AND drain any
    *  pending mutations through push() — a mutation we'd forwarded to
@@ -1917,6 +2027,9 @@ export class SyncEngine {
   private async onMultiTabPromoted(): Promise<void> {
     if (!this.running) return;
     try {
+      // The stored queue is this tab's to write now. Read it before the
+      // push below, which sends what it holds.
+      await this.takeQueueStorage();
       // Re-register every locally-wanted server subscription with our
       // own serverSubs. Previous leader had these; now we own the WS,
       // so we need to send the subscribe frames on the next connect.
@@ -1956,6 +2069,10 @@ export class SyncEngine {
       this.transport.stop();
       this.transport = null;
     }
+    // The new leader writes the stored queue. This tab's pending writes
+    // go to it below.
+    this.queueWriter = false;
+    void this.mutations.detachPersistence();
     // Re-forward everything this tab wanted while it still believed it
     // was the leader. Before the election settles every tab defaults to
     // leader, so components that mounted in that window registered
@@ -5183,16 +5300,13 @@ export class SyncEngine {
    * insert; collaborative-edit is an update with a separate CRDT
    * channel) so insert-only rollback is the right shape to ship now.
    */
-  /** Undo the optimistic change of a write the server rejected. */
-  private rollBackRejected(
+  private failPushedMutation(
     m: PendingMutation,
-    code: string | undefined = m.errorCode,
-    meta: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean } = {
-      serverSeq: m.serverSeq,
-      serverRow: m.serverRow,
-      resyncRequired: m.resyncRequired,
-    },
+    error: string,
+    code?: string,
+    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
   ): void {
+    const wasForwarded = this.forwardedOpIds.delete(m.id);
     const { entity, row_id, kind } = m.change;
     if (kind === "insert") {
       // No tombstone — a future legitimate insert of this id must work.
@@ -5234,17 +5348,6 @@ export class SyncEngine {
         }
       }
     }
-  }
-
-  private failPushedMutation(
-    m: PendingMutation,
-    error: string,
-    code?: string,
-    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
-  ): void {
-    const wasForwarded = this.forwardedOpIds.delete(m.id);
-    const { entity, row_id, kind } = m.change;
-    this.rollBackRejected(m, code, meta);
     this.mutations.markFailed(m.id, error, code, meta);
     if (code === "CONFLICT") {
       this.conflictEpochByOp.set(m.id, m.change.base_epoch ?? this.logEpoch);
@@ -5348,7 +5451,7 @@ export class SyncEngine {
     }
     // A write the server has not applied yet is confirmed only once the
     // queue holding it is on disk, so an app kill now cannot lose it.
-    await this.mutations.saved();
+    await this.writeSaved(opId);
   }
 
   /** Update a row with optimistic local update. Settles like `insert`:
@@ -6147,6 +6250,9 @@ const MIN_PULL_RETRY_MS = 250;
 /** How long a follower tab's insert/update/delete waits for the leader's
  *  verdict before it resolves as queued. */
 const FOLLOWER_OUTCOME_TIMEOUT_MS = 5_000;
+/** ms a leader waits before it claims back a stored queue another tab
+ *  claimed. */
+const QUEUE_RECLAIM_MS = 1_000;
 
 /** Live change frames queued for one apply step (see `enqueueApply`). */
 interface LiveBatch {

@@ -133,36 +133,6 @@ test("a wipe after a failed read clears the stored queue", async () => {
   expect(saves.at(-1)?.map((m) => m.id)).toEqual(["new identity"]);
 });
 
-test("the read's save keeps a write another tab stored during the read", async () => {
-  const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import("./persistence");
-  const db = new IndexedDBPersistence(`two-tabs-${crypto.randomUUID()}`);
-  await db.open();
-  const shared = new IndexedDBMutationPersistence(db);
-  const other = new MutationQueue(shared);
-  const queue = new MutationQueue();
-  let tabWrites!: () => void;
-  queue.attachPersistence({
-    saveAll: (rows) => shared.saveAll(rows),
-    saveChanges: (upserts, removed) => shared.saveChanges(upserts, removed),
-    loadAll: async () => {
-      const rows = await shared.loadAll();
-      // The other tab queues a write after this read.
-      tabWrites();
-      await other.saved();
-      return rows;
-    },
-  });
-  tabWrites = () => {
-    other.add(change("other tab"));
-  };
-  const hydration = queue.hydrate();
-  queue.add(change("this tab"));
-  await hydration;
-  await queue.saved();
-  expect((await shared.loadAll()).map((m) => m.id).sort()).toEqual(["other tab", "this tab"]);
-  db.connection?.close();
-});
-
 test("a read after a removal sees the removal", async () => {
   let stored: PendingMutation[] = [{ id: "a", change: change("a"), status: "pending" }];
   const queue = new MutationQueue({
@@ -339,25 +309,6 @@ test("a failed save is retried without another write", async () => {
   expect([...disk.stored.keys()]).toEqual(["a"]);
 });
 
-test("a failed wipe is retried without deleting a write stored since", async () => {
-  const disk = mapStore();
-  const queue = new MutationQueue(disk.store);
-  await queue.hydrate();
-  queue.add(change("old user"));
-  await queue.saved();
-  disk.fail(1);
-  queue.clearAll();
-  await queue.saved();
-  // Another tab stores a write before the retry.
-  await new Promise((r) => setTimeout(r, 5));
-  disk.stored.set("other tab", {
-    id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
-  });
-  await new Promise((r) => setTimeout(r, 1_100));
-  await queue.saved();
-  expect([...disk.stored.keys()]).toEqual(["other tab"]);
-});
-
 test("the read does not write back entries that are already stored", async () => {
   const disk = mapStore();
   const queue = new MutationQueue(disk.store);
@@ -440,29 +391,6 @@ test("a read before a failed wipe's retry does not bring the wiped writes back",
   expect(queue.pending()).toEqual([]);
   await queue.saved();
   expect([...disk.stored.keys()]).toEqual([]);
-});
-
-test("a wipe after a failed read keeps a write another tab stored since", async () => {
-  const disk = mapStore();
-  disk.stored.set("old", { id: "old", change: change("old"), status: "pending", createdAt: 1 });
-  const queue = new MutationQueue();
-  let readFails = true;
-  queue.attachPersistence({
-    ...disk.store,
-    loadAll: () => (readFails ? Promise.reject(new Error("read failed")) : disk.store.loadAll()),
-  });
-  await queue.hydrate();
-  readFails = false;
-  disk.fail(1);
-  queue.clearAll();
-  await queue.saved();
-  await new Promise((r) => setTimeout(r, 5));
-  disk.stored.set("other tab", {
-    id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
-  });
-  await new Promise((r) => setTimeout(r, 1_100));
-  await queue.saved();
-  expect([...disk.stored.keys()]).toEqual(["other tab"]);
 });
 
 test("a change made while storage could not be read is saved by the next read", async () => {
@@ -614,32 +542,6 @@ test("saved() returns once the caller's own changes are saved", async () => {
   expect(Date.now() - started).toBeLessThan(200);
 });
 
-test("a wipe deletes what was stored in its millisecond and keeps what comes after", async () => {
-  const disk = mapStore();
-  const queue = new MutationQueue(disk.store);
-  await queue.hydrate();
-  const now = Date.now;
-  let t = 1_800_000_000_000;
-  Date.now = () => t;
-  let mine = "";
-  try {
-    // Another tab stored this in the wipe's millisecond, before it.
-    disk.stored.set("before", { id: "before", change: change("before"), status: "pending", createdAt: t });
-    disk.fail(1);
-    queue.clearAll();
-    // Same millisecond as the wipe, made here after it.
-    mine = queue.add(own("after, here"));
-    t += 1;
-    disk.stored.set("after", { id: "after", change: change("after"), status: "pending", createdAt: t });
-    await queue.saved();
-  } finally {
-    Date.now = now;
-  }
-  await new Promise((r) => setTimeout(r, 1_100));
-  await queue.saved();
-  expect([...disk.stored.keys()].sort()).toEqual(["after", mine].sort());
-});
-
 test("a stopped queue does not retry a failed save at once over a newer queue's", async () => {
   let stored: PendingMutation[] = [];
   let writes = 0;
@@ -755,21 +657,6 @@ test("a write kept in memory goes before a newer one another engine stored", asy
   expect(reloaded.pending().map((m) => m.id)).toEqual([older, "newer"]);
 });
 
-test("a forwarded write added before storage does not replace its stored status", async () => {
-  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
-  const queue = new MutationQueue();
-  queue.add(forwarded);
-  const disk = scriptedStore({});
-  disk.stored.set("mut_other_tab", {
-    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
-  });
-  queue.attachPersistence(disk.store);
-  await queue.hydrate();
-  queue.add(own("later"));
-  await queue.saved();
-  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
-});
-
 test("a retry keeps its place after a newer write when the queue is read", async () => {
   const disk = mapStore();
   const queue = new MutationQueue();
@@ -788,23 +675,6 @@ test("a retry keeps its place after a newer write when the queue is read", async
   queue.attachPersistence(disk.store);
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual([second, retried]);
-});
-
-test("a forwarded write another tab stored as failed is failed here too", async () => {
-  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
-  const queue = new MutationQueue();
-  queue.add(forwarded);
-  const disk = scriptedStore({});
-  disk.stored.set("mut_other_tab", {
-    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
-  });
-  queue.attachPersistence({ ...disk.store, saveChanges: undefined });
-  await queue.hydrate();
-  expect(queue.pending().map((m) => m.id)).toEqual([]);
-  expect(queue.failed().map((m) => m.error)).toEqual(["rejected"]);
-  queue.add(own("later"));
-  await queue.saved();
-  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
 });
 
 test("a write made during a wipe after a failed read is saved", async () => {
@@ -881,24 +751,44 @@ test("saved() waits for a write made during a wipe after a failed read", async (
   expect(disk.stored.has(id)).toBe(true);
 });
 
-test("a waiter of a write another tab stored as failed is rejected", async () => {
-  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
-  const queue = new MutationQueue();
-  queue.add(forwarded);
-  const outcome = queue.waitForOutcome("mut_other_tab");
+test("a forwarded write goes in its place in queue order, before and after a reload", async () => {
   const disk = mapStore();
-  disk.stored.set("mut_other_tab", {
-    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
-  });
-  queue.attachPersistence(disk.store);
-  const rejected = await queue.hydrate();
-  expect(rejected.map((m) => m.id)).toEqual(["mut_other_tab"]);
-  await expect(outcome).rejects.toThrow("rejected");
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const now = Date.now;
+  Date.now = () => 2_000;
+  try {
+    queue.add(own("mine"));
+  } finally {
+    Date.now = now;
+  }
+  // Made in another tab before "mine", and forwarded after it.
+  queue.add({ ...own("forwarded"), op_id: "mut_f" }, undefined, undefined, undefined, 1_000, undefined, 1_000);
+  await queue.saved();
+  expect(queue.pending().map((m) => m.change.row_id)).toEqual(["forwarded", "mine"]);
+  const reloaded = new MutationQueue(disk.store);
+  await reloaded.hydrate();
+  expect(reloaded.pending().map((m) => m.change.row_id)).toEqual(["forwarded", "mine"]);
 });
 
-test("a wipe's follow-up save does not rewrite a forwarded write's stored status", async () => {
+test("entries an older client stored are saved with the queue time they get", async () => {
+  const disk = mapStore();
+  for (const [id, createdAt] of [["a", 1], ["b", 5], ["retry", 1]] as const) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt });
+  }
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect([...disk.stored.values()].map((m) => [m.id, m.queuedAt])).toEqual([
+    ["a", 1],
+    ["b", 5],
+    ["retry", 5],
+  ]);
+});
+
+test("a forwarded write made during a wipe after a failed read is saved", async () => {
   const disk = scriptedStore({ 1: wait(30) });
-  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  disk.stored.set("old", { id: "old", change: own("old"), status: "pending", createdAt: 1 });
   const queue = new MutationQueue();
   let reads = 0;
   queue.attachPersistence({
@@ -912,13 +802,65 @@ test("a wipe's follow-up save does not rewrite a forwarded write's stored status
   await queue.hydrate();
   queue.clearAll();
   await new Promise((r) => setTimeout(r, 5));
-  queue.add(forwarded);
-  // The other tab records the rejection after the wipe.
-  disk.stored.set("mut_other_tab", {
-    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
-    createdAt: Date.now() + 1_000,
-  });
+  const id = queue.add({ ...own("forwarded"), op_id: "mut_f" });
   await queue.saved();
-  await new Promise((r) => setTimeout(r, 20));
-  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
+  expect([...disk.stored.keys()]).toEqual([id]);
+});
+
+test("after another queue claims the stored queue, this one's saves are refused until it claims it back", async () => {
+  const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import("./persistence");
+  const db = new IndexedDBPersistence(`claim-${crypto.randomUUID()}`);
+  await db.open();
+  const stored = async () => (await new IndexedDBMutationPersistence(db).loadAll()).map((m) => m.change.row_id);
+  const firstStorage = new IndexedDBMutationPersistence(db);
+  const first = new MutationQueue(firstStorage);
+  await first.hydrate();
+  first.add(own("a"));
+  await first.saved();
+  // A second tab leads for a moment.
+  const second = new MutationQueue(new IndexedDBMutationPersistence(db));
+  await second.hydrate();
+  second.add(own("b"));
+  await second.saved();
+  let lost = 0;
+  first.setStorageLostListener(() => {
+    lost += 1;
+  });
+  first.add(own("c"));
+  await first.saved();
+  expect(lost).toBe(1);
+  expect((await stored()).sort()).toEqual(["a", "b"]);
+  // The first claims it back: the stored queue keeps the second's write.
+  first.attachPersistence(firstStorage);
+  await first.hydrate();
+  await first.saved();
+  expect(first.pending().map((m) => m.change.row_id)).toEqual(["a", "b", "c"]);
+  expect((await stored()).sort()).toEqual(["a", "b", "c"]);
+  let secondLost = 0;
+  second.setStorageLostListener(() => {
+    secondLost += 1;
+  });
+  second.add(own("d"));
+  await second.saved();
+  expect(secondLost).toBe(1);
+  expect((await stored()).sort()).toEqual(["a", "b", "c"]);
+  db.connection?.close();
+});
+
+test("a replica clear keeps the stored queue's writer", async () => {
+  const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import("./persistence");
+  const db = new IndexedDBPersistence(`claim-clear-${crypto.randomUUID()}`);
+  await db.open();
+  const queue = new MutationQueue(new IndexedDBMutationPersistence(db));
+  await queue.hydrate();
+  await db.clear();
+  let lost = 0;
+  queue.setStorageLostListener(() => {
+    lost += 1;
+  });
+  queue.add(own("a"));
+  await queue.saved();
+  expect(lost).toBe(0);
+  expect((await new IndexedDBMutationPersistence(db).loadAll()).map((m) => m.change.row_id)).toEqual(["a"]);
+  db.connection?.close();
 });
