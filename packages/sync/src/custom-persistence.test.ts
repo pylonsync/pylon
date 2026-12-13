@@ -664,6 +664,32 @@ test("after a restart whose queue read fails, this engine's own edits stay on sc
   expect(engine.store.get("Workout", "w1")).toMatchObject({ title: "Edited offline" });
 });
 
+test("a promotion whose queue read fails does not apply this tab's writes again", async () => {
+  const { leader, followerMem, ctl } = await followerOverStoredQueue();
+  engine = makeEngine(followerMem);
+  try {
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-x", kind: "insert",
+      data: { id: "w-x", title: "Row" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    const tab = tabInternals(engine);
+    tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
+    engine.store.optimisticDelete("Workout", "w-x");
+    // The server's delete arrives; the acknowledgement is missed.
+    engine.store.applyChange({
+      seq: 2, entity: "Workout", row_id: "w-x", kind: "delete", timestamp: "2026-01-01T00:00:01Z",
+    });
+    ctl.failReads = true;
+    await tab.takeQueueStorage();
+    const fences = (engine.store as unknown as { optimisticTombstones: Map<string, Set<string>> })
+      .optimisticTombstones;
+    expect(fences.get("Workout")?.has("w-x") ?? false).toBe(false);
+  } finally {
+    leader.stop();
+  }
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

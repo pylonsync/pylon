@@ -903,16 +903,21 @@ public actor SyncEngine {
             return
         }
         reconcileInFlight = true
-        await reconcileInner(entities)
+        // Only a full sweep holds back the next full sweep; a scoped one
+        // covers only its entities.
+        var ranFull = entities == nil
+        // An entity a session change cut off is fetched again.
+        pendingScopedReconcile.formUnion(await reconcileInner(entities))
         while pendingFullReconcile || !pendingScopedReconcile.isEmpty {
             let full = pendingFullReconcile
             let scoped = pendingScopedReconcile
             pendingFullReconcile = false
             pendingScopedReconcile = []
-            await reconcileInner(full ? nil : Array(scoped))
+            if full { ranFull = true }
+            pendingScopedReconcile.formUnion(await reconcileInner(full ? nil : Array(scoped)))
         }
         reconcileInFlight = false
-        lastReconcileAt = Date()
+        if ranFull { lastReconcileAt = Date() }
         let waiters = reconcileWaiters
         reconcileWaiters = []
         for w in waiters { w.resume() }
@@ -937,9 +942,11 @@ public actor SyncEngine {
         }
     }
 
-    private func reconcileInner(_ entities: [String]?) async {
+    /// Returns the entities whose fetch a session change cut off.
+    private func reconcileInner(_ entities: [String]?) async -> [String] {
         let names = entities ?? Array(Set(store.entityNames()).union(observedEntities))
-        if names.isEmpty { return }
+        if names.isEmpty { return [] }
+        var cutOff: [String] = []
         // Tombstone any local row the server omits at the current cursor, so
         // a future re-creation (higher seq) still flows through.
         let tombstoneSeq = cursor.last_seq
@@ -965,8 +972,11 @@ public actor SyncEngine {
             }
             // The session flipped during the fetch: the rows were read
             // under the old session and would tombstone rows the new one
-            // can see. Skip.
-            if sessionSignature() != sessionBefore { continue }
+            // can see. Fetched again under the new session.
+            if sessionSignature() != sessionBefore {
+                cutOff.append(entity)
+                continue
+            }
             // A replica reset during the fetch wiped the rows this fetch
             // would be compared with; the pull after the reset refills them.
             if replicaEpoch != epochBefore { continue }
@@ -996,6 +1006,7 @@ public actor SyncEngine {
             if upserts.isEmpty && removalIds.isEmpty { continue }
             store.applyReconcileBatch(entity, upserts: upserts, removalIds: removalIds, tombstoneSeq: tombstoneSeq)
         }
+        return cutOff
     }
 
     /// Fetch every row for an entity via cursor pagination (cap 20 pages =

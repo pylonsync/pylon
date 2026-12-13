@@ -1466,7 +1466,7 @@ export class SyncEngine {
 
     // Leader path. Read the stored queue: offline writes from an earlier
     // run show again, and are pushed below.
-    await this.takeQueueStorage();
+    await this.takeQueueStorage({ replicaLoaded: true });
 
     // If any subscribeCrdt / subscribeReactive call came
     // in before start() (or before initMultiTab settled), it took the
@@ -1981,12 +1981,14 @@ export class SyncEngine {
    * it, read it, and show its pending writes. Once the queue is saved,
    * every write in it is confirmed, here and in the tabs that made them.
    */
-  private async takeQueueStorage(): Promise<void> {
+  /** `replicaLoaded`: the replica was just loaded from storage (startup),
+   *  so this tab's own queued writes are not on screen yet. */
+  private async takeQueueStorage(opts: { replicaLoaded?: boolean } = {}): Promise<void> {
     this.queueWriter = true;
     const storage = this.queueStorage;
     if (storage) {
       this.mutations.attachPersistence(storage);
-      await this.readStoredQueue();
+      await this.readStoredQueue(opts.replicaLoaded === true);
     } else {
       this.mutations.releaseSaves();
     }
@@ -2008,7 +2010,7 @@ export class SyncEngine {
    * follower stay shown and queued, and are not sent (see `pushable`):
    * the next run sends them from the stored queue.
    */
-  private async readStoredQueue(): Promise<void> {
+  private async readStoredQueue(replicaLoaded: boolean): Promise<void> {
     const read = ++this.queueReads;
     const settled = await this.mutations.hydrate();
     // A later claim reads the queue itself; a demotion hands it over.
@@ -2017,10 +2019,11 @@ export class SyncEngine {
     if (this.mutations.storageRead()) {
       this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
       this.reapplyPendingWrites();
-    } else {
+    } else if (replicaLoaded) {
       // A failed read added nothing. This tab's own writes go back over
-      // the rows loaded from the replica; the held copies are not applied
-      // again over server changes that arrived since they were shown.
+      // the rows just loaded from the replica; the held copies are not
+      // applied again over server changes that arrived since they were
+      // shown. On a promotion the rows on screen already hold them.
       this.reapplyPendingWrites(this.mutations.forwardable());
     }
   }
@@ -3640,7 +3643,8 @@ export class SyncEngine {
     this.sweepNeeded = false;
   }
 
-  /** Timestamp of the last `reconcile()` invocation. Used to debounce —
+  /** When the last full `reconcile()` finished (a scoped one does not
+   *  count: it covers only its entities). Used to debounce —
    *  reconcile runs on connect, WS reconnect, AND visibility-change, so
    *  a quick tab-flick after a normal reconnect shouldn't refetch every
    *  entity twice within seconds. Configurable via `reconcileMinIntervalMs`. */
@@ -3822,11 +3826,7 @@ export class SyncEngine {
       // ran while it waited.
       const result = await this.opQueue.enqueue(`reconcile-pending:${epoch}:${Date.now()}`, async () => {
         if (epoch !== this.pendingReconcileEpoch || !this.running) return null;
-        try {
-          return await this.reconcileInner(entities);
-        } finally {
-          this.lastReconcileAt = Date.now();
-        }
+        return this.reconcileInner(entities);
       });
       if (result === null) return;
       skipped = result.skipped;
@@ -3901,11 +3901,7 @@ export class SyncEngine {
       `reconcile-scoped:${this.scopedReconcileSeq}`,
       async () => {
         if (this.scopedReconcileBatch === batch) this.scopedReconcileBatch = null;
-        try {
-          return await this.reconcileInner([...batch.entities]);
-        } finally {
-          this.lastReconcileAt = Date.now();
-        }
+        return this.reconcileInner([...batch.entities]);
       },
     );
     return batch.promise;
@@ -4012,8 +4008,9 @@ export class SyncEngine {
         // Session changed (token flipped, tenant switched, user
         // signed out → in, etc.). The rows we fetched reflect the
         // OLD session's policy view; applying them now would
-        // tombstone rows visible under the NEW session. Bail and let
-        // the session-changed envelope drive the next reconcile.
+        // tombstone rows visible under the NEW session. Reported as
+        // skipped, so a requested entity is fetched again.
+        skipped.push(entity);
         return;
       }
       const applied = await this.applyEntityReconcile(

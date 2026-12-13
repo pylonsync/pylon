@@ -19,6 +19,13 @@ final class ReconcileRaceTests: XCTestCase {
         func get() -> SyncEngine? { lock.lock(); defer { lock.unlock() }; return engine }
     }
 
+    final class UserBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var user = "u1"
+        func set(_ u: String) { lock.lock(); user = u; lock.unlock() }
+        func get() -> String { lock.lock(); defer { lock.unlock() }; return user }
+    }
+
     final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var n = 0
@@ -32,16 +39,18 @@ final class ReconcileRaceTests: XCTestCase {
         rows: [[String: Any]],
         frames: [String],
         fetches: Counter,
-        resetDuringFetch: Bool = false
+        resetDuringFetch: Bool = false,
+        sessionChangeDuringFirstFetch: Bool = false
     ) async -> SyncEngine {
         let box = EngineBox()
+        let user = UserBox()
         let mock = MockTransport()
         mock.setHandler { req in
             let path = req.url?.path ?? ""
             switch path {
             case "/api/auth/me":
                 let body: [String: Any] = [
-                    "user_id": "u1", "tenant_id": NSNull(), "is_admin": false, "roles": [],
+                    "user_id": user.get(), "tenant_id": NSNull(), "is_admin": false, "roles": [],
                 ]
                 return (200, try JSONSerialization.data(withJSONObject: body))
             case "/api/sync/pull":
@@ -52,6 +61,10 @@ final class ReconcileRaceTests: XCTestCase {
                 if let engine = box.get() {
                     for frame in frames { await engine.handleTextFrame(frame) }
                     if resetDuringFetch { await engine.resetReplica(wipeMutations: false) }
+                    if sessionChangeDuringFirstFetch && fetches.value == 1 {
+                        user.set("u2")
+                        await engine.refreshResolvedSession()
+                    }
                 }
                 let resp: [String: Any] = ["data": rows, "has_more": false, "next_cursor": NSNull()]
                 return (200, try JSONSerialization.data(withJSONObject: resp))
@@ -155,6 +168,27 @@ final class ReconcileRaceTests: XCTestCase {
         await engine.reconcile(["Folder"])
         let got = await names(engine)
         XCTAssertEqual(got, ["f2": "Second", "f3": "Third"])
+    }
+
+    /// Parity with "an entity whose fetch a session change cut off is
+    /// reconciled again" in reconcile.test.ts.
+    func testAnEntityWhoseFetchASessionChangeCutOffIsFetchedAgain() async throws {
+        let fetches = Counter()
+        let engine = await makeEngine(
+            rows: [["id": "f1", "name": "a"]], frames: [], fetches: fetches,
+            sessionChangeDuringFirstFetch: true)
+        await engine.reconcile(["Folder"])
+        XCTAssertEqual(fetches.value, 2)
+    }
+
+    /// Parity with "a scoped reconcile does not hold back a full one".
+    func testAScopedReconcileDoesNotHoldBackAFullOne() async throws {
+        let fetches = Counter()
+        let engine = await makeEngine(rows: [["id": "f1", "name": "a"]], frames: [], fetches: fetches)
+        await engine.reconcile(["Folder"])
+        XCTAssertEqual(fetches.value, 1)
+        await engine.reconcile()
+        XCTAssertEqual(fetches.value, 2)
     }
 
     func testAFetchThatAReplicaResetInterruptedIsNotApplied() async throws {
