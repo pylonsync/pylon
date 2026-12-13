@@ -513,5 +513,22 @@ final class ConnectionFenceTests: XCTestCase {
         XCTAssertTrue(t1, "live frames apply again")
         await engine.stop()
     }
+
+    func testACatchUpPullThatFailsKeepsTheErrorPolicy() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets, retryBase: 0.25)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        // 403 is not retried.
+        await server.setForbidden()
+        let before = await server.pulls
+        sockets.last!.deliver(#"{"seq":1,"#)
+        try await settle(1_000)
+        let pulls = await server.pulls - before
+        XCTAssertEqual(pulls, 1)
+        await engine.stop()
+    }
 }
 

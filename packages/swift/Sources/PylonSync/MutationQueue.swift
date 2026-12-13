@@ -106,15 +106,16 @@ public actor MutationQueue {
     /// Entries whose stored copy may differ from memory: the entry to
     /// upsert, or nil for a removal, with the change count when each was
     /// last marked. `dirtyOrder` is the order ids were first marked, which
-    /// keeps new entries in queue order.
+    /// keeps new entries in queue order; it may hold ids no longer dirty
+    /// (or twice), which saves skip, and is compacted when it grows.
     private var dirty: [String: (count: Int, entry: PendingMutation?)] = [:]
     private var dirtyOrder: [String] = []
     private var changeCount = 0
     /// For tests: how many entries wait for a save.
     var dirtyCount: Int { dirty.count }
-    /// Ids the backend may hold: read from it, or written to it (from the
-    /// start of the write). Removing an id outside it needs no write.
-    private var stored = Set<String>()
+    /// Ids this queue made that no save has started writing: storage
+    /// cannot hold them, so removing one needs no write.
+    private var local = Set<String>()
     /// A wipe is waiting: the next save replaces the whole table with the
     /// queue. SQLite has one writer (this process), so nothing stored
     /// since belongs to anyone else. Counts wipes, so a save keeps a wipe
@@ -130,8 +131,13 @@ public actor MutationQueue {
     private var saving: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var saveFailures = 0
-    /// Set by `stop()`: no saves or retries until the queue starts again.
+    /// Set by `stop()`: no retries until `resume()`. Saves of changes
+    /// already made still run.
     private var stopped = false
+    /// The highest change count a finished save attempt covered.
+    private var attempted = 0
+    /// `flush` callers, each released once an attempt covers its count.
+    private var saveWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     /// Counts `attachPersistence` calls: a save loop stops when it changes.
     private var attachment = 0
     /// Callers waiting for a mutation's outcome, by op id.
@@ -159,7 +165,6 @@ public actor MutationQueue {
     /// the start of `start()`: a write made while the replica loads is
     /// saved after `hydrate()`, and `add` returns only then.
     public func holdSavesForStorage() {
-        stopped = false
         if storage != .reading { storage = .unread }
         hydrationPending = true
     }
@@ -170,11 +175,17 @@ public actor MutationQueue {
         finishHydration()
     }
 
-    /// Stop saving: the engine stopped. Cancels a pending retry.
+    /// The engine stopped: cancel a pending retry and schedule none.
     public func stop() {
         stopped = true
         retryTask?.cancel()
         retryTask = nil
+    }
+
+    /// The engine started again: failed saves are retried.
+    public func resume() {
+        stopped = false
+        if saveFailures > 0, saving == nil { scheduleRetry() }
     }
 
     /// Load any persisted mutations from the backend. Call once at startup.
@@ -200,12 +211,11 @@ public actor MutationQueue {
         if wipeRequest != wipeSaved {
             // Wiped before or during the read: nothing stored is kept.
             storage = .read
-            stored = Set(loaded.map(\.id))
             scheduleSave()
             await saving?.value
             return
         }
-        stored = Set(loaded.map(\.id))
+        let stored = Set(loaded.map(\.id))
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
         var merged: [PendingMutation] = []
@@ -222,6 +232,13 @@ public actor MutationQueue {
             if !stored.contains(m.id) { mark(m.id, m) }
         }
         queue = merged
+        // Removals first, then upserts in queue order, so the table's
+        // rowids follow the queue.
+        var ordered = Set<String>()
+        var order: [String] = []
+        for id in dirtyOrder where dirty[id]?.entry == nil && ordered.insert(id).inserted { order.append(id) }
+        for m in queue where dirty[m.id] != nil && ordered.insert(m.id).inserted { order.append(m.id) }
+        dirtyOrder = order
         storage = .read
         scheduleSave()
         await saving?.value
@@ -261,6 +278,7 @@ public actor MutationQueue {
             entry.ownerPending = true
         }
         queue.append(entry)
+        local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         await flush(upserts: [entry])
         return id
@@ -369,6 +387,7 @@ public actor MutationQueue {
         queue.removeAll()
         for m in dropped { mark(m.id, nil) }
         wipeRequest += 1
+        changeCount += 1
         await flushAndWait()
         // Nobody will push these writes any more. Fail their waiters so a
         // caller awaiting the outcome does not hang.
@@ -436,16 +455,22 @@ public actor MutationQueue {
         await flushAndWait()
     }
 
+    /// Save, and return once an attempt covered the changes made so far.
     private func flushAndWait() async {
+        let count = changeCount
         scheduleSave()
         await waitForHydration()
-        await saving?.value
+        guard count > attempted, saving != nil else { return }
+        await withCheckedContinuation { saveWaiters.append((count, $0)) }
     }
 
     private func mark(_ id: String, _ entry: PendingMutation?) {
-        if entry == nil, !stored.contains(id) {
-            // Never stored: nothing to remove.
-            if dirty.removeValue(forKey: id) != nil { dirtyOrder.removeAll { $0 == id } }
+        if entry == nil, local.remove(id) != nil {
+            // Never written: nothing to remove.
+            dirty.removeValue(forKey: id)
+            if dirtyOrder.count > 2 * dirty.count + 64 {
+                dirtyOrder.removeAll { dirty[$0] == nil }
+            }
             return
         }
         changeCount += 1
@@ -456,7 +481,7 @@ public actor MutationQueue {
     private var wipeWaiting: Bool { wipeRequest != wipeSaved }
 
     private func canSave() -> Bool {
-        guard persistence != nil, !stopped else { return false }
+        guard persistence != nil else { return false }
         switch storage {
         case .read: return !dirty.isEmpty || wipeWaiting
         case .unread: return wipeWaiting
@@ -469,56 +494,72 @@ public actor MutationQueue {
         saving = Task { await self.runSaves() }
     }
 
-    /// Save until nothing is left, the backend changes, or a save fails.
+    /// Save until nothing is left or the backend changes. After a failure,
+    /// changes made during the failed attempt are tried at once; the rest
+    /// wait for the retry.
     private func runSaves() async {
         let started = attachment
         while let current = persistence, attachment == started, canSave() {
-            if !(await saveOnce(current)) {
+            let covered = changeCount
+            let ok = await saveOnce(current, attachment: started)
+            releaseWaiters(covered)
+            if !ok, changeCount == covered {
                 scheduleRetry()
                 break
             }
         }
         saving = nil
+        // Nothing more is attempted until a change, a read or a retry.
+        releaseWaiters(Int.max)
+    }
+
+    private func releaseWaiters(_ covered: Int) {
+        attempted = max(attempted, min(covered, changeCount))
+        let waiting = saveWaiters
+        saveWaiters.removeAll()
+        for w in waiting {
+            if w.count <= covered { w.continuation.resume() } else { saveWaiters.append(w) }
+        }
     }
 
     /// One save of the dirty entries (or the whole queue for a wipe or a
     /// backend without deltas).
-    private func saveOnce(_ persistence: MutationQueuePersistence) async -> Bool {
+    private func saveOnce(_ persistence: MutationQueuePersistence, attachment started: Int) async -> Bool {
         let wipe = wipeRequest
+        let wiping = wipe != wipeSaved
         let batch = dirty
         let order = dirtyOrder
         do {
-            if wipe == wipeSaved, let incremental = persistence as? IncrementalMutationQueuePersistence {
+            if !wiping, let incremental = persistence as? IncrementalMutationQueuePersistence {
                 var upserts: [PendingMutation] = []
                 var removed: [String] = []
-                for id in order {
+                var seen = Set<String>()
+                for id in order where seen.insert(id).inserted {
                     guard let item = batch[id] else { continue }
                     if let entry = item.entry { upserts.append(entry) } else { removed.append(id) }
                 }
-                stored.formUnion(upserts.map(\.id))
+                for m in upserts { local.remove(m.id) }
                 try await incremental.saveChanges(upserts: upserts, removedIds: removed)
-                // Unless queued again meanwhile (then its next save writes it).
-                for id in removed where dirty[id]?.entry == nil { stored.remove(id) }
             } else {
                 let snapshot = queue
-                stored.formUnion(snapshot.map(\.id))
+                for m in snapshot { local.remove(m.id) }
                 try await persistence.saveAll(snapshot)
-                // Unless queued again meanwhile (then its next save writes it).
-                let kept = Set(snapshot.map(\.id)).union(queue.map(\.id))
-                stored.formIntersection(kept)
             }
         } catch {
             return false
         }
-        if wipe != wipeSaved {
-            wipeSaved = wipe
-            // The table was replaced: its contents are known now.
-            if storage == .unread { storage = .read }
-        }
+        // The wipe is done (on the backend it was asked for).
+        if wiping { wipeSaved = max(wipeSaved, wipe) }
+        // A save for a backend that was replaced meanwhile says nothing
+        // about the current one.
+        guard attachment == started else { return true }
+        // The table was replaced: its contents are known now.
+        if wiping, storage == .unread { storage = .read }
         for (id, item) in batch where dirty[id]?.count == item.count {
             dirty.removeValue(forKey: id)
         }
-        dirtyOrder.removeAll { dirty[$0] == nil }
+        var seen = Set<String>()
+        dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
         saveFailures = 0
         retryTask?.cancel()
         retryTask = nil

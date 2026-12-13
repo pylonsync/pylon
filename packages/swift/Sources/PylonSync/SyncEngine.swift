@@ -379,6 +379,7 @@ public actor SyncEngine {
         var queueStored = false
         await queueStop?.value
         queueStop = nil
+        await mutations.resume()
         if persistence != nil { await mutations.holdSavesForStorage() }
         if let persistence {
             do {
@@ -601,6 +602,17 @@ public actor SyncEngine {
     /// and applied what it read.
     @discardableResult
     public func pull() async -> Bool {
+        await runPull().ok
+    }
+
+    /// A pull's result. `lostHold`: it failed after a newer pull took the
+    /// live-frame hold, so it scheduled no retry of its own.
+    private struct PullOutcome {
+        var ok: Bool
+        var lostHold = false
+    }
+
+    private func runPull() async -> PullOutcome {
         let tokenNow = await client.currentToken()
         if lastSeenTokenObserved && lastSeenToken != tokenNow {
             lastSeenToken = tokenNow
@@ -635,6 +647,7 @@ public actor SyncEngine {
         // drains + replays it; this backstop discards whatever remains
         // on a failed pull (the next pull re-fetches those events).
         let holdOwner = UUID()
+        var lostHold = false
         pullStarts += 1
         let pullStart = pullStarts
         // An overlapping older pull's buffered frames carry over: this pull
@@ -725,7 +738,7 @@ public actor SyncEngine {
             }
             if let pending = pendingApply { await pending.value }
             // Cut short by a reset: nothing here describes the new replica.
-            if epoch != replicaEpoch { return false }
+            if epoch != replicaEpoch { return PullOutcome(ok: false) }
             // Pages remain: this pull did not catch up, so it fails (and is
             // retried) instead of lifting the fences.
             if !readToEnd { throw PullStoppedEarly() }
@@ -762,7 +775,7 @@ public actor SyncEngine {
             // flips the signal back to false).
             markInitialSyncSettled()
             markSynced()
-            return true
+            return PullOutcome(ok: true)
         } catch let error as PylonError {
             // Settle any in-flight page apply before acting on the
             // error — the 410 path wipes the replica, and an apply
@@ -771,6 +784,7 @@ public actor SyncEngine {
             if let pending = pendingApply { await pending.value }
             // A newer pull owns the hold and schedules its own retries.
             let owner = pullHoldOwner == holdOwner
+            lostHold = !owner
             switch error.httpStatus {
             case 429:
                 reconnectAttempts += 3
@@ -788,7 +802,7 @@ public actor SyncEngine {
                     // snapshot it runs covers everything the buffer held.
                     pullHold = nil
                     await resetReplica()
-                    return await pull()
+                    return await runPull()
                 } else {
                     let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
                     Task {
@@ -803,9 +817,9 @@ public actor SyncEngine {
             // A network failure. Settle an in-flight apply so its rows and
             // cursor advance land before the next pull reads the cursor.
             if let pending = pendingApply { await pending.value }
-            if pullHoldOwner == holdOwner { schedulePullRetry() }
+            if pullHoldOwner == holdOwner { schedulePullRetry() } else { lostHold = true }
         }
-        return false
+        return PullOutcome(ok: false, lostHold: lostHold)
     }
 
     /// Retry a failed pull with exponential backoff from
@@ -1699,24 +1713,25 @@ public actor SyncEngine {
     private func startCatchUpPull() {
         guard running, !suspended, catchUpPullTask == nil else { return }
         catchUpPullTask = Task { [weak self] in
-            let ok = await self?.pull() ?? false
-            await self?.endCatchUpPull(succeeded: ok)
+            guard let self else { return }
+            let outcome = await self.runPull()
+            await self.endCatchUpPull(outcome)
         }
     }
 
     /// The catch-up pull finished without lifting the fence (it lost the
     /// hold to another pull, or started too early), and no other pull or
-    /// retry is out. After a success, start another now; after a failure,
-    /// retry with backoff.
-    private func endCatchUpPull(succeeded: Bool) {
+    /// retry is out. After a success, start another now; after a failure
+    /// that lost the hold, retry with backoff.
+    private func endCatchUpPull(_ outcome: PullOutcome) {
         catchUpPullTask = nil
         guard catchUpRequired, pullHoldOwner == nil, pullRetryTask == nil,
               lastSucceededPullStart <= catchUpAfter else { return }
-        if succeeded {
+        if outcome.ok {
             startCatchUpPull()
-        } else {
-            // It failed after losing the hold, so `pull()` scheduled no
-            // retry for it.
+        } else if outcome.lostHold {
+            // It failed after losing the hold, so it scheduled no retry.
+            // Other failures follow the pull's error policy.
             schedulePullRetry()
         }
     }
