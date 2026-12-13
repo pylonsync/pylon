@@ -218,6 +218,7 @@ type Hooks = {
   onMutationsStored(opIds: string[]): void;
   onMutationsForwarded(ops: PendingMutation[]): void;
   onSessionCheckRequested(): void;
+  onMutationsFailed(ops: { opId: string; error: string; code?: string; serverSeq?: number }[]): void;
 };
 
 function tabInternals(e: SyncEngine) {
@@ -499,6 +500,161 @@ test("a read of the stored queue superseded by a later one does not turn off its
   await engine.insert("Workout", { title: "Kept" });
   await until(() => mem.queued.length === 1);
   expect(mem.queued.map((m) => m.change.data?.title)).toEqual(["Kept"]);
+});
+
+/** A leader and a follower over one stored queue that holds `op-offline`.
+ *  The follower's reads fail once `failReads` is set; a read waits while
+ *  `gate` is set. */
+async function followerOverStoredQueue() {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [STORED];
+  globalThis.fetch = offlineFetch();
+  const leader = makeEngine(mem);
+  await leader.start();
+  const inner = mem.mutationPersistence();
+  const ctl = { failReads: false, reads: 0, gate: null as Promise<void> | null };
+  const followerMem = Object.assign(Object.create(Object.getPrototypeOf(mem)), mem) as MemoryPersistenceWithQueue;
+  followerMem.mutationPersistence = () => ({
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      ctl.reads += 1;
+      if (ctl.gate) await ctl.gate;
+      if (ctl.failReads) throw new Error("read failed");
+      return inner.loadAll();
+    },
+  });
+  return { mem, leader, followerMem, ctl };
+}
+
+const STORED: PendingMutation = {
+      id: "op-offline",
+      change: { entity: "Workout", row_id: "w-off", kind: "insert", data: { id: "w-off", title: "Offline" }, op_id: "op-offline" },
+      status: "pending",
+      owner: null,
+      createdAt: 1,
+      queuedAt: 1,
+    };
+
+test("a follower that leads and cannot read the stored queue removes the rows it showed from it", async () => {
+  const { leader, followerMem, ctl } = await followerOverStoredQueue();
+  engine = makeEngine(followerMem);
+  try {
+    await engine.start();
+    expect(engine.store.get("Workout", "w-off")).toMatchObject({ title: "Offline" });
+    ctl.failReads = true;
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-off")).toBeFalsy();
+    expect(engine.outbox().pending).toEqual([]);
+  } finally {
+    leader.stop();
+  }
+});
+
+test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
+  const { leader, followerMem, ctl } = await followerOverStoredQueue();
+  engine = makeEngine(followerMem);
+  try {
+    await engine.start();
+    const tab = tabInternals(engine);
+    let open!: () => void;
+    ctl.gate = new Promise<void>((r) => (open = r));
+    const reads = ctl.reads;
+    const claim = tab.takeQueueStorage();
+    await until(() => ctl.reads > reads);
+    tab.hooks.onDemote();
+    open();
+    await claim;
+    expect(tab.mutations.pending().map((m) => m.id)).toEqual(["op-offline"]);
+  } finally {
+    leader.stop();
+  }
+});
+
+test("a follower does not run onConflict for a write it only shows from the stored queue", async () => {
+  const { leader, followerMem } = await followerOverStoredQueue();
+  const conflicts: string[] = [];
+  engine = new SyncEngine({
+    baseUrl: "http://sync-test.invalid",
+    transport: "poll",
+    persistence: followerMem,
+    appName: "custom-persistence-test",
+    onConflict: (c) => conflicts.push(c.opId),
+  });
+  try {
+    await engine.start();
+    const tab = tabInternals(engine);
+    tab.mutations.add({ entity: "Workout", row_id: "w-off", kind: "update", data: { title: "Mine" } });
+    const stored = tab.mutations.pending().find((m) => m.id === "op-offline")!;
+    stored.change = { ...stored.change, kind: "update", data: { title: "Old" } };
+    tab.hooks.onMutationsFailed([{ opId: "op-offline", error: "conflict", code: "CONFLICT", serverSeq: 3 }]);
+    expect(conflicts).toEqual([]);
+  } finally {
+    leader.stop();
+  }
+});
+
+test("after a failed read a later claim in the same run does not read the stored queue", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [STORED];
+  const inner = mem.mutationPersistence();
+  let reads = 0;
+  mem.mutationPersistence = () => ({
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("read failed");
+      return inner.loadAll();
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  await tab.takeQueueStorage();
+  expect(reads).toBe(1);
+  expect(tab.mutations.pending()).toEqual([]);
+});
+
+test("a follower's write forwarded during a wipe after a failed read is confirmed only once saved", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [STORED];
+  const inner = mem.mutationPersistence();
+  let saveGate: Promise<void> | null = null;
+  let saving = false;
+  mem.mutationPersistence = () => ({
+    saveAll: async (rows) => {
+      saving = true;
+      if (saveGate) await saveGate;
+      await inner.saveAll(rows);
+    },
+    loadAll: async () => {
+      throw new Error("read failed");
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  let open!: () => void;
+  saveGate = new Promise<void>((r) => (open = r));
+  void engine.resetReplica({ wipeMutations: true });
+  await until(() => saving);
+  tab.hooks.onMutationsForwarded([
+    {
+      id: "mut_follower",
+      change: { entity: "Workout", row_id: "w2", kind: "insert", data: { id: "w2" }, op_id: "mut_follower" },
+      status: "pending",
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(tab.sent.some((m) => m.type === "mutations-stored")).toBe(false);
+  open();
+  await until(() => tab.sent.some((m) => m.type === "mutations-stored"));
+  expect(mem.queued.map((m) => m.id)).toContain("mut_follower");
 });
 
 async function until(check: () => boolean): Promise<void> {

@@ -270,6 +270,9 @@ export class MutationQueue {
   /** Ids `mirror()` added: entries another tab stored. A follower does
    *  not forward them (see `forwardable`). */
   private mirrored = new Set<string>();
+  /** A read of the stored queue failed this run. Later reads are skipped
+   *  until a wipe saves (see `hydrate`). */
+  private readFailed = false;
   /** `storedAll()` callers. */
   private storedWaiters: { ids: string[]; resolve: (stored: boolean) => void }[] = [];
 
@@ -350,13 +353,26 @@ export class MutationQueue {
    */
   storedAll(ids: string[]): Promise<boolean> {
     if (this.holdsStored(ids)) return Promise.resolve(true);
-    if (!this.persistence || this.storage === "unread") return Promise.resolve(false);
+    if (!this.persistence) return Promise.resolve(false);
+    // Unread, only a wipe saves.
+    if (this.storage === "unread" && !this.wipePending) return Promise.resolve(false);
     return new Promise((resolve) => this.storedWaiters.push({ ids, resolve }));
   }
 
   /** A backend is attached and its stored queue has been read. */
   storageRead(): boolean {
     return this.persistence !== undefined && this.storage === "read";
+  }
+
+  /** A read of the stored queue failed this run and no wipe has saved
+   *  since. The queue is kept in memory only. */
+  storageUnreadable(): boolean {
+    return this.readFailed;
+  }
+
+  /** The engine started again: the stored queue may be read. */
+  resetReadFailure(): void {
+    this.readFailed = false;
   }
 
   private holdsStored(ids: string[]): boolean {
@@ -438,13 +454,19 @@ export class MutationQueue {
       if (this.saving) await this.saving;
       let loaded: PendingMutation[];
       try {
+        // After a failed read, writes went out without the stored ones:
+        // reading them now would send them after newer writes.
+        if (this.readFailed) throw new Error("an earlier read of the stored queue failed");
         loaded = await (persistence.claim ? persistence.claim() : persistence.loadAll());
       } catch (err) {
-        console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
+        if (!this.readFailed) {
+          console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
+        }
         if (this.attachment === attachment) {
+          this.readFailed = true;
           this.storage = "unread";
           // Unread, the stored queue takes only a wipe.
-          this.resolveStored(false);
+          if (!this.wipePending) this.resolveStored(false);
         }
         // A wipe's save reads the backend itself.
         this.scheduleSave();
@@ -597,15 +619,23 @@ export class MutationQueue {
     return entries.filter((m) => !this.mirrored.has(m.id));
   }
 
-  /** Remove the entries `mirror()` added that are still pending: this tab
-   *  leads, and could not read the stored queue they came from. */
-  dropMirrored(): void {
-    let dropped = false;
+  /** Remove and return the entries `mirror()` added that are still
+   *  pending: this tab leads, and could not read the stored queue they
+   *  came from. */
+  dropMirrored(): PendingMutation[] {
+    const dropped: PendingMutation[] = [];
     for (const id of this.mirrored) {
-      if (this.queue.get(id)?.status === "pending" && this.queue.delete(id)) dropped = true;
+      const m = this.queue.get(id);
+      if (m?.status === "pending" && this.queue.delete(id)) dropped.push(m);
     }
     this.mirrored.clear();
-    if (dropped) this.changed();
+    if (dropped.length > 0) this.changed();
+    return dropped;
+  }
+
+  /** `mirror()` added this entry: another tab stored it. */
+  isMirrored(id: string): boolean {
+    return this.mirrored.has(id);
   }
 
   pending(): PendingMutation[] {
@@ -1124,6 +1154,7 @@ export class MutationQueue {
     // covers the ones made while the stored queue was unread.
     if (wipe && this.storage === "unread") {
       this.storage = "read";
+      this.readFailed = false;
       this.coveredLimit = wipeCount;
       for (const id of this.queue.keys()) {
         if (!this.dirty.has(id)) this.dirty.set(id, ++this.changeCount);

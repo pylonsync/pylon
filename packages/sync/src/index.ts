@@ -31,6 +31,7 @@ import {
   IndexedDBUploadStore,
   UploadManager,
   uploadOutboxItem,
+  uploadOwnerVerdict,
   type QueuedUpload,
   type QueuedUploadHandle,
   type UploadAttachTarget,
@@ -874,7 +875,7 @@ export class SyncEngine {
     // Another user's queued writes stay queued (push drops or holds them)
     // but are not shown.
     const visible = (m: { owner?: string | null; ownerPending?: boolean }) =>
-      m.owner === undefined || m.ownerPending === true || m.owner === owner;
+      m.owner === undefined || m.ownerPending === true || uploadOwnerVerdict(m.owner, owner) === "send";
     const value: Outbox = {
       pending: [
         ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
@@ -1261,6 +1262,7 @@ export class SyncEngine {
     // Hold first: a failed save is tried again only after the stored
     // queue is read, so it cannot replace what another engine stored.
     this.mutations.holdSavesForStorage();
+    this.mutations.resetReadFailure();
     this.mutations.resume();
     this.queueStorage = null;
     if (shouldPersist) {
@@ -1969,9 +1971,6 @@ export class SyncEngine {
   /** This tab writes the stored queue. A follower's writes are saved by
    *  the leader. */
   private queueWriter = false;
-  /** This tab's last read of the stored queue failed (see
-   *  `readStoredQueue`). */
-  private queueReadFailed = false;
   /** Reads of the stored queue started; tells a superseded read apart. */
   private queueReads = 0;
 
@@ -2007,17 +2006,26 @@ export class SyncEngine {
    */
   private async readStoredQueue(): Promise<void> {
     const read = ++this.queueReads;
-    this.queueReadFailed = false;
     const settled = await this.mutations.hydrate();
-    // A later start or promotion reads the queue itself.
-    if (read !== this.queueReads) return;
+    // A later claim reads the queue itself; a demotion hands it over.
+    if (read !== this.queueReads || !this.queueWriter) return;
     this.settleStoredOutcomes(settled);
+    if (!this.mutations.storageRead()) {
+      // The copies this tab showed as a follower came from the queue it
+      // could not read: they stay stored for the next run.
+      this.rollBackDropped(this.mutations.dropMirrored());
+    }
     this.reapplyPendingWrites();
-    if (this.mutations.storageRead()) return;
-    this.queueReadFailed = true;
-    // The copies a follower showed came from the queue this tab could
-    // not read: they stay stored for the next run.
-    this.mutations.dropMirrored();
+  }
+
+  /** Undo the optimistic rows of writes taken out of the queue unsent,
+   *  newest first. */
+  private rollBackDropped(dropped: PendingMutation[]): void {
+    for (const m of dropped.reverse()) {
+      const { entity, row_id: rowId, kind } = m.change;
+      if (kind === "insert") this.store.rollbackOptimisticInsert(entity, rowId);
+      else if (m.prevRow !== undefined) this.store.restoreRow(entity, rowId, m.prevRow);
+    }
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`
@@ -2028,7 +2036,7 @@ export class SyncEngine {
     // After a failed read the queue is kept in memory: nothing more to wait for.
     return this.mutations
       .storedAll(opIds)
-      .then((stored) => stored || (this.queueWriter && this.queueReadFailed));
+      .then((stored) => stored || (this.queueWriter && this.mutations.storageUnreadable()));
   }
 
   /**
@@ -5440,8 +5448,10 @@ export class SyncEngine {
     // processing a forwarded follower mutation delegates `onConflict` to the
     // follower via `mutations-failed`, ensuring a single replacement write
     // across all tabs when `onConflict` invokes `retryWrite`.
+    // A copy shown from the stored queue: the tab that sent it reports it.
     if (
       !wasForwarded &&
+      !this.mutations.isMirrored(m.id) &&
       code === "CONFLICT" &&
       (kind === "update" || kind === "delete") &&
       this.config.onConflict

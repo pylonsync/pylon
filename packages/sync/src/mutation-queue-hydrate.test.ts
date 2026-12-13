@@ -393,13 +393,17 @@ test("a read before a failed wipe's retry does not bring the wiped writes back",
   expect([...disk.stored.keys()]).toEqual([]);
 });
 
-test("a change made while storage could not be read is saved by the next read", async () => {
+test("after a failed read the run does not read the stored queue again; the next run does", async () => {
   const disk = mapStore();
   const queue = new MutationQueue();
   let readFails = false;
+  let reads = 0;
   const backend = {
     ...disk.store,
-    loadAll: () => (readFails ? Promise.reject(new Error("read failed")) : disk.store.loadAll()),
+    loadAll: () => {
+      reads += 1;
+      return readFails ? Promise.reject(new Error("read failed")) : disk.store.loadAll();
+    },
   };
   queue.attachPersistence(backend);
   await queue.hydrate();
@@ -410,6 +414,15 @@ test("a change made while storage could not be read is saved by the next read", 
   await queue.hydrate();
   queue.markFailed(id, "denied");
   readFails = false;
+  const before = reads;
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  await queue.saved();
+  expect(reads).toBe(before);
+  expect(queue.storageUnreadable()).toBe(true);
+  expect(disk.stored.get(id)?.status).toBe("pending");
+  // A new run (the engine calls this in start()).
+  queue.resetReadFailure();
   queue.attachPersistence(backend);
   await queue.hydrate();
   await queue.saved();
