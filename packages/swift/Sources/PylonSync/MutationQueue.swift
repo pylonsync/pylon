@@ -43,16 +43,9 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
-    /// Pre-mutation snapshot of the row, captured at queue time for
-    /// update/delete. Used to restore the row if the push is permanently
-    /// rejected (see `SyncEngine.failPushedMutation`). `nil` for inserts and
-    /// for updates whose target was itself an un-acked insert.
+    /// The row as the app showed it before the write, for update/delete.
+    /// `nil` for inserts and for writes on a row that was not shown.
     public var prevRow: Row?
-    /// The row's server seq when `prevRow` was captured
-    /// (`LocalStore.serverSeq`, 0 = no server write seen yet). A rollback
-    /// keeps a row the server wrote after this. `nil` = written by an older
-    /// client. Parity with TS `PendingMutation.prevSeq`.
-    public var prevSeq: Int64?
 
     public enum Status: String, Sendable, Codable, Hashable {
         case pending
@@ -273,7 +266,6 @@ public actor MutationQueue {
     public func add(
         _ change: ClientChange,
         prevRow: Row? = nil,
-        prevSeq: Int64? = nil,
         trackOutcome: Bool = false,
         owner: String? = nil,
         ownerKnown: Bool = false,
@@ -283,7 +275,6 @@ public actor MutationQueue {
         var changeWithOp = change
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
-        entry.prevSeq = prevSeq
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
@@ -302,33 +293,6 @@ public actor MutationQueue {
     }
 
     public func all() -> [PendingMutation] { queue }
-
-    /// Whether any write on this row is still waiting for the server.
-    public func hasPendingWrite(entity: String, rowId: String) -> Bool {
-        queue.contains {
-            $0.status == .pending && $0.change.entity == entity && $0.change.row_id == rowId
-        }
-    }
-
-    /// Whether a delete of this row is still waiting for the server.
-    public func hasPendingDelete(entity: String, rowId: String) -> Bool {
-        queue.contains {
-            $0.status == .pending && $0.change.kind == .delete
-                && $0.change.entity == entity && $0.change.row_id == rowId
-        }
-    }
-
-    /// `"{entity}/{row_id}"` keys for every pending OR failed mutation.
-    /// Reconcile must NOT sweep or overwrite these rows — an offline insert
-    /// that hasn't pushed yet would otherwise look like a phantom local row
-    /// and get tombstoned before it ships. Mirrors TS `pendingRowKeys()`.
-    public func pendingRowKeys() -> Set<String> {
-        var keys = Set<String>()
-        for m in queue where m.status == .pending || m.status == .failed {
-            keys.insert("\(m.change.entity)/\(m.change.row_id)")
-        }
-        return keys
-    }
 
     /// Return once the server applies the mutation or the mutation is
     /// queued behind a transient failure (`settleQueued`); throw a

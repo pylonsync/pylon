@@ -70,7 +70,8 @@ await engine.start()
 
 // 3. Optimistic mutations — local store updates immediately. The call returns
 //    when the server applies the write (or queues it while offline) and throws
-//    MutationRejectedError, after rolling back, when the server refuses it.
+//    MutationRejectedError, after removing the write from the row, when the
+//    server refuses it.
 _ = try await engine.insert("Todo", ["title": "ship it", "done": false])
 
 // 4. React to local-store changes
@@ -348,7 +349,7 @@ Run on every manifest change. Add to your build script.
 
 `SQLitePersistence` mirrors the IndexedDB schema used by the web client:
 
-- `rows(entity, row_id, data)` — entity rows
+- `rows(entity, row_id, data)` — the server's version of each row. Writes not yet on the server are not saved here; on start, the engine applies the queued writes over these rows again.
 - `cursors(key, last_seq)` — sync cursor
 - `mutations(id, payload)` — offline write queue
 

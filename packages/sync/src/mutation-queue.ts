@@ -93,16 +93,10 @@ export interface PendingMutation {
    *  resolved session and no saved identity). It is held until the first
    *  session resolves, which stamps `owner`. */
   ownerPending?: boolean;
-  /** Pre-mutation snapshot of the affected row, captured at optimistic-
-   *  apply time for `update`/`delete`. On a server rejection,
-   *  `failPushedMutation` restores this so the local replica reverts to
-   *  the value the server actually holds. `null` = the row didn't exist
+  /** The row as this tab showed it before the write, for `update`/
+   *  `delete`. Passed to `onConflict`. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
   prevRow?: Row | null;
-  /** The row's server seq when `prevRow` was captured (`LocalStore.serverSeq`,
-   *  0 = no server write seen yet). A rollback keeps a row the server wrote
-   *  after this. `undefined` = written by an older client. */
-  prevSeq?: number;
 }
 
 /** One write as the outbox shows it. */
@@ -564,7 +558,6 @@ export class MutationQueue {
     createdAt?: number,
     autoBaseSeq?: boolean,
     queuedAt?: number,
-    prevSeq?: number,
   ): string {
     const id =
       typeof change.op_id === "string" && change.op_id.length > 0
@@ -583,7 +576,6 @@ export class MutationQueue {
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
     if (autoBaseSeq) entry.autoBaseSeq = true;
-    if (prevSeq !== undefined) entry.prevSeq = prevSeq;
     this.enqueue(entry);
     if (this.persistence && id !== change.op_id) this.local.add(id);
     // Before the stored queue is read, an add needs no record: the read
@@ -675,9 +667,8 @@ export class MutationQueue {
    * given) merged over the original change's fields. The failed entry is
    * removed in the same persistence write, so a reload never sees both.
    * The new write keeps the original's owner and `createdAt`. `prevRow`
-   * is the row before the caller re-applied the write locally, for the
-   * rollback if the server rejects it again; `prevSeq` is its server seq.
-   * Returns the new op id.
+   * is the row before the caller re-applied the write locally, passed to
+   * `onConflict` if the server rejects it again. Returns the new op id.
    *
    * The server forgets a rejected op id (it never applied it), so the new
    * id cannot be applied alongside the old one.
@@ -690,7 +681,6 @@ export class MutationQueue {
     baseEpoch?: string | null,
     autoBaseSeq?: boolean,
     owner?: string | null,
-    prevSeq?: number,
   ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
@@ -721,7 +711,6 @@ export class MutationQueue {
       createdAt: m.createdAt,
       queuedAt: this.nextQueuedAt(),
     };
-    if (prevSeq !== undefined) entry.prevSeq = prevSeq;
     // The replacement is the signed-in user's write (a guest's write
     // retried after sign-in becomes the account's).
     const nextOwner = owner !== undefined ? owner : m.owner;
@@ -786,34 +775,9 @@ export class MutationQueue {
     return true;
   }
 
-  /** Look up a queued mutation by op id (any status). Used by the
-   *  follower's mutations-failed handler to reach the captured
-   *  `prevRow` for rollback. */
+  /** Look up a queued mutation by op id (any status). */
   get(id: string): PendingMutation | undefined {
     return this.queue.get(id);
-  }
-
-  /**
-   * Set of `${entity}/${row_id}` keys for every mutation currently
-   * in Pending or Failed state. Used by reconcile() to skip rows
-   * whose canonical state on the server hasn't caught up with the
-   * local optimistic ghost yet — otherwise reconcile would tombstone
-   * the row (it's not yet on the server) and the still-pending push
-   * would later re-apply against the tombstone, fighting the local
-   * replica.
-   *
-   * Failed mutations are included too: a user-visible failure is
-   * recoverable, and sweeping the row would discard the local edit
-   * the user is still trying to push.
-   */
-  pendingRowKeys(): Set<string> {
-    const out = new Set<string>();
-    for (const m of this.queue.values()) {
-      if (m.status === "pending" || m.status === "failed") {
-        out.add(`${m.change.entity}/${m.change.row_id}`);
-      }
-    }
-    return out;
   }
 
   /**

@@ -78,7 +78,9 @@ await engine.update("Todo", id, { done: true });
 await engine.delete("Todo", id);
 ```
 
-If the server rejects a mutation, the engine rolls it back and keeps it in the queue as `failed`. The rolled-back row is the server's current version of the row with the other pending writes on it applied again. Server changes that arrived while the write was in flight stay. `engine.outbox()` lists the writes that are not on the server:
+The store keeps the server's version of each row and the writes not yet on the server. A row you read is the server's row with its pending writes applied, oldest first. A pending write stays applied until the server's change for it arrives, so a pending edit shows over a newer server change to the same field.
+
+If the server rejects a mutation, the engine removes it from the row and keeps it in the queue as `failed`. The row becomes the server's current row with the other pending writes applied. Server changes that arrived while the write was in flight stay. `engine.outbox()` lists the writes that are not on the server:
 
 ```typescript
 const { pending, failed } = engine.outbox();
@@ -105,7 +107,7 @@ engine.dismissWrite(w.id); // false when no failed write has that id
 
 A write is sent only as the user who made it, or as the account a guest signs in to. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
 
-Rows written offline stay on screen after a reload: on start, the engine applies the pending writes from the saved queue to the local replica again.
+Rows written offline stay on screen after a reload: the saved replica holds only the server's rows, and on start the engine applies the pending writes from the saved queue over them again.
 
 For a simpler per-call API, prefer the React [`db.useMutation`](/clients/react) hook. It exposes `loading` / `data` / `error` for the specific call, without reaching into the queue.
 

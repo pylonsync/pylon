@@ -598,45 +598,27 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(engine.store.get("Note", "n1")).toMatchObject({ title: "again" });
   });
 
-  test("a late delete confirmation keeps a row the server wrote after the delete", () => {
+  test("an acknowledged delete keeps a row the server wrote after the delete", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "" });
-    store.optimisticDelete("Note", "n1");
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" } });
     store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
     store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
-    store.confirmDelete("Note", "n1", 5);
+    expect(store.get("Note", "n1")).toBeFalsy();
+    store.ackWrite("Note", "n1", "op_d", 5);
     expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
   });
 
-  test("a delete confirmation for a row the server wrote later keeps out events older than the delete", () => {
-    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
-    const store = engine.store;
-    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
-    store.confirmDelete("Note", "n1", 5);
-    store.applyChange({ seq: 4, entity: "Note", row_id: "n1", kind: "update", data: { title: "stale" }, timestamp: "" });
-    expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
-  });
-
-  test("a rollback after a late delete confirmation keeps a row the server wrote after the delete", () => {
-    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
-    const store = engine.store;
-    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
-    store.confirmDelete("Note", "n1", 5);
-    store.restoreRow("Note", "n1", { id: "n1", title: "before edit" }, 6);
-    expect(store.get("Note", "n1")).toMatchObject({ title: "before edit" });
-  });
-
-  test("a rollback keeps a row the server re-created after the snapshot was taken", () => {
+  test("a rejected edit leaves a row the server re-created meanwhile", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "old" }, timestamp: "" });
-    const prevSeq = store.serverSeq("Note", "n1");
-    store.optimisticUpdate("Note", "n1", { title: "mine" });
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "mine" } } });
     store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
     store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "re-created" }, timestamp: "" });
-    store.restoreRow("Note", "n1", { id: "n1", title: "old" }, prevSeq);
-    expect(store.get("Note", "n1")).toMatchObject({ title: "re-created" });
+    store.dropWrite("Note", "n1", "op_u");
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "re-created" });
   });
 
   test("a rejected edit rolls back on a row a reconcile wrote at a later cursor", async () => {
@@ -670,21 +652,21 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(engine.store.get("Note", "n1")).toMatchObject({ title: "server" });
   });
 
-  test("a conflict snapshot newer than a confirmed delete puts the row back", () => {
+  test("a conflict snapshot newer than the row's last server write replaces it", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
-    store.confirmDelete("Note", "n1", 5);
     expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "server" }, 7)).toBe(true);
     expect(store.get("Note", "n1")).toMatchObject({ title: "server" });
   });
 
-  test("a late delete confirmation keeps a row a reconcile brought back", () => {
+  test("an acknowledged delete keeps a row a reconcile brought back", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" } });
     store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
     store.applyReconcileInMemory("Note", [{ id: "n1", title: "re-created" }], [], 6);
-    store.confirmDelete("Note", "n1", 5);
+    store.ackWrite("Note", "n1", "op_d", 5);
     expect(store.get("Note", "n1")).toMatchObject({ title: "re-created" });
   });
 
@@ -796,6 +778,119 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     const failed = engine.outbox().failed[0]!;
     await engine.retryWrite(failed.id, { title: "fixed" }).catch(() => {});
     expect(r.pushed.at(-1)!.base_seq).toBe(10);
+  });
+
+  test("an accepted edit stays shown until its change event arrives, even when a later edit on the row is rejected", async () => {
+    let pushes = 0;
+    let releaseFirst!: () => void;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        pushes += 1;
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        if (pushes === 1) {
+          await new Promise<void>((r) => (releaseFirst = r));
+          return jsonResponse({
+            applied: 1, deduped: 0, errors: [],
+            results: [{ op_id: c.op_id, entity: "Note", row_id: "n1", kind: "update", status: "applied", seq: 2 }],
+            cursor: { last_seq: 0 },
+          });
+        }
+        return jsonResponse({
+          applied: 0, deduped: 0, errors: ["update Note/n1: no"],
+          results: [{ op_id: c.op_id, entity: "Note", row_id: "n1", kind: "update", status: "error", error: { code: "FORBIDDEN", message: "no" } }],
+          cursor: { last_seq: 0 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid", transport: "poll", pollInterval: 60_000, persist: false, multiTab: false,
+    });
+    await engine.start();
+    engine.store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", body: "x" }, timestamp: "" });
+    const first = engine.update("Note", "n1", { title: "accepted" });
+    for (let i = 0; i < 100 && !releaseFirst; i++) await flushMicrotasks();
+    const second = engine.update("Note", "n1", { body: "rejected" }).catch(() => {});
+    releaseFirst();
+    await first;
+    await second;
+    for (let i = 0; i < 50 && engine.outbox().pending.length > 0; i++) await flushMicrotasks();
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "accepted", body: "x" });
+    engine.store.applyChange({ seq: 2, entity: "Note", row_id: "n1", kind: "update", data: { title: "accepted" }, timestamp: "" });
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "accepted", body: "x" });
+  });
+
+  test("a server change hidden by a pending delete still sets the row's seq", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "" });
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" } });
+    store.applyChange({ seq: 3, entity: "Note", row_id: "n1", kind: "update", data: { title: "c" }, timestamp: "" });
+    expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "b" }, 2)).toBe(false);
+    store.dropWrite("Note", "n1", "op_d");
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "c" });
+  });
+
+  test("rows written to disk hold no local edits", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", done: false }, timestamp: "" });
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "mine" } } });
+    const [saved] = store.applyInMemory([
+      { seq: 2, entity: "Note", row_id: "n1", kind: "update", data: { done: true }, timestamp: "" },
+    ]);
+    expect(saved!.data).toEqual({ id: "n1", title: "a", done: true });
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "mine", done: true });
+  });
+
+  test("a conflict in a batch is not undone by an earlier op of the batch on the same row", async () => {
+    let calls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        calls += 1;
+        const cs = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes;
+        if (cs.length < 2) return jsonResponse({ error: "offline" }, 503);
+        return jsonResponse({
+          applied: 0, deduped: 1, errors: ["update Note/n1: conflict"],
+          results: [
+            { op_id: cs[0]!.op_id, entity: "Note", row_id: "n1", kind: "update", status: "replayed", seq: 2 },
+            {
+              op_id: cs[1]!.op_id, entity: "Note", row_id: "n1", kind: "update", status: "error",
+              server_seq: 3, server_row: { id: "n1", title: "external" },
+              error: { code: "CONFLICT", message: "Row Note/n1 was modified at seq 3 (base_seq 2)" },
+            },
+          ],
+          cursor: { last_seq: 0 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid", transport: "poll", pollInterval: 60_000, persist: false, multiTab: false,
+    });
+    await engine.start();
+    engine.store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "" });
+    await engine.update("Note", "n1", { title: "first" });
+    await engine.update("Note", "n1", { title: "second" });
+    await engine.push();
+    for (let i = 0; i < 50 && engine.outbox().pending.length > 0; i++) await flushMicrotasks();
+    expect(calls).toBeGreaterThan(0);
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "external" });
+  });
+
+  test("an optimistic row from a server call goes when the server's row arrives", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.optimisticInsertWithId("Note", "n1", { title: "ghost" });
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "server" }, timestamp: "" });
+    store.applyChange({ seq: 2, entity: "Note", row_id: "n1", kind: "update", data: { title: "edited" }, timestamp: "" });
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "edited" });
   });
 
   test("outbox hides another account's failed writes", async () => {

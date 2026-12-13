@@ -1,46 +1,71 @@
 // ---------------------------------------------------------------------------
-// In-memory replica of server state.
+// In-memory replica of server state, with the local writes not yet on the
+// server applied over it.
 //
-// Tracks tables (entity → id → row), tombstones (delete seqs that
-// fence out late-arriving stale inserts), and optimistic tombstones
-// (pending client deletes that block incoming inserts until the
-// server's authoritative delete arrives). Persistence backends
-// (IndexedDB) wire through `_persistFn`.
+// Two layers:
+// - server rows: what the server sent (change events, reconcile, conflict
+//   snapshots). Only these are saved to disk (`_persistFn`). Tombstones and
+//   row seqs describe this layer.
+// - local writes: the writes not yet on the server, per row, in queue order.
+//
+// The rows a reader sees (`get`, `list`) are the server row with the row's
+// local writes applied. Rejecting a write removes it and recomputes the row,
+// so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
+/** A local write applied over a row. */
+interface LocalWrite {
+  opId: string;
+  /** Queue position (`PendingMutation.queuedAt`); writes apply in this order. */
+  order: number;
+  kind: ClientChange["kind"];
+  data?: Row;
+  /** In the mutation queue. Other writes (a `useMutation` optimistic row)
+   *  last until the row's next server change. */
+  queued: boolean;
+  /** The server applied the write at this seq. The write stays applied
+   *  until the server row reaches the seq (its change event arrived). */
+  ackedSeq?: number;
+}
+
+/** A queued write, as `applyPendingWrite` takes it. */
+export interface QueuedWrite {
+  id: string;
+  change: ClientChange;
+  queuedAt?: number;
+}
+
 export class LocalStore {
+  /** Server rows. */
+  private server: Map<string, Map<string, Row>> = new Map();
+  /** Rows as readers see them: the server row with its local writes. A row
+   *  without local writes is the server row object itself. */
   private tables: Map<string, Map<string, Row>> = new Map();
+  /** Local writes per row, sorted by `order`. */
+  private writes: Map<string, Map<string, LocalWrite[]>> = new Map();
+  /** `entity\u0000id` of rows with an acknowledged write still applied. */
+  private ackedRows = new Set<string>();
+  private unqueuedCount = 0;
   /**
    * `(entity, row_id) → deletedAt seq`. A row in this map has been
    * deleted; any insert/update event older than its tombstone seq is
    * ignored so an out-of-order replay can't resurrect it. Without
    * this, a delete followed by a reconnect-driven replay of the
    * original insert would re-materialize the row.
-   *
-   * Real server-issued tombstones use the event's own seq. Optimistic
-   * client tombstones live in `optimisticTombstones` instead.
    */
   private tombstones: Map<string, Map<string, number>> = new Map();
-  /**
-   * Pending optimistic deletes — `(entity, row_id)` pairs the client
-   * has dropped but the server hasn't yet confirmed. Stored
-   * separately from `tombstones` so the real server-issued delete
-   * (with its real, smaller seq) can supersede the optimistic entry
-   * without being max-merged out.
-   *
-   * Invariant: a future legitimate re-create of the same id must
-   * succeed once the server's authoritative delete arrives. Test:
-   * `optimistic_delete_releases_id_when_server_confirms`.
-   */
-  private optimisticTombstones: Map<string, Set<string>> = new Map();
   private listeners = new Map<(entity?: string) => void, string | undefined>();
   private globalListeners = new Set<() => void>();
   private versions = new Map<string, number>();
   private rowVersions = new Map<string, Map<string, number>>();
   /** Highest server seq applied to `(entity, id)` via `applyChange` or conflict convergence. */
   private rowSeqs = new Map<string, Map<string, number>>();
+  /** The fetch cursor of the last reconcile that wrote each row. Kept
+   *  apart from `rowSeqs` (the base for conflict checks): the cursor can
+   *  be past the row's real version. */
+  private reconciledAt = new Map<string, Map<string, number>>();
   private revision = 0;
   private resetVersion = 0;
 
@@ -73,75 +98,6 @@ export class LocalStore {
   rowSeq(entity: string, id: string): number | undefined {
     return this.rowSeqs.get(entity)?.get(id);
   }
-
-  /**
-   * The server's version of each row that has a local write on it (`null`
-   * = the server has no such row). Set by the first optimistic write to a
-   * row; server changes to the row update it, even while a pending
-   * delete hides the row. A rejected write rebuilds the row from it
-   * (`rebaseRow`). Dropped once no write on the row is pending.
-   */
-  private serverRows = new Map<string, Map<string, Row | null>>();
-
-  private keepServerRow(entity: string, id: string): void {
-    let map = this.serverRows.get(entity);
-    if (!map) {
-      map = new Map();
-      this.serverRows.set(entity, map);
-    }
-    if (map.has(id)) return;
-    const row = this.tables.get(entity)?.get(id);
-    map.set(id, row ? { ...row } : null);
-  }
-
-  private setServerRow(entity: string, id: string, row: Row | null): void {
-    const map = this.serverRows.get(entity);
-    if (map?.has(id)) map.set(id, row ? { ...row, id } : null);
-  }
-
-  /**
-   * Rebuild a row after the server rejected a write on it: the server's
-   * version of the row, then `pending` (the writes on the row still
-   * waiting, in queue order). Returns false when the store has no server
-   * version of the row; the caller then uses the write's `prevRow`.
-   */
-  rebaseRow(entity: string, id: string, pending: ClientChange[]): boolean {
-    const map = this.serverRows.get(entity);
-    if (!map?.has(id)) return false;
-    const base = map.get(id) ?? null;
-    let row: Row | null = base ? { ...base } : null;
-    let deleting = false;
-    for (const c of pending) {
-      if (c.kind === "delete") {
-        row = null;
-        deleting = true;
-      } else if (c.kind === "update") {
-        if (row) row = { ...row, ...(c.data ?? {}), id };
-      } else if (!row) {
-        row = { ...(c.data ?? {}), id };
-        deleting = false;
-      }
-    }
-    if (deleting) {
-      if (!this.optimisticTombstones.has(entity)) this.optimisticTombstones.set(entity, new Set());
-      this.optimisticTombstones.get(entity)!.add(id);
-    } else {
-      this.optimisticTombstones.get(entity)?.delete(id);
-    }
-    if (pending.length === 0) map.delete(id);
-    this.putRow(entity, id, row);
-    return true;
-  }
-
-  /** No write on the row is pending: stop keeping its server version. */
-  settleRow(entity: string, id: string): void {
-    this.serverRows.get(entity)?.delete(id);
-  }
-
-  /** The fetch cursor of the last reconcile that wrote each row. Kept
-   *  apart from `rowSeqs` (the base for conflict checks): the cursor can
-   *  be past the row's real version. */
-  private reconciledAt = new Map<string, Map<string, number>>();
 
   private recordReconciledAt(entity: string, id: string, cursor: number): void {
     let map = this.reconciledAt.get(entity);
@@ -190,15 +146,37 @@ export class LocalStore {
     return this.tables.get(entity)?.get(id) ?? null;
   }
 
+  /** The server's version of a row, without local writes. */
+  serverGet(entity: string, id: string): Row | null {
+    return this.server.get(entity)?.get(id) ?? null;
+  }
+
+  /**
+   * Ids a reconcile of `entity` compares with the server's set: the
+   * server rows, and rows shown only by a write outside the mutation
+   * queue (a stale `useMutation` optimistic row goes when the server does
+   * not have it).
+   */
+  reconcileIds(entity: string): string[] {
+    const ids = new Set(this.server.get(entity)?.keys() ?? []);
+    for (const [id, ws] of this.writes.get(entity) ?? []) {
+      if (ws.some((w) => !w.queued)) ids.add(id);
+    }
+    return [...ids];
+  }
+
   /** Snapshot of every entity name with at least one local row. Used
    *  by `SyncEngine.reconcile` to know which tables to diff against
    *  server truth. */
   entityNames(): string[] {
-    const names: string[] = [];
+    const names = new Set<string>();
     for (const [name, table] of this.tables) {
-      if (table.size > 0) names.push(name);
+      if (table.size > 0) names.add(name);
     }
-    return names;
+    for (const [name, table] of this.server) {
+      if (table.size > 0) names.add(name);
+    }
+    return [...names];
   }
 
   /** Total rows held across all entity tables — the local replica size.
@@ -209,25 +187,254 @@ export class LocalStore {
     return n;
   }
 
+  // -------------------------------------------------------------------------
+  // Visible rows
+  // -------------------------------------------------------------------------
+
+  /** Recompute the row readers see from the server row and the row's
+   *  local writes. Does not notify. */
+  private refresh(entity: string, id: string): void {
+    const base = this.server.get(entity)?.get(id) ?? null;
+    const ws = this.writes.get(entity)?.get(id);
+    let row: Row | null = base;
+    if (ws && ws.length > 0) {
+      for (const w of ws) {
+        if (w.kind === "delete") {
+          row = null;
+        } else if (w.kind === "update") {
+          if (row) row = { ...row, ...(w.data ?? {}), id };
+        } else {
+          row = { ...(row ?? {}), ...(w.data ?? {}), id };
+        }
+      }
+    }
+    let table = this.tables.get(entity);
+    if (row) {
+      if (!table) {
+        table = new Map();
+        this.tables.set(entity, table);
+      }
+      table.set(id, row);
+    } else {
+      table?.delete(id);
+    }
+    this.touch(entity, id);
+  }
+
+  private writesOn(entity: string, id: string): LocalWrite[] | undefined {
+    return this.writes.get(entity)?.get(id);
+  }
+
+  /** Replace the row's writes. An empty list removes the entry. */
+  private setWrites(entity: string, id: string, ws: LocalWrite[]): void {
+    let map = this.writes.get(entity);
+    if (ws.length === 0) {
+      map?.delete(id);
+      if (map?.size === 0) this.writes.delete(entity);
+      this.ackedRows.delete(`${entity}\u0000${id}`);
+      return;
+    }
+    if (!map) {
+      map = new Map();
+      this.writes.set(entity, map);
+    }
+    map.set(id, ws);
+    if (!ws.some((w) => w.ackedSeq !== undefined)) this.ackedRows.delete(`${entity}\u0000${id}`);
+  }
+
+  private addWrite(entity: string, id: string, write: LocalWrite): void {
+    const ws = (this.writesOn(entity, id) ?? []).filter((w) => w.opId !== write.opId);
+    let at = ws.length;
+    while (at > 0 && ws[at - 1]!.order > write.order) at--;
+    ws.splice(at, 0, write);
+    this.setWrites(entity, id, ws);
+    this.refresh(entity, id);
+    this.notify(entity);
+  }
+
+  /**
+   * Show a queued write over its row. Applying the same op id again
+   * replaces the earlier copy. Writes apply in queue order (`queuedAt`).
+   */
+  applyPendingWrite(m: QueuedWrite): void {
+    const { entity, row_id: id, kind, data } = m.change;
+    this.addWrite(entity, id, {
+      opId: m.id,
+      order: m.queuedAt ?? Number.MAX_SAFE_INTEGER,
+      kind,
+      ...(data ? { data } : {}),
+      queued: true,
+    });
+  }
+
+  /** Stop showing a write: the server rejected it, or it left the queue
+   *  unsent. The row goes back to the server row with the other writes. */
+  dropWrite(entity: string, id: string, opId: string): void {
+    const ws = this.writesOn(entity, id);
+    if (!ws?.some((w) => w.opId === opId)) return;
+    this.setWrites(entity, id, ws.filter((w) => w.opId !== opId));
+    this.refresh(entity, id);
+    this.notify(entity);
+  }
+
+  /**
+   * The server applied a write at `seq`. It stays applied until the
+   * server row reaches `seq` (`applyChange` of its event, a reconcile at
+   * or past it, or `releaseAcked`). Without a seq it goes at once.
+   */
+  ackWrite(entity: string, id: string, opId: string, seq?: number): void {
+    const ws = this.writesOn(entity, id);
+    const w = ws?.find((x) => x.opId === opId);
+    if (!ws || !w) return;
+    if (seq === undefined || this.serverSeq(entity, id) >= seq) {
+      this.dropWrite(entity, id, opId);
+      return;
+    }
+    w.ackedSeq = seq;
+    this.ackedRows.add(`${entity}\u0000${id}`);
+  }
+
+  /** The cursor reached `cursor`: every change up to it is in the server
+   *  rows, so acknowledged writes at or before it stop being applied. */
+  releaseAcked(cursor: number): void {
+    const changed = new Set<string>();
+    for (const key of [...this.ackedRows]) {
+      const sep = key.indexOf("\u0000");
+      const entity = key.slice(0, sep);
+      const id = key.slice(sep + 1);
+      if (this.releaseRowAcked(entity, id, cursor)) changed.add(entity);
+    }
+    this.notifyEntities(changed);
+  }
+
+  /** Drop the row's acknowledged writes at or before `seq`. Does not
+   *  notify. Returns whether any went. */
+  private releaseRowAcked(entity: string, id: string, seq: number): boolean {
+    const ws = this.writesOn(entity, id);
+    if (!ws) return false;
+    const kept = ws.filter((w) => w.ackedSeq === undefined || w.ackedSeq > seq);
+    if (kept.length === ws.length) return false;
+    this.setWrites(entity, id, kept);
+    this.refresh(entity, id);
+    return true;
+  }
+
+  /** Writes outside the mutation queue last until the row's next server
+   *  change. Does not notify. */
+  private releaseUnqueued(entity: string, id: string): void {
+    const ws = this.writesOn(entity, id);
+    if (!ws?.some((w) => !w.queued)) return;
+    this.setWrites(entity, id, ws.filter((w) => w.queued));
+  }
+
+  private unqueuedOpId(): string {
+    return `local_${++this.unqueuedCount}`;
+  }
+
+  /** Apply an optimistic insert. Returns a temporary id. */
+  optimisticInsert(entity: string, data: Row): string {
+    const tempId = `_pending_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    this.addWrite(entity, tempId, {
+      opId: this.unqueuedOpId(),
+      order: Number.MAX_SAFE_INTEGER,
+      kind: "insert",
+      data: { id: tempId, ...data },
+      queued: false,
+    });
+    return tempId;
+  }
+
+  /**
+   * Show a row that a server call is about to create, under a
+   * caller-provided id.
+   *
+   * Used by `useMutation({ optimistic })`: the React hook generates a
+   * Pylon-shaped id (40-char hex via `generateId()`), threads it
+   * through the mutation args as `_optimisticId`, and the server
+   * function honors it on `ctx.db.insert("Entity", { id, ... })`.
+   * Because the optimistic row and the server row share the row id,
+   * the server's insert replaces it in place. The optimistic row lasts
+   * until that change arrives, or `rollbackOptimisticInsert`.
+   */
+  optimisticInsertWithId(entity: string, id: string, data: Row): void {
+    this.addWrite(entity, id, {
+      opId: this.unqueuedOpId(),
+      order: Number.MAX_SAFE_INTEGER,
+      kind: "insert",
+      data: { ...data, id },
+      queued: false,
+    });
+  }
+
+  /** Remove the optimistic rows `optimisticInsertWithId` showed for `id`.
+   *  Leaves no tombstone: a later insert of the id goes in. */
+  rollbackOptimisticInsert(entity: string, id: string): void {
+    const ws = this.writesOn(entity, id);
+    if (!ws?.some((w) => !w.queued && w.kind === "insert")) return;
+    this.setWrites(entity, id, ws.filter((w) => w.queued || w.kind !== "insert"));
+    this.refresh(entity, id);
+    this.notify(entity);
+  }
+
+  /** Show an update outside the mutation queue. It lasts until the row's
+   *  next server change. */
+  optimisticUpdate(entity: string, id: string, data: Partial<Row>): void {
+    if (!this.tables.get(entity)?.has(id)) return;
+    this.addWrite(entity, id, {
+      opId: this.unqueuedOpId(),
+      order: Number.MAX_SAFE_INTEGER,
+      kind: "update",
+      data: data as Row,
+      queued: false,
+    });
+  }
+
+  /** Hide a row outside the mutation queue. It stays hidden until the
+   *  row's next server change. */
+  optimisticDelete(entity: string, id: string): void {
+    this.addWrite(entity, id, {
+      opId: this.unqueuedOpId(),
+      order: Number.MAX_SAFE_INTEGER,
+      kind: "delete",
+      queued: false,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Server rows
+  // -------------------------------------------------------------------------
+
+  private setServerRow(entity: string, id: string, row: Row | null): void {
+    let table = this.server.get(entity);
+    if (row) {
+      if (!table) {
+        table = new Map();
+        this.server.set(entity, table);
+      }
+      table.set(id, row);
+    } else {
+      table?.delete(id);
+    }
+  }
+
   /**
    * Remove a row whose absence was confirmed by the server-truth
    * reconciler. Records a tombstone at `tombstoneSeq` so a stale
    * insert/update replayed afterwards (e.g. a slow WS frame) can't
    * resurrect it. Callers pass the current sync cursor — any future
    * change events have higher seqs and pass the tombstone check,
-   * while older replays are filtered.
-   *
-   * Differs from `optimisticDelete`: this is "the server says this
-   * row is gone right now"; that one is "the client wants this row
-   * gone before the server has confirmed."
+   * while older replays are filtered. Also drops writes outside the
+   * mutation queue on the row. Returns whether the server row or such a
+   * write went.
    */
   reconcileRemove(entity: string, id: string, tombstoneSeq: number): boolean {
-    const table = this.tables.get(entity);
-    if (!table || !table.has(id)) return false;
-    table.delete(id);
-    this.touch(entity, id);
-    this.recordTombstone(entity, id, tombstoneSeq);
+    const hadServerRow = this.server.get(entity)?.has(id) === true;
+    const hadUnqueued = this.writesOn(entity, id)?.some((w) => !w.queued) === true;
+    if (!hadServerRow && !hadUnqueued) return false;
     this.setServerRow(entity, id, null);
+    if (hadServerRow) this.recordTombstone(entity, id, tombstoneSeq);
+    this.releaseUnqueued(entity, id);
+    this.refresh(entity, id);
     return true;
   }
 
@@ -249,44 +456,14 @@ export class LocalStore {
    * is recorded regardless.
    */
   revokeRow(entity: string, id: string, tombstoneSeq: number): boolean {
-    const removed = this.tables.get(entity)?.delete(id) ?? false;
-    if (removed) this.touch(entity, id);
-    this.recordTombstone(entity, id, tombstoneSeq);
+    const shown = this.tables.get(entity)?.has(id) === true;
     this.setServerRow(entity, id, null);
-    return removed;
-  }
-
-  /** The server confirmed a delete of this row at `seq`. Records the
-   *  server tombstone, so events older than the delete stay out. Removes
-   *  the row unless the server wrote it after the delete. Clears the
-   *  delete's guard unless `keepGuard` (another delete of the row is still
-   *  queued). */
-  confirmDelete(entity: string, id: string, seq: number, opts: { keepGuard?: boolean } = {}): void {
-    const guarded = this.optimisticTombstones.get(entity)?.has(id) === true;
-    const current = this.serverSeq(entity, id) <= seq;
-    if (current) this.setServerRow(entity, id, null);
-    const removed = current && this.tables.get(entity)?.delete(id) === true;
-    this.recordTombstone(entity, id, seq);
-    if (opts.keepGuard && guarded) {
-      if (!this.optimisticTombstones.has(entity)) this.optimisticTombstones.set(entity, new Set());
-      this.optimisticTombstones.get(entity)!.add(id);
-    }
-    if (removed) {
-      this.touch(entity, id);
-      this.notify(entity);
-    }
-  }
-
-  /** The server's last word on this row is a delete: a tombstone no older
-   *  than the row's last server write. A row the server wrote again after
-   *  a delete is live. */
-  private deletedByServer(entity: string, id: string): boolean {
-    const tombSeq = this.tombstones.get(entity)?.get(id);
-    return tombSeq !== undefined && this.serverSeq(entity, id) <= tombSeq;
+    this.recordTombstone(entity, id, tombstoneSeq);
+    this.refresh(entity, id);
+    return shown && !this.tables.get(entity)?.has(id);
   }
 
   private isTombstoned(entity: string, id: string, at_seq?: number): boolean {
-    if (this.optimisticTombstones.get(entity)?.has(id)) return true;
     const tombSeq = this.tombstones.get(entity)?.get(id);
     if (tombSeq === undefined) return false;
     // No-seq caller means "this change has no provenance" — treat as
@@ -296,10 +473,6 @@ export class LocalStore {
   }
 
   private recordTombstone(entity: string, id: string, seq: number): void {
-    // A real (server-issued) tombstone supersedes any pending
-    // optimistic entry for this id. Drop the optimistic guard so a
-    // future legitimate re-create of the same id isn't blocked.
-    this.optimisticTombstones.get(entity)?.delete(id);
     if (!this.tombstones.has(entity)) {
       this.tombstones.set(entity, new Map());
     }
@@ -309,20 +482,15 @@ export class LocalStore {
     }
   }
 
-  /** Apply a change event to the local store. */
+  /** Apply a change event to the server rows. Does not notify. */
   applyChange(change: ChangeEvent): void {
-    if (!this.tables.has(change.entity)) {
-      this.tables.set(change.entity, new Map());
-    }
-    const table = this.tables.get(change.entity)!;
-
-    this.applyToServerRow(change);
+    const { entity, row_id: id } = change;
     // Drop insert/update events that arrive AFTER a delete for the
     // same row. The tombstone map records the seq of the delete;
     // anything strictly older is a stale resurrect.
     if (
       (change.kind === "insert" || change.kind === "update") &&
-      this.isTombstoned(change.entity, change.row_id, change.seq)
+      this.isTombstoned(entity, id, change.seq)
     ) {
       return;
     }
@@ -334,44 +502,26 @@ export class LocalStore {
           // otherwise an `id` field in `data` could shadow the
           // authoritative row_id and corrupt the replica's primary key
           // on reload.
-          table.set(change.row_id, {
-            ...change.data,
-            id: change.row_id,
-          });
+          this.setServerRow(entity, id, { ...change.data, id });
         }
         break;
       case "update":
         if (change.data) {
-          const existing = table.get(change.row_id) ?? { id: change.row_id };
-          table.set(change.row_id, {
-            ...existing,
-            ...change.data,
-            id: change.row_id,
-          });
+          const existing = this.server.get(entity)?.get(id) ?? { id };
+          this.setServerRow(entity, id, { ...existing, ...change.data, id });
         }
         break;
       case "delete":
-        table.delete(change.row_id);
-        this.recordTombstone(change.entity, change.row_id, change.seq);
+        this.setServerRow(entity, id, null);
+        this.recordTombstone(entity, id, change.seq);
         break;
     }
-    this.recordRowSeq(change.entity, change.row_id, change.seq);
-    this.touch(change.entity, change.row_id);
-  }
-
-  /** Apply a change to the kept server version of the row, if any. A
-   *  pending delete's guard does not apply: the server row moves on. */
-  private applyToServerRow(change: ChangeEvent): void {
-    const map = this.serverRows.get(change.entity);
-    if (!map?.has(change.row_id)) return;
-    const tombSeq = this.tombstones.get(change.entity)?.get(change.row_id);
-    if (change.kind === "delete") {
-      map.set(change.row_id, null);
-    } else if (tombSeq === undefined || change.seq >= tombSeq) {
-      if (!change.data) return;
-      const base = change.kind === "update" ? (map.get(change.row_id) ?? { id: change.row_id }) : {};
-      map.set(change.row_id, { ...base, ...change.data, id: change.row_id });
+    this.recordRowSeq(entity, id, change.seq);
+    if (this.writes.get(entity)?.has(id)) {
+      this.releaseUnqueued(entity, id);
+      this.releaseRowAcked(entity, id, this.serverSeq(entity, id));
     }
+    this.refresh(entity, id);
   }
 
   /** Apply multiple changes synchronously. Persistence runs fire-
@@ -386,15 +536,14 @@ export class LocalStore {
 
     if (this._persistFn) {
       for (const change of changes) {
-        const merged = this.hydrateFromMemory(change);
-        void this._persistFn(merged);
+        void this._persistFn(this.serverRowFor(change));
       }
     }
   }
 
   /**
    * Apply to memory and notify once, WITHOUT persisting. Returns each
-   * change with `data` set to the full merged row (deletes unchanged),
+   * change with `data` set to the full server row (deletes unchanged),
    * ready to write to disk. The engine uses it to write a whole batch in
    * one transaction (`ReplicaPersistence.saveBatch`).
    */
@@ -403,7 +552,7 @@ export class LocalStore {
       this.applyChange(change);
     }
     this.notifyEntities(new Set(changes.map((change) => change.entity)));
-    return changes.map((c) => this.hydrateFromMemory(c));
+    return changes.map((c) => this.serverRowFor(c));
   }
 
   /**
@@ -433,7 +582,7 @@ export class LocalStore {
       // engine's `applyQueue` sequences events into here; we
       // preserve that order down to the disk layer.
       for (const change of changes) {
-        const result = this._persistFn(this.hydrateFromMemory(change));
+        const result = this._persistFn(this.serverRowFor(change));
         if (result instanceof Promise) {
           const durable = await result;
           if (durable === false) allDurable = false;
@@ -444,17 +593,16 @@ export class LocalStore {
   }
 
   /**
-   * Reshape a change event so its `data` field matches the row as it
-   * now exists in memory after `applyChange` merged the patch.
-   * Persistence callers (IndexedDB) save the full row, which only
-   * works if they receive the full row. Deletes pass through
-   * untouched.
+   * Reshape a change event so its `data` is the whole server row after
+   * `applyChange` merged the patch. Persistence callers (IndexedDB) save
+   * the full row. Local writes are never part of it. Deletes pass
+   * through untouched.
    */
-  private hydrateFromMemory(change: ChangeEvent): ChangeEvent {
+  private serverRowFor(change: ChangeEvent): ChangeEvent {
     if (change.kind === "delete") return change;
-    const merged = this.tables.get(change.entity)?.get(change.row_id);
-    if (!merged) return change;
-    return { ...change, data: merged };
+    const row = this.server.get(change.entity)?.get(change.row_id);
+    if (!row) return change;
+    return { ...change, data: row };
   }
 
   /** Persistence callback for auto-saving changes. Returns
@@ -500,136 +648,12 @@ export class LocalStore {
     }
   }
 
-  /** Apply an optimistic insert. Returns a temporary id. */
-  optimisticInsert(entity: string, data: Row): string {
-    const tempId = `_pending_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    if (!this.tables.has(entity)) {
-      this.tables.set(entity, new Map());
-    }
-    this.tables.get(entity)!.set(tempId, { id: tempId, ...data });
-    this.touch(entity, tempId);
-    this.notify(entity);
-    return tempId;
-  }
-
   /**
-   * Apply an optimistic insert with a caller-provided id.
-   *
-   * Used by `useMutation({ optimistic })`: the React hook generates a
-   * Pylon-shaped id (40-char hex via `generateId()`), threads it
-   * through the mutation args as `_optimisticId`, and the server
-   * function honors it on `ctx.db.insert("Entity", { id, ... })`.
-   * Because the optimistic ghost and the canonical row share the
-   * same row_id, the WS broadcast that follows lands as a field-
-   * level merge on top of the optimistic — no delete-then-replace
-   * flash, no temp-row swap.
-   */
-  optimisticInsertWithId(entity: string, id: string, data: Row): void {
-    if (!this.tables.has(entity)) {
-      this.tables.set(entity, new Map());
-    }
-    this.keepServerRow(entity, id);
-    this.tables.get(entity)!.set(id, { ...data, id });
-    this.touch(entity, id);
-    this.notify(entity);
-  }
-
-  /**
-   * Roll back an optimistic insert without leaving a tombstone.
-   *
-   * Counterpart to `optimisticInsertWithId`. On rejection the ghost
-   * row must go away, but we MUST NOT leave a tombstone — a future
-   * legitimate insert with the same id (user retries, workflow
-   * eventually creates the row) must not be blocked.
-   * `optimisticDelete` records a MAX_SAFE_INTEGER tombstone, which is
-   * the wrong semantic here; this is a plain remove.
-   */
-  rollbackOptimisticInsert(entity: string, id: string): void {
-    const removed = this.tables.get(entity)?.delete(id);
-    if (removed) {
-      this.touch(entity, id);
-      this.notify(entity);
-    }
-  }
-
-  /** Apply an optimistic update. */
-  optimisticUpdate(entity: string, id: string, data: Partial<Row>): void {
-    const table = this.tables.get(entity);
-    if (!table) return;
-    const existing = table.get(id);
-    if (existing) {
-      this.keepServerRow(entity, id);
-      table.set(id, { ...existing, ...data });
-      this.touch(entity, id);
-      this.notify(entity);
-    }
-  }
-
-  /**
-   * Undo a rejected optimistic update/delete by restoring the row to its
-   * captured pre-mutation value and clearing any optimistic tombstone
-   * for it. `failPushedMutation` calls this when the server rejects an
-   * update (restore the prior field values) or a delete (bring the row
-   * back AND un-fence it so the row — and any future server insert of
-   * the id — isn't blocked by the lingering optimistic tombstone).
-   *
-   * `prev === null` means the row didn't exist before the mutation
-   * (e.g. an update on a row that was itself an un-acked insert) — in
-   * that case we just remove it + clear the fence.
-   *
-   * A REAL (server-issued) tombstone wins over the restore: if an
-   * authoritative delete/revocation for this id landed on the applyQueue
-   * while the rejected push was in flight (the opQueue and applyQueue run
-   * independently), resurrecting `prev` here would briefly un-delete a row
-   * the server says is gone — healed only at the next reconcile. So when a
-   * server tombstone is present we drop the row and let the canonical
-   * state stand; the failed mutation's own optimistic fence is cleared
-   * regardless so a later legitimate re-create of the id isn't blocked.
-   *
-   * `prevSeq` is the row's `serverSeq` when `prev` was captured. When the
-   * server wrote the row after that, `prev` is older than the server's
-   * row, and the current row stays. Without `prevSeq` (a write from an
-   * older client), a row re-created after a server delete stays.
-   */
-  restoreRow(entity: string, id: string, prev: Row | null, prevSeq?: number): void {
-    // The failed mutation's own optimistic fence always clears.
-    this.optimisticTombstones.get(entity)?.delete(id);
-    if (this.deletedByServer(entity, id)) {
-      // Server authoritatively removed this row mid-flight — its
-      // deletion outranks our local rollback.
-      this.tables.get(entity)?.delete(id);
-      this.touch(entity, id);
-      this.notify(entity);
-      return;
-    }
-    const writtenSince =
-      prevSeq !== undefined
-        ? this.serverSeq(entity, id) > prevSeq
-        : this.tombstones.get(entity)?.has(id) === true;
-    if (writtenSince) {
-      this.notify(entity);
-      return;
-    }
-    this.putRow(entity, id, prev);
-  }
-
-  /** Set the row (or remove it, for `null`) and notify. */
-  private putRow(entity: string, id: string, row: Row | null): void {
-    if (row) {
-      if (!this.tables.has(entity)) this.tables.set(entity, new Map());
-      this.tables.get(entity)!.set(id, row);
-    } else {
-      this.tables.get(entity)?.delete(id);
-    }
-    this.touch(entity, id);
-    this.notify(entity);
-  }
-
-  /**
-   * Converge a row to a conflict's `server_row` ONLY when no strictly newer
-   * live server event (`existingSeq > serverSeq`) or server tombstone has
-   * already landed for this row. Always clears the rejected op's optimistic
-   * delete fence. Returns `true` when the snapshot was applied.
+   * Converge the server row to a conflict's `server_row` ONLY when no
+   * strictly newer live server event (`existingSeq > serverSeq`) or a
+   * server tombstone at or after `serverSeq` has already landed for this
+   * row. Returns `true` when the snapshot was applied. The rejected
+   * write is dropped separately (`dropWrite`).
    */
   applyConflictSnapshot(
     entity: string,
@@ -637,7 +661,6 @@ export class LocalStore {
     serverRow: Row | null,
     serverSeq?: number,
   ): boolean {
-    this.optimisticTombstones.get(entity)?.delete(id);
     const existingSeq = this.rowSeqs.get(entity)?.get(id);
     if (
       serverSeq !== undefined &&
@@ -656,36 +679,18 @@ export class LocalStore {
     if (serverSeq !== undefined) {
       this.recordRowSeq(entity, id, serverSeq);
     }
-    this.setServerRow(entity, id, serverRow);
-    this.putRow(entity, id, serverRow);
+    this.setServerRow(entity, id, serverRow ? { ...serverRow, id } : null);
+    this.refresh(entity, id);
+    this.notify(entity);
     return true;
   }
 
-  /** Drop the guard an optimistic delete set, when that delete leaves the
-   *  queue unsent. The row is not touched. */
-  clearOptimisticDelete(entity: string, id: string): void {
-    this.optimisticTombstones.get(entity)?.delete(id);
-  }
-
-  /** Apply an optimistic delete. Block any incoming insert/update
-   *  for this id until the server's authoritative delete arrives. */
-  optimisticDelete(entity: string, id: string): void {
-    this.keepServerRow(entity, id);
-    this.tables.get(entity)?.delete(id);
-    if (!this.optimisticTombstones.has(entity)) {
-      this.optimisticTombstones.set(entity, new Set());
-    }
-    this.optimisticTombstones.get(entity)!.add(id);
-    this.touch(entity, id);
-    this.notify(entity);
-  }
-
   /**
-   * Apply a reconcile result against the local replica. Reconcile is
-   * "the server says these are the canonical rows right now" — it does
-   * NOT carry per-event seqs. Distinct from `applyChange` (which
-   * threads server-issued change events through a monotonic seq
-   * guard + cursor advance).
+   * Apply a reconcile result to the server rows. Reconcile is "the
+   * server says these are the canonical rows right now" — it does NOT
+   * carry per-event seqs. Distinct from `applyChange` (which threads
+   * server-issued change events through a monotonic seq guard + cursor
+   * advance). Local writes stay applied over the rows.
    *
    * `tombstoneSeq` is the cursor at the start of the reconcile fetch.
    * - Upserts skip rows whose tombstone is fresher (would be stale
@@ -703,8 +708,6 @@ export class LocalStore {
     removalIds: string[],
     tombstoneSeq: number,
   ): ChangeEvent[] {
-    if (!this.tables.has(entity)) this.tables.set(entity, new Map());
-    const table = this.tables.get(entity)!;
     const applied: Array<{ id: string; row: Row }> = [];
     for (const row of upserts) {
       const id = (row as { id?: unknown }).id;
@@ -714,10 +717,12 @@ export class LocalStore {
       // a stale view that pre-dated the delete.
       if (this.isTombstoned(entity, id, tombstoneSeq + 1)) continue;
       const merged = { ...row, id };
-      table.set(id, merged);
       this.setServerRow(entity, id, merged);
       this.recordReconciledAt(entity, id, tombstoneSeq);
-      this.touch(entity, id);
+      if (this.writes.get(entity)?.has(id)) {
+        this.releaseRowAcked(entity, id, tombstoneSeq);
+      }
+      this.refresh(entity, id);
       applied.push({ id, row: merged });
     }
     const removed: string[] = [];
@@ -761,11 +766,11 @@ export class LocalStore {
     }
   }
 
-
   /**
-   * Drop every table + tombstone in-place, then notify. Used by the
-   * sync engine's `resetReplica()` on identity flip (token or tenant
-   * changed — the old replica reflects a different visible set).
+   * Drop every row, local write and tombstone in-place, then notify.
+   * Used by the sync engine's `resetReplica()` on identity flip (token
+   * or tenant changed — the old replica reflects a different visible
+   * set). The engine applies the queued writes it keeps again.
    */
   clearAll(): void {
     this.resetVersion = ++this.revision;
@@ -773,10 +778,11 @@ export class LocalStore {
     this.rowVersions.clear();
     this.rowSeqs.clear();
     this.reconciledAt.clear();
-    this.serverRows.clear();
+    this.server.clear();
     this.tables.clear();
+    this.writes.clear();
+    this.ackedRows.clear();
     this.tombstones.clear();
-    this.optimisticTombstones.clear();
     this.notify();
   }
 }

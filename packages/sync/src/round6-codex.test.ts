@@ -341,9 +341,8 @@ describe("sync hardening: multi-tab follower coverage", () => {
     await env.start();
     const engine = env.engine;
 
-    // Optimistic ghost in the store + a matching queued mutation (as if
-    // this follower had forwarded the insert to the leader).
-    engine.store.optimisticInsertWithId("Todo", "t1", { id: "t1", text: "ghost" });
+    // A queued insert shown in the store (as if this follower had
+    // forwarded the insert to the leader).
     engine.mutations.add({
       op_id: "op-1",
       entity: "Todo",
@@ -351,6 +350,7 @@ describe("sync hardening: multi-tab follower coverage", () => {
       kind: "insert",
       data: { id: "t1", text: "ghost" },
     });
+    engine.store.applyPendingWrite(engine.mutations.get("op-1")!);
     expect(engine.store.get("Todo", "t1")).not.toBeNull();
 
     (engine as unknown as {

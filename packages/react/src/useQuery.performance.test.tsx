@@ -26,7 +26,12 @@ test("single-row hooks do not read unchanged rows in the same entity", () => {
   act(() => engine.store.optimisticDelete("Item", "999"));
   expect(raw[999].getSnapshot()).toBeNull();
   expect(screen.getByTestId("row-only").textContent).toBe("");
-  act(() => engine.store.restoreRow("Item", "999", previous));
+  // The server's row arrives; the optimistic delete goes with it.
+  act(() =>
+    engine.store.applyChanges([
+      { seq: 1, entity: "Item", row_id: "999", kind: "insert", data: previous!, timestamp: "" },
+    ]),
+  );
   expect(raw[999].getSnapshot()).toEqual(previous);
   expect(screen.getByTestId("row-only").textContent).toHaveLength(10_000);
   act(() => engine.store.clearAll());

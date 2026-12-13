@@ -3,37 +3,86 @@ import PylonClient
 
 public typealias Row = [String: JSONValue]
 
-/// In-memory replica of server state. Mirrors `LocalStore` from
-/// `packages/sync/src/index.ts` — same tombstone semantics, same
-/// authoritative-id handling on insert/update, same notify model.
+/// In-memory replica of server state, with the local writes not yet on the
+/// server applied over it. Mirrors `LocalStore` from
+/// `packages/sync/src/local-store.ts`.
+///
+/// Two layers:
+/// - server rows: what the server sent (change events, reconcile). Only
+///   these are saved to disk (`persistFn`). Tombstones and row seqs
+///   describe this layer.
+/// - local writes: the writes not yet on the server, per row, in queue
+///   order.
+///
+/// The rows a reader sees (`get`, `list`) are the server row with the row's
+/// local writes applied. Rejecting a write removes it and recomputes the
+/// row, so a rollback keeps every server change that arrived meanwhile.
 ///
 /// Thread-safe via an internal lock. Listeners are invoked on the caller
 /// thread that triggered the change — wrap in `Task { @MainActor in ... }`
 /// when bridging to UI frameworks if you need main-thread guarantees.
 public final class LocalStore: @unchecked Sendable {
+    /// A local write applied over a row.
+    private struct LocalWrite {
+        var opId: String
+        /// Writes on a row apply in this order (the order they were first
+        /// applied; applying an op id again keeps its place).
+        var order: Int64
+        var kind: ChangeKind
+        var data: Row?
+        /// In the mutation queue. Other writes last until the row's next
+        /// server change.
+        var queued: Bool
+        /// The server applied the write at this seq. The write stays
+        /// applied until the server row reaches the seq.
+        var ackedSeq: Int64?
+    }
+
     private let lock = NSLock()
+    /// Server rows.
+    private var server: [String: [String: Row]] = [:]
+    /// Rows as readers see them: the server row with its local writes.
     private var tables: [String: [String: Row]] = [:]
+    /// Local writes per row, sorted by `order`.
+    private var writes: [String: [String: [LocalWrite]]] = [:]
+    private var nextOrder: Int64 = 0
 
     /// Tombstones: `(entity, row_id) -> deletedAt seq`. A row whose id is
     /// here is considered deleted; any insert/update with `seq < tombSeq`
     /// is dropped so a delayed replay can't resurrect it.
     private var tombstones: [String: [String: Int64]] = [:]
-    /// Rows deleted optimistically and not yet confirmed by the server.
-    /// Blocks an insert/update for the id until the server's own delete
-    /// event lands (which records a real tombstone and clears this entry)
-    /// or the push is rejected (`restoreRow` clears it). Kept apart from
-    /// the seq-keyed tombstones so a client fence never outranks a later
-    /// legitimate re-create of the id. Mirrors the TS `optimisticTombstones`.
-    private var optimisticTombstones: [String: Set<String>] = [:]
+
+    /// The seq of the last server change applied to each row. Mirrors the
+    /// TS `rowSeqs`.
+    private var rowSeqs: [String: [String: Int64]] = [:]
+
+    /// The fetch cursor of the last reconcile that wrote each row. Kept
+    /// apart from `rowSeqs`: the cursor can be past the row's real version.
+    /// Mirrors the TS `reconciledAt`.
+    private var reconciledAt: [String: [String: Int64]] = [:]
 
     private var listeners: [UUID: @Sendable () -> Void] = [:]
 
     /// Async persistence callback. Called from `applyChanges` /
-    /// `applyChangesAsync` after merging into memory. Use to write through
-    /// to SQLite or another durable store.
+    /// `applyChangesAsync` after merging into memory, with the whole server
+    /// row. Use to write through to SQLite or another durable store.
     public var persistFn: (@Sendable (ChangeEvent) async -> Void)?
 
     public init() {}
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return body()
+    }
+
+    /// Run `body` under the lock, then notify every listener.
+    private func mutate(_ body: () -> Void) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            body()
+            return Array(self.listeners.values)
+        }
+        for l in listeners { l() }
+    }
 
     // MARK: - Reads
 
@@ -48,10 +97,243 @@ public final class LocalStore: @unchecked Sendable {
         return tables[entity]?[id]
     }
 
-    // MARK: - Apply
+    /// The server's version of a row, without local writes.
+    public func serverGet(_ entity: String, id: String) -> Row? {
+        lock.lock(); defer { lock.unlock() }
+        return server[entity]?[id]
+    }
 
-    /// Apply a single change event. Tombstone-aware: insert/update events
-    /// older than a recorded delete are silently dropped.
+    /// Ids a reconcile of `entity` compares with the server's set: the
+    /// server rows, and rows shown only by a write outside the mutation
+    /// queue. Mirrors the TS `reconcileIds`.
+    public func reconcileIds(_ entity: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var ids = Set(server[entity]?.keys.map { $0 } ?? [])
+        for (id, ws) in writes[entity] ?? [:] where ws.contains(where: { !$0.queued }) {
+            ids.insert(id)
+        }
+        return Array(ids)
+    }
+
+    /// Entity names that currently have a local table. Reconcile unions this
+    /// with the engine's observed-entity set so a server row in a
+    /// never-cached entity is still swept in.
+    public func entityNames() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(Set(tables.keys).union(server.keys))
+    }
+
+    /// The latest log position at which this client saw the server's
+    /// version of the row: a change event or a reconcile fetch. 0 = none.
+    /// Mirrors the TS `serverSeq`.
+    public func serverSeq(_ entity: String, id: String) -> Int64 {
+        withLock { serverSeqLocked(entity: entity, id: id) }
+    }
+
+    private func serverSeqLocked(entity: String, id: String) -> Int64 {
+        max(rowSeqs[entity]?[id] ?? 0, reconciledAt[entity]?[id] ?? 0)
+    }
+
+    private func recordRowSeqLocked(entity: String, id: String, seq: Int64) {
+        if let existing = rowSeqs[entity]?[id], existing >= seq { return }
+        rowSeqs[entity, default: [:]][id] = seq
+    }
+
+    // MARK: - Visible rows
+
+    /// Recompute the row readers see from the server row and the row's
+    /// local writes.
+    private func refreshLocked(entity: String, id: String) {
+        var row = server[entity]?[id]
+        for w in writes[entity]?[id] ?? [] {
+            switch w.kind {
+            case .delete:
+                row = nil
+            case .update:
+                if var r = row {
+                    for (k, v) in w.data ?? [:] { r[k] = v }
+                    r["id"] = .string(id)
+                    row = r
+                }
+            case .insert:
+                var r = row ?? [:]
+                for (k, v) in w.data ?? [:] { r[k] = v }
+                r["id"] = .string(id)
+                row = r
+            }
+        }
+        if let row {
+            tables[entity, default: [:]][id] = row
+        } else {
+            tables[entity]?.removeValue(forKey: id)
+        }
+    }
+
+    /// Replace the row's writes. An empty list removes the entry.
+    private func setWritesLocked(entity: String, id: String, _ ws: [LocalWrite]) {
+        if ws.isEmpty {
+            writes[entity]?.removeValue(forKey: id)
+            if writes[entity]?.isEmpty == true { writes.removeValue(forKey: entity) }
+        } else {
+            writes[entity, default: [:]][id] = ws
+        }
+    }
+
+    private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
+        var ws = writes[entity]?[id] ?? []
+        var w = write
+        if let existing = ws.firstIndex(where: { $0.opId == write.opId }) {
+            w.order = ws[existing].order
+            ws.remove(at: existing)
+        }
+        let at = ws.firstIndex(where: { $0.order > w.order }) ?? ws.count
+        ws.insert(w, at: at)
+        setWritesLocked(entity: entity, id: id, ws)
+        refreshLocked(entity: entity, id: id)
+    }
+
+    private func takeOrderLocked() -> Int64 {
+        nextOrder += 1
+        return nextOrder
+    }
+
+    /// Show a queued write over its row. Applying the same op id again
+    /// replaces the earlier copy in its place. Mirrors the TS
+    /// `applyPendingWrite`.
+    public func applyPendingWrite(opId: String, change: ClientChange) {
+        mutate {
+            addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
+                opId: opId, order: takeOrderLocked(), kind: change.kind, data: change.data,
+                queued: true, ackedSeq: nil))
+        }
+    }
+
+    /// Stop showing a write: the server rejected it, or it left the queue
+    /// unsent. The row goes back to the server row with the other writes.
+    public func dropWrite(_ entity: String, id: String, opId: String) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            dropWriteLocked(entity: entity, id: id, opId: opId) ? Array(self.listeners.values) : []
+        }
+        for l in listeners { l() }
+    }
+
+    /// Returns whether the write was there.
+    private func dropWriteLocked(entity: String, id: String, opId: String) -> Bool {
+        guard let ws = writes[entity]?[id], ws.contains(where: { $0.opId == opId }) else { return false }
+        setWritesLocked(entity: entity, id: id, ws.filter { $0.opId != opId })
+        refreshLocked(entity: entity, id: id)
+        return true
+    }
+
+    /// The server applied a write at `seq`. It stays applied until the
+    /// server row reaches `seq` (`applyChange` of its event, a reconcile at
+    /// or past it, or `releaseAcked`). Without a seq it goes at once.
+    public func ackWrite(_ entity: String, id: String, opId: String, seq: Int64?) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            guard var ws = writes[entity]?[id], let i = ws.firstIndex(where: { $0.opId == opId }) else {
+                return []
+            }
+            guard let seq, serverSeqLocked(entity: entity, id: id) < seq else {
+                _ = dropWriteLocked(entity: entity, id: id, opId: opId)
+                return Array(self.listeners.values)
+            }
+            ws[i].ackedSeq = seq
+            writes[entity]?[id] = ws
+            return []
+        }
+        for l in listeners { l() }
+    }
+
+    /// The cursor reached `cursor`: every change up to it is in the server
+    /// rows, so acknowledged writes at or before it stop being applied.
+    public func releaseAcked(_ cursor: Int64) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            var changed = false
+            for (entity, rows) in writes {
+                for id in rows.keys where releaseRowAckedLocked(entity: entity, id: id, seq: cursor) {
+                    changed = true
+                }
+            }
+            return changed ? Array(self.listeners.values) : []
+        }
+        for l in listeners { l() }
+    }
+
+    /// Drop the row's acknowledged writes at or before `seq`. Returns
+    /// whether any went.
+    private func releaseRowAckedLocked(entity: String, id: String, seq: Int64) -> Bool {
+        guard let ws = writes[entity]?[id] else { return false }
+        let kept = ws.filter { $0.ackedSeq == nil || $0.ackedSeq! > seq }
+        if kept.count == ws.count { return false }
+        setWritesLocked(entity: entity, id: id, kept)
+        refreshLocked(entity: entity, id: id)
+        return true
+    }
+
+    /// Writes outside the mutation queue last until the row's next server
+    /// change.
+    private func releaseUnqueuedLocked(entity: String, id: String) {
+        guard let ws = writes[entity]?[id], ws.contains(where: { !$0.queued }) else { return }
+        setWritesLocked(entity: entity, id: id, ws.filter { $0.queued })
+    }
+
+    private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
+        addWriteLocked(entity: entity, id: id, LocalWrite(
+            opId: "local_\(UUID().uuidString)", order: Int64.max, kind: kind, data: data,
+            queued: false, ackedSeq: nil))
+    }
+
+    /// Show an insert outside the mutation queue under a freshly minted
+    /// Pylon id and return it. It lasts until the row's next server change.
+    @discardableResult
+    public func optimisticInsert(_ entity: String, _ data: Row) -> String {
+        let id = PylonIds.generate()
+        optimisticInsertWithId(entity, id: id, data)
+        return id
+    }
+
+    /// Show an insert outside the mutation queue under a caller-chosen id.
+    /// It lasts until the row's next server change, or
+    /// `rollbackOptimisticInsert`. Mirrors the TS `optimisticInsertWithId`.
+    public func optimisticInsertWithId(_ entity: String, id: String, _ data: Row) {
+        mutate { addUnqueuedLocked(entity: entity, id: id, kind: .insert, data: data) }
+    }
+
+    /// Show an update outside the mutation queue. It lasts until the row's
+    /// next server change.
+    public func optimisticUpdate(_ entity: String, id: String, _ data: Row) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            guard tables[entity]?[id] != nil else { return [] }
+            addUnqueuedLocked(entity: entity, id: id, kind: .update, data: data)
+            return Array(self.listeners.values)
+        }
+        for l in listeners { l() }
+    }
+
+    /// Hide a row outside the mutation queue. It stays hidden until the
+    /// row's next server change.
+    public func optimisticDelete(_ entity: String, id: String) {
+        mutate { addUnqueuedLocked(entity: entity, id: id, kind: .delete, data: nil) }
+    }
+
+    /// Remove the optimistic rows `optimisticInsertWithId` showed for `id`.
+    /// Leaves no tombstone: a later insert of the id goes in.
+    public func rollbackOptimisticInsert(_ entity: String, id: String) {
+        let listeners = withLock { () -> [@Sendable () -> Void] in
+            guard let ws = writes[entity]?[id], ws.contains(where: { !$0.queued && $0.kind == .insert }) else {
+                return []
+            }
+            setWritesLocked(entity: entity, id: id, ws.filter { $0.queued || $0.kind != .insert })
+            refreshLocked(entity: entity, id: id)
+            return Array(self.listeners.values)
+        }
+        for l in listeners { l() }
+    }
+
+    // MARK: - Server rows
+
+    /// Apply a single change event to the server rows. Tombstone-aware:
+    /// insert/update events older than a recorded delete are dropped.
     public func applyChange(_ change: ChangeEvent) {
         lock.lock(); defer { lock.unlock() }
         applyChangeLocked(change)
@@ -63,7 +345,7 @@ public final class LocalStore: @unchecked Sendable {
     public func applyChanges(_ changes: [ChangeEvent]) {
         lock.lock()
         for change in changes { applyChangeLocked(change) }
-        let snapshot = changes.map { hydrateFromMemoryLocked($0) }
+        let snapshot = changes.map { serverRowForLocked($0) }
         let listeners = Array(self.listeners.values)
         let persist = persistFn
         lock.unlock()
@@ -85,7 +367,7 @@ public final class LocalStore: @unchecked Sendable {
         // compiler doesn't flag an NSLock call across an await boundary.
         let (snapshot, listeners, persist) = withLock {
             for change in changes { applyChangeLocked(change) }
-            let snap = changes.map { hydrateFromMemoryLocked($0) }
+            let snap = changes.map { serverRowForLocked($0) }
             return (snap, Array(self.listeners.values), persistFn)
         }
         for l in listeners { l() }
@@ -98,274 +380,70 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     /// Apply to memory and notify once, WITHOUT persisting. Returns each
-    /// change with `data` set to the full merged row (deletes unchanged),
+    /// change with `data` set to the full server row (deletes unchanged),
     /// ready to write to disk. The engine writes the batch itself, in one
     /// transaction (`SyncPersistence.persistBatch`).
     public func applyChangesInMemory(_ changes: [ChangeEvent]) -> [ChangeEvent] {
         let (snapshot, listeners) = withLock {
             for change in changes { applyChangeLocked(change) }
-            return (changes.map { hydrateFromMemoryLocked($0) }, Array(self.listeners.values))
+            return (changes.map { serverRowForLocked($0) }, Array(self.listeners.values))
         }
         for l in listeners { l() }
         return snapshot
     }
 
-    private func withLock<T>(_ body: () -> T) -> T {
-        lock.lock(); defer { lock.unlock() }
-        return body()
-    }
-
-    /// The seq of the last server change applied to each row. Mirrors the
-    /// TS `rowSeqs`.
-    private var rowSeqs: [String: [String: Int64]] = [:]
-
-    /// The server's version of each row that has a local write on it
-    /// (`.some(nil)` = the server has no such row). Set by the first
-    /// optimistic write to a row; server changes to the row update it, even
-    /// while a pending delete hides the row. A rejected write rebuilds the
-    /// row from it (`rebaseRow`). Dropped once no write on the row is
-    /// pending. Mirrors the TS `serverRows`.
-    private var serverRows: [String: [String: Row?]] = [:]
-
-    private func keepServerRowLocked(entity: String, id: String) {
-        if serverRows[entity]?[id] != nil { return }
-        serverRows[entity, default: [:]][id] = .some(tables[entity]?[id])
-    }
-
-    private func setServerRowLocked(entity: String, id: String, row: Row?) {
-        guard serverRows[entity]?[id] != nil else { return }
-        var copy = row
-        copy?["id"] = .string(id)
-        serverRows[entity]?[id] = .some(copy)
-    }
-
-    /// Apply a change to the kept server version of the row, if any. A
-    /// pending delete's guard does not apply: the server row moves on.
-    private func applyToServerRowLocked(_ change: ChangeEvent) {
-        guard let kept = serverRows[change.entity]?[change.row_id] else { return }
-        if change.kind == .delete {
-            serverRows[change.entity]?[change.row_id] = .some(nil)
-            return
-        }
-        if let tomb = tombstones[change.entity]?[change.row_id], change.seq < tomb { return }
-        guard let data = change.data else { return }
-        var row: Row = change.kind == .update ? (kept ?? ["id": .string(change.row_id)]) : [:]
-        for (k, v) in data { row[k] = v }
-        row["id"] = .string(change.row_id)
-        serverRows[change.entity]?[change.row_id] = .some(row)
-    }
-
-    /// Rebuild a row after the server rejected a write on it: the server's
-    /// version of the row, then `pending` (the writes on the row still
-    /// waiting, in queue order). Returns false when the store has no server
-    /// version of the row; the caller then uses the write's `prevRow`.
-    /// Mirrors the TS `rebaseRow`.
-    public func rebaseRow(_ entity: String, id: String, pending: [ClientChange]) -> Bool {
-        let result = withLock {
-            () -> (ChangeEvent, [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?)? in
-            guard let kept = serverRows[entity]?[id] else { return nil }
-            var row = kept
-            var deleting = false
-            for c in pending {
-                switch c.kind {
-                case .delete:
-                    row = nil
-                    deleting = true
-                case .update:
-                    if var r = row {
-                        for (k, v) in c.data ?? [:] { r[k] = v }
-                        r["id"] = .string(id)
-                        row = r
-                    }
-                case .insert:
-                    if row == nil {
-                        var r = c.data ?? [:]
-                        r["id"] = .string(id)
-                        row = r
-                        deleting = false
-                    }
-                }
-            }
-            if deleting {
-                optimisticTombstones[entity, default: []].insert(id)
-            } else {
-                optimisticTombstones[entity]?.remove(id)
-            }
-            if pending.isEmpty { serverRows[entity]?.removeValue(forKey: id) }
-            let snap: ChangeEvent
-            if let row {
-                tables[entity, default: [:]][id] = row
-                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: "")
-            } else {
-                tables[entity]?.removeValue(forKey: id)
-                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: "")
-            }
-            return (snap, Array(self.listeners.values), persistFn)
-        }
-        guard let (snapshot, listeners, persist) = result else { return false }
-        for l in listeners { l() }
-        if let persist { Task.detached { await persist(snapshot) } }
-        return true
-    }
-
-    /// No write on the row is pending: stop keeping its server version.
-    public func settleRow(_ entity: String, id: String) {
-        withLock { _ = serverRows[entity]?.removeValue(forKey: id) }
-    }
-
-    /// The fetch cursor of the last reconcile that wrote each row. Kept
-    /// apart from `rowSeqs`: the cursor can be past the row's real version.
-    /// Mirrors the TS `reconciledAt`.
-    private var reconciledAt: [String: [String: Int64]] = [:]
-
-    /// The latest log position at which this client saw the server's
-    /// version of the row: a change event or a reconcile fetch. 0 = none.
-    /// Mirrors the TS `serverSeq`.
-    public func serverSeq(_ entity: String, id: String) -> Int64 {
-        withLock { serverSeqLocked(entity: entity, id: id) }
-    }
-
-    private func serverSeqLocked(entity: String, id: String) -> Int64 {
-        max(rowSeqs[entity]?[id] ?? 0, reconciledAt[entity]?[id] ?? 0)
-    }
-
-    private func recordRowSeqLocked(entity: String, id: String, seq: Int64) {
-        if let existing = rowSeqs[entity]?[id], existing >= seq { return }
-        rowSeqs[entity, default: [:]][id] = seq
-    }
-
-    /// The server's last word on this row is a delete: a tombstone no older
-    /// than the row's last server write. A row the server wrote again after
-    /// a delete is live. Mirrors the TS `deletedByServer`.
-    private func deletedByServerLocked(entity: String, id: String) -> Bool {
-        guard let tomb = tombstones[entity]?[id] else { return false }
-        return serverSeqLocked(entity: entity, id: id) <= tomb
-    }
-
     private func applyChangeLocked(_ change: ChangeEvent) {
-        if tables[change.entity] == nil {
-            tables[change.entity] = [:]
-        }
-        applyToServerRowLocked(change)
+        let entity = change.entity, id = change.row_id
         if (change.kind == .insert || change.kind == .update),
-           isTombstonedLocked(entity: change.entity, id: change.row_id, atSeq: change.seq) {
+           isTombstonedLocked(entity: entity, id: id, atSeq: change.seq) {
             return
         }
-        recordRowSeqLocked(entity: change.entity, id: change.row_id, seq: change.seq)
         switch change.kind {
         case .insert:
-            guard let data = change.data else { return }
+            guard let data = change.data else { break }
             // Spread first, then force authoritative id — mirrors the TS
             // safety against a buggy server event corrupting the primary key.
             var merged = data
-            merged["id"] = .string(change.row_id)
-            tables[change.entity]?[change.row_id] = merged
+            merged["id"] = .string(id)
+            server[entity, default: [:]][id] = merged
         case .update:
-            guard let data = change.data else { return }
-            var existing = tables[change.entity]?[change.row_id] ?? ["id": .string(change.row_id)]
+            guard let data = change.data else { break }
+            var existing = server[entity]?[id] ?? ["id": .string(id)]
             for (k, v) in data { existing[k] = v }
-            existing["id"] = .string(change.row_id)
-            tables[change.entity]?[change.row_id] = existing
+            existing["id"] = .string(id)
+            server[entity, default: [:]][id] = existing
         case .delete:
-            tables[change.entity]?.removeValue(forKey: change.row_id)
-            recordTombstoneLocked(entity: change.entity, id: change.row_id, seq: change.seq)
+            server[entity]?.removeValue(forKey: id)
+            recordTombstoneLocked(entity: entity, id: id, seq: change.seq)
         }
+        recordRowSeqLocked(entity: entity, id: id, seq: change.seq)
+        if writes[entity]?[id] != nil {
+            releaseUnqueuedLocked(entity: entity, id: id)
+            _ = releaseRowAckedLocked(entity: entity, id: id, seq: serverSeqLocked(entity: entity, id: id))
+        }
+        refreshLocked(entity: entity, id: id)
     }
 
-    private func hydrateFromMemoryLocked(_ change: ChangeEvent) -> ChangeEvent {
+    /// The change with `data` set to the whole server row. Local writes are
+    /// never part of it.
+    private func serverRowForLocked(_ change: ChangeEvent) -> ChangeEvent {
         if change.kind == .delete { return change }
-        guard let merged = tables[change.entity]?[change.row_id] else { return change }
+        guard let row = server[change.entity]?[change.row_id] else { return change }
         var copy = change
-        copy.data = merged
+        copy.data = row
         return copy
     }
 
     private func isTombstonedLocked(entity: String, id: String, atSeq: Int64) -> Bool {
-        if optimisticTombstones[entity]?.contains(id) == true { return true }
         guard let tombSeq = tombstones[entity]?[id] else { return false }
         return atSeq < tombSeq
     }
 
     private func recordTombstoneLocked(entity: String, id: String, seq: Int64) {
-        // A server-issued tombstone supersedes the optimistic fence for
-        // this id, so a later legitimate re-create is not blocked.
-        optimisticTombstones[entity]?.remove(id)
         if tombstones[entity] == nil { tombstones[entity] = [:] }
         let existing = tombstones[entity]?[id]
         if existing == nil || seq > (existing ?? 0) {
             tombstones[entity]?[id] = seq
-        }
-    }
-
-    // MARK: - Optimistic
-
-    /// Apply an optimistic insert under a freshly minted Pylon id and
-    /// return it. The engine threads the same id through the push so the
-    /// canonical server row replaces the ghost in place.
-    @discardableResult
-    public func optimisticInsert(_ entity: String, _ data: Row) -> String {
-        let id = PylonIds.generate()
-        optimisticInsertWithId(entity, id: id, data)
-        return id
-    }
-
-    /// Apply an optimistic insert under a caller-chosen id. Mirrors the TS
-    /// `optimisticInsertWithId`.
-    public func optimisticInsertWithId(_ entity: String, id: String, _ data: Row) {
-        lock.lock()
-        if tables[entity] == nil { tables[entity] = [:] }
-        keepServerRowLocked(entity: entity, id: id)
-        var copy = data
-        copy["id"] = .string(id)
-        tables[entity]?[id] = copy
-        let listeners = Array(self.listeners.values)
-        lock.unlock()
-        for l in listeners { l() }
-    }
-
-    public func optimisticUpdate(_ entity: String, id: String, _ data: Row) {
-        lock.lock()
-        guard var existing = tables[entity]?[id] else {
-            lock.unlock(); return
-        }
-        keepServerRowLocked(entity: entity, id: id)
-        for (k, v) in data { existing[k] = v }
-        tables[entity]?[id] = existing
-        let listeners = Array(self.listeners.values)
-        lock.unlock()
-        for l in listeners { l() }
-    }
-
-    /// Apply an optimistic delete: drop the row and fence the id against
-    /// any insert/update until the server's own delete event arrives (or
-    /// the push is rejected and `restoreRow` lifts the fence). The fence is
-    /// not a seq tombstone: a server re-create of the id after the delete
-    /// still lands once the server's delete has cleared it.
-    public func optimisticDelete(_ entity: String, id: String) {
-        lock.lock()
-        keepServerRowLocked(entity: entity, id: id)
-        tables[entity]?.removeValue(forKey: id)
-        if optimisticTombstones[entity] == nil { optimisticTombstones[entity] = [] }
-        optimisticTombstones[entity]?.insert(id)
-        let listeners = Array(self.listeners.values)
-        let persist = persistFn
-        lock.unlock()
-        for l in listeners { l() }
-        // Mirror applyChange's persistence path so the delete survives
-        // an app restart. Without this, the row sits in memory as
-        // deleted but the on-disk replica still has it — relaunching
-        // restores LocalStore from disk and the row reappears. The
-        // pending mutation in the queue re-pushes the delete on launch.
-        if let persist {
-            let change = ChangeEvent(
-                seq: 0,
-                entity: entity,
-                row_id: id,
-                kind: .delete,
-                data: nil,
-                timestamp: ""
-            )
-            Task.detached { await persist(change) }
         }
     }
 
@@ -393,42 +471,26 @@ public final class LocalStore: @unchecked Sendable {
         for l in listeners { l() }
     }
 
-    /// Drop every table + tombstone in-place, then notify. Used on identity
-    /// flip (token or tenant changed).
+    /// Drop every row, local write and tombstone in-place, then notify.
+    /// Used on identity flip (token or tenant changed).
     public func clearAll() {
-        lock.lock()
-        tables.removeAll()
-        tombstones.removeAll()
-        optimisticTombstones.removeAll()
-        rowSeqs.removeAll()
-        reconciledAt.removeAll()
-        serverRows.removeAll()
-        let listeners = Array(self.listeners.values)
-        lock.unlock()
-        for l in listeners { l() }
+        mutate {
+            server.removeAll()
+            tables.removeAll()
+            writes.removeAll()
+            tombstones.removeAll()
+            rowSeqs.removeAll()
+            reconciledAt.removeAll()
+        }
     }
 
-    // MARK: - Reconcile + rollback (TS parity)
-    //
-    // These mirror `packages/sync/src/local-store.ts`. The SyncEngine uses
-    // them to sweep phantom rows (rows the server no longer returns) and to
-    // undo optimistic mutations the server permanently rejected — the two
-    // behaviors the Swift engine was missing, which surfaced as the Mac app
-    // showing stale/ghost recordings that never cleared.
-
-    /// Entity names that currently have a local table. Reconcile unions this
-    /// with the engine's observed-entity set so a server row in a
-    /// never-cached entity is still swept in.
-    public func entityNames() -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(tables.keys)
-    }
+    // MARK: - Reconcile + revocation (TS parity)
 
     /// Reconcile a freshly-fetched server snapshot for one entity: upsert the
-    /// `upserts`, and remove+tombstone every id in `removalIds`. The engine
-    /// has already excluded rows with pending/failed mutations from both
-    /// lists. `tombstoneSeq` is the engine's cursor at fetch time, so a later
-    /// re-creation (higher seq) bypasses the tombstone and re-adds still flow.
+    /// `upserts` into the server rows, and remove+tombstone every id in
+    /// `removalIds`. Local writes stay applied over the rows. `tombstoneSeq`
+    /// is the engine's cursor at fetch time, so a later re-creation (higher
+    /// seq) bypasses the tombstone and re-adds still flow.
     public func applyReconcileBatch(
         _ entity: String,
         upserts: [Row],
@@ -437,7 +499,6 @@ public final class LocalStore: @unchecked Sendable {
     ) {
         let (snapshot, listeners, persist) = withLock {
             () -> ([ChangeEvent], [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?) in
-            if tables[entity] == nil { tables[entity] = [:] }
             var snaps: [ChangeEvent] = []
             for row in upserts {
                 guard case let .string(id)? = row["id"], !id.isEmpty else { continue }
@@ -446,19 +507,25 @@ public final class LocalStore: @unchecked Sendable {
                 if isTombstonedLocked(entity: entity, id: id, atSeq: tombstoneSeq + 1) { continue }
                 var merged = row
                 merged["id"] = .string(id)
-                tables[entity]?[id] = merged
-                setServerRowLocked(entity: entity, id: id, row: merged)
+                server[entity, default: [:]][id] = merged
                 if (reconciledAt[entity]?[id] ?? -1) < tombstoneSeq {
                     reconciledAt[entity, default: [:]][id] = tombstoneSeq
                 }
+                if writes[entity]?[id] != nil {
+                    _ = releaseRowAckedLocked(entity: entity, id: id, seq: tombstoneSeq)
+                }
+                refreshLocked(entity: entity, id: id)
                 snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .insert, data: merged, timestamp: ""))
             }
             for id in removalIds {
-                if tables[entity]?.removeValue(forKey: id) != nil {
-                    recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq)
-                    setServerRowLocked(entity: entity, id: id, row: nil)
-                    snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: ""))
-                }
+                let hadServerRow = server[entity]?[id] != nil
+                let hadUnqueued = writes[entity]?[id]?.contains(where: { !$0.queued }) == true
+                guard hadServerRow || hadUnqueued else { continue }
+                server[entity]?.removeValue(forKey: id)
+                if hadServerRow { recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq) }
+                releaseUnqueuedLocked(entity: entity, id: id)
+                refreshLocked(entity: entity, id: id)
+                snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: ""))
             }
             return (snaps, Array(self.listeners.values), persistFn)
         }
@@ -469,95 +536,21 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    /// The server confirmed a delete of this row at `seq`. Records the
-    /// server tombstone, so events older than the delete stay out. Removes
-    /// the row unless the server wrote it after the delete. Clears the
-    /// delete's guard unless `keepGuard` (another delete of the row is still
-    /// queued). Mirrors the TS `confirmDelete`.
-    public func confirmDelete(_ entity: String, id: String, seq: Int64, keepGuard: Bool = false) {
-        lock.lock()
-        let guarded = optimisticTombstones[entity]?.contains(id) == true
-        var removed = false
-        if serverSeqLocked(entity: entity, id: id) <= seq {
-            setServerRowLocked(entity: entity, id: id, row: nil)
-            removed = tables[entity]?.removeValue(forKey: id) != nil
-        }
-        recordTombstoneLocked(entity: entity, id: id, seq: seq)
-        if keepGuard && guarded { optimisticTombstones[entity, default: []].insert(id) }
-        let listeners = removed ? Array(self.listeners.values) : []
-        lock.unlock()
-        for l in listeners { l() }
-    }
-
     /// Per-subscriber row revocation: the server signaled that this client
     /// lost read access to one row. ALWAYS records the tombstone (even when
     /// the row is not in memory) so a stale insert/update that arrives after
-    /// the revocation cannot resurrect it. Returns whether a row was removed.
+    /// the revocation cannot resurrect it. Returns whether a shown row went.
     /// Mirrors the TS `revokeRow`.
     public func revokeRow(_ entity: String, id: String, tombstoneSeq: Int64) -> Bool {
         lock.lock()
-        let removed = tables[entity]?.removeValue(forKey: id) != nil
+        let shown = tables[entity]?[id] != nil
+        server[entity]?.removeValue(forKey: id)
         recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq)
-        setServerRowLocked(entity: entity, id: id, row: nil)
+        refreshLocked(entity: entity, id: id)
+        let removed = shown && tables[entity]?[id] == nil
         let listeners = removed ? Array(self.listeners.values) : []
         lock.unlock()
         for l in listeners { l() }
         return removed
-    }
-
-    /// Remove an optimistic insert ghost whose push was permanently rejected.
-    /// No tombstone — the id was never real server state.
-    public func rollbackOptimisticInsert(_ entity: String, id: String) {
-        lock.lock()
-        let removed = tables[entity]?.removeValue(forKey: id) != nil
-        let listeners = removed ? Array(self.listeners.values) : []
-        lock.unlock()
-        for l in listeners { l() }
-    }
-
-    /// Restore a row to its captured pre-mutation value after a PERMANENTLY-
-    /// rejected update/delete, clearing the optimistic-delete fence so the
-    /// row (and future server events for it) aren't blocked. Only called when
-    /// the server rejected the op (4xx) — so the row is unchanged server-side
-    /// and the restore is authoritative. `prev == nil` removes the row (the
-    /// pre-mutation state was "absent"). Persists the restored value so it
-    /// survives the optimistic delete's on-disk tombstone.
-    /// `prevSeq` is the row's `serverSeq` when `prev` was captured. When the
-    /// server wrote the row after that, `prev` is older than the server's
-    /// row, and the current row stays. Without `prevSeq` (a write from an
-    /// older client), a row re-created after a server delete stays.
-    public func restoreRow(_ entity: String, id: String, prev: Row?, prevSeq: Int64? = nil) {
-        let (snapshot, listeners, persist) = withLock {
-            () -> (ChangeEvent?, [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?) in
-            // The failed mutation's own optimistic fence always clears.
-            optimisticTombstones[entity]?.remove(id)
-            let writtenSince: Bool
-            if let prevSeq {
-                writtenSince = serverSeqLocked(entity: entity, id: id) > prevSeq
-            } else {
-                writtenSince = tombstones[entity]?[id] != nil
-            }
-            let snap: ChangeEvent?
-            if deletedByServerLocked(entity: entity, id: id) {
-                // The server removed this row while the rejected push was in
-                // flight; its delete outranks the local rollback.
-                tables[entity]?.removeValue(forKey: id)
-                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: "")
-            } else if writtenSince {
-                snap = nil
-            } else if let prev {
-                if tables[entity] == nil { tables[entity] = [:] }
-                var row = prev
-                row["id"] = .string(id)
-                tables[entity]?[id] = row
-                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: "")
-            } else {
-                tables[entity]?.removeValue(forKey: id)
-                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: "")
-            }
-            return (snap, Array(self.listeners.values), persistFn)
-        }
-        for l in listeners { l() }
-        if let persist, let snapshot { Task.detached { await persist(snapshot) } }
     }
 }

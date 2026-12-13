@@ -967,7 +967,7 @@ describe("sync scenarios", () => {
     // Optimistic insert — push will queue this op, server returns
     // ops:[] from our mock (success no-op), but the queue still
     // tracks the in-flight mutation until clearance. Reconcile
-    // running mid-flight sees `pendingRowKeys` and skips the row.
+    // works on the server rows; the queued insert stays applied over them.
     const id = await env.engine.insert("Note", { title: "draft" });
     await env.flush();
     expect(env.engine.store.get("Note", id)).not.toBeNull();
@@ -976,8 +976,8 @@ describe("sync scenarios", () => {
     await env.engine.reconcile(["Note"]);
     await env.flush();
 
-    // The optimistic row survives because pendingRowKeys protected
-    // it from the removal pass. Reverting #150 would tombstone it.
+    // The optimistic row survives: the removal pass only touches
+    // server rows.
     expect(env.engine.store.get("Note", id)).not.toBeNull();
   });
 

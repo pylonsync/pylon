@@ -85,7 +85,10 @@ test("every row mutation invalidates the entity version", async () => {
   mutate(() => store.applyChange(change("A", "1")));
   mutate(() => store.optimisticUpdate("A", "1", { text: "new" }));
   mutate(() => store.optimisticDelete("A", "1"));
-  mutate(() => store.restoreRow("A", "1", { id: "1" }));
+  mutate(() =>
+    store.applyPendingWrite({ id: "op1", change: { entity: "A", row_id: "1", kind: "update", data: { text: "q" } } }),
+  );
+  mutate(() => store.dropWrite("A", "1", "op1"));
   mutate(() => store.reconcileRemove("A", "1", 5));
   mutate(() => store.optimisticInsertWithId("A", "2", {}));
   mutate(() => store.rollbackOptimisticInsert("A", "2"));
@@ -107,9 +110,13 @@ test("row versions track writes, removals, reconciliation, and reset", () => {
   mutate(() => store.applyChange(change("A", "1")));
   mutate(() => store.optimisticUpdate("A", "1", { text: "new" }));
   mutate(() => store.optimisticDelete("A", "1"));
-  mutate(() => store.restoreRow("A", "1", { id: "1" }));
-  mutate(() => store.rollbackOptimisticInsert("A", "1"));
+  mutate(() =>
+    store.applyPendingWrite({ id: "op1", change: { entity: "A", row_id: "1", kind: "insert", data: { id: "1" } } }),
+  );
+  mutate(() => store.dropWrite("A", "1", "op1"));
   mutate(() => store.optimisticInsertWithId("A", "1", {}));
+  mutate(() => store.rollbackOptimisticInsert("A", "1"));
+  mutate(() => store.applyChange({ ...change("A", "1"), seq: 2, kind: "update", data: { text: "server" } }));
   mutate(() => store.reconcileRemove("A", "1", 5));
   mutate(() => store.applyReconcileInMemory("A", [{ id: "1" }], [], 6));
   mutate(() => store.revokeRow("A", "1", 7));

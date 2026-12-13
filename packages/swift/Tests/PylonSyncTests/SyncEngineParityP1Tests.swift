@@ -34,6 +34,21 @@ final class SyncEngineParityP1Tests: XCTestCase {
         /// When set, the next push waits for this many nanoseconds.
         var pushDelayNanos: UInt64 = 0
         func setPushDelay(_ n: UInt64) { pushDelayNanos = n }
+        func takePushDelay() -> UInt64 {
+            defer { pushDelayNanos = 0 }
+            return pushDelayNanos
+        }
+        /// Pushed writes that set this field are rejected per op.
+        var deniedField: String?
+        func denyWrites(setting field: String) { deniedField = field }
+        /// While set, applied pushes stay out of the change log (a log that
+        /// lags the write), and pulls do not report their seqs.
+        var holdLog = false
+        var heldChanges: [ChangeEvent] = []
+        func setHoldLog(_ hold: Bool) {
+            holdLog = hold
+            if !hold { changes += heldChanges; heldChanges = [] }
+        }
         func seed(_ change: ChangeEvent) {
             seq = max(seq, change.seq)
             changes.append(change)
@@ -73,7 +88,7 @@ final class SyncEngineParityP1Tests: XCTestCase {
                         if let data = c.data { d["data"] = anyJSON(.object(data)) }
                         return d
                     },
-                    "cursor": ["last_seq": seq],
+                    "cursor": ["last_seq": max(since, changes.map(\.seq).max() ?? 0)],
                     "has_more": false,
                 ]
                 return (200, try JSONSerialization.data(withJSONObject: resp))
@@ -93,6 +108,11 @@ final class SyncEngineParityP1Tests: XCTestCase {
                                         "error": ["code": d.code, "message": d.message]])
                         continue
                     }
+                    if let field = deniedField, change.data?[field] != nil {
+                        results.append(["op_id": change.op_id ?? "", "status": "error",
+                                        "error": ["code": "FORBIDDEN", "message": "no"]])
+                        continue
+                    }
                     seq += 1
                     if rows[change.entity] == nil { rows[change.entity] = [:] }
                     switch change.kind {
@@ -103,8 +123,9 @@ final class SyncEngineParityP1Tests: XCTestCase {
                         row["id"] = .string(change.row_id)
                         rows[change.entity]?[change.row_id] = row
                     }
-                    changes.append(ChangeEvent(seq: seq, entity: change.entity, row_id: change.row_id,
-                                               kind: change.kind, data: change.data, timestamp: ""))
+                    let event = ChangeEvent(seq: seq, entity: change.entity, row_id: change.row_id,
+                                            kind: change.kind, data: change.data, timestamp: "")
+                    if holdLog { heldChanges.append(event) } else { changes.append(event) }
                     results.append(["op_id": change.op_id ?? "", "status": "applied", "seq": seq])
                 }
                 let resp: [String: Any] = [
@@ -156,7 +177,13 @@ final class SyncEngineParityP1Tests: XCTestCase {
         webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil
     ) async -> (SyncEngine, PylonClient) {
         let transportMock = MockTransport()
-        transportMock.setHandler { [server] req in try await server.handle(req) }
+        transportMock.setHandler { [server] req in
+            if req.url?.path == "/api/sync/push" {
+                let delay = await server.takePushDelay()
+                if delay > 0 { try await Task.sleep(nanoseconds: delay) }
+            }
+            return try await server.handle(req)
+        }
         let client = PylonClient(
             config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
             storage: MemoryStorage(),
@@ -195,32 +222,100 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.list("Todo").count, 1)
     }
 
-    // MARK: P1-2 — an optimistic delete fence is released by the server's delete
+    // MARK: P1-2 — a pending delete hides the row until the server has it
 
-    func testOptimisticDeleteFenceIsReleasedByTheServerDelete() {
+    func testAPendingDeleteHidesTheRowUntilItsAckedSeq() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "a"]))
-        store.optimisticDelete("Todo", id: "t1")
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
         XCTAssertNil(store.get("Todo", id: "t1"))
-        // Fenced: a late update for the row must not resurrect it.
+        // A late update for the row does not bring it back.
         store.applyChange(ChangeEvent(seq: 6, entity: "Todo", row_id: "t1", kind: .update, data: ["title": "late"]))
         XCTAssertNil(store.get("Todo", id: "t1"))
-        // The server's delete confirms it and lifts the fence …
+        // The server applied the delete at 7 and its event arrived …
         store.applyChange(ChangeEvent(seq: 7, entity: "Todo", row_id: "t1", kind: .delete, data: nil))
-        // … so a later legitimate re-create of the id lands. With the old
-        // Int64.max tombstone this row could never come back.
+        store.ackWrite("Todo", id: "t1", opId: "op_d", seq: 7)
+        // … so a later re-create of the id lands.
         store.applyChange(ChangeEvent(seq: 8, entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "again"]))
         XCTAssertEqual(store.get("Todo", id: "t1")?["title"]?.stringValue, "again")
     }
 
-    func testRestoreRowYieldsToAServerTombstone() {
+    func testARejectedDeleteYieldsToAServerTombstone() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "a"]))
-        store.optimisticDelete("Todo", id: "t1")
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
         // The server deleted the row while the (rejected) push was in flight.
         store.applyChange(ChangeEvent(seq: 6, entity: "Todo", row_id: "t1", kind: .delete, data: nil))
-        store.restoreRow("Todo", id: "t1", prev: ["id": "t1", "title": "a"])
+        store.dropWrite("Todo", id: "t1", opId: "op_d")
         XCTAssertNil(store.get("Todo", id: "t1"), "the server's delete outranks the local rollback")
+    }
+
+    /// Parity with "an accepted edit stays shown until its change event
+    /// arrives, even when a later edit on the row is rejected" in
+    /// conflict-detection.test.ts.
+    func testAnAcceptedEditStaysWhenALaterEditIsRejected() async throws {
+        let server = Server()
+        await server.seed(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a", "body": "x"]))
+        let (engine, _) = await makeEngine(server)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        await server.setHoldLog(true)
+        await server.denyWrites(setting: "body")
+        // The second edit is queued while the first is in flight.
+        await server.setPushDelay(200_000_000)
+        let first = Task { try await engine.update("Note", id: "n1", ["title": "accepted"]) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        do {
+            try await engine.update("Note", id: "n1", ["body": "rejected"])
+            XCTFail("the second edit is rejected")
+        } catch {}
+        try await first.value
+        let store = await engine.store
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "accepted", "body": "x"])
+        await server.setHoldLog(false)
+        await engine.pull()
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "accepted", "body": "x"])
+    }
+
+    /// Disk holds the server's rows only. A queued write is shown again
+    /// after a restart from the mutation queue. Parity with "rows written
+    /// to disk hold no local edits".
+    func testDiskHoldsServerRowsAndARestartShowsQueuedWrites() async throws {
+        let path = NSTemporaryDirectory() + "pylon_layers_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let server = Server()
+        await server.seed(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a", "done": false]))
+        await server.primePush(Array(repeating: 503, count: 50))
+
+        func engine(_ persistence: SQLitePersistence) async -> SyncEngine {
+            let transportMock = MockTransport()
+            transportMock.setHandler { [server] req in try await server.handle(req) }
+            let client = PylonClient(
+                config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+                storage: MemoryStorage(), transport: transportMock)
+            await client.setSession(token: "tok1")
+            return await SyncEngine(
+                config: SyncEngineConfig(baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60),
+                client: client, persistence: persistence)
+        }
+
+        let first = try SQLitePersistence(path: path)
+        let e1 = await engine(first)
+        await e1.start()
+        try await e1.update("Note", id: "n1", ["title": "mine"])
+        await server.seed(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": true]))
+        await e1.pull()
+        let shown = await e1.store.get("Note", id: "n1")
+        XCTAssertEqual(shown, ["id": "n1", "title": "mine", "done": true])
+        await e1.stop()
+        let saved = try await first.loadAllRows()["Note"]?.first
+        XCTAssertEqual(saved, ["id": "n1", "title": "a", "done": true], "disk holds the server row")
+
+        let e2 = await engine(try SQLitePersistence(path: path))
+        await e2.start()
+        let restored = await e2.store.get("Note", id: "n1")
+        XCTAssertEqual(restored, ["id": "n1", "title": "mine", "done": true], "the queued write shows again")
+        await e2.stop()
     }
 
     // MARK: P1-3 — a transient push failure retries with backoff

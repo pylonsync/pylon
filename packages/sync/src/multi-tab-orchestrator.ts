@@ -87,11 +87,9 @@ export interface MultiTabOrchestratorHooks {
   /** Follower → leader: the follower's identity changed; read the
    *  session now. */
   onSessionCheckRequested(): void;
-  /** Leader → follower: op_ids that were successfully pushed. */
-  onMutationsAcked(
-    opIds: string[],
-    deletes: { entity: string; rowId: string; seq: number }[],
-  ): void;
+  /** Leader → follower: op_ids that were successfully pushed, with the
+   *  seq each committed at when the server sent one. */
+  onMutationsAcked(opIds: string[], seqs: Record<string, number>): void;
   /** Leader → follower: op_ids that failed server-side validation. */
   onMutationsFailed(
     ops: {
@@ -431,11 +429,10 @@ export class MultiTabOrchestrator {
       }
       case "mutations-acked": {
         const opIds = msg.opIds as string[] | undefined;
-        // Deletes the server applied, with their seq; absent from older tabs.
-        const deletes = Array.isArray(msg.deletes)
-          ? (msg.deletes as { entity: string; rowId: string; seq: number }[])
-          : [];
-        if (Array.isArray(opIds)) this.hooks.onMutationsAcked(opIds, deletes);
+        // Absent from older tabs: their writes stop being shown at once.
+        const seqs =
+          msg.seqs && typeof msg.seqs === "object" ? (msg.seqs as Record<string, number>) : {};
+        if (Array.isArray(opIds)) this.hooks.onMutationsAcked(opIds, seqs);
         break;
       }
       case "mutations-failed": {

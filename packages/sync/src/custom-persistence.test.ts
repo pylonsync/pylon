@@ -214,7 +214,7 @@ test("an offline write resolves only after the queue is on disk", async () => {
 
 type Hooks = {
   onDemote(): void;
-  onMutationsAcked(opIds: string[], deletes?: { entity: string; rowId: string; seq: number }[]): void;
+  onMutationsAcked(opIds: string[], seqs?: Record<string, number>): void;
   onLatePromote(): void;
   onMutationsQueued(opIds: string[]): void;
   onMutationsStored(opIds: string[]): void;
@@ -572,7 +572,7 @@ test("a follower that leads and cannot read the stored queue keeps showing its c
   }
 });
 
-test("a failed read keeps a server change that arrived after a copy was shown", async () => {
+test("a failed read keeps a server change that arrived under a copy it shows", async () => {
   const { leader, followerMem, ctl, mem } = await followerOverStoredQueue();
   mem.queued = [
     {
@@ -598,6 +598,9 @@ test("a failed read keeps a server change that arrived after a copy was shown", 
     });
     ctl.failReads = true;
     await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Old local" });
+    expect(engine.store.serverGet("Workout", "w-srv")).toMatchObject({ title: "Newer on server" });
+    engine.store.dropWrite("Workout", "w-srv", "op-edit");
     expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Newer on server" });
   } finally {
     leader.stop();
@@ -675,17 +678,14 @@ test("a promotion whose queue read fails does not apply this tab's writes again"
     });
     await engine.start();
     const tab = tabInternals(engine);
-    tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
-    engine.store.optimisticDelete("Workout", "w-x");
-    // The server's delete arrives; the acknowledgement is missed.
-    engine.store.applyChange({
-      seq: 2, entity: "Workout", row_id: "w-x", kind: "delete", timestamp: "2026-01-01T00:00:01Z",
-    });
+    const opId = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "update", data: { title: "Mine" } });
+    engine.store.applyPendingWrite(tab.mutations.get(opId)!);
     ctl.failReads = true;
     await tab.takeQueueStorage();
-    const fences = (engine.store as unknown as { optimisticTombstones: Map<string, Set<string>> })
-      .optimisticTombstones;
-    expect(fences.get("Workout")?.has("w-x") ?? false).toBe(false);
+    expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "Mine" });
+    // Shown once: dropping the write shows the server row.
+    engine.store.dropWrite("Workout", "w-x", opId);
+    expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "Row" });
   } finally {
     leader.stop();
   }
@@ -724,15 +724,15 @@ test("a follower whose delete the leader reports confirmed takes a later insert 
     seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
   });
   const id = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
-  engine.store.optimisticDelete("Workout", "w-x");
-  tab.hooks.onMutationsAcked([id], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  engine.store.applyPendingWrite(tab.mutations.get(id)!);
+  tab.hooks.onMutationsAcked([id], { [id]: 5 });
   engine.store.applyChange({
     seq: 6, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x", title: "again" }, timestamp: "",
   });
   expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "again" });
 });
 
-test("a follower keeps its own delete's guard when another tab's delete of the row is confirmed", async () => {
+test("a follower keeps its own delete shown when another tab's write is acknowledged", async () => {
   const mem = new MemoryPersistenceWithQueue();
   mem.identity = null;
   globalThis.fetch = offlineFetch();
@@ -743,16 +743,16 @@ test("a follower keeps its own delete's guard when another tab's delete of the r
   engine.store.applyChange({
     seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
   });
-  tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
-  engine.store.optimisticDelete("Workout", "w-x");
-  tab.hooks.onMutationsAcked(["mut_other_tab"], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  const own = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
+  engine.store.applyPendingWrite(tab.mutations.get(own)!);
+  tab.hooks.onMutationsAcked(["mut_other_tab"], { mut_other_tab: 5 });
   engine.store.applyChange({
     seq: 6, entity: "Workout", row_id: "w-x", kind: "update", data: { id: "w-x", title: "edited" }, timestamp: "",
   });
   expect(engine.store.get("Workout", "w-x")).toBeFalsy();
 });
 
-test("a row another tab's confirmed delete removed stays removed when this tab's own delete is rejected", async () => {
+test("a row another tab's delete removed stays removed when this tab's own delete is rejected", async () => {
   const mem = new MemoryPersistenceWithQueue();
   mem.identity = null;
   globalThis.fetch = offlineFetch();
@@ -764,8 +764,9 @@ test("a row another tab's confirmed delete removed stays removed when this tab's
     seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
   });
   const own = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" }, { id: "w-x" });
-  engine.store.optimisticDelete("Workout", "w-x");
-  tab.hooks.onMutationsAcked(["mut_other_tab"], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  engine.store.applyPendingWrite(tab.mutations.get(own)!);
+  tab.hooks.onMutationsAcked(["mut_other_tab"], { mut_other_tab: 5 });
+  engine.store.applyChange({ seq: 5, entity: "Workout", row_id: "w-x", kind: "delete", timestamp: "" });
   tab.hooks.onMutationsFailed([{ opId: own, error: "denied", code: "FORBIDDEN" }]);
   expect(engine.store.get("Workout", "w-x")).toBeFalsy();
 });

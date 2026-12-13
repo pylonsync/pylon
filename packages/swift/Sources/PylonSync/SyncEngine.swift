@@ -417,6 +417,11 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
+                // Disk holds server rows only: show the queued writes over
+                // them, in queue order.
+                for m in await mutations.pending() {
+                    store.applyPendingWrite(opId: m.id, change: m.change)
+                }
                 queueStored = true
                 persistenceLoaded = true
             } catch {
@@ -721,6 +726,9 @@ public actor SyncEngine {
                     if respCursor.last_seq > self.cursor.last_seq {
                         self.cursor = respCursor
                         advance = respCursor
+                        // Writes the server applied at or before the cursor
+                        // are in the server rows now.
+                        self.store.releaseAcked(respCursor.last_seq)
                     }
                     // Rows and cursor land in one transaction; the pull
                     // waits for it before the next page applies.
@@ -939,21 +947,6 @@ public actor SyncEngine {
     private var reconcileWatches: [Int: (entity: String, touched: Set<String>)] = [:]
     private var nextReconcileWatch = 0
 
-    /// A delete the server confirmed. A replayed delete brings no change
-    /// event, so the confirmation clears the delete's guard; a row with
-    /// another delete still queued keeps it. The server tombstone is
-    /// recorded either way. A reconcile fetch running now may hold the row
-    /// from before the delete, so it leaves the row alone. A replica reset
-    /// since the push (`epoch`) leaves the new replica unchanged. Mirrors
-    /// the TS `confirmDeletes`.
-    private func confirmDelete(entity: String, rowId: String, seq: Int64, epoch: UInt64) async {
-        let stillDeleting = await mutations.hasPendingDelete(entity: entity, rowId: rowId)
-        // Checked after the last suspension, right before the store changes.
-        guard replicaEpoch == epoch else { return }
-        noteTouchedForReconcile(entity: entity, rowId: rowId)
-        store.confirmDelete(entity, id: rowId, seq: seq, keepGuard: stillDeleting)
-    }
-
     private func noteTouchedForReconcile(_ changes: [ChangeEvent]) {
         for change in changes { noteTouchedForReconcile(entity: change.entity, rowId: change.row_id) }
     }
@@ -975,7 +968,6 @@ public actor SyncEngine {
         // Tombstone any local row the server omits at the current cursor, so
         // a future re-creation (higher seq) still flows through.
         let tombstoneSeq = cursor.last_seq
-        let pendingKeys = await mutations.pendingRowKeys()
         for entity in names {
             let sessionBefore = sessionSignature()
             let epochBefore = replicaEpoch
@@ -989,7 +981,7 @@ public actor SyncEngine {
                 serverRows = try await fetchEntityRows(entity)
             } catch let err as PylonError {
                 if err.httpStatus == 403 || err.httpStatus == 404 {
-                    await dropEntity(entity, tombstoneSeq: tombstoneSeq, pendingKeys: pendingKeys)
+                    dropEntity(entity, tombstoneSeq: tombstoneSeq)
                 }
                 continue
             } catch {
@@ -1016,15 +1008,14 @@ public actor SyncEngine {
             for row in serverRows {
                 guard case let .string(id)? = row["id"], !id.isEmpty else { continue }
                 serverIds.insert(id)
-                if pendingKeys.contains("\(entity)/\(id)") { continue }
                 if touched.contains(id) { continue }
-                let local = store.get(entity, id: id)
+                // Compared with the server row; local writes stay applied
+                // over it.
+                let local = store.serverGet(entity, id: id)
                 if local == nil || local! != row { upserts.append(row) }
             }
             var removalIds: [String] = []
-            for local in store.list(entity) {
-                guard case let .string(id)? = local["id"] else { continue }
-                if pendingKeys.contains("\(entity)/\(id)") { continue }
+            for id in store.reconcileIds(entity) {
                 if touched.contains(id) { continue }
                 if !serverIds.contains(id) { removalIds.append(id) }
             }
@@ -1059,13 +1050,8 @@ public actor SyncEngine {
     /// Drop every (unprotected) local row for an entity that became
     /// unreadable (403, policy revoked) or removed (404) — keeping them
     /// around just leaks invisible state.
-    private func dropEntity(_ entity: String, tombstoneSeq: Int64, pendingKeys: Set<String>) async {
-        var removalIds: [String] = []
-        for local in store.list(entity) {
-            guard case let .string(id)? = local["id"] else { continue }
-            if pendingKeys.contains("\(entity)/\(id)") { continue }
-            removalIds.append(id)
-        }
+    private func dropEntity(_ entity: String, tombstoneSeq: Int64) {
+        let removalIds = store.reconcileIds(entity)
         if removalIds.isEmpty { return }
         store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
     }
@@ -1108,7 +1094,9 @@ public actor SyncEngine {
         for m in queued {
             switch pushable(m, token: token) {
             case .send: pending.append(m)
-            case .discard: await mutations.discard(m.id)
+            case .discard:
+                store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
+                await mutations.discard(m.id)
             case .hold:
                 anyHeld = true
                 await mutations.settleQueued(m.id)
@@ -1119,9 +1107,6 @@ public actor SyncEngine {
         }
         guard !pending.isEmpty else { return }
         let req = PushRequest(changes: pending.map(\.change), client_id: clientId)
-        // A reset during the request replaces the replica; results for the
-        // old one change no rows.
-        let pushEpoch = replicaEpoch
         do {
             // Sent with the token the owner check ran against.
             let resp = try await client.syncPush(req, token: token)
@@ -1145,12 +1130,8 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
-                        await settleRow(of: m)
-                        // At once: a live insert of the id that arrives while
-                        // the rest of the batch settles must not meet the guard.
-                        if m.change.kind == .delete, let seq = r.seq {
-                            await confirmDelete(entity: m.change.entity, rowId: m.change.row_id, seq: seq, epoch: pushEpoch)
-                        }
+                        // Shown until its change event reaches the store.
+                        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: r.seq)
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
                     case "pending":
@@ -1167,7 +1148,7 @@ public actor SyncEngine {
                 for (i, m) in pending.enumerated() {
                     if i < resp.applied {
                         await mutations.markApplied(m.id)
-                        await settleRow(of: m)
+                        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: nil)
                     } else if i - resp.applied < resp.errors.count {
                         await failPushedMutation(m, error: resp.errors[i - resp.applied])
                     } else {
@@ -1271,29 +1252,9 @@ public actor SyncEngine {
         for m in pending { await mutations.settleQueued(m.id) }
     }
 
-    /// After a write is applied: a row with no pending write left stops
-    /// keeping its server version. Mirrors the TS `settleRows`.
-    private func settleRow(of m: PendingMutation) async {
-        let entity = m.change.entity, rowId = m.change.row_id
-        if !(await mutations.hasPendingWrite(entity: entity, rowId: rowId)) {
-            store.settleRow(entity, id: rowId)
-        }
-    }
-
     private func failPushedMutation(_ m: PendingMutation, error: String, code: String? = nil) async {
-        switch m.change.kind {
-        case .insert:
-            store.rollbackOptimisticInsert(m.change.entity, id: m.change.row_id)
-        case .update, .delete:
-            // Rebuilt from the server's version of the row and the writes on
-            // it still pending; without one, from the write's snapshot.
-            let others = await mutations.pending()
-                .filter { $0.id != m.id && $0.change.entity == m.change.entity && $0.change.row_id == m.change.row_id }
-                .map(\.change)
-            if !store.rebaseRow(m.change.entity, id: m.change.row_id, pending: others) {
-                store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow, prevSeq: m.prevSeq)
-            }
-        }
+        // The row goes back to the server row with the other writes on it.
+        store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
         await mutations.markFailed(m.id, error: error, code: code)
     }
 
@@ -1325,11 +1286,12 @@ public actor SyncEngine {
         let id = PylonIds.generate()
         var withId = data
         withId["id"] = .string(id)
-        store.optimisticInsertWithId(entity, id: id, withId)
+        let change = ClientChange(entity: entity, row_id: id, kind: .insert, data: withId)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .insert, data: withId), trackOutcome: true,
+            change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known)
+        store.applyPendingWrite(opId: opId, change: change)
         try await sendAndAwait(opId)
         return id
     }
@@ -1338,16 +1300,14 @@ public actor SyncEngine {
     /// `MutationRejectedError` (after restoring the prior value) when the
     /// server rejects the write.
     public func update(_ entity: String, id: String, _ data: Row) async throws {
-        // Snapshot the row BEFORE the optimistic apply so a permanent
-        // rejection can restore it.
+        // The row before the write (`PendingMutation.prevRow`).
         let prev = store.get(entity, id: id)
-        let prevSeq = store.serverSeq(entity, id: id)
-        store.optimisticUpdate(entity, id: id, data)
+        let change = ClientChange(entity: entity, row_id: id, kind: .update, data: data)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .update, data: data), prevRow: prev, prevSeq: prevSeq,
-            trackOutcome: true,
+            change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known)
+        store.applyPendingWrite(opId: opId, change: change)
         try await sendAndAwait(opId)
     }
 
@@ -1356,13 +1316,12 @@ public actor SyncEngine {
     /// rejects the delete.
     public func delete(_ entity: String, id: String) async throws {
         let prev = store.get(entity, id: id)
-        let prevSeq = store.serverSeq(entity, id: id)
-        store.optimisticDelete(entity, id: id)
+        let change = ClientChange(entity: entity, row_id: id, kind: .delete)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .delete), prevRow: prev, prevSeq: prevSeq,
-            trackOutcome: true,
+            change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known)
+        store.applyPendingWrite(opId: opId, change: change)
         try await sendAndAwait(opId)
     }
 
@@ -1890,6 +1849,7 @@ public actor SyncEngine {
             noteTouchedForReconcile([change])
             let rows = store.applyChangesInMemory([change])
             cursor = SyncCursor(last_seq: change.seq)
+            store.releaseAcked(change.seq)
             await persistInOrder(rows, cursor: cursor, wait: false)
         }
     }

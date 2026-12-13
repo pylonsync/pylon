@@ -97,6 +97,22 @@ describe("SyncEngine.reconcile", () => {
     (engine as unknown as { running: boolean }).running = false;
   });
 
+  test("a reconcile updates the server row under a pending write", async () => {
+    restore = installFetch(async (url) => {
+      if (url.includes("/api/entities/Note/cursor")) {
+        return { status: 200, body: { data: [{ id: "n1", title: "a", done: true }], next_cursor: null, has_more: false } };
+      }
+      return { status: 404, body: {} };
+    });
+    const engine = makeEngine();
+    seedStore(engine, "Note", [{ id: "n1", title: "a", done: false }]);
+    engine.store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "mine" } } });
+    await engine.reconcile(["Note"]);
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "mine", done: true });
+    engine.store.dropWrite("Note", "n1", "op_u");
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "a", done: true });
+  });
+
   test("a scoped reconcile does not hold back a full one", async () => {
     let fetches = 0;
     restore = installFetch(async (url) => {

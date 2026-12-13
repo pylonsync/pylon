@@ -18,108 +18,133 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertNil(store.get("Todo", id: "t1"))
     }
 
-    /// Parity with "a late delete confirmation keeps a row the server wrote
-    /// after the delete" in conflict-detection.test.ts.
-    func testALateDeleteConfirmationKeepsANewerRow() {
+    private func pending(_ store: LocalStore, _ opId: String, _ kind: ChangeKind, _ id: String, _ data: Row? = nil) {
+        store.applyPendingWrite(opId: opId, change: ClientChange(entity: "Note", row_id: id, kind: kind, data: data))
+    }
+
+    /// Parity with "an acked delete keeps a row the server wrote after the
+    /// delete" in conflict-detection.test.ts.
+    func testAnAckedDeleteKeepsANewerRow() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1"]))
-        store.optimisticDelete("Note", id: "n1")
+        pending(store, "op_d", .delete, "n1")
         store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
         store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
-        store.confirmDelete("Note", id: "n1", seq: 5)
+        store.ackWrite("Note", id: "n1", opId: "op_d", seq: 5)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
     }
 
-    /// Parity with "a delete confirmation for a row the server wrote later
-    /// keeps out events older than the delete".
-    func testADeleteConfirmationForANewerRowKeepsOutOlderEvents() {
-        let store = LocalStore()
-        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
-        store.confirmDelete("Note", id: "n1", seq: 5)
-        store.applyChange(ChangeEvent(seq: 4, entity: "Note", row_id: "n1", kind: .update, data: ["title": "stale"]))
-        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
-    }
-
-    /// A confirmed delete of a row with another delete still queued keeps
-    /// the guard and records the server tombstone: rolling back the queued
-    /// delete does not bring the row back.
-    func testAConfirmedDeleteWithAnotherQueuedKeepsTheGuardAndTheTombstone() {
+    /// Parity with "an acked delete keeps a row a reconcile brought back".
+    func testAnAckedDeleteKeepsARowAReconcileBroughtBack() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1"]))
-        store.optimisticDelete("Note", id: "n1")
-        store.confirmDelete("Note", id: "n1", seq: 5, keepGuard: true)
-        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .update, data: ["title": "edited"]))
-        XCTAssertNil(store.get("Note", id: "n1"), "the queued delete's guard holds")
-        store.restoreRow("Note", id: "n1", prev: ["id": "n1"])
-        XCTAssertNil(store.get("Note", id: "n1"), "the server tombstone outranks the rollback")
-    }
-
-    /// Parity with "a rollback after a late delete confirmation keeps a row
-    /// the server wrote after the delete".
-    func testARollbackAfterALateDeleteConfirmationKeepsANewerRow() {
-        let store = LocalStore()
-        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
-        store.confirmDelete("Note", id: "n1", seq: 5)
-        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "before edit"], prevSeq: 6)
-        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "before edit")
-    }
-
-    /// Parity with "a late delete confirmation keeps a row a reconcile
-    /// brought back".
-    func testALateDeleteConfirmationKeepsARowAReconcileBroughtBack() {
-        let store = LocalStore()
+        pending(store, "op_d", .delete, "n1")
         store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
         store.applyReconcileBatch("Note", upserts: [["id": "n1", "title": "re-created"]], removalIds: [], tombstoneSeq: 6)
-        store.confirmDelete("Note", id: "n1", seq: 5)
+        store.ackWrite("Note", id: "n1", opId: "op_d", seq: 5)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
     }
 
-    /// Parity with "a rollback keeps a row the server re-created after the
-    /// snapshot was taken".
-    func testARollbackKeepsARowReCreatedAfterTheSnapshot() {
+    /// An acknowledged write stays shown until the server row reaches its
+    /// seq: a change event, or the cursor passing it.
+    func testAnAckedWriteStaysUntilItsSeqArrives() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "done": false]))
+        pending(store, "op_u", .update, "n1", ["title": "mine"])
+        store.ackWrite("Note", id: "n1", opId: "op_u", seq: 3)
+        store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": true]))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "mine", "done": true])
+        store.applyChange(ChangeEvent(seq: 3, entity: "Note", row_id: "n1", kind: .update, data: ["title": "mine"]))
+        // Released: a later server change to the field shows.
+        store.applyChange(ChangeEvent(seq: 4, entity: "Note", row_id: "n1", kind: .update, data: ["title": "theirs"]))
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "theirs")
+
+        pending(store, "op_v", .update, "n1", ["title": "again"])
+        store.ackWrite("Note", id: "n1", opId: "op_v", seq: 9)
+        store.releaseAcked(8)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "again")
+        store.releaseAcked(9)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "theirs")
+    }
+
+    /// Parity with "a rejected edit leaves a row the server re-created
+    /// meanwhile".
+    func testARejectedEditLeavesARowReCreatedMeanwhile() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "old"]))
-        let prevSeq = store.serverSeq("Note", id: "n1")
-        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
+        pending(store, "op_u", .update, "n1", ["title": "mine"])
         store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
         store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "re-created"]))
-        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "old"], prevSeq: prevSeq)
-        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
+        store.dropWrite("Note", id: "n1", opId: "op_u")
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "re-created"])
     }
 
     /// Parity with "a rejected edit leaves the fields the server changed
     /// while it was in flight".
-    func testARebaseKeepsServerFieldsChangedAfterTheEdit() {
+    func testARejectedEditKeepsServerFieldsChangedAfterTheEdit() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "done": false]))
-        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
+        pending(store, "op_u", .update, "n1", ["title": "mine"])
         store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": true]))
-        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: []))
+        store.dropWrite("Note", id: "n1", opId: "op_u")
         XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "done": true])
     }
 
     /// Parity with "a rejected delete brings back the row as the server
     /// changed it while the delete was in flight".
-    func testARebaseOfADeleteBringsBackTheServersRow() {
+    func testARejectedDeleteBringsBackTheServersRow() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a"]))
-        store.optimisticDelete("Note", id: "n1")
+        pending(store, "op_d", .delete, "n1")
         store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["title": "b"]))
         XCTAssertNil(store.get("Note", id: "n1"))
-        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: []))
+        store.dropWrite("Note", id: "n1", opId: "op_d")
         XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "b"])
     }
 
     /// Parity with "a rejected edit keeps the other edits on the row still
     /// pending".
-    func testARebaseKeepsTheOtherPendingEdits() {
+    func testARejectedEditKeepsTheOtherPendingEdits() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "body": "x"]))
-        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
-        store.optimisticUpdate("Note", id: "n1", ["body": "y"])
-        let second = ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["body": "y"])
-        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: [second]))
+        pending(store, "op_1", .update, "n1", ["title": "mine"])
+        pending(store, "op_2", .update, "n1", ["body": "y"])
+        store.dropWrite("Note", id: "n1", opId: "op_1")
         XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "body": "y"])
+    }
+
+    /// Parity with "rows written to disk hold no local edits".
+    func testRowsWrittenToDiskHoldNoLocalEdits() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "done": false]))
+        pending(store, "op_u", .update, "n1", ["title": "mine"])
+        let saved = store.applyChangesInMemory([
+            ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": true]),
+        ])
+        XCTAssertEqual(saved.first?.data, ["id": "n1", "title": "a", "done": true])
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "mine", "done": true])
+    }
+
+    /// Parity with "a reconcile updates the server row under a pending
+    /// write" in reconcile.test.ts.
+    func testAReconcileUpdatesTheServerRowUnderAPendingWrite() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "done": false]))
+        pending(store, "op_u", .update, "n1", ["title": "mine"])
+        store.applyReconcileBatch("Note", upserts: [["id": "n1", "title": "a", "done": true]], removalIds: [], tombstoneSeq: 1)
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "mine", "done": true])
+        store.dropWrite("Note", id: "n1", opId: "op_u")
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "done": true])
+    }
+
+    /// Parity with "an optimistic row from a server call goes when the
+    /// server's row arrives".
+    func testAnUnqueuedInsertGoesWhenTheServersRowArrives() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["title": "ghost"])
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "server"]))
+        store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["title": "edited"]))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "edited"])
     }
 
     func testTombstoneBlocksStaleResurrect() {
@@ -142,10 +167,10 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertEqual(row?["id"]?.stringValue, "t1", "row_id must override any id field in the payload")
     }
 
-    func testOptimisticDeleteThenServerInsertStaysGone() {
+    func testPendingDeleteThenServerInsertStaysGone() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "x"]))
-        store.optimisticDelete("Todo", id: "t1")
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
         // Concurrent server replay of the original insert (older seq) — must be ignored.
         store.applyChange(ChangeEvent(seq: 4, entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "x-replay"]))
         XCTAssertNil(store.get("Todo", id: "t1"))
