@@ -47,7 +47,9 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// epoch). The queue is kept in this order, and the store applies the
     /// writes in it. Missing on entries queued by an older client; reading
     /// the stored queue gives those the time of the stored entry before
-    /// them. Parity with TS `PendingMutation.queuedAt`.
+    /// them. Parity with TS `PendingMutation.queuedAt`; unlike TS (several
+    /// tabs write one stored queue), entries added this run always go
+    /// after the stored ones.
     public var queuedAt: Double?
     /// The row as the app showed it before the write, for update/delete.
     /// `nil` for inserts and for writes on a row that was not shown.
@@ -227,34 +229,48 @@ public actor MutationQueue {
         let stored = Set(loaded.map(\.id))
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
-        var merged: [PendingMutation] = []
+        // Stored entries come from earlier runs; they go first, in queue
+        // time order. One without a time (from an older client) takes the
+        // time of the stored entry before it, and is saved with it.
+        var older: [PendingMutation] = []
         var seen = Set<String>()
+        var latest: Double = 0
         for m in loaded where seen.insert(m.id).inserted {
             let current = live[m.id]
             // Removed here while saves were held: the next save deletes it.
             if current == nil, dirty[m.id] != nil { continue }
-            merged.append(current ?? m)
+            var entry = current ?? m
+            if let at = entry.queuedAt {
+                latest = max(latest, at)
+            } else {
+                entry.queuedAt = latest
+                mark(entry.id, entry)
+            }
+            older.append(entry)
         }
+        older = older.enumerated()
+            .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
+            .map(\.element)
+        // Entries added this run before or during the read follow, in the
+        // order they were added. When the clock moved back since the
+        // stored entries were made, they all move later by the same amount;
+        // the engine moves its writes outside the queue from that time on
+        // with them (`takeReadShift`).
+        var fresh: [PendingMutation] = []
         for m in queue where seen.insert(m.id).inserted {
-            merged.append(m)
-            // Added before storage attached, or during the read.
+            fresh.append(m)
+        }
+        if let earliest = fresh.compactMap(\.queuedAt).min(), earliest <= latest {
+            let by = latest - earliest + 0.001
+            for i in fresh.indices { fresh[i].queuedAt = (fresh[i].queuedAt ?? earliest) + by }
+            readShift = (from: earliest, by: by)
+        }
+        for m in fresh {
+            // Added before storage attached, during the read, or moved.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
-        // Queue order is queue-time order, as the store applies the writes.
-        // A stored entry without a time (from an older client) takes the
-        // time of the stored entry before it.
-        var previous: Double = 0
-        for i in merged.indices where stored.contains(merged[i].id) {
-            if let at = merged[i].queuedAt {
-                previous = max(previous, at)
-            } else {
-                merged[i].queuedAt = previous
-            }
-        }
-        merged = merged.enumerated()
-            .sorted { ($0.element.queuedAt ?? 0, $0.offset) < ($1.element.queuedAt ?? 0, $1.offset) }
-            .map(\.element)
-        clock.observe(merged.map { $0.queuedAt ?? 0 }.max() ?? 0)
+        let merged = older + fresh
+        clock.observe(merged.compactMap(\.queuedAt).max() ?? 0)
         queue = merged
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
@@ -315,6 +331,17 @@ public actor MutationQueue {
         onQueued?(entry)
         await flush(upserts: [entry])
         return id
+    }
+
+    /// Set by a read that moved entries added this run later.
+    private var readShift: (from: Double, by: Double)?
+
+    /// How far the last read moved entries added before it, and the
+    /// earliest queue time it moved; `nil` when it moved none. Cleared by
+    /// the call.
+    public func takeReadShift() -> (from: Double, by: Double)? {
+        defer { readShift = nil }
+        return readShift
     }
 
     public func pending() -> [PendingMutation] {

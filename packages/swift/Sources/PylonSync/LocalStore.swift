@@ -45,7 +45,7 @@ public final class LocalStore: @unchecked Sendable {
     private var tables: [String: [String: Row]] = [:]
     /// Local writes per row, sorted by `order`.
     private var writes: [String: [String: [LocalWrite]]] = [:]
-    /// Orders writes; shared with the engine's mutation queue.
+    /// Orders writes; the engine shares it with its mutation queue.
     private let clock: WriteClock
     /// `entity -> row ids` with an acknowledged write, for `releaseAcked`.
     private var ackedRows: [String: Set<String>] = [:]
@@ -192,9 +192,16 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
         clock.observe(write.order)
-        var ws = (writes[entity]?[id] ?? []).filter { $0.opId != write.opId }
-        let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
-        ws.insert(write, at: at)
+        var ws = writes[entity]?[id] ?? []
+        let same = ws.firstIndex(where: { $0.opId == write.opId })
+        if let same, ws[same].order == write.order {
+            // Applied again at its time: it keeps its place among equal times.
+            ws[same] = write
+        } else {
+            if let same { ws.remove(at: same) }
+            let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
+            ws.insert(write, at: at)
+        }
         setWritesLocked(entity: entity, id: id, ws)
         refreshLocked(entity: entity, id: id)
     }
@@ -207,6 +214,29 @@ public final class LocalStore: @unchecked Sendable {
             addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
                 opId: opId, order: queuedAt ?? clock.next(), kind: change.kind, data: change.data,
                 queued: true, ackedSeq: nil))
+        }
+    }
+
+    /// Move writes outside the queue at or after `from` later by `by`: the
+    /// queue moved the writes made before its read by as much (see
+    /// `MutationQueue.takeReadShift`).
+    public func shiftUnqueued(from: Double, by: Double) {
+        mutate {
+            for (entity, rows) in writes {
+                for (id, ws) in rows where ws.contains(where: { !$0.queued && $0.order >= from }) {
+                    var moved = ws.map { w -> LocalWrite in
+                        var w = w
+                        if !w.queued && w.order >= from { w.order += by }
+                        return w
+                    }
+                    moved = moved.enumerated()
+                        .sorted { ($0.element.order, $0.offset) < ($1.element.order, $1.offset) }
+                        .map(\.element)
+                    for w in moved { clock.observe(w.order) }
+                    setWritesLocked(entity: entity, id: id, moved)
+                    refreshLocked(entity: entity, id: id)
+                }
+            }
         }
     }
 

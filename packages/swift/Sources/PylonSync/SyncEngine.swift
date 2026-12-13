@@ -419,6 +419,11 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
+                // The read moved this run's writes after the stored ones;
+                // the writes outside the queue move with them.
+                if let shift = await mutations.takeReadShift() {
+                    store.shiftUnqueued(from: shift.from, by: shift.by)
+                }
                 // Disk holds server rows only: show the queued writes over
                 // them, in queue order (`queuedAt`).
                 for m in await mutations.pending() {

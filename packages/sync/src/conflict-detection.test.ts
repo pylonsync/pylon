@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import {
+  LocalStore,
+  MutationQueue,
   MutationRejectedError,
   SyncEngine,
   type ClientChange,
@@ -992,6 +994,23 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       store.optimisticInsertWithId("Note", "b", { title: "b" });
       void engine.delete("Note", "b").catch(() => {});
       await flushMicrotasks();
+      expect(store.get("Note", "b")).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a store and a queue built separately share one write order", () => {
+    const store = new LocalStore();
+    const queue = new MutationQueue();
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      store.optimisticInsertWithId("Note", "a", { title: "a" });
+      store.optimisticInsertWithId("Note", "b", { title: "b" });
+      const change = { entity: "Note", row_id: "b", kind: "delete" as const };
+      const id = queue.add(change);
+      store.applyPendingWrite({ id, change, queuedAt: queue.get(id)!.queuedAt });
       expect(store.get("Note", "b")).toBeNull();
     } finally {
       clock.mockRestore();

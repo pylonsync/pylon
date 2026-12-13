@@ -40,7 +40,7 @@ export interface QueuedWrite {
 }
 
 export class LocalStore {
-  /** Orders writes; shared with the engine's mutation queue. */
+  /** Orders writes; the engine shares it with its mutation queue. */
   constructor(private readonly clock: WriteClock = new WriteClock()) {}
 
   /** Server rows. */
@@ -249,10 +249,17 @@ export class LocalStore {
 
   private addWrite(entity: string, id: string, write: LocalWrite): void {
     this.clock.observe(write.order);
-    const ws = (this.writesOn(entity, id) ?? []).filter((w) => w.opId !== write.opId);
-    let at = ws.length;
-    while (at > 0 && ws[at - 1]!.order > write.order) at--;
-    ws.splice(at, 0, write);
+    const ws = [...(this.writesOn(entity, id) ?? [])];
+    const same = ws.findIndex((w) => w.opId === write.opId);
+    if (same !== -1 && ws[same]!.order === write.order) {
+      // Applied again at its time: it keeps its place among equal times.
+      ws[same] = write;
+    } else {
+      if (same !== -1) ws.splice(same, 1);
+      let at = ws.length;
+      while (at > 0 && ws[at - 1]!.order > write.order) at--;
+      ws.splice(at, 0, write);
+    }
     this.setWrites(entity, id, ws);
     this.refresh(entity, id);
     this.notify(entity);
