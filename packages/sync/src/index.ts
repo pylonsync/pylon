@@ -1447,7 +1447,6 @@ export class SyncEngine {
       for (const entity of this.observedEntities) {
         this.broadcastToTabs({ type: "entity-observe", entity });
       }
-      if (this.queueWipeRequested) this.broadcastToTabs({ type: "mutations-wipe" });
       const pendingOps = this.mutations.pending();
       if (pendingOps.length > 0) {
         this.broadcastToTabs({ type: "mutations", ops: pendingOps });
@@ -1701,17 +1700,8 @@ export class SyncEngine {
       onMutationsStored: (opIds: string[]) => {
         this.mutations.confirmSaved(opIds);
       },
-      onQueueWipeRequested: () => {
-        // A follower's identity changed: the queued writes belong to the
-        // outgoing identity. Nothing rolls back: that tab wiped its rows.
-        if (!this.queueWriter) return;
-        this.mutations.clearAll();
-        void this.whenStored([]).then((stored) => {
-          if (stored) this.broadcastToTabs({ type: "mutations-wiped" });
-        });
-      },
-      onQueueWiped: () => {
-        this.queueWipeDone();
+      onSessionCheckRequested: () => {
+        void this.refreshResolvedSession();
       },
       onMutationsAcked: (opIds: string[]) => {
         this.mutations.markAppliedMany(opIds);
@@ -1911,9 +1901,6 @@ export class SyncEngine {
         // op is silently lost until our next local write. The leader's
         // `onMutationsForwarded` re-adds by op_id (idempotent) and pushes.
         if (this.isMultiTabLeader) return;
-        // A wipe this tab asked for goes first: it is older than the
-        // writes below.
-        if (this.queueWipeRequested) this.broadcastToTabs({ type: "mutations-wipe" });
         const pending = this.mutations.pending();
         if (pending.length > 0) {
           this.broadcastToTabs({ type: "mutations", ops: pending });
@@ -1948,14 +1935,7 @@ export class SyncEngine {
   private answerSettledForwards(ops: PendingMutation[]): Set<string> {
     const settled = new Set<string>();
     const acked: string[] = [];
-    const failed: {
-      opId: string;
-      error: string;
-      code?: string;
-      serverSeq?: number;
-      serverRow?: Row | null;
-      resyncRequired?: boolean;
-    }[] = [];
+    const failed: WriteFailure[] = [];
     for (const op of ops) {
       const m = this.mutations.get(op.id);
       if (m?.status === "applied") {
@@ -1985,9 +1965,8 @@ export class SyncEngine {
   /** This tab writes the stored queue. A follower's writes are saved by
    *  the leader. */
   private queueWriter = false;
-  /** This tab asked the leader to wipe the stored queue and waits. */
-  private queueWipeRequested = false;
-  private queueWipeWaiters: Array<() => void> = [];
+  /** Failed reads of the stored queue in a row (see `readStoredQueue`). */
+  private queueReadFailures = 0;
 
   /**
    * This tab writes the stored queue now (it leads, or runs alone): claim
@@ -1997,21 +1976,32 @@ export class SyncEngine {
   private async takeQueueStorage(): Promise<void> {
     this.queueWriter = true;
     const storage = this.queueStorage;
-    const wipe = this.queueWipeRequested;
     if (storage) {
       this.mutations.attachPersistence(storage);
-      // A wipe this tab asked for as a follower, and no leader did.
-      this.settleStoredOutcomes(await this.mutations.hydrate({ wipeStored: wipe }));
-      this.reapplyPendingWrites();
+      this.queueReadFailures = 0;
+      await this.readStoredQueue();
     } else {
       this.mutations.releaseSaves();
     }
     const opIds = this.mutations.pending().map((m) => m.id);
     void this.whenStored(opIds).then((stored) => {
       if (!stored || !this.queueWriter) return;
-      if (wipe) this.queueWipeDone();
       this.mutations.confirmSaved(opIds);
       if (opIds.length > 0) this.broadcastToTabs({ type: "mutations-stored", opIds });
+    });
+  }
+
+  /** Read the stored queue and settle and show what it holds. A failed
+   *  read is tried again after 1 second, doubling up to 30 seconds, while
+   *  this tab writes the queue: saves wait for a read. */
+  private async readStoredQueue(): Promise<void> {
+    this.settleStoredOutcomes(await this.mutations.hydrate());
+    this.reapplyPendingWrites();
+    if (this.mutations.storageRead() || !this.queueWriter) return;
+    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.queueReadFailures, 5));
+    this.queueReadFailures += 1;
+    this.later(delay, () => {
+      if (this.queueWriter && !this.mutations.storageRead()) void this.readStoredQueue();
     });
   }
 
@@ -2030,7 +2020,7 @@ export class SyncEngine {
    */
   private settleStoredOutcomes(stored: PendingMutation[]): void {
     const acked: string[] = [];
-    const failed: { opId: string; error: string; code?: string }[] = [];
+    const failed: WriteFailure[] = [];
     for (const s of [...stored].reverse()) {
       const m = this.mutations.get(s.id);
       if (m?.status !== "pending") continue;
@@ -2039,12 +2029,9 @@ export class SyncEngine {
         continue;
       }
       const error = s.error ?? "The server rejected the write.";
-      this.failPushedMutation(m, error, s.errorCode, {
-        serverSeq: s.serverSeq,
-        serverRow: s.serverRow,
-        resyncRequired: s.resyncRequired,
-      });
-      failed.push({ opId: s.id, error, code: s.errorCode });
+      const meta = { serverSeq: s.serverSeq, serverRow: s.serverRow, resyncRequired: s.resyncRequired };
+      this.failPushedMutation(m, error, s.errorCode, meta);
+      failed.push({ opId: s.id, error, code: s.errorCode, ...meta });
     }
     if (acked.length > 0) {
       this.mutations.markAppliedMany(acked);
@@ -2052,23 +2039,6 @@ export class SyncEngine {
       this.broadcastToTabs({ type: "mutations-acked", opIds: acked });
     }
     if (failed.length > 0) this.broadcastToTabs({ type: "mutations-failed", ops: failed });
-  }
-
-  /** A follower whose identity changed asks the leader to wipe the
-   *  stored queue, and waits until it has. A new leader is asked again
-   *  (`onReplayForwardedMutations`); if this tab leads next, it wipes the
-   *  queue when it claims it. */
-  private requestQueueWipe(): Promise<void> {
-    this.queueWipeRequested = true;
-    this.broadcastToTabs({ type: "mutations-wipe" });
-    return new Promise((resolve) => this.queueWipeWaiters.push(resolve));
-  }
-
-  private queueWipeDone(): void {
-    this.queueWipeRequested = false;
-    const waiters = this.queueWipeWaiters;
-    this.queueWipeWaiters = [];
-    for (const resolve of waiters) resolve();
   }
 
   /** Another tab claimed the stored queue (two tabs led for a moment). A
@@ -3021,8 +2991,13 @@ export class SyncEngine {
       // backend). persistence.clear() deliberately leaves MUTATIONS_STORE
       // alone for the 410 path, so this is the only site that drops them.
       this.mutations.clearAll();
-      // A follower's queue is memory-only: the leader wipes the stored one.
-      if (!this.queueWriter && !opts.fromLeader) await this.requestQueueWipe();
+      // A follower's queue is memory-only. Its identity changed, so the
+      // leader's has too (they share the token): ask the leader to read
+      // the session now. Its identity-change reset covers every tab. The
+      // stored writes keep their owners; push drops another user's.
+      if (!this.queueWriter && !opts.fromLeader) {
+        this.broadcastToTabs({ type: "session-check" });
+      }
     }
     // The cache is now empty. The next pull will start from 0 and
     // return a full snapshot — that's a true cold start, so the
@@ -6333,6 +6308,16 @@ const MIN_PULL_RETRY_MS = 250;
 /** How long a follower tab's insert/update/delete waits for the leader's
  *  verdict before it resolves as queued. */
 const FOLLOWER_OUTCOME_TIMEOUT_MS = 5_000;
+
+/** A rejected write, as `mutations-failed` sends it to other tabs. */
+type WriteFailure = {
+  opId: string;
+  error: string;
+  code?: string;
+  serverSeq?: number;
+  serverRow?: Row | null;
+  resyncRequired?: boolean;
+};
 /** ms a leader waits before it claims back a stored queue another tab
  *  claimed. */
 const QUEUE_RECLAIM_MS = 1_000;

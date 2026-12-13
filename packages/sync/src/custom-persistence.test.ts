@@ -217,8 +217,7 @@ type Hooks = {
   onMutationsQueued(opIds: string[]): void;
   onMutationsStored(opIds: string[]): void;
   onMutationsForwarded(ops: PendingMutation[]): void;
-  onQueueWipeRequested(): void;
-  onQueueWiped(): void;
+  onSessionCheckRequested(): void;
 };
 
 function tabInternals(e: SyncEngine) {
@@ -410,7 +409,7 @@ test("a follower shows the writes waiting in the stored queue without saving the
 });
 
 async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 300 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
 }
 
 test("a follower's write resolves when the leader reports the save before the push result", async () => {
@@ -469,7 +468,7 @@ test("a leader reports a forwarded write saved only after a save that succeeded"
   expect(mem.queued.map((m) => m.id)).toContain("mut_follower");
 }, 10_000);
 
-test("a follower whose identity changes asks the leader to wipe the stored queue and waits", async () => {
+test("a follower whose identity changes asks the leader to read the session, and does not wait", async () => {
   const mem = new MemoryPersistenceWithQueue();
   mem.identity = null;
   globalThis.fetch = offlineFetch();
@@ -477,31 +476,52 @@ test("a follower whose identity changes asks the leader to wipe the stored queue
   await engine.start();
   const tab = tabInternals(engine);
   tab.hooks.onDemote();
-  let done = false;
-  const reset = engine.resetReplica({ wipeMutations: true }).then(() => {
-    done = true;
-  });
-  await until(() => tab.sent.some((m) => m.type === "mutations-wipe"));
-  await new Promise((r) => setTimeout(r, 50));
-  expect(done).toBe(false);
-  tab.hooks.onQueueWiped();
-  await reset;
+  tab.mutations.add({ entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" } });
+  await engine.resetReplica({ wipeMutations: true });
+  expect(tab.sent).toContainEqual({ type: "session-check" });
+  expect(tab.mutations.pending()).toEqual([]);
 });
 
-test("a leader wipes the stored queue for a follower and reports it", async () => {
+test("a leader reads the session when a follower asks", async () => {
   const mem = new MemoryPersistenceWithQueue();
   mem.identity = null;
+  let sessionReads = 0;
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    if (String(input).includes("/api/auth/me")) sessionReads += 1;
+    return Promise.reject(new TypeError("network down"));
+  }) as typeof fetch;
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  const before = sessionReads;
+  tab.hooks.onSessionCheckRequested();
+  await until(() => sessionReads > before);
+  expect(sessionReads).toBe(before + 1);
+});
+
+test("a leader whose first read of the stored queue fails reads it again and saves", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let reads = 0;
+  mem.mutationPersistence = () => ({
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("read failed");
+      return inner.loadAll();
+    },
+  });
   globalThis.fetch = offlineFetch();
   engine = makeEngine(mem);
   await engine.start();
   const tab = tabInternals(engine);
   tab.mutations.add({ entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" } });
-  await until(() => mem.queued.length === 1);
-  tab.hooks.onQueueWipeRequested();
-  await until(() => tab.sent.some((m) => m.type === "mutations-wiped"));
+  await new Promise((r) => setTimeout(r, 100));
   expect(mem.queued).toEqual([]);
-  expect(tab.mutations.pending()).toEqual([]);
-});
+  await until(() => mem.queued.length === 1);
+  expect(mem.queued.map((m) => m.change.row_id)).toEqual(["w1"]);
+}, 10_000);
 
 test("a tab that takes over the stored queue settles writes the earlier leader saw rejected", async () => {
   const mem = new MemoryPersistenceWithQueue();
@@ -520,11 +540,14 @@ test("a tab that takes over the stored queue settles writes the earlier leader s
   update.catch(() => {});
   await until(() => tab.mutations.pending().length === 2);
   // The leader saved both as rejected, then closed before telling this tab.
-  mem.queued = tab.mutations.pending().map((m) => ({ ...m, status: "failed" as const, error: "denied" }));
+  mem.queued = tab.mutations.pending().map((m) => ({
+    ...m, status: "failed" as const, error: "denied", errorCode: "CONFLICT", serverSeq: 7,
+  }));
   await tab.takeQueueStorage();
   expect(engine.store.get("Workout", rowId)).toBeNull();
   expect(tab.mutations.pending()).toEqual([]);
   await expect(insert).rejects.toThrow("denied");
   await expect(update).rejects.toThrow("denied");
-  expect(tab.sent.some((m) => m.type === "mutations-failed")).toBe(true);
+  const failure = tab.sent.find((m) => m.type === "mutations-failed") as { ops: unknown[] } | undefined;
+  expect(failure?.ops).toContainEqual(expect.objectContaining({ code: "CONFLICT", serverSeq: 7 }));
 });

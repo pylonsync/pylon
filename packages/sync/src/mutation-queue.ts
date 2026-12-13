@@ -352,6 +352,11 @@ export class MutationQueue {
     return new Promise((resolve) => this.storedWaiters.push({ ids, resolve }));
   }
 
+  /** A backend is attached and its stored queue has been read. */
+  storageRead(): boolean {
+    return this.persistence !== undefined && this.storage === "read";
+  }
+
   private holdsStored(ids: string[]): boolean {
     if (!this.persistence || this.storage !== "read" || this.wipePending) return false;
     return ids.every((id) => !this.dirty.has(id));
@@ -411,17 +416,15 @@ export class MutationQueue {
    * starts writing the stored queue. Returns the stored copies of entries
    * pending here that the stored queue records as applied or failed (the
    * tab that wrote it got the server's answer first). The entries here
-   * stay pending; the caller settles them. With `wipeStored`, stored
-   * entries that are not queued here are dropped and deleted.
+   * stay pending; the caller settles them.
    */
-  async hydrate(opts: { wipeStored?: boolean } = {}): Promise<PendingMutation[]> {
+  async hydrate(): Promise<PendingMutation[]> {
     const settled: PendingMutation[] = [];
     const persistence = this.persistence;
     if (!persistence) return settled;
     const attachment = this.attachment;
     this.holdSavesForStorage();
     this.storage = "reading";
-    if (opts.wipeStored) this.wipePending = true;
     try {
       // A restart reads what this queue's earlier saves wrote.
       if (this.saving) await this.saving;
