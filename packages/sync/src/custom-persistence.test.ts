@@ -310,3 +310,35 @@ test("a restart reads the stored queue before it retries a failed save", async (
   await first.stop();
   expect(mem.queued.length).toBe(2);
 });
+
+test("queued writes are shown again in the order they are sent", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "server" }]]));
+  const update = (id: string, title: string, createdAt: number, queuedAt: number) => ({
+    id,
+    change: { op_id: id, entity: "Workout", row_id: "w1", kind: "update" as const, data: { title } },
+    status: "pending" as const,
+    createdAt,
+    queuedAt,
+  });
+  // A retry of an older write, queued after a newer one.
+  mem.queued = [update("newer", "newer", 5, 5), update("retry", "retry", 1, 10)];
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  expect(engine.store.get("Workout", "w1")?.title).toBe("retry");
+});
+
+test("a restart undoes a write another tab saw rejected", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const id = await engine.insert("Workout", { title: "Rejected" });
+  await engine.stop();
+  mem.queued = mem.queued.map((m) => ({ ...m, status: "failed", error: "denied" }));
+  await engine.start();
+  expect(engine.store.get("Workout", id)).toBeNull();
+});

@@ -1094,7 +1094,8 @@ export class SyncEngine {
    *  queued and still reached the server later). Oldest first, so an
    *  update of a row inserted offline finds the row. */
   private reapplyPendingWrites(): void {
-    for (const m of byCreatedAt(this.mutations.pending().slice())) {
+    // In queue order, the order the server gets them.
+    for (const m of this.mutations.pending()) {
       const { entity, row_id: rowId, kind, data } = m.change;
       if (kind === "insert") {
         if (!this.store.get(entity, rowId)) {
@@ -1368,7 +1369,8 @@ export class SyncEngine {
               : (persistence.mutationPersistence?.() ?? null);
           if (mqPersistence) {
             this.mutations.attachPersistence(mqPersistence);
-            await this.mutations.hydrate();
+            // Writes another tab saw rejected: undo them here too.
+            for (const m of await this.mutations.hydrate()) this.rollBackRejected(m);
             queueStored = true;
             this.reapplyPendingWrites();
           }
@@ -1677,6 +1679,7 @@ export class SyncEngine {
             op.ownerPending,
             op.createdAt,
             op.autoBaseSeq,
+            op.queuedAt,
           );
         }
         void this.pushNew(ops.map((op) => op.id));
@@ -5180,13 +5183,16 @@ export class SyncEngine {
    * insert; collaborative-edit is an update with a separate CRDT
    * channel) so insert-only rollback is the right shape to ship now.
    */
-  private failPushedMutation(
+  /** Undo the optimistic change of a write the server rejected. */
+  private rollBackRejected(
     m: PendingMutation,
-    error: string,
-    code?: string,
-    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
+    code: string | undefined = m.errorCode,
+    meta: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean } = {
+      serverSeq: m.serverSeq,
+      serverRow: m.serverRow,
+      resyncRequired: m.resyncRequired,
+    },
   ): void {
-    const wasForwarded = this.forwardedOpIds.delete(m.id);
     const { entity, row_id, kind } = m.change;
     if (kind === "insert") {
       // No tombstone — a future legitimate insert of this id must work.
@@ -5228,6 +5234,17 @@ export class SyncEngine {
         }
       }
     }
+  }
+
+  private failPushedMutation(
+    m: PendingMutation,
+    error: string,
+    code?: string,
+    meta?: { serverSeq?: number; serverRow?: Row | null; resyncRequired?: boolean },
+  ): void {
+    const wasForwarded = this.forwardedOpIds.delete(m.id);
+    const { entity, row_id, kind } = m.change;
+    this.rollBackRejected(m, code, meta);
     this.mutations.markFailed(m.id, error, code, meta);
     if (code === "CONFLICT") {
       this.conflictEpochByOp.set(m.id, m.change.base_epoch ?? this.logEpoch);

@@ -830,3 +830,95 @@ test("a write made during a wipe after a failed read is saved", async () => {
   await queue.saved();
   expect([...disk.stored.keys()]).toEqual([id]);
 });
+
+test("entries an older client stored keep their stored order", async () => {
+  const disk = mapStore();
+  // An older client's retry keeps the failed write's createdAt and goes last.
+  for (const [id, createdAt] of [["a", 1], ["b", 5], ["retry", 1]] as const) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt });
+  }
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "retry"]);
+});
+
+test("an entry both stored and live keeps the stored queue time", async () => {
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  const queue = new MutationQueue();
+  queue.add(forwarded);
+  const disk = mapStore();
+  disk.stored.set("mut_other_tab", {
+    id: "mut_other_tab", change: forwarded, status: "pending", createdAt: 7, queuedAt: 7,
+  });
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  expect(queue.get("mut_other_tab")?.queuedAt).toBe(7);
+});
+
+test("a forwarded write keeps the queue time of the tab that made it", () => {
+  const queue = new MutationQueue();
+  queue.add({ ...own("f"), op_id: "mut_f" }, undefined, undefined, undefined, 3, undefined, 3);
+  expect(queue.get("mut_f")?.queuedAt).toBe(3);
+});
+
+test("saved() waits for a write made during a wipe after a failed read", async () => {
+  const disk = scriptedStore({ 1: wait(30), 2: wait(200) });
+  const queue = new MutationQueue();
+  let reads = 0;
+  queue.attachPersistence({
+    ...disk.store,
+    loadAll: async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("read failed");
+      return disk.store.loadAll();
+    },
+  });
+  await queue.hydrate();
+  queue.clearAll();
+  await new Promise((r) => setTimeout(r, 5));
+  const id = queue.add(own("new"));
+  await queue.saved();
+  expect(disk.stored.has(id)).toBe(true);
+});
+
+test("a waiter of a write another tab stored as failed is rejected", async () => {
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  const queue = new MutationQueue();
+  queue.add(forwarded);
+  const outcome = queue.waitForOutcome("mut_other_tab");
+  const disk = mapStore();
+  disk.stored.set("mut_other_tab", {
+    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
+  });
+  queue.attachPersistence(disk.store);
+  const rejected = await queue.hydrate();
+  expect(rejected.map((m) => m.id)).toEqual(["mut_other_tab"]);
+  await expect(outcome).rejects.toThrow("rejected");
+});
+
+test("a wipe's follow-up save does not rewrite a forwarded write's stored status", async () => {
+  const disk = scriptedStore({ 1: wait(30) });
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  const queue = new MutationQueue();
+  let reads = 0;
+  queue.attachPersistence({
+    ...disk.store,
+    loadAll: async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("read failed");
+      return disk.store.loadAll();
+    },
+  });
+  await queue.hydrate();
+  queue.clearAll();
+  await new Promise((r) => setTimeout(r, 5));
+  queue.add(forwarded);
+  // The other tab records the rejection after the wipe.
+  disk.stored.set("mut_other_tab", {
+    id: "mut_other_tab", change: forwarded, status: "failed", error: "rejected",
+    createdAt: Date.now() + 1_000,
+  });
+  await queue.saved();
+  await new Promise((r) => setTimeout(r, 20));
+  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
+});
