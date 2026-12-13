@@ -3923,8 +3923,8 @@ export class SyncEngine {
   /**
    * Deletes the server confirmed (a push result, or the leader's ack).
    * A replayed delete brings no change event, so the confirmation clears
-   * the delete's guard. A row with another delete still queued keeps its
-   * guard. No reconcile runs meanwhile: on the leader, push and reconcile
+   * the delete's guard; a row with another delete still queued keeps it.
+   * The server tombstone is recorded either way. No reconcile runs meanwhile: on the leader, push and reconcile
    * share the op queue, and followers do not reconcile.
    */
   private confirmDeletes(deletes: ConfirmedDelete[]): void {
@@ -3936,8 +3936,9 @@ export class SyncEngine {
         .map((m) => `${m.change.entity}/${m.change.row_id}`),
     );
     for (const d of deletes) {
-      if (stillDeleting.has(`${d.entity}/${d.rowId}`)) continue;
-      this.store.confirmDelete(d.entity, d.rowId, d.seq);
+      this.store.confirmDelete(d.entity, d.rowId, d.seq, {
+        keepGuard: stillDeleting.has(`${d.entity}/${d.rowId}`),
+      });
     }
   }
 

@@ -30,6 +30,30 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
     }
 
+    /// Parity with "a delete confirmation for a row the server wrote later
+    /// keeps out events older than the delete".
+    func testADeleteConfirmationForANewerRowKeepsOutOlderEvents() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
+        store.confirmDelete("Note", id: "n1", seq: 5)
+        store.applyChange(ChangeEvent(seq: 4, entity: "Note", row_id: "n1", kind: .update, data: ["title": "stale"]))
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
+    }
+
+    /// A confirmed delete of a row with another delete still queued keeps
+    /// the guard and records the server tombstone: rolling back the queued
+    /// delete does not bring the row back.
+    func testAConfirmedDeleteWithAnotherQueuedKeepsTheGuardAndTheTombstone() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1"]))
+        store.optimisticDelete("Note", id: "n1")
+        store.confirmDelete("Note", id: "n1", seq: 5, keepGuard: true)
+        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .update, data: ["title": "edited"]))
+        XCTAssertNil(store.get("Note", id: "n1"), "the queued delete's guard holds")
+        store.restoreRow("Note", id: "n1", prev: ["id": "n1"])
+        XCTAssertNil(store.get("Note", id: "n1"), "the server tombstone outranks the rollback")
+    }
+
     func testTombstoneBlocksStaleResurrect() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .delete))

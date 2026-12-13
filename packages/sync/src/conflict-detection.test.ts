@@ -609,6 +609,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
   });
 
+  test("a delete confirmation for a row the server wrote later keeps out events older than the delete", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
+    store.confirmDelete("Note", "n1", 5);
+    store.applyChange({ seq: 4, entity: "Note", row_id: "n1", kind: "update", data: { title: "stale" }, timestamp: "" });
+    expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -167,16 +167,24 @@ export class LocalStore {
     return removed;
   }
 
-  /** The server confirmed a delete of this row at `seq`. The delete's
-   *  guard gives way to a server tombstone: older events stay out, a later
-   *  insert of the id goes in. A row the server wrote after `seq` stays. */
-  confirmDelete(entity: string, id: string, seq: number): void {
+  /** The server confirmed a delete of this row at `seq`. Records the
+   *  server tombstone, so events older than the delete stay out. Removes
+   *  the row unless the server wrote it after the delete. Clears the
+   *  delete's guard unless `keepGuard` (another delete of the row is still
+   *  queued). */
+  confirmDelete(entity: string, id: string, seq: number, opts: { keepGuard?: boolean } = {}): void {
+    const guarded = this.optimisticTombstones.get(entity)?.has(id) === true;
     const rowSeq = this.rowSeq(entity, id);
-    if (rowSeq !== undefined && rowSeq > seq) {
-      this.optimisticTombstones.get(entity)?.delete(id);
-      return;
+    const removed = (rowSeq === undefined || rowSeq <= seq) && this.tables.get(entity)?.delete(id) === true;
+    this.recordTombstone(entity, id, seq);
+    if (opts.keepGuard && guarded) {
+      if (!this.optimisticTombstones.has(entity)) this.optimisticTombstones.set(entity, new Set());
+      this.optimisticTombstones.get(entity)!.add(id);
     }
-    if (this.revokeRow(entity, id, seq)) this.notify(entity);
+    if (removed) {
+      this.touch(entity, id);
+      this.notify(entity);
+    }
   }
 
   private isTombstoned(entity: string, id: string, at_seq?: number): boolean {

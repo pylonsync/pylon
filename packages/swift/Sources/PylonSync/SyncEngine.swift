@@ -939,21 +939,21 @@ public actor SyncEngine {
     private var reconcileWatches: [Int: (entity: String, touched: Set<String>)] = [:]
     private var nextReconcileWatch = 0
 
-    /// Deletes the server confirmed. A replayed delete brings no change
-    /// event, so the confirmation clears the delete's guard. A row with
-    /// another delete still queued keeps its guard. A reconcile fetch
-    /// running now may hold the row from before the delete, so it leaves the
-    /// row alone. Mirrors the TS `confirmDeletes`.
-    private func confirmDeletes(_ deletes: [(entity: String, rowId: String, seq: Int64)]) async {
-        if deletes.isEmpty { return }
-        let stillDeleting = Set(
-            await mutations.pending()
-                .filter { $0.change.kind == .delete }
-                .map { "\($0.change.entity)/\($0.change.row_id)" })
-        for d in deletes where !stillDeleting.contains("\(d.entity)/\(d.rowId)") {
-            noteTouchedForReconcile(entity: d.entity, rowId: d.rowId)
-            store.confirmDelete(d.entity, id: d.rowId, seq: d.seq)
+    /// A delete the server confirmed. A replayed delete brings no change
+    /// event, so the confirmation clears the delete's guard; a row with
+    /// another delete still queued keeps it. The server tombstone is
+    /// recorded either way. A reconcile fetch running now may hold the row
+    /// from before the delete, so it leaves the row alone. A replica reset
+    /// since the push (`epoch`) leaves the new replica unchanged. Mirrors
+    /// the TS `confirmDeletes`.
+    private func confirmDelete(entity: String, rowId: String, seq: Int64, epoch: UInt64) async {
+        let stillDeleting = await mutations.pending().contains {
+            $0.change.kind == .delete && $0.change.entity == entity && $0.change.row_id == rowId
         }
+        // Checked after the last suspension, right before the store changes.
+        guard replicaEpoch == epoch else { return }
+        noteTouchedForReconcile(entity: entity, rowId: rowId)
+        store.confirmDelete(entity, id: rowId, seq: seq, keepGuard: stillDeleting)
     }
 
     private func noteTouchedForReconcile(_ changes: [ChangeEvent]) {
@@ -1124,7 +1124,6 @@ public actor SyncEngine {
         // A reset during the request replaces the replica; results for the
         // old one change no rows.
         let pushEpoch = replicaEpoch
-        var confirmedDeletes: [(entity: String, rowId: String, seq: Int64)] = []
         do {
             // Sent with the token the owner check ran against.
             let resp = try await client.syncPush(req, token: token)
@@ -1148,8 +1147,10 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
+                        // At once: a live insert of the id that arrives while
+                        // the rest of the batch settles must not meet the guard.
                         if m.change.kind == .delete, let seq = r.seq {
-                            confirmedDeletes.append((m.change.entity, m.change.row_id, seq))
+                            await confirmDelete(entity: m.change.entity, rowId: m.change.row_id, seq: seq, epoch: pushEpoch)
                         }
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
@@ -1176,7 +1177,6 @@ public actor SyncEngine {
                 }
             }
             await mutations.clear()
-            if replicaEpoch == pushEpoch { await confirmDeletes(confirmedDeletes) }
             // Catch-up pull: if the server applied past our cursor (server-
             // side defaults, linked-row side effects), pull NOW instead of
             // waiting for the WS rebroadcast (which may be slow or dropped).

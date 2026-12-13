@@ -115,6 +115,15 @@ public final class LocalStore: @unchecked Sendable {
         return body()
     }
 
+    /// The seq of the last server change applied to each row. Mirrors the
+    /// TS `rowSeqs`.
+    private var rowSeqs: [String: [String: Int64]] = [:]
+
+    private func recordRowSeqLocked(entity: String, id: String, seq: Int64) {
+        if let existing = rowSeqs[entity]?[id], existing >= seq { return }
+        rowSeqs[entity, default: [:]][id] = seq
+    }
+
     private func applyChangeLocked(_ change: ChangeEvent) {
         if tables[change.entity] == nil {
             tables[change.entity] = [:]
@@ -123,6 +132,7 @@ public final class LocalStore: @unchecked Sendable {
            isTombstonedLocked(entity: change.entity, id: change.row_id, atSeq: change.seq) {
             return
         }
+        recordRowSeqLocked(entity: change.entity, id: change.row_id, seq: change.seq)
         switch change.kind {
         case .insert:
             guard let data = change.data else { return }
@@ -268,6 +278,7 @@ public final class LocalStore: @unchecked Sendable {
         tables.removeAll()
         tombstones.removeAll()
         optimisticTombstones.removeAll()
+        rowSeqs.removeAll()
         let listeners = Array(self.listeners.values)
         lock.unlock()
         for l in listeners { l() }
@@ -329,20 +340,23 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    /// The server confirmed a delete of this row at `seq`. The delete's
-    /// guard gives way to a server tombstone: older events stay out, a later
-    /// insert of the id goes in. When the delete's own event already landed
-    /// (a tombstone at `seq` or later), a row present now is newer and stays.
-    /// Mirrors the TS `confirmDelete`.
-    public func confirmDelete(_ entity: String, id: String, seq: Int64) {
+    /// The server confirmed a delete of this row at `seq`. Records the
+    /// server tombstone, so events older than the delete stay out. Removes
+    /// the row unless the server wrote it after the delete. Clears the
+    /// delete's guard unless `keepGuard` (another delete of the row is still
+    /// queued). Mirrors the TS `confirmDelete`.
+    public func confirmDelete(_ entity: String, id: String, seq: Int64, keepGuard: Bool = false) {
         lock.lock()
-        if let tomb = tombstones[entity]?[id], tomb >= seq {
-            optimisticTombstones[entity]?.remove(id)
-            lock.unlock()
-            return
+        let guarded = optimisticTombstones[entity]?.contains(id) == true
+        var removed = false
+        if (rowSeqs[entity]?[id] ?? Int64.min) <= seq {
+            removed = tables[entity]?.removeValue(forKey: id) != nil
         }
+        recordTombstoneLocked(entity: entity, id: id, seq: seq)
+        if keepGuard && guarded { optimisticTombstones[entity, default: []].insert(id) }
+        let listeners = removed ? Array(self.listeners.values) : []
         lock.unlock()
-        _ = revokeRow(entity, id: id, tombstoneSeq: seq)
+        for l in listeners { l() }
     }
 
     /// Per-subscriber row revocation: the server signaled that this client

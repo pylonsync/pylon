@@ -229,7 +229,7 @@ function tabInternals(e: SyncEngine) {
     broadcastToTabs(payload: unknown): void;
     takeQueueStorage(): Promise<void>;
     mutations: {
-      add(change: PendingMutation["change"]): string;
+      add(change: PendingMutation["change"], prevRow?: Row | null): string;
       get(id: string): PendingMutation | undefined;
       markFailed(id: string, error: string, code?: string): void;
       pending(): PendingMutation[];
@@ -749,6 +749,24 @@ test("a follower keeps its own delete's guard when another tab's delete of the r
   engine.store.applyChange({
     seq: 6, entity: "Workout", row_id: "w-x", kind: "update", data: { id: "w-x", title: "edited" }, timestamp: "",
   });
+  expect(engine.store.get("Workout", "w-x")).toBeFalsy();
+});
+
+test("a row another tab's confirmed delete removed stays removed when this tab's own delete is rejected", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  engine.store.applyChange({
+    seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
+  });
+  const own = tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" }, { id: "w-x" });
+  engine.store.optimisticDelete("Workout", "w-x");
+  tab.hooks.onMutationsAcked(["mut_other_tab"], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  tab.hooks.onMutationsFailed([{ opId: own, error: "denied", code: "FORBIDDEN" }]);
   expect(engine.store.get("Workout", "w-x")).toBeFalsy();
 });
 
