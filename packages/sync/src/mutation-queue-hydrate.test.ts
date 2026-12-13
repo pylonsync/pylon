@@ -614,23 +614,103 @@ test("saved() returns once the caller's own changes are saved", async () => {
   expect(Date.now() - started).toBeLessThan(200);
 });
 
-test("a wipe keeps a write another tab made in the same millisecond after it", async () => {
+test("a wipe deletes what was stored in its millisecond and keeps what comes after", async () => {
   const disk = mapStore();
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
   const now = Date.now;
-  Date.now = () => 1_800_000_000_000;
+  let t = 1_800_000_000_000;
+  Date.now = () => t;
+  let mine = "";
   try {
+    // Another tab stored this in the wipe's millisecond, before it.
+    disk.stored.set("before", { id: "before", change: change("before"), status: "pending", createdAt: t });
     disk.fail(1);
     queue.clearAll();
+    // Same millisecond as the wipe, made here after it.
+    mine = queue.add(own("after, here"));
+    t += 1;
+    disk.stored.set("after", { id: "after", change: change("after"), status: "pending", createdAt: t });
     await queue.saved();
-    disk.stored.set("other tab", {
-      id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
-    });
   } finally {
     Date.now = now;
   }
   await new Promise((r) => setTimeout(r, 1_100));
   await queue.saved();
-  expect([...disk.stored.keys()]).toEqual(["other tab"]);
+  expect([...disk.stored.keys()].sort()).toEqual(["after", mine].sort());
+});
+
+test("a stopped queue does not retry a failed save at once over a newer queue's", async () => {
+  let stored: PendingMutation[] = [];
+  let writes = 0;
+  const backend: MutationQueuePersistence = {
+    loadAll: async () => stored,
+    saveAll: async (rows) => {
+      writes += 1;
+      if (writes === 1) {
+        await new Promise((r) => setTimeout(r, 30));
+        throw new Error("disk busy");
+      }
+      stored = rows;
+    },
+  };
+  const old = new MutationQueue(backend);
+  old.add(own("a"));
+  await new Promise((r) => setTimeout(r, 5));
+  old.add(own("b"));
+  old.stop();
+  const fresh = new MutationQueue(backend);
+  await fresh.hydrate();
+  const c = fresh.add(own("c"));
+  await fresh.saved();
+  await old.saved();
+  await new Promise((r) => setTimeout(r, 50));
+  expect(stored.map((m) => m.id)).toEqual([c]);
+});
+
+test("saved() keeps waiting across a read that starts the next save", async () => {
+  const disk = scriptedStore({ 2: wait(30) });
+  const queue = new MutationQueue(disk.store);
+  const a = queue.add(own("a"));
+  await queue.saved();
+  queue.add(own("b"));
+  await new Promise((r) => setTimeout(r, 5));
+  queue.remove(a);
+  const hydration = queue.hydrate();
+  await queue.saved();
+  expect(disk.stored.has(a)).toBe(false);
+  await hydration;
+});
+
+test("saved() waits for a wipe even when nothing is queued", async () => {
+  const disk = scriptedStore({ 1: wait(30) });
+  disk.stored.set("old", { id: "old", change: own("old"), status: "pending", createdAt: 1 });
+  const queue = new MutationQueue(disk.store);
+  queue.clearAll();
+  await queue.saved();
+  expect(disk.stored.size).toBe(0);
+});
+
+test("without storage, forwarded writes leave no removal records", () => {
+  const queue = new MutationQueue();
+  queue.holdSavesForStorage();
+  queue.releaseSaves();
+  for (let i = 0; i < 100; i++) {
+    const id = queue.add({ ...own(`f${i}`), op_id: `mut_tab_${i}` });
+    queue.markApplied(id);
+  }
+  queue.clear();
+  expect((queue as unknown as { dirty: Map<string, number> }).dirty.size).toBe(0);
+});
+
+test("a save that fails while stopped is retried after resume", async () => {
+  const disk = scriptedStore({ 1: fail(20) });
+  const queue = new MutationQueue(disk.store);
+  const a = queue.add(own("a"));
+  queue.stop();
+  await queue.saved();
+  queue.resume();
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual([a]);
 });

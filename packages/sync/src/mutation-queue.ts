@@ -210,7 +210,7 @@ export class MutationQueue {
    *  from another tab is not one: that tab may have stored it. */
   private local = new Set<string>();
   /** A wipe was asked for at this time: the next save deletes stored
-   *  entries made before it that are not queued. */
+   *  entries made at or before it that are not queued. */
   private wipeBefore: number | null = null;
   /** Settles when the stored queue has been read and merged (or the read
    *  failed, or no storage came). `saved()` waits for it. */
@@ -286,6 +286,9 @@ export class MutationQueue {
   releaseSaves(): void {
     this.finishHydration?.();
     this.finishHydration = null;
+    // No storage: nothing will ever need these.
+    if (!this.persistence) this.dirty.clear();
+    if (!this.saving) this.releaseWaiters(Infinity);
   }
 
   /** The engine stopped: cancel a pending retry and schedule none. */
@@ -298,7 +301,8 @@ export class MutationQueue {
   /** The engine started again: failed saves are retried. */
   resume(): void {
     this.stopped = false;
-    if (this.saveFailures > 0 && !this.saving) this.scheduleRetry();
+    // A save that failed while stopped is tried now.
+    if (this.saveFailures > 0) this.scheduleSave();
   }
 
   /** Load persisted queue state. Call once at startup. */
@@ -357,12 +361,14 @@ export class MutationQueue {
     } finally {
       this.finishHydration?.();
       this.finishHydration = null;
+      // No save follows the read: release callers waiting for one.
+      if (!this.saving) this.releaseWaiters(Infinity);
     }
   }
 
   /** A pending wipe deletes this stored entry. */
   private wipes(m: PendingMutation): boolean {
-    return this.wipeBefore !== null && (m.createdAt ?? 0) < this.wipeBefore;
+    return this.wipeBefore !== null && (m.createdAt ?? 0) <= this.wipeBefore;
   }
 
   /** Add a pending mutation. Returns the op_id used for server
@@ -721,12 +727,15 @@ export class MutationQueue {
   clearAll(): void {
     const dropped = this.queue;
     this.queue = new Map();
-    // Stored entries made before now go too, including ones this queue
-    // never read and ones another tab stored. A write made after the wipe
-    // (here or in another tab) stays, even within the same millisecond;
-    // the dropped entries below are deleted by id.
+    // Stored entries made up to now go too, including ones this queue
+    // never read and ones another tab stored. A write another tab makes
+    // in the same millisecond is concurrent with the wipe and goes with
+    // it. A write made here after the wipe is queued, and a wipe keeps
+    // queued entries.
     this.wipeBefore = Date.now();
     this.markDirty(dropped.keys());
+    // Its own change, so `saved()` waits for the wipe's save.
+    this.changeCount += 1;
     this.scheduleSave();
     if (dropped.size > 0) this.changed();
     // Nobody will push these writes any more. Reject their waiters so a
@@ -771,6 +780,8 @@ export class MutationQueue {
   }
 
   private markDirty(ids: Iterable<string>): void {
+    // No storage, and none coming (`holdSavesForStorage` waits for one).
+    if (!this.persistence && !this.finishHydration) return;
     for (const id of ids) {
       if (!this.queue.has(id) && this.local.delete(id)) this.dirty.delete(id);
       else this.dirty.set(id, ++this.changeCount);
@@ -798,21 +809,24 @@ export class MutationQueue {
       while (this.attachment === attachment && this.canSave()) {
         const covered = this.changeCount;
         const ok = await this.saveOnce(persistence, attachment);
+        this.attempted = Math.max(this.attempted, covered);
         this.releaseWaiters(covered);
-        if (!ok && this.changeCount === covered) {
+        // Changes made during a failed attempt are tried at once, unless
+        // the engine stopped: a newer engine may own the storage now.
+        if (!ok && (this.stopped || this.changeCount === covered)) {
           this.scheduleRetry();
           return;
         }
       }
     } finally {
       this.saving = null;
-      // Nothing more is attempted until a change, a read or a retry.
-      this.releaseWaiters(Infinity);
+      // A pending read starts the next save; its callers keep waiting.
+      // Otherwise nothing more is attempted until a change or a retry.
+      if (this.storage !== "reading" && !this.finishHydration) this.releaseWaiters(Infinity);
     }
   }
 
   private releaseWaiters(covered: number): void {
-    this.attempted = Math.max(this.attempted, Math.min(covered, this.changeCount));
     const waiting = this.saveWaiters;
     this.saveWaiters = [];
     for (const w of waiting) {
@@ -830,7 +844,7 @@ export class MutationQueue {
         const removed = new Set<string>();
         if (wipe !== null) {
           for (const m of await persistence.loadAll()) {
-            if (!this.queue.has(m.id) && (m.createdAt ?? 0) < wipe) removed.add(m.id);
+            if (!this.queue.has(m.id) && (m.createdAt ?? 0) <= wipe) removed.add(m.id);
           }
         }
         // Copy mutable status/owner fields before handing data to an async backend.
@@ -870,9 +884,10 @@ export class MutationQueue {
   /** Retry after 1 s, doubling to 30 s. The entries stay queued in memory
    *  meanwhile, and a change before then saves them too. */
   private scheduleRetry(): void {
-    if (this.retryTimer || this.stopped) return;
+    // Counted even while stopped, so `resume()` retries.
     const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.saveFailures, 5));
     this.saveFailures += 1;
+    if (this.retryTimer || this.stopped) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       this.scheduleSave();
