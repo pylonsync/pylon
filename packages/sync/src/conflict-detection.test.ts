@@ -893,6 +893,72 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "edited" });
   });
 
+  test("a conflict snapshot releases accepted writes it already holds", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", body: "x" }, timestamp: "" });
+    store.applyPendingWrite({ id: "op_a", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "accepted" } }, queuedAt: 1 });
+    store.ackWrite("Note", "n1", "op_a", 2);
+    store.applyPendingWrite({ id: "op_b", change: { entity: "Note", row_id: "n1", kind: "update", data: { body: "rejected" } }, queuedAt: 2 });
+    expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "server", body: "x" }, 3)).toBe(true);
+    store.dropWrite("Note", "n1", "op_b");
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "server", body: "x" });
+  });
+
+  test("an accepted write at or below the cursor is not kept over the row", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) return jsonResponse({ changes: [], cursor: { last_seq: 10 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        return jsonResponse({
+          applied: 0, deduped: 1, errors: [],
+          results: [{ op_id: c.op_id, entity: "Note", row_id: "n1", kind: "update", status: "replayed", seq: 5 }],
+          cursor: { last_seq: 10 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid", transport: "poll", pollInterval: 60_000, persist: false, multiTab: false,
+    });
+    await engine.start();
+    // A row read from disk carries no seq; the cursor is past the write.
+    engine.store.applyChange({ seq: 0, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "newer" }, timestamp: "" });
+    await engine.update("Note", "n1", { title: "old edit" });
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "newer" });
+  });
+
+  test("a revocation under a pending delete reports the server row it removed", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "" });
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" } });
+    expect(store.revokeRow("Note", "n1", 2)).toBe(true);
+    store.dropWrite("Note", "n1", "op_d");
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("a reconcile ends an optimistic row from a server call", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.optimisticInsertWithId("Note", "n1", { title: "draft", extra: 1 });
+    store.applyReconcileInMemory("Note", [{ id: "n1", title: "server" }], [], 5);
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "server" });
+  });
+
+  test("queued writes after an optimistic row apply over it", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.optimisticInsertWithId("Note", "n1", { title: "draft" });
+    const later = Date.now() + 1000;
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "edited" } }, queuedAt: later });
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "edited" });
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: later + 1 });
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -38,6 +38,10 @@ final class SyncEngineParityP1Tests: XCTestCase {
             defer { pushDelayNanos = 0 }
             return pushDelayNanos
         }
+        /// The next push reports its writes as replayed at this seq and
+        /// applies nothing.
+        var replaySeq: Int64?
+        func replayNextPush(at seq: Int64) { replaySeq = seq }
         /// Pushed writes that set this field are rejected per op.
         var deniedField: String?
         func denyWrites(setting field: String) { deniedField = field }
@@ -102,6 +106,14 @@ final class SyncEngineParityP1Tests: XCTestCase {
                 let body = req.httpBody ?? Data()
                 let push = try JSONDecoder().decode(PushRequest.self, from: body)
                 var results: [[String: Any]] = []
+                if let replay = replaySeq {
+                    replaySeq = nil
+                    let replayed = push.changes.map { ["op_id": $0.op_id ?? "", "status": "replayed", "seq": replay] as [String: Any] }
+                    let resp: [String: Any] = [
+                        "applied": 0, "errors": [], "cursor": ["last_seq": seq], "results": replayed,
+                    ]
+                    return (200, try JSONSerialization.data(withJSONObject: resp))
+                }
                 for change in push.changes {
                     if let d = denied[change.entity] {
                         results.append(["op_id": change.op_id ?? "", "status": "error",
@@ -316,6 +328,87 @@ final class SyncEngineParityP1Tests: XCTestCase {
         let restored = await e2.store.get("Note", id: "n1")
         XCTAssertEqual(restored, ["id": "n1", "title": "mine", "done": true], "the queued write shows again")
         await e2.stop()
+    }
+
+    /// Parity with "an accepted write at or below the cursor is not kept
+    /// over the row".
+    func testAnAcceptedWriteAtOrBelowTheCursorIsNotKept() async throws {
+        let server = Server()
+        await server.seed(ChangeEvent(seq: 10, entity: "Other", row_id: "o1", kind: .insert, data: ["x": 1]))
+        let (engine, _) = await makeEngine(server)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        let store = await engine.store
+        // A row read from disk carries no seq; the cursor is past the write.
+        store.applyChange(ChangeEvent(seq: 0, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "newer"]))
+        await server.replayNextPush(at: 5)
+        try await engine.update("Note", id: "n1", ["title": "old edit"])
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "newer"])
+    }
+
+    /// A rejected delete queued by an older client, which dropped the row
+    /// from disk, fetches the row again.
+    func testARejectedLegacyDeleteFetchesTheRowAgain() async throws {
+        let server = Server()
+        await server.seed(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "kept"]))
+        let (engine, _) = await makeEngine(server)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        let store = await engine.store
+        // The replica past the row's seq, without the row.
+        store.applyChange(ChangeEvent(seq: 0, entity: "Note", row_id: "n1", kind: .delete))
+        XCTAssertNil(store.get("Note", id: "n1"))
+        await server.deny("Note", code: "FORBIDDEN", message: "no")
+        _ = await engine.mutations.add(
+            ClientChange(entity: "Note", row_id: "n1", kind: .delete), prevRow: ["id": "n1", "title": "kept"],
+            owner: "u1", ownerKnown: true)
+        await engine.push()
+        for _ in 0..<50 where store.get("Note", id: "n1") == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "kept"])
+    }
+
+    /// Parity with "a revocation under a pending delete reports the server
+    /// row it removed".
+    func testARevocationUnderAPendingDeleteReportsTheServerRow() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1"]))
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        XCTAssertTrue(store.revokeRow("Note", id: "n1", tombstoneSeq: 2))
+        store.dropWrite("Note", id: "n1", opId: "op_d")
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "a reconcile ends an optimistic row from a server call".
+    func testAReconcileEndsAnUnqueuedRow() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["title": "draft", "extra": 1])
+        store.applyReconcileBatch("Note", upserts: [["id": "n1", "title": "server"]], removalIds: [], tombstoneSeq: 5)
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "server"])
+    }
+
+    /// Parity with "queued writes after an optimistic row apply over it".
+    func testQueuedWritesAfterAnUnqueuedRowApplyOverIt() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["title": "draft"])
+        store.applyPendingWrite(opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "edited"]))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "edited"])
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Applying the queue again in queue order puts its writes in that
+    /// order, whatever order they were first applied in.
+    func testApplyingTheQueueAgainUsesQueueOrder() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a"]))
+        store.applyPendingWrite(opId: "op_new", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "new"]))
+        store.applyPendingWrite(opId: "op_old", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "old"]))
+        for op in [("op_old", "old"), ("op_new", "new")] {
+            store.applyPendingWrite(opId: op.0, change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string(op.1)]))
+        }
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
     }
 
     // MARK: P1-3 — a transient push failure retries with backoff

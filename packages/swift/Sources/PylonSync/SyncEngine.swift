@@ -418,7 +418,8 @@ public actor SyncEngine {
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
                 // Disk holds server rows only: show the queued writes over
-                // them, in queue order.
+                // them, in queue order (writes made before the read come
+                // after the stored ones).
                 for m in await mutations.pending() {
                     store.applyPendingWrite(opId: m.id, change: m.change)
                 }
@@ -1130,8 +1131,7 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
-                        // Shown until its change event reaches the store.
-                        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: r.seq)
+                        ackWrite(m, seq: r.seq)
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
                     case "pending":
@@ -1148,7 +1148,7 @@ public actor SyncEngine {
                 for (i, m) in pending.enumerated() {
                     if i < resp.applied {
                         await mutations.markApplied(m.id)
-                        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: nil)
+                        ackWrite(m, seq: nil)
                     } else if i - resp.applied < resp.errors.count {
                         await failPushedMutation(m, error: resp.errors[i - resp.applied])
                     } else {
@@ -1252,10 +1252,25 @@ public actor SyncEngine {
         for m in pending { await mutations.settleQueued(m.id) }
     }
 
+    /// The server applied `m` at `seq`. It stays shown until its change
+    /// event reaches the store; at or below the cursor it already has.
+    private func ackWrite(_ m: PendingMutation, seq: Int64?) {
+        let pendingSeq = seq.flatMap { $0 > cursor.last_seq ? $0 : nil }
+        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: pendingSeq)
+    }
+
     private func failPushedMutation(_ m: PendingMutation, error: String, code: String? = nil) async {
+        let (entity, rowId) = (m.change.entity, m.change.row_id)
+        // Replicas saved by older clients dropped a row from disk as soon
+        // as its delete was queued. With no server row held, the row is
+        // fetched again.
+        let refetch = m.change.kind == .delete && m.prevRow != nil && store.serverGet(entity, id: rowId) == nil
         // The row goes back to the server row with the other writes on it.
-        store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
+        store.dropWrite(entity, id: rowId, opId: m.id)
         await mutations.markFailed(m.id, error: error, code: code)
+        if refetch {
+            Task { [weak self] in await self?.reconcile([entity]) }
+        }
     }
 
     /// Permanent push errors must NOT retry: 400/403/404/409/422. A missing
@@ -1290,8 +1305,8 @@ public actor SyncEngine {
         let opId = await mutations.add(
             change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
-        store.applyPendingWrite(opId: opId, change: change)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
         try await sendAndAwait(opId)
         return id
     }
@@ -1306,8 +1321,8 @@ public actor SyncEngine {
         let opId = await mutations.add(
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
-        store.applyPendingWrite(opId: opId, change: change)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
         try await sendAndAwait(opId)
     }
 
@@ -1320,8 +1335,8 @@ public actor SyncEngine {
         let opId = await mutations.add(
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
-        store.applyPendingWrite(opId: opId, change: change)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] opId in store.applyPendingWrite(opId: opId, change: change) })
         try await sendAndAwait(opId)
     }
 

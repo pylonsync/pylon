@@ -1101,10 +1101,15 @@ export class SyncEngine {
    * reaches the store (`LocalStore.ackWrite`). `seqs` maps an op id to the
    * seq it committed at; an op without one stops being shown at once.
    */
+  /** Writes the server applied stay shown until their change events
+   *  reach the store; one at or below the cursor already has. */
   private ackWrites(opIds: string[], seqs: Record<string, number>): void {
     for (const id of opIds) {
       const m = this.mutations.get(id);
-      if (m) this.store.ackWrite(m.change.entity, m.change.row_id, id, seqs[id]);
+      if (!m) continue;
+      const seq = seqs[id];
+      const pendingSeq = seq !== undefined && seq > this.cursor.last_seq ? seq : undefined;
+      this.store.ackWrite(m.change.entity, m.change.row_id, id, pendingSeq);
     }
   }
 

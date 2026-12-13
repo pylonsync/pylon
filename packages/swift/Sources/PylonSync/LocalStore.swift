@@ -25,8 +25,8 @@ public final class LocalStore: @unchecked Sendable {
     /// A local write applied over a row.
     private struct LocalWrite {
         var opId: String
-        /// Writes on a row apply in this order (the order they were first
-        /// applied; applying an op id again keeps its place).
+        /// Writes on a row apply in this order: the order they were last
+        /// applied in.
         var order: Int64
         var kind: ChangeKind
         var data: Row?
@@ -46,6 +46,8 @@ public final class LocalStore: @unchecked Sendable {
     /// Local writes per row, sorted by `order`.
     private var writes: [String: [String: [LocalWrite]]] = [:]
     private var nextOrder: Int64 = 0
+    /// `entity -> row ids` with an acknowledged write, for `releaseAcked`.
+    private var ackedRows: [String: Set<String>] = [:]
 
     /// Tombstones: `(entity, row_id) -> deletedAt seq`. A row whose id is
     /// here is considered deleted; any insert/update with `seq < tombSeq`
@@ -177,17 +179,18 @@ public final class LocalStore: @unchecked Sendable {
         } else {
             writes[entity, default: [:]][id] = ws
         }
+        if ws.contains(where: { $0.ackedSeq != nil }) {
+            ackedRows[entity, default: []].insert(id)
+        } else {
+            ackedRows[entity]?.remove(id)
+            if ackedRows[entity]?.isEmpty == true { ackedRows.removeValue(forKey: entity) }
+        }
     }
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
-        var ws = writes[entity]?[id] ?? []
-        var w = write
-        if let existing = ws.firstIndex(where: { $0.opId == write.opId }) {
-            w.order = ws[existing].order
-            ws.remove(at: existing)
-        }
-        let at = ws.firstIndex(where: { $0.order > w.order }) ?? ws.count
-        ws.insert(w, at: at)
+        var ws = (writes[entity]?[id] ?? []).filter { $0.opId != write.opId }
+        let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
+        ws.insert(write, at: at)
         setWritesLocked(entity: entity, id: id, ws)
         refreshLocked(entity: entity, id: id)
     }
@@ -197,9 +200,10 @@ public final class LocalStore: @unchecked Sendable {
         return nextOrder
     }
 
-    /// Show a queued write over its row. Applying the same op id again
-    /// replaces the earlier copy in its place. Mirrors the TS
-    /// `applyPendingWrite`.
+    /// Show a queued write over its row, after the row's other writes.
+    /// Applying the same op id again replaces the earlier copy and moves it
+    /// last; the engine applies the whole queue again in queue order after
+    /// reading the stored queue. Mirrors the TS `applyPendingWrite`.
     public func applyPendingWrite(opId: String, change: ClientChange) {
         mutate {
             addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
@@ -238,7 +242,7 @@ public final class LocalStore: @unchecked Sendable {
                 return Array(self.listeners.values)
             }
             ws[i].ackedSeq = seq
-            writes[entity]?[id] = ws
+            setWritesLocked(entity: entity, id: id, ws)
             return []
         }
         for l in listeners { l() }
@@ -249,8 +253,8 @@ public final class LocalStore: @unchecked Sendable {
     public func releaseAcked(_ cursor: Int64) {
         let listeners = withLock { () -> [@Sendable () -> Void] in
             var changed = false
-            for (entity, rows) in writes {
-                for id in rows.keys where releaseRowAckedLocked(entity: entity, id: id, seq: cursor) {
+            for (entity, ids) in ackedRows {
+                for id in ids where releaseRowAckedLocked(entity: entity, id: id, seq: cursor) {
                     changed = true
                 }
             }
@@ -279,7 +283,7 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
         addWriteLocked(entity: entity, id: id, LocalWrite(
-            opId: "local_\(UUID().uuidString)", order: Int64.max, kind: kind, data: data,
+            opId: "local_\(UUID().uuidString)", order: takeOrderLocked(), kind: kind, data: data,
             queued: false, ackedSeq: nil))
     }
 
@@ -478,6 +482,7 @@ public final class LocalStore: @unchecked Sendable {
             server.removeAll()
             tables.removeAll()
             writes.removeAll()
+            ackedRows.removeAll()
             tombstones.removeAll()
             rowSeqs.removeAll()
             reconciledAt.removeAll()
@@ -512,6 +517,7 @@ public final class LocalStore: @unchecked Sendable {
                     reconciledAt[entity, default: [:]][id] = tombstoneSeq
                 }
                 if writes[entity]?[id] != nil {
+                    releaseUnqueuedLocked(entity: entity, id: id)
                     _ = releaseRowAckedLocked(entity: entity, id: id, seq: tombstoneSeq)
                 }
                 refreshLocked(entity: entity, id: id)
@@ -539,15 +545,15 @@ public final class LocalStore: @unchecked Sendable {
     /// Per-subscriber row revocation: the server signaled that this client
     /// lost read access to one row. ALWAYS records the tombstone (even when
     /// the row is not in memory) so a stale insert/update that arrives after
-    /// the revocation cannot resurrect it. Returns whether a shown row went.
-    /// Mirrors the TS `revokeRow`.
+    /// the revocation cannot resurrect it. Returns whether the server row
+    /// or the shown row went. Mirrors the TS `revokeRow`.
     public func revokeRow(_ entity: String, id: String, tombstoneSeq: Int64) -> Bool {
         lock.lock()
         let shown = tables[entity]?[id] != nil
-        server[entity]?.removeValue(forKey: id)
+        let hadServerRow = server[entity]?.removeValue(forKey: id) != nil
         recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq)
         refreshLocked(entity: entity, id: id)
-        let removed = shown && tables[entity]?[id] == nil
+        let removed = hadServerRow || (shown && tables[entity]?[id] == nil)
         let listeners = removed ? Array(self.listeners.values) : []
         lock.unlock()
         for l in listeners { l() }

@@ -533,6 +533,24 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertTrue(ids.contains("theirs"))
     }
 
+    /// `onQueued` runs before the save, so a push during the save finds
+    /// the write in the store.
+    func testOnQueuedRunsBeforeTheSave() async throws {
+        let disk = GatedSnapshotStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        final class Seen: @unchecked Sendable { var ids: [String] = [] }
+        let seen = Seen()
+        let add = Task { await queue.add(self.change("a"), onQueued: { seen.ids.append($0) }) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let pending = await queue.pending().map(\.id)
+        XCTAssertEqual(seen.ids, pending, "registered while the save waits")
+        await disk.release()
+        let id = await add.value
+        XCTAssertEqual(seen.ids, [id])
+    }
+
     func testTwoFailedWipesStillRemoveTheFirstWipesEntries() async throws {
         let store = OrderedStore()
         let queue = MutationQueue()

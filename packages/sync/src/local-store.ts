@@ -18,7 +18,8 @@ import type { ChangeEvent, ClientChange, Row } from "./types";
 /** A local write applied over a row. */
 interface LocalWrite {
   opId: string;
-  /** Queue position (`PendingMutation.queuedAt`); writes apply in this order. */
+  /** Writes apply in this order: `PendingMutation.queuedAt` for a queued
+   *  write, the time it was made (ms) for another write. */
   order: number;
   kind: ClientChange["kind"];
   data?: Row;
@@ -327,20 +328,22 @@ export class LocalStore {
     this.setWrites(entity, id, ws.filter((w) => w.queued));
   }
 
-  private unqueuedOpId(): string {
-    return `local_${++this.unqueuedCount}`;
+  /** Add a write outside the mutation queue, ordered by the time it was
+   *  made. */
+  private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
+    this.addWrite(entity, id, {
+      opId: `local_${++this.unqueuedCount}`,
+      order: Date.now(),
+      kind,
+      ...(data ? { data } : {}),
+      queued: false,
+    });
   }
 
   /** Apply an optimistic insert. Returns a temporary id. */
   optimisticInsert(entity: string, data: Row): string {
     const tempId = `_pending_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    this.addWrite(entity, tempId, {
-      opId: this.unqueuedOpId(),
-      order: Number.MAX_SAFE_INTEGER,
-      kind: "insert",
-      data: { id: tempId, ...data },
-      queued: false,
-    });
+    this.addUnqueued(entity, tempId, "insert", { id: tempId, ...data });
     return tempId;
   }
 
@@ -357,13 +360,7 @@ export class LocalStore {
    * until that change arrives, or `rollbackOptimisticInsert`.
    */
   optimisticInsertWithId(entity: string, id: string, data: Row): void {
-    this.addWrite(entity, id, {
-      opId: this.unqueuedOpId(),
-      order: Number.MAX_SAFE_INTEGER,
-      kind: "insert",
-      data: { ...data, id },
-      queued: false,
-    });
+    this.addUnqueued(entity, id, "insert", { ...data, id });
   }
 
   /** Remove the optimistic rows `optimisticInsertWithId` showed for `id`.
@@ -380,24 +377,13 @@ export class LocalStore {
    *  next server change. */
   optimisticUpdate(entity: string, id: string, data: Partial<Row>): void {
     if (!this.tables.get(entity)?.has(id)) return;
-    this.addWrite(entity, id, {
-      opId: this.unqueuedOpId(),
-      order: Number.MAX_SAFE_INTEGER,
-      kind: "update",
-      data: data as Row,
-      queued: false,
-    });
+    this.addUnqueued(entity, id, "update", data as Row);
   }
 
   /** Hide a row outside the mutation queue. It stays hidden until the
    *  row's next server change. */
   optimisticDelete(entity: string, id: string): void {
-    this.addWrite(entity, id, {
-      opId: this.unqueuedOpId(),
-      order: Number.MAX_SAFE_INTEGER,
-      kind: "delete",
-      queued: false,
-    });
+    this.addUnqueued(entity, id, "delete");
   }
 
   // -------------------------------------------------------------------------
@@ -452,15 +438,16 @@ export class LocalStore {
    * without the tombstone any future server-issued insert
    * (legitimate re-grant or a slow stale frame) would land.
    *
-   * Returns true if the row was present + removed; the tombstone
-   * is recorded regardless.
+   * Returns true if the server row or the shown row went; the
+   * tombstone is recorded regardless.
    */
   revokeRow(entity: string, id: string, tombstoneSeq: number): boolean {
     const shown = this.tables.get(entity)?.has(id) === true;
+    const hadServerRow = this.server.get(entity)?.has(id) === true;
     this.setServerRow(entity, id, null);
     this.recordTombstone(entity, id, tombstoneSeq);
     this.refresh(entity, id);
-    return shown && !this.tables.get(entity)?.has(id);
+    return hadServerRow || (shown && !this.tables.get(entity)?.has(id));
   }
 
   private isTombstoned(entity: string, id: string, at_seq?: number): boolean {
@@ -680,6 +667,8 @@ export class LocalStore {
       this.recordRowSeq(entity, id, serverSeq);
     }
     this.setServerRow(entity, id, serverRow ? { ...serverRow, id } : null);
+    // Acknowledged writes the snapshot already holds.
+    if (serverSeq !== undefined) this.releaseRowAcked(entity, id, serverSeq);
     this.refresh(entity, id);
     this.notify(entity);
     return true;
@@ -720,6 +709,7 @@ export class LocalStore {
       this.setServerRow(entity, id, merged);
       this.recordReconciledAt(entity, id, tombstoneSeq);
       if (this.writes.get(entity)?.has(id)) {
+        this.releaseUnqueued(entity, id);
         this.releaseRowAcked(entity, id, tombstoneSeq);
       }
       this.refresh(entity, id);

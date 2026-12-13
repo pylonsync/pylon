@@ -269,7 +269,8 @@ public actor MutationQueue {
         trackOutcome: Bool = false,
         owner: String? = nil,
         ownerKnown: Bool = false,
-        ownerPending: Bool = false
+        ownerPending: Bool = false,
+        onQueued: (@Sendable (String) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
         var changeWithOp = change
@@ -284,6 +285,8 @@ public actor MutationQueue {
         queue.append(entry)
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
+        // Before the save: a push that runs during it can settle the write.
+        onQueued?(id)
         await flush(upserts: [entry])
         return id
     }
