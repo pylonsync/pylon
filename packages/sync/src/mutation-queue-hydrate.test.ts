@@ -714,3 +714,23 @@ test("a save that fails while stopped is retried after resume", async () => {
   await queue.saved();
   expect([...disk.stored.keys()]).toEqual([a]);
 });
+
+test("without storage, finished writes leave no ids behind", () => {
+  const queue = new MutationQueue();
+  for (let i = 0; i < 100; i++) queue.markApplied(queue.add(own(`w${i}`)));
+  queue.clear();
+  expect((queue as unknown as { local: Set<string> }).local.size).toBe(0);
+});
+
+test("a status change made before storage attaches is saved", async () => {
+  const queue = new MutationQueue();
+  const forwarded = { ...own("forwarded"), op_id: "mut_other_tab" };
+  queue.add(forwarded);
+  queue.markFailed("mut_other_tab", "rejected");
+  const disk = scriptedStore({});
+  disk.stored.set("mut_other_tab", { id: "mut_other_tab", change: forwarded, status: "pending" });
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(disk.stored.get("mut_other_tab")?.status).toBe("failed");
+});

@@ -1249,8 +1249,10 @@ export class SyncEngine {
       (this.config.persistence != null || typeof indexedDB !== "undefined");
     // A write made before the queue's storage is read is saved by its
     // hydrate, and confirmed only then.
-    this.mutations.resume();
+    // Hold first: a failed save is tried again only after the stored
+    // queue is read, so it cannot replace what another engine stored.
     this.mutations.holdSavesForStorage();
+    this.mutations.resume();
     let queueStored = false;
     if (shouldPersist) {
       try {

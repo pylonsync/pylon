@@ -781,9 +781,13 @@ export class MutationQueue {
 
   private markDirty(ids: Iterable<string>): void {
     // No storage, and none coming (`holdSavesForStorage` waits for one).
-    if (!this.persistence && !this.finishHydration) return;
+    const noStorage = !this.persistence && !this.finishHydration;
     for (const id of ids) {
-      if (!this.queue.has(id) && this.local.delete(id)) this.dirty.delete(id);
+      const queued = this.queue.has(id);
+      if (!queued && this.local.delete(id)) this.dirty.delete(id);
+      // Without storage a removal needs no record. A change to a queued
+      // entry keeps one, for a backend attached later.
+      else if (!queued && noStorage) this.dirty.delete(id);
       else this.dirty.set(id, ++this.changeCount);
     }
   }

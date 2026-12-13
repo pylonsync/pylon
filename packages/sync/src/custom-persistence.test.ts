@@ -272,3 +272,41 @@ test("a write made while the replica opens is saved", async () => {
   await write;
   expect(mem.queued.length).toBe(1);
 });
+
+test("a restart reads the stored queue before it retries a failed save", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let failNext = false;
+  mem.mutationPersistence = () => ({
+    loadAll: inner.loadAll,
+    saveAll: async (mutations) => {
+      if (failNext) {
+        failNext = false;
+        await new Promise((r) => setTimeout(r, 30));
+        throw new Error("disk busy");
+      }
+      await inner.saveAll(mutations);
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  const first = makeEngine(mem);
+  await first.start();
+  failNext = true;
+  const lost = first.insert("Workout", { title: "Not saved" }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 5));
+  await first.stop();
+  await lost;
+  // Another engine stores a write while the first is stopped.
+  engine = makeEngine(mem);
+  await engine.start();
+  await engine.insert("Workout", { title: "Other engine" });
+  await engine.stop();
+  engine = null;
+  expect(mem.queued.length).toBe(1);
+  // The first engine starts again.
+  await first.start();
+  await new Promise((r) => setTimeout(r, 50));
+  await first.stop();
+  expect(mem.queued.length).toBe(2);
+});
