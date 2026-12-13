@@ -628,20 +628,6 @@ export class MutationQueue {
     return entries.filter((m) => !this.mirrored.has(m.id));
   }
 
-  /** Remove and return the entries `mirror()` added that are still
-   *  pending: this tab leads, and could not read the stored queue they
-   *  came from. */
-  dropMirrored(): PendingMutation[] {
-    const dropped: PendingMutation[] = [];
-    for (const id of this.mirrored) {
-      const m = this.queue.get(id);
-      if (m?.status === "pending" && this.queue.delete(id)) dropped.push(m);
-    }
-    this.mirrored.clear();
-    if (dropped.length > 0) this.changed();
-    return dropped;
-  }
-
   /** `mirror()` added this entry: another tab stored it. */
   isMirrored(id: string): boolean {
     return this.mirrored.has(id);
@@ -1120,6 +1106,7 @@ export class MutationQueue {
   private async saveOnce(persistence: MutationQueuePersistence, attachment: number): Promise<boolean> {
     const wipe = this.wipePending;
     const wipeCount = this.wipeCount;
+    const generation = this.readGeneration;
     const batch = new Map(this.dirty);
     try {
       // Unread, the read that claims the queue failed: this save claims it.
@@ -1165,7 +1152,9 @@ export class MutationQueue {
     // A wipe's save read the backend: storage now holds only the queued
     // entries it held before. Every queued entry is saved next, which
     // covers the ones made while the stored queue was unread.
-    if (wipe && this.storage === "unread") {
+    // Not when the engine started again during the save: that run's read
+    // has not happened, and its saves stay held until it does.
+    if (wipe && this.storage === "unread" && this.readGeneration === generation) {
       this.storage = "read";
       this.readFailed = false;
       this.coveredLimit = wipeCount;

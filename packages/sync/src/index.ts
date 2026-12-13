@@ -1106,7 +1106,6 @@ export class SyncEngine {
     // In queue order, the order the server gets them.
     for (const m of this.mutations.pending()) {
       const { entity, row_id: rowId, kind, data } = m.change;
-      if (this.mutations.isMirrored(m.id)) this.recordMirroredRow(entity, rowId);
       if (kind === "insert") {
         if (!this.store.get(entity, rowId)) {
           this.store.optimisticInsertWithId(entity, rowId, data ?? { id: rowId });
@@ -1117,23 +1116,6 @@ export class SyncEngine {
         this.store.optimisticDelete(entity, rowId);
       }
     }
-  }
-
-  /** Each row a copy from the stored queue changed: the row before this
-   *  tab first applied a copy to it (`null` when absent), and the row's
-   *  server seq then. `rollBackDropped` puts that row back, and only while
-   *  no server change for the row has arrived since. */
-  private mirroredRows = new Map<string, { entity: string; id: string; before: Row | null; seq: number | undefined }>();
-
-  /** Record the row before a copy is applied to it. A server change since
-   *  the last record makes the current row the one to go back to. */
-  private recordMirroredRow(entity: string, id: string): void {
-    const key = tableRowKey(entity, id);
-    const seq = this.store.rowSeq(entity, id);
-    const known = this.mirroredRows.get(key);
-    if (known && known.seq === seq) return;
-    const row = this.store.get(entity, id);
-    this.mirroredRows.set(key, { entity, id, before: row ? { ...row } : null, seq });
   }
 
   /**
@@ -1283,7 +1265,6 @@ export class SyncEngine {
     // queue is read, so it cannot replace what another engine stored.
     this.mutations.holdSavesForStorage();
     this.mutations.resetReadFailure();
-    this.mirroredRows.clear();
     this.mutations.resume();
     this.queueStorage = null;
     if (shouldPersist) {
@@ -2023,7 +2004,9 @@ export class SyncEngine {
    * that stores no queue: the stored entries stay as they are for the
    * next run, and nothing read later can reorder the writes sent since.
    * A wipe still clears the stored queue (it claims the queue itself), and
-   * the queue is saved from then on.
+   * the queue is saved from then on. The copies this tab showed as a
+   * follower stay shown and queued, and are not sent (see `pushable`):
+   * the next run sends them from the stored queue.
    */
   private async readStoredQueue(): Promise<void> {
     const read = ++this.queueReads;
@@ -2031,24 +2014,7 @@ export class SyncEngine {
     // A later claim reads the queue itself; a demotion hands it over.
     if (read !== this.queueReads || !this.queueWriter) return;
     this.settleStoredOutcomes(settled);
-    if (!this.mutations.storageRead()) {
-      // The copies this tab showed as a follower came from the queue it
-      // could not read: they stay stored for the next run.
-      this.rollBackDropped(this.mutations.dropMirrored());
-    }
-    this.mirroredRows.clear();
     this.reapplyPendingWrites();
-  }
-
-  /** Put back the rows that writes taken out of the queue unsent had
-   *  changed. The writes still queued are applied again after this. */
-  private rollBackDropped(dropped: PendingMutation[]): void {
-    const rows = new Set(dropped.map((m) => tableRowKey(m.change.entity, m.change.row_id)));
-    for (const key of rows) {
-      const known = this.mirroredRows.get(key);
-      if (!known || this.store.rowSeq(known.entity, known.id) !== known.seq) continue;
-      this.store.restoreRow(known.entity, known.id, known.before);
-    }
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`
@@ -4560,7 +4526,8 @@ export class SyncEngine {
    *   an older client's write), or a guest's write after that guest
    *   signed in (the server merges the guest's rows into the account).
    * - `hold`: nobody is signed in, or a token change has not resolved
-   *   yet. The write waits for the next identity.
+   *   yet; the write waits for the next identity. Also a copy shown from
+   *   a stored queue this tab could not read.
    * - `discard`: another user is signed in. The write is dropped so one
    *   user's writes never push as another's.
    */
@@ -4568,6 +4535,9 @@ export class SyncEngine {
     m: PendingMutation,
     token: string | null,
   ): "send" | "hold" | "discard" {
+    // A copy shown from a stored queue this tab could not read: the run
+    // that reads the queue sends it.
+    if (this.mutations.isMirrored(m.id)) return "hold";
     if (m.ownerPending) return "hold";
     if (m.owner === undefined) return "send";
     if (this.identityPending || !this.session.hasObserved()) return "hold";
@@ -6361,11 +6331,6 @@ const MIN_PULL_RETRY_MS = 250;
 /** How long a follower tab's insert/update/delete waits for the leader's
  *  verdict before it resolves as queued. */
 const FOLLOWER_OUTCOME_TIMEOUT_MS = 5_000;
-
-/** One key per row: entity and id, which cannot contain NUL. */
-function tableRowKey(entity: string, id: string): string {
-  return `${entity}\u0000${id}`;
-}
 
 /** A rejected write, as `mutations-failed` sends it to other tabs. */
 type WriteFailure = {
