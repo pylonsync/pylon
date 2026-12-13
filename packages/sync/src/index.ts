@@ -873,16 +873,16 @@ export class SyncEngine {
     const byTime = (a: OutboxItem, b: OutboxItem) => a.createdAt - b.createdAt;
     // Another user's queued writes stay queued (push drops or holds them)
     // but are not shown.
-    const visible = (m: PendingMutation) =>
+    const visible = (m: { owner?: string | null; ownerPending?: boolean }) =>
       m.owner === undefined || m.ownerPending === true || m.owner === owner;
     const value: Outbox = {
       pending: [
         ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
-        ...uploads.filter((u) => u.status === "pending").map(uploadOutboxItem),
+        ...uploads.filter((u) => u.status === "pending" && visible(u)).map(uploadOutboxItem),
       ].sort(byTime),
       failed: [
         ...this.mutations.failed().filter(visible).map((m) => toOutboxItem(m, owner)),
-        ...uploads.filter((u) => u.status === "failed").map(uploadOutboxItem),
+        ...uploads.filter((u) => u.status === "failed" && visible(u)).map(uploadOutboxItem),
       ].sort(byTime),
     };
     this.outboxCache = { version, uploadVersion, owner, value };
@@ -1451,7 +1451,7 @@ export class SyncEngine {
       for (const entity of this.observedEntities) {
         this.broadcastToTabs({ type: "entity-observe", entity });
       }
-      const pendingOps = this.mutations.pending();
+      const pendingOps = this.mutations.forwardable();
       if (pendingOps.length > 0) {
         this.broadcastToTabs({ type: "mutations", ops: pendingOps });
       }
@@ -1905,7 +1905,7 @@ export class SyncEngine {
         // op is silently lost until our next local write. The leader's
         // `onMutationsForwarded` re-adds by op_id (idempotent) and pushes.
         if (this.isMultiTabLeader) return;
-        const pending = this.mutations.pending();
+        const pending = this.mutations.forwardable();
         if (pending.length > 0) {
           this.broadcastToTabs({ type: "mutations", ops: pending });
         }
@@ -1969,6 +1969,11 @@ export class SyncEngine {
   /** This tab writes the stored queue. A follower's writes are saved by
    *  the leader. */
   private queueWriter = false;
+  /** This tab's last read of the stored queue failed (see
+   *  `readStoredQueue`). */
+  private queueReadFailed = false;
+  /** Reads of the stored queue started; tells a superseded read apart. */
+  private queueReads = 0;
 
   /**
    * This tab writes the stored queue now (it leads, or runs alone): claim
@@ -1997,13 +2002,22 @@ export class SyncEngine {
    * fails, this run keeps the queue in memory only, as with an adapter
    * that stores no queue: the stored entries stay as they are for the
    * next run, and nothing read later can reorder the writes sent since.
+   * A wipe still clears the stored queue (it claims the queue itself), and
+   * the queue is saved from then on.
    */
   private async readStoredQueue(): Promise<void> {
-    this.settleStoredOutcomes(await this.mutations.hydrate());
+    const read = ++this.queueReads;
+    this.queueReadFailed = false;
+    const settled = await this.mutations.hydrate();
+    // A later start or promotion reads the queue itself.
+    if (read !== this.queueReads) return;
+    this.settleStoredOutcomes(settled);
     this.reapplyPendingWrites();
-    if (this.mutations.storageRead() || !this.queueWriter) return;
-    this.queueStorage = null;
-    void this.mutations.detachPersistence();
+    if (this.mutations.storageRead()) return;
+    this.queueReadFailed = true;
+    // The copies a follower showed came from the queue this tab could
+    // not read: they stay stored for the next run.
+    this.mutations.dropMirrored();
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`
@@ -2011,10 +2025,10 @@ export class SyncEngine {
    *  nothing to wait for. */
   private whenStored(opIds: string[]): Promise<boolean> {
     if (!this.queueStorage) return Promise.resolve(true);
-    // A failed read during the wait leaves this run without storage.
+    // After a failed read the queue is kept in memory: nothing more to wait for.
     return this.mutations
       .storedAll(opIds)
-      .then((stored) => stored || (this.queueWriter && this.queueStorage === null));
+      .then((stored) => stored || (this.queueWriter && this.queueReadFailed));
   }
 
   /**
@@ -2052,7 +2066,7 @@ export class SyncEngine {
   private onQueueStorageLost(): void {
     this.queueWriter = false;
     if (!this.isMultiTabLeader) {
-      const pending = this.mutations.pending();
+      const pending = this.mutations.forwardable();
       if (pending.length > 0) this.broadcastToTabs({ type: "mutations", ops: pending });
       return;
     }
@@ -2145,7 +2159,7 @@ export class SyncEngine {
     for (const entity of this.observedEntities) {
       this.broadcastToTabs({ type: "entity-observe", entity });
     }
-    const pending = this.mutations.pending();
+    const pending = this.mutations.forwardable();
     if (pending.length > 0) {
       this.broadcastToTabs({ type: "mutations", ops: pending });
     }
@@ -4877,7 +4891,8 @@ export class SyncEngine {
     // the queue and can ship it ourselves. The leader checks each
     // write's owner.
     if (!this.isMultiTabLeader) {
-      this.broadcastToTabs({ type: "mutations", ops: queued });
+      const own = this.mutations.forwardable(queued);
+      if (own.length > 0) this.broadcastToTabs({ type: "mutations", ops: own });
       return;
     }
 

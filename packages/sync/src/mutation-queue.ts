@@ -267,6 +267,9 @@ export class MutationQueue {
   /** At least the queue time of the last entry: an entry at or after it
    *  is appended without a search. */
   private tailQueuedAt = 0;
+  /** Ids `mirror()` added: entries another tab stored. A follower does
+   *  not forward them (see `forwardable`). */
+  private mirrored = new Set<string>();
   /** `storedAll()` callers. */
   private storedWaiters: { ids: string[]; resolve: (stored: boolean) => void }[] = [];
 
@@ -334,9 +337,7 @@ export class MutationQueue {
     this.finishHydration?.();
     this.finishHydration = null;
     if (!this.saving) this.releaseWaiters(Infinity);
-    const stored = this.storedWaiters;
-    this.storedWaiters = [];
-    for (const w of stored) w.resolve(false);
+    this.resolveStored(false);
     return saving;
   }
 
@@ -344,11 +345,12 @@ export class MutationQueue {
    * Resolves `true` once the stored queue holds each of these entries as
    * queued here (or the entry left the queue and its removal is saved),
    * and any wipe asked for is done. Failed saves do not resolve it; the
-   * retries do. Resolves `false` if the backend is detached first.
+   * retries do. Resolves `false` if the backend is detached first, or
+   * the stored queue cannot be read.
    */
   storedAll(ids: string[]): Promise<boolean> {
     if (this.holdsStored(ids)) return Promise.resolve(true);
-    if (!this.persistence) return Promise.resolve(false);
+    if (!this.persistence || this.storage === "unread") return Promise.resolve(false);
     return new Promise((resolve) => this.storedWaiters.push({ ids, resolve }));
   }
 
@@ -360,6 +362,12 @@ export class MutationQueue {
   private holdsStored(ids: string[]): boolean {
     if (!this.persistence || this.storage !== "read" || this.wipePending) return false;
     return ids.every((id) => !this.dirty.has(id));
+  }
+
+  private resolveStored(stored: boolean): void {
+    const waiting = this.storedWaiters;
+    this.storedWaiters = [];
+    for (const w of waiting) w.resolve(stored);
   }
 
   private releaseStored(): void {
@@ -433,7 +441,11 @@ export class MutationQueue {
         loaded = await (persistence.claim ? persistence.claim() : persistence.loadAll());
       } catch (err) {
         console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
-        if (this.attachment === attachment) this.storage = "unread";
+        if (this.attachment === attachment) {
+          this.storage = "unread";
+          // Unread, the stored queue takes only a wipe.
+          this.resolveStored(false);
+        }
         // A wipe's save reads the backend itself.
         this.scheduleSave();
         return settled;
@@ -474,6 +486,8 @@ export class MutationQueue {
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
       this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
       this.tailQueuedAt = merged.at(-1)?.at ?? 0;
+      // Copies of stored entries are this queue's own entries now.
+      this.mirrored.clear();
       this.storage = "read";
       this.scheduleSave();
       this.releaseStored();
@@ -545,6 +559,7 @@ export class MutationQueue {
     for (const { entry, at } of storedOrder(entries)) {
       if (this.queue.has(entry.id)) continue;
       this.enqueue({ ...entry, queuedAt: at });
+      this.mirrored.add(entry.id);
       added = true;
     }
     if (added) this.changed();
@@ -573,6 +588,24 @@ export class MutationQueue {
   private nextQueuedAt(): number {
     this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt);
     return this.lastQueuedAt;
+  }
+
+  /** Pending entries a follower forwards to the leader: those it made,
+   *  not the ones it copied from the stored queue, which the leader reads
+   *  itself (or, when it cannot read them, leaves for the next run). */
+  forwardable(entries: PendingMutation[] = this.pending()): PendingMutation[] {
+    return entries.filter((m) => !this.mirrored.has(m.id));
+  }
+
+  /** Remove the entries `mirror()` added that are still pending: this tab
+   *  leads, and could not read the stored queue they came from. */
+  dropMirrored(): void {
+    let dropped = false;
+    for (const id of this.mirrored) {
+      if (this.queue.get(id)?.status === "pending" && this.queue.delete(id)) dropped = true;
+    }
+    this.mirrored.clear();
+    if (dropped) this.changed();
   }
 
   pending(): PendingMutation[] {
@@ -923,6 +956,7 @@ export class MutationQueue {
     const dropped = this.queue;
     this.queue = new Map();
     this.tailQueuedAt = 0;
+    this.mirrored.clear();
     // Stored entries go too, including ones this queue never read. A
     // write made after the wipe is queued, and a wipe keeps queued
     // entries. Without storage, and none coming, there is nothing to
@@ -1045,10 +1079,13 @@ export class MutationQueue {
     const wipeCount = this.wipeCount;
     const batch = new Map(this.dirty);
     try {
+      // Unread, the read that claims the queue failed: this save claims it.
+      const claimed =
+        wipe && this.storage === "unread" && persistence.claim ? await persistence.claim() : null;
       if (persistence.saveChanges) {
         const removed = new Set<string>();
         if (wipe) {
-          for (const m of await persistence.loadAll()) {
+          for (const m of claimed ?? (await persistence.loadAll())) {
             if (!this.queue.has(m.id)) removed.add(m.id);
           }
         }

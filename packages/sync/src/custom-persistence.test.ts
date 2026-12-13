@@ -408,6 +408,99 @@ test("a follower shows the writes waiting in the stored queue without saving the
   }
 });
 
+test("a follower does not forward the writes it copied from the stored queue", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [
+    {
+      id: "op-offline",
+      change: { entity: "Workout", row_id: "w-off", kind: "insert", data: { id: "w-off" }, op_id: "op-offline" },
+      status: "pending",
+      owner: null,
+      createdAt: 1,
+      queuedAt: 1,
+    },
+  ];
+  globalThis.fetch = offlineFetch();
+  const leader = makeEngine(mem);
+  await leader.start();
+  const followerMem = Object.assign(Object.create(Object.getPrototypeOf(mem)), mem) as MemoryPersistenceWithQueue;
+  engine = makeEngine(followerMem);
+  try {
+    await engine.start();
+    const tab = tabInternals(engine);
+    const mine = tab.mutations.add({ entity: "Workout", row_id: "w2", kind: "insert", data: { id: "w2" } });
+    (tab.hooks as unknown as { onReplayForwardedMutations(): void }).onReplayForwardedMutations();
+    await engine.push().catch(() => {});
+    const forwarded = tab.sent
+      .filter((m) => m.type === "mutations")
+      .flatMap((m) => (m.ops as PendingMutation[]).map((op) => op.id));
+    expect(forwarded).toContain(mine);
+    expect(forwarded).not.toContain("op-offline");
+  } finally {
+    leader.stop();
+  }
+});
+
+test("a leader that cannot read the stored queue still wipes it", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [
+    {
+      id: "op-old",
+      change: { entity: "Workout", row_id: "w-old", kind: "insert", data: { id: "w-old" }, op_id: "op-old" },
+      status: "pending",
+      owner: null,
+    },
+  ];
+  const inner = mem.mutationPersistence();
+  let reads = 0;
+  mem.mutationPersistence = () => ({
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("read failed");
+      return inner.loadAll();
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  await engine.resetReplica({ wipeMutations: true });
+  await until(() => mem.queued.length === 0);
+  expect(mem.queued).toEqual([]);
+});
+
+test("a read of the stored queue superseded by a later one does not turn off its storage", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  const inner = mem.mutationPersistence();
+  const releases: Array<() => void> = [];
+  (engine as unknown as { queueStorage: MutationQueuePersistence }).queueStorage = {
+    saveAll: inner.saveAll,
+    loadAll: async () => {
+      await new Promise<void>((r) => releases.push(r));
+      return inner.loadAll();
+    },
+  };
+  // Two claims overlap, as a demotion and promotion in a row can.
+  const first = tab.takeQueueStorage();
+  await until(() => releases.length === 1);
+  const second = tab.takeQueueStorage();
+  await until(() => releases.length === 2);
+  releases[0]!();
+  await first;
+  releases[1]!();
+  await second;
+  await engine.insert("Workout", { title: "Kept" });
+  await until(() => mem.queued.length === 1);
+  expect(mem.queued.map((m) => m.change.data?.title)).toEqual(["Kept"]);
+});
+
 async function until(check: () => boolean): Promise<void> {
   for (let i = 0; i < 300 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
 }
