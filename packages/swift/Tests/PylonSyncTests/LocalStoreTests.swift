@@ -18,6 +18,18 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertNil(store.get("Todo", id: "t1"))
     }
 
+    /// Parity with "a late delete confirmation keeps a row the server wrote
+    /// after the delete" in conflict-detection.test.ts.
+    func testALateDeleteConfirmationKeepsANewerRow() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1"]))
+        store.optimisticDelete("Note", id: "n1")
+        store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
+        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
+        store.confirmDelete("Note", id: "n1", seq: 5)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
+    }
+
     func testTombstoneBlocksStaleResurrect() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .delete))

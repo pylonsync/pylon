@@ -598,6 +598,17 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(engine.store.get("Note", "n1")).toMatchObject({ title: "again" });
   });
 
+  test("a late delete confirmation keeps a row the server wrote after the delete", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "" });
+    store.optimisticDelete("Note", "n1");
+    store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
+    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
+    store.confirmDelete("Note", "n1", 5);
+    expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -1719,7 +1719,7 @@ export class SyncEngine {
       onMutationsAcked: (opIds: string[], deletes: ConfirmedDelete[] = []) => {
         this.mutations.markAppliedMany(opIds);
         this.mutations.clear();
-        for (const d of deletes) this.store.confirmDelete(d.entity, d.rowId, d.seq);
+        this.confirmDeletes(deletes);
       },
       onMutationsQueued: (opIds: string[]) => {
         // The leader's push failed transiently; the writes stay queued
@@ -3920,6 +3920,27 @@ export class SyncEngine {
 
   /** Record a row that something newer than a running fetch just wrote or
    *  removed: a change event, a revocation. */
+  /**
+   * Deletes the server confirmed (a push result, or the leader's ack).
+   * A replayed delete brings no change event, so the confirmation clears
+   * the delete's guard. A row with another delete still queued keeps its
+   * guard. No reconcile runs meanwhile: on the leader, push and reconcile
+   * share the op queue, and followers do not reconcile.
+   */
+  private confirmDeletes(deletes: ConfirmedDelete[]): void {
+    if (deletes.length === 0) return;
+    const stillDeleting = new Set(
+      this.mutations
+        .pending()
+        .filter((m) => m.change.kind === "delete")
+        .map((m) => `${m.change.entity}/${m.change.row_id}`),
+    );
+    for (const d of deletes) {
+      if (stillDeleting.has(`${d.entity}/${d.rowId}`)) continue;
+      this.store.confirmDelete(d.entity, d.rowId, d.seq);
+    }
+  }
+
   private noteReconcileTouched(entity: string, rowId: string): void {
     for (const watch of this.reconcileWatches) {
       if (watch.entity === entity) watch.touched.add(rowId);
@@ -5016,8 +5037,6 @@ export class SyncEngine {
             appliedIds.push(m.id);
             this.forwardedOpIds.delete(m.id);
             if (m.change.kind === "delete" && typeof r.seq === "number") {
-              // A replayed delete brings no change event to clear its guard.
-              this.store.confirmDelete(m.change.entity, m.change.row_id, r.seq);
               confirmedDeletes.push({ entity: m.change.entity, rowId: m.change.row_id, seq: r.seq });
             }
             if (typeof r.seq === "number") {
@@ -5114,6 +5133,7 @@ export class SyncEngine {
       }
 
       this.mutations.markAppliedMany(appliedIds);
+      this.confirmDeletes(confirmedDeletes);
       // Compose consecutive dependent same-row acknowledgements so if a push
       // commits e1 (base 10 → seq 11) and e2 (base 10 → seq 12), a third edit
       // queued during that push at base 10 advances straight to 12. Stop the

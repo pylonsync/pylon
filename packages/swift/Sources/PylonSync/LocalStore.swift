@@ -329,11 +329,19 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    /// The server confirmed a delete of this row at `seq`. The row stays
-    /// removed, and the delete's guard gives way to a server tombstone:
-    /// older events stay out, a later insert of the id goes in. Mirrors the
-    /// TS `confirmDelete`.
+    /// The server confirmed a delete of this row at `seq`. The delete's
+    /// guard gives way to a server tombstone: older events stay out, a later
+    /// insert of the id goes in. When the delete's own event already landed
+    /// (a tombstone at `seq` or later), a row present now is newer and stays.
+    /// Mirrors the TS `confirmDelete`.
     public func confirmDelete(_ entity: String, id: String, seq: Int64) {
+        lock.lock()
+        if let tomb = tombstones[entity]?[id], tomb >= seq {
+            optimisticTombstones[entity]?.remove(id)
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         _ = revokeRow(entity, id: id, tombstoneSeq: seq)
     }
 

@@ -732,6 +732,26 @@ test("a follower whose delete the leader reports confirmed takes a later insert 
   expect(engine.store.get("Workout", "w-x")).toMatchObject({ title: "again" });
 });
 
+test("a follower keeps its own delete's guard when another tab's delete of the row is confirmed", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  engine.store.applyChange({
+    seq: 1, entity: "Workout", row_id: "w-x", kind: "insert", data: { id: "w-x" }, timestamp: "",
+  });
+  tab.mutations.add({ entity: "Workout", row_id: "w-x", kind: "delete" });
+  engine.store.optimisticDelete("Workout", "w-x");
+  tab.hooks.onMutationsAcked(["mut_other_tab"], [{ entity: "Workout", rowId: "w-x", seq: 5 }]);
+  engine.store.applyChange({
+    seq: 6, entity: "Workout", row_id: "w-x", kind: "update", data: { id: "w-x", title: "edited" }, timestamp: "",
+  });
+  expect(engine.store.get("Workout", "w-x")).toBeFalsy();
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

@@ -167,10 +167,15 @@ export class LocalStore {
     return removed;
   }
 
-  /** The server confirmed a delete of this row at `seq`. The row stays
-   *  removed, and the delete's guard gives way to a server tombstone:
-   *  older events stay out, a later insert of the id goes in. */
+  /** The server confirmed a delete of this row at `seq`. The delete's
+   *  guard gives way to a server tombstone: older events stay out, a later
+   *  insert of the id goes in. A row the server wrote after `seq` stays. */
   confirmDelete(entity: string, id: string, seq: number): void {
+    const rowSeq = this.rowSeq(entity, id);
+    if (rowSeq !== undefined && rowSeq > seq) {
+      this.optimisticTombstones.get(entity)?.delete(id);
+      return;
+    }
     if (this.revokeRow(entity, id, seq)) this.notify(entity);
   }
 

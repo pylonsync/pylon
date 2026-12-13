@@ -296,6 +296,91 @@ final class ReconcileRaceTests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "again")
     }
 
+    /// An engine whose server confirms every delete as replayed at
+    /// `deleteSeq`, after `pushDelayMs`, and answers a Note reconcile with
+    /// `noteRows` after `reconcileDelayMs`.
+    private func makeDeleteEngine(
+        deleteSeq: Int, pushDelayMs: UInt64 = 0, noteRows: [[String: Any]] = [], reconcileDelayMs: UInt64 = 0
+    ) async -> SyncEngine {
+        let mock = MockTransport()
+        mock.setHandler { req in
+            switch req.url?.path ?? "" {
+            case "/api/auth/me":
+                let body: [String: Any] = ["user_id": "u1", "tenant_id": NSNull(), "is_admin": false, "roles": []]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            case "/api/sync/pull":
+                let resp: [String: Any] = ["changes": [], "cursor": ["last_seq": 0], "has_more": false]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            case "/api/entities/Note/cursor":
+                try? await Task.sleep(nanoseconds: reconcileDelayMs * 1_000_000)
+                let resp: [String: Any] = ["data": noteRows, "has_more": false, "next_cursor": NSNull()]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            case "/api/sync/push":
+                try? await Task.sleep(nanoseconds: pushDelayMs * 1_000_000)
+                let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]
+                let change = (body?["changes"] as? [[String: Any]])?.first ?? [:]
+                let result: [String: Any] = [
+                    "op_id": change["op_id"] ?? "", "entity": "Note", "row_id": "n1", "kind": "delete",
+                    "status": "replayed", "seq": deleteSeq,
+                ]
+                let resp: [String: Any] = [
+                    "applied": 0, "deduped": 1, "errors": [], "results": [result],
+                    "cursor": ["last_seq": deleteSeq],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            default:
+                return (404, Data("{}".utf8))
+            }
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
+        let engine = await SyncEngine(config: cfg, client: client)
+        await engine.refreshResolvedSession()
+        return engine
+    }
+
+    /// A delete confirmed while a reconcile fetch runs: the fetch read the
+    /// row before the delete and must not put it back.
+    func testAReconcileRunningWhenADeleteIsConfirmedDoesNotRestoreTheRow() async throws {
+        let engine = await makeDeleteEngine(
+            deleteSeq: 1, noteRows: [["id": "n1", "title": "a"]], reconcileDelayMs: 150)
+        let store = await engine.store
+        store.applyChange(ChangeEvent(
+            seq: 0, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("a")], timestamp: ""))
+        let reconcile = Task { await engine.reconcile(["Note"]) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        try await engine.delete("Note", id: "n1")
+        await engine.push()
+        await reconcile.value
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// A delete confirmed after a replica reset changes nothing in the new
+    /// replica.
+    func testADeleteConfirmedAfterAReplicaResetLeavesTheNewReplicaAlone() async throws {
+        let engine = await makeDeleteEngine(deleteSeq: 5, pushDelayMs: 150)
+        let store = await engine.store
+        store.applyChange(ChangeEvent(
+            seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1")], timestamp: ""))
+        let deleting = Task { try? await engine.delete("Note", id: "n1"); await engine.push() }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await engine.resetReplica(wipeMutations: false)
+        let fresh = await engine.store
+        fresh.applyChange(ChangeEvent(
+            seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("new replica")], timestamp: ""))
+        await deleting.value
+        XCTAssertEqual(fresh.get("Note", id: "n1")?["title"]?.stringValue, "new replica")
+    }
+
     func testAFetchThatAReplicaResetInterruptedIsNotApplied() async throws {
         let fetches = Counter()
         // The reset wipes the replica; the pull that follows it refills it.
