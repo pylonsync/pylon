@@ -103,7 +103,7 @@ Dismiss a failed write after the user has seen it:
 engine.dismissWrite(w.id); // false when no failed write has that id
 ```
 
-A write is sent only as the user who made it. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
+A write is sent only as the user who made it, or as the account a guest signs in to. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
 
 Rows written offline stay on screen after a reload: on start, the engine applies the pending writes from the saved queue to the local replica again.
 

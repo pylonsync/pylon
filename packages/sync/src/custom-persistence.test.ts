@@ -551,6 +551,48 @@ test("a follower that leads and cannot read the stored queue removes the rows it
   }
 });
 
+test("rolling back copies from the stored queue keeps rows the server sent", async () => {
+  const { leader, followerMem, ctl, mem } = await followerOverStoredQueue();
+  // A stored update next to the stored insert.
+  mem.queued = [
+    STORED,
+    {
+      id: "op-update",
+      change: { entity: "Workout", row_id: "w-srv", kind: "update", data: { title: "Old local" }, op_id: "op-update" },
+      status: "pending",
+      owner: null,
+      prevRow: { id: "w-srv", title: "Before" },
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ];
+  engine = makeEngine(followerMem);
+  try {
+    // The server row for w-off exists before the follower shows the copy.
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-off", kind: "insert",
+      data: { id: "w-off", title: "From server" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    engine.store.applyChange({
+      seq: 2, entity: "Workout", row_id: "w-srv", kind: "insert",
+      data: { id: "w-srv", title: "Before" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Old local" });
+    // A newer server change for w-srv arrives after the copy is shown.
+    engine.store.applyChange({
+      seq: 3, entity: "Workout", row_id: "w-srv", kind: "update",
+      data: { id: "w-srv", title: "Newer on server" }, timestamp: "2026-01-01T00:00:01Z",
+    });
+    ctl.failReads = true;
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-off")).toMatchObject({ id: "w-off" });
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Newer on server" });
+  } finally {
+    leader.stop();
+  }
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

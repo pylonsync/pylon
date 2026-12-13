@@ -31,7 +31,7 @@ import {
   IndexedDBUploadStore,
   UploadManager,
   uploadOutboxItem,
-  uploadOwnerVerdict,
+  ownerVerdict,
   type QueuedUpload,
   type QueuedUploadHandle,
   type UploadAttachTarget,
@@ -875,7 +875,7 @@ export class SyncEngine {
     // Another user's queued writes stay queued (push drops or holds them)
     // but are not shown.
     const visible = (m: { owner?: string | null; ownerPending?: boolean }) =>
-      m.owner === undefined || m.ownerPending === true || uploadOwnerVerdict(m.owner, owner) === "send";
+      m.owner === undefined || m.ownerPending === true || ownerVerdict(m.owner, owner) === "send";
     const value: Outbox = {
       pending: [
         ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
@@ -933,7 +933,8 @@ export class SyncEngine {
         "This write cannot be sent again: it is not known who made it or who is signed in.",
       );
     }
-    if (m.owner !== current) {
+    // The push's rule: the owner, or a guest who has since signed in.
+    if (ownerVerdict(m.owner, current) !== "send") {
       throw reject(
         "OWNER_MISMATCH",
         "This write was made by another user and cannot be sent as the signed-in user.",
@@ -1104,17 +1105,28 @@ export class SyncEngine {
     // In queue order, the order the server gets them.
     for (const m of this.mutations.pending()) {
       const { entity, row_id: rowId, kind, data } = m.change;
+      let inserted = false;
       if (kind === "insert") {
         if (!this.store.get(entity, rowId)) {
           this.store.optimisticInsertWithId(entity, rowId, data ?? { id: rowId });
+          inserted = true;
         }
       } else if (kind === "update") {
         this.store.optimisticUpdate(entity, rowId, data ?? {});
       } else {
         this.store.optimisticDelete(entity, rowId);
       }
+      if (this.mutations.isMirrored(m.id) && !this.mirroredApplied.has(m.id)) {
+        this.mirroredApplied.set(m.id, { inserted, seq: this.store.rowSeq(entity, rowId) });
+      }
     }
   }
+
+  /** How this tab applied each copy shown from the stored queue: whether
+   *  it inserted the row, and the row's server seq then. `rollBackDropped`
+   *  undoes only what this tab did, and only while no server change for
+   *  the row has arrived since. */
+  private mirroredApplied = new Map<string, { inserted: boolean; seq: number | undefined }>();
 
   /**
    * Mutate connection status + notify subscribers. Idempotent — same-
@@ -2015,6 +2027,7 @@ export class SyncEngine {
       // could not read: they stay stored for the next run.
       this.rollBackDropped(this.mutations.dropMirrored());
     }
+    this.mirroredApplied.clear();
     this.reapplyPendingWrites();
   }
 
@@ -2022,9 +2035,15 @@ export class SyncEngine {
    *  newest first. */
   private rollBackDropped(dropped: PendingMutation[]): void {
     for (const m of dropped.reverse()) {
+      const applied = this.mirroredApplied.get(m.id);
+      this.mirroredApplied.delete(m.id);
       const { entity, row_id: rowId, kind } = m.change;
-      if (kind === "insert") this.store.rollbackOptimisticInsert(entity, rowId);
-      else if (m.prevRow !== undefined) this.store.restoreRow(entity, rowId, m.prevRow);
+      if (!applied || this.store.rowSeq(entity, rowId) !== applied.seq) continue;
+      if (kind === "insert") {
+        if (applied.inserted) this.store.rollbackOptimisticInsert(entity, rowId);
+      } else if (m.prevRow !== undefined) {
+        this.store.restoreRow(entity, rowId, m.prevRow);
+      }
     }
   }
 

@@ -429,6 +429,27 @@ test("after a failed read the run does not read the stored queue again; the next
   expect(disk.stored.get(id)?.status).toBe("failed");
 });
 
+test("a read from an earlier run that fails after a restart does not stop the new run's reads", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  let fail!: () => void;
+  queue.attachPersistence({
+    ...disk.store,
+    loadAll: () => new Promise((_, reject) => (fail = () => reject(new Error("read failed")))),
+  });
+  const read = queue.hydrate();
+  await Promise.resolve();
+  // stop() then start(): the engine resets the failure before attaching.
+  queue.holdSavesForStorage();
+  queue.resetReadFailure();
+  fail();
+  await read;
+  expect(queue.storageUnreadable()).toBe(false);
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  expect(queue.storageRead()).toBe(true);
+});
+
 test("saves stay held for a new backend whose read failed", async () => {
   const disk = mapStore();
   const queue = new MutationQueue();

@@ -455,6 +455,65 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "newer-seq-13" });
   });
 
+  test("a guest's failed write can be retried after the guest signs in", async () => {
+    let currentUser = "guest_1";
+    let pushes = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload(currentUser));
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      }
+      if (url.includes("/api/sync/push")) {
+        pushes += 1;
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        if (pushes === 1) {
+          return jsonResponse({
+            applied: 0,
+            deduped: 0,
+            errors: ["invalid"],
+            results: [
+              {
+                op_id: c.op_id,
+                entity: c.entity,
+                row_id: c.row_id,
+                kind: c.kind,
+                status: "error",
+                error: { code: "VALIDATION", message: "title is required" },
+              },
+            ],
+            cursor: { last_seq: 0 },
+          });
+        }
+        return jsonResponse({
+          applied: 1,
+          deduped: 0,
+          errors: [],
+          results: [{ op_id: c.op_id, entity: c.entity, row_id: c.row_id, kind: c.kind, status: "applied", seq: 1 }],
+          cursor: { last_seq: 1 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid",
+      transport: "poll",
+      pollInterval: 60_000,
+      persist: false,
+      multiTab: false,
+    });
+    await engine.start();
+    await engine.insert("Note", { title: "" }).catch(() => {});
+    const [failed] = engine.outbox().failed;
+    expect(failed).toBeDefined();
+
+    currentUser = "rep1";
+    await engine.notifySessionChanged();
+    expect(engine.outbox().failed.map((f) => f.id)).toEqual([failed!.id]);
+    await expect(engine.retryWrite(failed!.id, { title: "Fixed" })).resolves.toBeString();
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

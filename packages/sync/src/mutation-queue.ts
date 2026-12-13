@@ -370,9 +370,11 @@ export class MutationQueue {
     return this.readFailed;
   }
 
-  /** The engine started again: the stored queue may be read. */
+  /** The engine started again: the stored queue may be read. A read
+   *  still running from the earlier run no longer counts. */
   resetReadFailure(): void {
     this.readFailed = false;
+    this.attachment += 1;
   }
 
   private holdsStored(ids: string[]): boolean {
