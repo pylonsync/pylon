@@ -43,9 +43,9 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
-    /// When the entry entered the queue (a `WriteClock` time, ms since the
-    /// epoch). The queue is kept in this order, and the store applies the
-    /// writes in it. Missing on entries queued by an older client; reading
+    /// When the entry entered the queue (ms since the epoch; distinct, and
+    /// later than every time the queue gave out or read). The stored queue
+    /// reads back in this order. Missing on entries queued by an older client; reading
     /// the stored queue gives those the time of the stored entry before
     /// them. Parity with TS `PendingMutation.queuedAt`; unlike TS (several
     /// tabs write one stored queue), entries added this run always go
@@ -157,12 +157,30 @@ public actor MutationQueue {
     /// Call `hydrate()` once at startup, before adding writes: with a
     /// backend that only takes full snapshots, a save before the read
     /// replaces what is stored.
-    /// Gives queue times; the engine shares it with its store.
-    private let clock: WriteClock
+    /// The last queue time this queue gave out or read.
+    private var lastQueuedAt: Double = 0
+    /// Queue position of each entry (see `rank(of:)`).
+    private var ranks: [String: Double] = [:]
+    private var lastRank: Double = 0
 
-    public init(persistence: MutationQueuePersistence? = nil, clock: WriteClock = WriteClock()) {
+    public init(persistence: MutationQueuePersistence? = nil) {
         self.persistence = persistence
-        self.clock = clock
+    }
+
+    /// The entry's position in the queue, or `nil` when it is not queued.
+    /// Ranks follow queue order. The store applies queued writes in rank
+    /// order (`LocalStore.applyPendingWrite`). A read of the stored queue
+    /// ranks every entry again, after all earlier ranks. Mirrors the TS
+    /// `rankOf`.
+    public func rank(of id: String) -> Double? {
+        ranks[id]
+    }
+
+    /// Queue time for an entry added here: later than every queue time this
+    /// queue gave out or read, 1 µs apart.
+    private func nextQueuedAt() -> Double {
+        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, lastQueuedAt + 0.001)
+        return lastQueuedAt
     }
 
     public func attachPersistence(_ p: MutationQueuePersistence) {
@@ -253,28 +271,27 @@ public actor MutationQueue {
             .map(\.element)
         // Entries added this run before or during the read follow, in the
         // order they were added. When the clock moved back since the
-        // stored entries were made, they all move later by the same amount;
-        // the engine moves its writes outside the queue from that time on
-        // with them (`takeReadShift`).
+        // stored entries were made, they all move later by the same amount,
+        // so the stored queue reads back in this order.
         var fresh: [PendingMutation] = []
         for m in queue where seen.insert(m.id).inserted {
             fresh.append(m)
         }
-        var shift: (from: Double, by: Double)?
         if let earliest = fresh.compactMap(\.queuedAt).min(), earliest <= latest {
             let by = latest - earliest + 0.001
             for i in fresh.indices { fresh[i].queuedAt = (fresh[i].queuedAt ?? earliest) + by }
-            shift = (earliest, by)
         }
         for m in fresh {
             // Added before storage attached, during the read, or moved.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
-        let merged = older + fresh
-        // Every time given out before this is at or below `until`.
-        let until = clock.observeSplitting(merged.compactMap(\.queuedAt).max() ?? 0)
-        if let shift { readShift = (shift.from, until, shift.by) }
-        queue = merged
+        queue = older + fresh
+        lastQueuedAt = max(lastQueuedAt, queue.compactMap(\.queuedAt).max() ?? 0)
+        ranks.removeAll()
+        for m in queue {
+            lastRank += 1
+            ranks[m.id] = lastRank
+        }
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
         var ordered = Set<String>()
@@ -314,13 +331,13 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
-        onQueued: (@Sendable (PendingMutation) -> Void)? = nil
+        onQueued: (@Sendable (PendingMutation, Double) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
         var changeWithOp = change
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
-        entry.queuedAt = clock.next()
+        entry.queuedAt = nextQueuedAt()
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
@@ -328,24 +345,14 @@ public actor MutationQueue {
             entry.ownerPending = true
         }
         queue.append(entry)
+        lastRank += 1
+        ranks[id] = lastRank
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
-        onQueued?(entry)
+        onQueued?(entry, lastRank)
         await flush(upserts: [entry])
         return id
-    }
-
-    /// Set by a read that moved entries added this run later.
-    private var readShift: (from: Double, until: Double, by: Double)?
-
-    /// How far the last read moved entries added before it (`by`), and the
-    /// times it covers: from the earliest entry it moved (`from`) to the
-    /// clock's time when the read moved the clock (`until`). `nil` when it
-    /// moved none. Cleared by the call.
-    public func takeReadShift() -> (from: Double, until: Double, by: Double)? {
-        defer { readShift = nil }
-        return readShift
     }
 
     public func pending() -> [PendingMutation] {
@@ -427,6 +434,7 @@ public actor MutationQueue {
         let applied = queue.filter { $0.status == .applied }.map(\.id)
         guard !applied.isEmpty else { return }
         queue.removeAll { $0.status == .applied }
+        for id in applied { ranks.removeValue(forKey: id) }
         await flush(upserts: [], removedIds: applied)
     }
 
@@ -437,6 +445,7 @@ public actor MutationQueue {
     public func wipeAll() async {
         let dropped = queue
         queue.removeAll()
+        ranks.removeAll()
         for m in dropped { mark(m.id, nil) }
         wipeRequest += 1
         changeCount += 1
@@ -475,6 +484,7 @@ public actor MutationQueue {
     public func discard(_ id: String) async {
         let m = queue.first(where: { $0.id == id })
         queue.removeAll { $0.id == id }
+        ranks.removeValue(forKey: id)
         await flush(upserts: [], removedIds: [id])
         let err = MutationRejectedError(
             code: "DISCARDED",
@@ -489,6 +499,7 @@ public actor MutationQueue {
 
     public func remove(_ id: String) async {
         queue.removeAll { $0.id == id }
+        ranks.removeValue(forKey: id)
         await flush(upserts: [], removedIds: [id])
     }
 

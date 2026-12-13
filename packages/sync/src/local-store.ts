@@ -14,18 +14,24 @@
 // ---------------------------------------------------------------------------
 
 import type { ChangeEvent, ClientChange, Row } from "./types";
-import { WriteClock } from "./write-clock";
 
-/** A local write applied over a row. */
+/**
+ * A local write applied over a row. A row's writes apply in this order:
+ * - queued writes in queue order (`rank`);
+ * - a write outside the queue after every queued write that was applied
+ *   before it or restored from storage, and before queued writes this
+ *   store applied later for the first time.
+ */
 interface LocalWrite {
   opId: string;
-  /** Writes apply in `order`, then `seq`. `order` is
-   *  `PendingMutation.queuedAt` for a queued write, a `WriteClock` time
-   *  for another write. */
-  order: number;
+  /** Queue position of a queued write (`MutationQueue.rankOf`). */
+  rank: number;
   /** Set when the write is first applied, and kept when it is applied
-   *  again: equal orders apply in the order the writes were made. */
+   *  again. */
   seq: number;
+  /** A queued write first applied from the stored queue: it was made
+   *  before the writes this store holds. */
+  restored: boolean;
   kind: ClientChange["kind"];
   data?: Row;
   /** In the mutation queue. Other writes (a `useMutation` optimistic row)
@@ -40,25 +46,24 @@ interface LocalWrite {
 export interface QueuedWrite {
   id: string;
   change: ClientChange;
-  queuedAt?: number;
 }
 
 export class LocalStore {
-  /** Orders writes; the engine shares it with its mutation queue. */
-  constructor(private readonly clock: WriteClock = new WriteClock()) {}
-
   /** Server rows. */
   private server: Map<string, Map<string, Row>> = new Map();
   /** Rows as readers see them: the server row with its local writes. A row
    *  without local writes is the server row object itself. */
   private tables: Map<string, Map<string, Row>> = new Map();
-  /** Local writes per row, sorted by `order`. */
+  /** Local writes per row, in the order they apply. */
   private writes: Map<string, Map<string, LocalWrite[]>> = new Map();
   /** `entity\u0000id` of rows with an acknowledged write still applied. */
   private ackedRows = new Set<string>();
   private unqueuedCount = 0;
   /** Source of `LocalWrite.seq`. */
   private writeSeq = 0;
+  /** Rank for a queued write applied without one: after every rank so
+   *  far. */
+  private lastRank = 0;
   /**
    * `(entity, row_id) → deletedAt seq`. A row in this map has been
    * deleted; any insert/update event older than its tombstone seq is
@@ -253,35 +258,48 @@ export class LocalStore {
     if (!ws.some((w) => w.ackedSeq !== undefined)) this.ackedRows.delete(`${entity}\u0000${id}`);
   }
 
-  private addWrite(entity: string, id: string, write: Omit<LocalWrite, "seq">): void {
-    this.clock.observe(write.order);
+  private addWrite(
+    entity: string,
+    id: string,
+    write: Omit<LocalWrite, "seq" | "restored">,
+    restored = false,
+  ): void {
+    if (write.queued) this.lastRank = Math.max(this.lastRank, write.rank);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
-    const seq = same === -1 ? ++this.writeSeq : ws[same]!.seq;
+    const entry: LocalWrite =
+      same === -1
+        ? { ...write, seq: ++this.writeSeq, restored }
+        : { ...write, seq: ws[same]!.seq, restored: ws[same]!.restored };
     if (same !== -1) ws.splice(same, 1);
-    const entry: LocalWrite = { ...write, seq };
-    let at = ws.length;
-    while (at > 0 && after(ws[at - 1]!, entry)) at--;
-    ws.splice(at, 0, entry);
-    this.setWrites(entity, id, ws);
+    ws.push(entry);
+    this.setWrites(entity, id, arrange(ws));
     this.refresh(entity, id);
     this.notify(entity);
   }
 
   /**
-   * Show a queued write over its row. Applying the same op id again
-   * replaces the earlier copy. Writes apply in queue order (`queuedAt`;
-   * without one, the clock's time).
+   * Show a queued write over its row, at its queue position `rank`
+   * (`MutationQueue.rankOf`; without one, after every queued write so
+   * far). Applying the same op id again replaces the earlier copy.
+   * `restored`: the write comes from the stored queue, so it was made
+   * before the writes this store holds; it has no effect on a write
+   * already applied.
    */
-  applyPendingWrite(m: QueuedWrite): void {
+  applyPendingWrite(m: QueuedWrite, rank?: number, restored = false): void {
     const { entity, row_id: id, kind, data } = m.change;
-    this.addWrite(entity, id, {
-      opId: m.id,
-      order: m.queuedAt ?? this.clock.now(),
-      kind,
-      ...(data ? { data } : {}),
-      queued: true,
-    });
+    this.addWrite(
+      entity,
+      id,
+      {
+        opId: m.id,
+        rank: rank ?? this.lastRank + 1,
+        kind,
+        ...(data ? { data } : {}),
+        queued: true,
+      },
+      restored,
+    );
   }
 
   /** Stop showing a write: the server rejected it, or it left the queue
@@ -348,7 +366,7 @@ export class LocalStore {
   private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
     this.addWrite(entity, id, {
       opId: `local_${++this.unqueuedCount}`,
-      order: this.clock.now(),
+      rank: 0,
       kind,
       ...(data ? { data } : {}),
       queued: false,
@@ -792,7 +810,23 @@ export class LocalStore {
   }
 }
 
-/** `a` applies after `b`. */
-function after(a: LocalWrite, b: LocalWrite): boolean {
-  return a.order > b.order || (a.order === b.order && a.seq > b.seq);
+/**
+ * The order a row's writes apply in (see `LocalWrite`): queued writes by
+ * rank, then each write outside the queue after every queued write
+ * applied before it or restored, and after the earlier writes outside
+ * the queue.
+ */
+function arrange(ws: LocalWrite[]): LocalWrite[] {
+  const out = ws
+    .filter((w) => w.queued)
+    .sort((a, b) => a.rank - b.rank || a.seq - b.seq);
+  const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
+  for (const u of unqueued) {
+    let at = 0;
+    out.forEach((w, i) => {
+      if (!w.queued || w.restored || w.seq < u.seq) at = i + 1;
+    });
+    out.splice(at, 0, u);
+  }
+  return out;
 }

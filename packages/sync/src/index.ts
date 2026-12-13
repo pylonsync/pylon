@@ -16,7 +16,6 @@ import {
   type TransportConfig,
 } from "./transport";
 import { LocalStore } from "./local-store";
-import { WriteClock } from "./write-clock";
 import {
   byCreatedAt,
   MutationQueue,
@@ -84,7 +83,6 @@ export {
 } from "./transport";
 export type { PylonRequestInit, TransportConfig } from "./transport";
 export { LocalStore } from "./local-store";
-export { WriteClock } from "./write-clock";
 export {
   MutationQueue,
   MutationRejectedError,
@@ -1042,7 +1040,7 @@ export class SyncEngine {
       isAutoBase,
       current,
     );
-    this.store.applyPendingWrite(this.mutations.get(newId)!);
+    this.showQueued(this.mutations.get(newId)!);
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
     await this.sendAndAwait(newId);
     return newId;
@@ -1115,9 +1113,18 @@ export class SyncEngine {
     }
   }
 
-  private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
-    // In queue order, the order the server gets them.
-    for (const m of pending) this.store.applyPendingWrite(m);
+  /** Show a queued write over its row, at its place in the queue.
+   *  `restored`: it comes from the stored queue (see
+   *  `LocalStore.applyPendingWrite`). */
+  private showQueued(m: PendingMutation, restored = false): void {
+    this.store.applyPendingWrite(m, this.mutations.rankOf(m.id), restored);
+  }
+
+  private reapplyPendingWrites(
+    pending: PendingMutation[] = this.mutations.pending(),
+    restored = false,
+  ): void {
+    for (const m of pending) this.showQueued(m, restored);
   }
 
   /**
@@ -1138,10 +1145,8 @@ export class SyncEngine {
 
   constructor(config: SyncEngineConfig) {
     this.config = config;
-    // One clock orders queued writes and writes outside the queue.
-    const clock = new WriteClock();
-    this.store = new LocalStore(clock);
-    this.mutations = new MutationQueue(undefined, clock);
+    this.store = new LocalStore();
+    this.mutations = new MutationQueue();
     this.mutations.setChangeListener(() => this.store.notify(OUTBOX_CHANNEL));
     this.mutations.setStorageLostListener(() => this.onQueueStorageLost());
     this.uploads = new UploadManager(
@@ -1426,7 +1431,7 @@ export class SyncEngine {
       if (this.queueStorage) {
         try {
           this.mutations.mirror(await this.queueStorage.loadAll());
-          this.reapplyPendingWrites();
+          this.reapplyPendingWrites(this.mutations.pending(), true);
           shown = true;
         } catch {
           // The stored writes show once the leader's pushes apply.
@@ -2018,7 +2023,7 @@ export class SyncEngine {
     this.settleStoredOutcomes(settled);
     if (this.mutations.storageRead()) {
       this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
-      this.reapplyPendingWrites();
+      this.reapplyPendingWrites(this.mutations.pending(), true);
     } else if (replicaLoaded) {
       // A failed read added nothing. This tab's own writes go back over
       // the rows just loaded from the replica; the held copies are not
@@ -5497,7 +5502,7 @@ export class SyncEngine {
       this.currentOwner(),
       this.currentOwner() === undefined,
     );
-    this.store.applyPendingWrite(this.mutations.get(opId)!);
+    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
     return id;
   }
@@ -5565,7 +5570,7 @@ export class SyncEngine {
       undefined,
       autoStamped,
     );
-    this.store.applyPendingWrite(this.mutations.get(opId)!);
+    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
   }
 
@@ -5598,7 +5603,7 @@ export class SyncEngine {
       undefined,
       autoStamped,
     );
-    this.store.applyPendingWrite(this.mutations.get(opId)!);
+    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
   }
 

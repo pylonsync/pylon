@@ -6,6 +6,8 @@ import {
   MutationRejectedError,
   SyncEngine,
   type ClientChange,
+  type MutationQueuePersistence,
+  type PendingMutation,
   type SyncConflict,
 } from "./index";
 
@@ -899,9 +901,9 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", body: "x" }, timestamp: "" });
-    store.applyPendingWrite({ id: "op_a", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "accepted" } }, queuedAt: 1 });
+    store.applyPendingWrite({ id: "op_a", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "accepted" } } }, 1);
     store.ackWrite("Note", "n1", "op_a", 2);
-    store.applyPendingWrite({ id: "op_b", change: { entity: "Note", row_id: "n1", kind: "update", data: { body: "rejected" } }, queuedAt: 2 });
+    store.applyPendingWrite({ id: "op_b", change: { entity: "Note", row_id: "n1", kind: "update", data: { body: "rejected" } } }, 2);
     expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "server", body: "x" }, 3)).toBe(true);
     store.dropWrite("Note", "n1", "op_b");
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "server", body: "x" });
@@ -954,14 +956,13 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.optimisticInsertWithId("Note", "n1", { title: "draft" });
-    const later = Date.now() + 1000;
-    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "edited" } }, queuedAt: later });
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "edited" } } }, 1);
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "edited" });
-    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: later + 1 });
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" } }, 2);
     expect(store.get("Note", "n1")).toBeNull();
   });
 
-  test("writes outside the queue apply over a queued write that has no queue time", () => {
+  test("writes outside the queue apply over a queued write applied before them", () => {
     engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const store = engine.store;
     store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "queued" } } });
@@ -971,14 +972,45 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
-  test("writes outside the queue go after a queued write timed ahead of the clock", () => {
-    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
-    const store = engine.store;
-    store.applyPendingWrite({
-      id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "queued" } },
-      queuedAt: Date.now() + 5 * 60_000,
-    });
+  test("writes outside the queue apply over queued writes restored after them", () => {
+    const store = new LocalStore();
     store.optimisticDelete("Note", "n1");
+    store.applyPendingWrite(
+      { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "stored" } } },
+      1,
+      true,
+    );
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("a read of the stored queue applies its writes in queue order", async () => {
+    const stored = new Map<string, PendingMutation>();
+    const persistence: MutationQueuePersistence = {
+      loadAll: async () => [...stored.values()],
+      saveAll: async (all) => {
+        stored.clear();
+        for (const m of all) stored.set(m.id, m);
+      },
+    };
+    const store = new LocalStore();
+    const queue = new MutationQueue(persistence);
+    const show = (m: PendingMutation, restored = false) =>
+      store.applyPendingWrite(m, queue.rankOf(m.id), restored);
+    // A delete made before the read, shown at once.
+    const del = queue.add({ entity: "Note", row_id: "n1", kind: "delete" });
+    show(queue.get(del)!);
+    // The stored queue holds an insert before it, at the same time.
+    const insert: PendingMutation = {
+      ...queue.get(del)!,
+      id: "mut_0_insert",
+      change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "stored" } },
+      queuedAt: 7,
+    };
+    stored.set(insert.id, insert);
+    stored.set(del, { ...queue.get(del)!, queuedAt: 7 });
+    await queue.hydrate();
+    expect(queue.pending().map((m) => m.id)).toEqual([insert.id, del]);
+    for (const m of queue.pending()) show(m, true);
     expect(store.get("Note", "n1")).toBeNull();
   });
 
@@ -1000,17 +1032,16 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     }
   });
 
-  test("a store and a queue built separately share one write order", () => {
+  test("a store and a queue built separately keep the order writes were made in", () => {
     const store = new LocalStore();
     const queue = new MutationQueue();
     const now = Date.now();
     const clock = spyOn(Date, "now").mockReturnValue(now);
     try {
-      store.optimisticInsertWithId("Note", "a", { title: "a" });
       store.optimisticInsertWithId("Note", "b", { title: "b" });
       const change = { entity: "Note", row_id: "b", kind: "delete" as const };
       const id = queue.add(change);
-      store.applyPendingWrite({ id, change, queuedAt: queue.get(id)!.queuedAt });
+      store.applyPendingWrite({ id, change }, queue.rankOf(id));
       expect(store.get("Note", "b")).toBeNull();
     } finally {
       clock.mockRestore();

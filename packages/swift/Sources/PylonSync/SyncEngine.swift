@@ -343,10 +343,8 @@ public actor SyncEngine {
         self.sseStreamFactory = sseStreamFactory ?? { url, token in SSEStream(url: url, token: token) }
         self.config = config
         self.client = client
-        // One clock orders queued writes and writes outside the queue.
-        let clock = WriteClock()
-        self.store = LocalStore(clock: clock)
-        self.mutations = MutationQueue(clock: clock)
+        self.store = LocalStore()
+        self.mutations = MutationQueue()
         self.persistence = persistence
         self.webSocketFactory = webSocketFactory ?? { url, token in
             URLSessionWebSocket(url: url, token: token)
@@ -419,15 +417,12 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
-                // The read moved this run's writes after the stored ones;
-                // the writes outside the queue move with them.
-                if let shift = await mutations.takeReadShift() {
-                    store.shiftUnqueued(from: shift.from, until: shift.until, by: shift.by)
-                }
                 // Disk holds server rows only: show the queued writes over
-                // them, in queue order (`queuedAt`).
+                // them, in queue order. The stored ones were made before
+                // this run's writes.
                 for m in await mutations.pending() {
-                    store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt)
+                    await store.applyPendingWrite(
+                        opId: m.id, change: m.change, rank: mutations.rank(of: m.id), restored: true)
                 }
                 queueStored = true
                 persistenceLoaded = true
@@ -1318,7 +1313,7 @@ public actor SyncEngine {
             change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
+            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
         try await sendAndAwait(opId)
         return id
     }
@@ -1334,7 +1329,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
+            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
         try await sendAndAwait(opId)
     }
 
@@ -1348,7 +1343,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
+            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
         try await sendAndAwait(opId)
     }
 

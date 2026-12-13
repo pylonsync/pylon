@@ -1053,3 +1053,26 @@ test("writes made while the clock stands still read back in the order they were 
     clock.mockRestore();
   }
 });
+
+test("tabs put writes with equal queue times in one order", () => {
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const a = new MutationQueue();
+    const b = new MutationQueue();
+    const a1 = a.add({ entity: "Note", row_id: "n1", kind: "update", data: { title: "a1" } });
+    const a2 = a.add({ entity: "Note", row_id: "n1", kind: "update", data: { title: "a2" } });
+    const b1 = b.add({ entity: "Note", row_id: "n1", kind: "update", data: { title: "b1" } });
+    // Each tab gets the other's writes forwarded with their queue times.
+    const forward = (from: MutationQueue, to: MutationQueue, id: string) => {
+      const m = from.get(id)!;
+      to.add(m.change, m.prevRow, undefined, undefined, m.createdAt, undefined, m.queuedAt);
+    };
+    forward(b, a, b1);
+    forward(a, b, a1);
+    forward(a, b, a2);
+    expect(a.pending().map((m) => m.id)).toEqual(b.pending().map((m) => m.id));
+  } finally {
+    clock.mockRestore();
+  }
+});
