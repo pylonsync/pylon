@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 // The queue reads its stored entries before it saves anything, and keeps
 // them ahead of writes added while the read was out.
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { MutationQueue, type MutationQueuePersistence, type PendingMutation } from "./mutation-queue";
 
 function change(id: string) {
@@ -1031,4 +1031,25 @@ test("a read returns the stored result of a write pending here", async () => {
   const settled = await queue.hydrate();
   expect(settled.map((m) => [m.id, m.status])).toEqual([["mut_x", "failed"]]);
   expect(queue.get("mut_x")?.status).toBe("pending");
+});
+
+test("writes made while the clock stands still read back in the order they were made", async () => {
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const disk = mapStore();
+    const queue = new MutationQueue(disk.store);
+    await queue.hydrate();
+    const insert = queue.add({ entity: "Note", row_id: "n1", kind: "insert", data: { title: "a" } });
+    const del = queue.add({ entity: "Note", row_id: "n1", kind: "delete" });
+    await queue.saved();
+    // A backend that returns entries in another order (IndexedDB: by key).
+    const reversed = mapStore();
+    for (const m of [...disk.stored.values()].reverse()) reversed.stored.set(m.id, m);
+    const reloaded = new MutationQueue(reversed.store);
+    await reloaded.hydrate();
+    expect(reloaded.pending().map((m) => m.id)).toEqual([insert, del]);
+  } finally {
+    clock.mockRestore();
+  }
 });

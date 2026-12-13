@@ -632,12 +632,74 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.attachPersistence(disk)
         await queue.hydrate()
         // What `SyncEngine.start()` does after the read.
-        if let shift = await queue.takeReadShift() { store.shiftUnqueued(from: shift.from, by: shift.by) }
+        if let shift = await queue.takeReadShift() { store.shiftUnqueued(from: shift.from, until: shift.until, by: shift.by) }
         for m in await queue.pending() { apply(m) }
         XCTAssertNil(store.get("Note", id: "n1"), "the optimistic delete stays on top")
         XCTAssertNil(store.get("Note", id: "s1"), "this run's delete goes after the stored insert")
         let rows = await queue.pending().map(\.change.row_id)
         XCTAssertEqual(rows, ["s1", "n1", "s1"])
+    }
+
+    /// Parity with "writes made while the clock stands still read back in
+    /// the order they were made": queue times are distinct.
+    func testWritesMadeWithTheClockAheadReadBackInOrder() async throws {
+        let clock = WriteClock()
+        clock.observe(Date().timeIntervalSince1970 * 1000 + 60_000)
+        let disk = GatedSnapshotStore()
+        await disk.release()
+        let queue = MutationQueue(clock: clock)
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let insert = await queue.add(change("i"))
+        let del = await queue.add(change("d"))
+        let saved = await disk.stored
+        let reversed = GatedSnapshotStore(saved.reversed())
+        await reversed.release()
+        let reloaded = MutationQueue()
+        await reloaded.attachPersistence(reversed)
+        await reloaded.hydrate()
+        let ids = await reloaded.pending().map(\.id)
+        XCTAssertEqual(ids, [insert, del])
+    }
+
+    /// A queued insert and a later optimistic delete at one clock time keep
+    /// their order when a read moves both.
+    func testWritesAtOneTimeKeepTheirOrderWhenMoved() async throws {
+        var ahead = stored("ahead")
+        ahead.queuedAt = Date().timeIntervalSince1970 * 1000 + 10 * 60_000
+        let disk = GatedSnapshotStore([ahead])
+        await disk.release()
+        let clock = WriteClock()
+        clock.observe(Date().timeIntervalSince1970 * 1000 + 5 * 60_000)
+        let store = LocalStore(clock: clock)
+        let queue = MutationQueue(clock: clock)
+        let apply: @Sendable (PendingMutation) -> Void = {
+            store.applyPendingWrite(opId: $0.id, change: $0.change, queuedAt: $0.queuedAt)
+        }
+        _ = await queue.add(ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "queued"]), onQueued: apply)
+        store.optimisticDelete("Note", id: "n1")
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        if let shift = await queue.takeReadShift() {
+            store.shiftUnqueued(from: shift.from, until: shift.until, by: shift.by)
+        }
+        for m in await queue.pending() { apply(m) }
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Writes made after the read moved the clock are not moved again: an
+    /// optimistic insert made then stays before a later queued delete.
+    func testAShiftLeavesWritesMadeAfterTheRead() {
+        let clock = WriteClock()
+        let store = LocalStore(clock: clock)
+        let base = Date().timeIntervalSince1970 * 1000 + 60_000
+        let until = clock.observeSplitting(base)
+        store.optimisticInsertWithId("Note", id: "n1", ["title": "made after the read"])
+        store.applyPendingWrite(
+            opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: clock.next())
+        XCTAssertNil(store.get("Note", id: "n1"))
+        store.shiftUnqueued(from: 0, until: until, by: 1_000)
+        XCTAssertNil(store.get("Note", id: "n1"), "the insert was not moved past the delete")
     }
 
     /// Parity with "a queued delete after the clock moves back hides an

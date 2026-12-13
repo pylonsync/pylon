@@ -260,17 +260,20 @@ public actor MutationQueue {
         for m in queue where seen.insert(m.id).inserted {
             fresh.append(m)
         }
+        var shift: (from: Double, by: Double)?
         if let earliest = fresh.compactMap(\.queuedAt).min(), earliest <= latest {
             let by = latest - earliest + 0.001
             for i in fresh.indices { fresh[i].queuedAt = (fresh[i].queuedAt ?? earliest) + by }
-            readShift = (from: earliest, by: by)
+            shift = (earliest, by)
         }
         for m in fresh {
             // Added before storage attached, during the read, or moved.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
         let merged = older + fresh
-        clock.observe(merged.compactMap(\.queuedAt).max() ?? 0)
+        // Every time given out before this is at or below `until`.
+        let until = clock.observeSplitting(merged.compactMap(\.queuedAt).max() ?? 0)
+        if let shift { readShift = (shift.from, until, shift.by) }
         queue = merged
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
@@ -334,12 +337,13 @@ public actor MutationQueue {
     }
 
     /// Set by a read that moved entries added this run later.
-    private var readShift: (from: Double, by: Double)?
+    private var readShift: (from: Double, until: Double, by: Double)?
 
-    /// How far the last read moved entries added before it, and the
-    /// earliest queue time it moved; `nil` when it moved none. Cleared by
-    /// the call.
-    public func takeReadShift() -> (from: Double, by: Double)? {
+    /// How far the last read moved entries added before it (`by`), and the
+    /// times it covers: from the earliest entry it moved (`from`) to the
+    /// clock's time when the read moved the clock (`until`). `nil` when it
+    /// moved none. Cleared by the call.
+    public func takeReadShift() -> (from: Double, until: Double, by: Double)? {
         defer { readShift = nil }
         return readShift
     }

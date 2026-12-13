@@ -19,9 +19,13 @@ import { WriteClock } from "./write-clock";
 /** A local write applied over a row. */
 interface LocalWrite {
   opId: string;
-  /** Writes apply in this order: `PendingMutation.queuedAt` for a queued
-   *  write, a `WriteClock` time for another write. */
+  /** Writes apply in `order`, then `seq`. `order` is
+   *  `PendingMutation.queuedAt` for a queued write, a `WriteClock` time
+   *  for another write. */
   order: number;
+  /** Set when the write is first applied, and kept when it is applied
+   *  again: equal orders apply in the order the writes were made. */
+  seq: number;
   kind: ClientChange["kind"];
   data?: Row;
   /** In the mutation queue. Other writes (a `useMutation` optimistic row)
@@ -53,6 +57,8 @@ export class LocalStore {
   /** `entity\u0000id` of rows with an acknowledged write still applied. */
   private ackedRows = new Set<string>();
   private unqueuedCount = 0;
+  /** Source of `LocalWrite.seq`. */
+  private writeSeq = 0;
   /**
    * `(entity, row_id) → deletedAt seq`. A row in this map has been
    * deleted; any insert/update event older than its tombstone seq is
@@ -247,19 +253,16 @@ export class LocalStore {
     if (!ws.some((w) => w.ackedSeq !== undefined)) this.ackedRows.delete(`${entity}\u0000${id}`);
   }
 
-  private addWrite(entity: string, id: string, write: LocalWrite): void {
+  private addWrite(entity: string, id: string, write: Omit<LocalWrite, "seq">): void {
     this.clock.observe(write.order);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
-    if (same !== -1 && ws[same]!.order === write.order) {
-      // Applied again at its time: it keeps its place among equal times.
-      ws[same] = write;
-    } else {
-      if (same !== -1) ws.splice(same, 1);
-      let at = ws.length;
-      while (at > 0 && ws[at - 1]!.order > write.order) at--;
-      ws.splice(at, 0, write);
-    }
+    const seq = same === -1 ? ++this.writeSeq : ws[same]!.seq;
+    if (same !== -1) ws.splice(same, 1);
+    const entry: LocalWrite = { ...write, seq };
+    let at = ws.length;
+    while (at > 0 && after(ws[at - 1]!, entry)) at--;
+    ws.splice(at, 0, entry);
     this.setWrites(entity, id, ws);
     this.refresh(entity, id);
     this.notify(entity);
@@ -268,13 +271,13 @@ export class LocalStore {
   /**
    * Show a queued write over its row. Applying the same op id again
    * replaces the earlier copy. Writes apply in queue order (`queuedAt`;
-   * without one, the next clock time).
+   * without one, the clock's time).
    */
   applyPendingWrite(m: QueuedWrite): void {
     const { entity, row_id: id, kind, data } = m.change;
     this.addWrite(entity, id, {
       opId: m.id,
-      order: m.queuedAt ?? this.clock.next(),
+      order: m.queuedAt ?? this.clock.now(),
       kind,
       ...(data ? { data } : {}),
       queued: true,
@@ -345,7 +348,7 @@ export class LocalStore {
   private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
     this.addWrite(entity, id, {
       opId: `local_${++this.unqueuedCount}`,
-      order: this.clock.next(),
+      order: this.clock.now(),
       kind,
       ...(data ? { data } : {}),
       queued: false,
@@ -787,4 +790,9 @@ export class LocalStore {
     this.tombstones.clear();
     this.notify();
   }
+}
+
+/** `a` applies after `b`. */
+function after(a: LocalWrite, b: LocalWrite): boolean {
+  return a.order > b.order || (a.order === b.order && a.seq > b.seq);
 }

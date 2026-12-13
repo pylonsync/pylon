@@ -25,9 +25,17 @@ public final class LocalStore: @unchecked Sendable {
     /// A local write applied over a row.
     private struct LocalWrite {
         var opId: String
-        /// Writes on a row apply in this order: `PendingMutation.queuedAt`
-        /// for a queued write, a `WriteClock` time for another write.
+        /// Writes apply in `order`, then `seq`. `order` is
+        /// `PendingMutation.queuedAt` for a queued write, a `WriteClock`
+        /// time for another write.
         var order: Double
+        /// Set when the write is first applied, and kept when it is applied
+        /// again: equal orders apply in the order the writes were made.
+        var seq: Int = 0
+
+        func applies(after other: LocalWrite) -> Bool {
+            order > other.order || (order == other.order && seq > other.seq)
+        }
         var kind: ChangeKind
         var data: Row?
         /// In the mutation queue. Other writes last until the row's next
@@ -47,6 +55,8 @@ public final class LocalStore: @unchecked Sendable {
     private var writes: [String: [String: [LocalWrite]]] = [:]
     /// Orders writes; the engine shares it with its mutation queue.
     private let clock: WriteClock
+    /// Source of `LocalWrite.seq`.
+    private var writeSeq = 0
     /// `entity -> row ids` with an acknowledged write, for `releaseAcked`.
     private var ackedRows: [String: Set<String>] = [:]
 
@@ -193,45 +203,46 @@ public final class LocalStore: @unchecked Sendable {
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
         clock.observe(write.order)
         var ws = writes[entity]?[id] ?? []
-        let same = ws.firstIndex(where: { $0.opId == write.opId })
-        if let same, ws[same].order == write.order {
-            // Applied again at its time: it keeps its place among equal times.
-            ws[same] = write
+        var entry = write
+        if let same = ws.firstIndex(where: { $0.opId == write.opId }) {
+            entry.seq = ws[same].seq
+            ws.remove(at: same)
         } else {
-            if let same { ws.remove(at: same) }
-            let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
-            ws.insert(write, at: at)
+            writeSeq += 1
+            entry.seq = writeSeq
         }
+        let at = ws.firstIndex(where: { $0.applies(after: entry) }) ?? ws.count
+        ws.insert(entry, at: at)
         setWritesLocked(entity: entity, id: id, ws)
         refreshLocked(entity: entity, id: id)
     }
 
     /// Show a queued write over its row. Writes apply in queue order
-    /// (`queuedAt`; without one, the next clock time). Applying the same op id again
+    /// (`queuedAt`; without one, the clock's time). Applying the same op id again
     /// replaces the earlier copy. Mirrors the TS `applyPendingWrite`.
     public func applyPendingWrite(opId: String, change: ClientChange, queuedAt: Double? = nil) {
         mutate {
             addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
-                opId: opId, order: queuedAt ?? clock.next(), kind: change.kind, data: change.data,
+                opId: opId, order: queuedAt ?? clock.now(), kind: change.kind, data: change.data,
                 queued: true, ackedSeq: nil))
         }
     }
 
-    /// Move writes outside the queue at or after `from` later by `by`: the
-    /// queue moved the writes made before its read by as much (see
-    /// `MutationQueue.takeReadShift`).
-    public func shiftUnqueued(from: Double, by: Double) {
+    /// Move writes outside the queue with an order in `from...until` later
+    /// by `by`: the queue moved the writes made before its read by as much
+    /// (see `MutationQueue.takeReadShift`). Writes made after the read
+    /// moved the clock (above `until`) stay.
+    public func shiftUnqueued(from: Double, until: Double, by: Double) {
         mutate {
+            func moves(_ w: LocalWrite) -> Bool { !w.queued && w.order >= from && w.order <= until }
             for (entity, rows) in writes {
-                for (id, ws) in rows where ws.contains(where: { !$0.queued && $0.order >= from }) {
+                for (id, ws) in rows where ws.contains(where: moves) {
                     var moved = ws.map { w -> LocalWrite in
                         var w = w
-                        if !w.queued && w.order >= from { w.order += by }
+                        if moves(w) { w.order += by }
                         return w
                     }
-                    moved = moved.enumerated()
-                        .sorted { ($0.element.order, $0.offset) < ($1.element.order, $1.offset) }
-                        .map(\.element)
+                    moved.sort { $1.applies(after: $0) }
                     for w in moved { clock.observe(w.order) }
                     setWritesLocked(entity: entity, id: id, moved)
                     refreshLocked(entity: entity, id: id)
@@ -311,7 +322,7 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
         addWriteLocked(entity: entity, id: id, LocalWrite(
-            opId: "local_\(UUID().uuidString)", order: clock.next(), kind: kind, data: data,
+            opId: "local_\(UUID().uuidString)", order: clock.now(), kind: kind, data: data,
             queued: false, ackedSeq: nil))
     }
 
