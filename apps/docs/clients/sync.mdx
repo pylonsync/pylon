@@ -222,7 +222,11 @@ createSyncEngine("https://your-app.com", {
 
 The engine sends the auth token via the `bearer.<percent-encoded-token>` Sec-WebSocket-Protocol subprotocol because browser WebSocket has no header API.
 
-Each text frame is a JSON `ChangeEvent`; binary frames go to whichever consumer registered via `engine.onBinaryFrame(handler)`. The Loro CRDT integration uses this for binary CRDT updates.
+Each text frame is a JSON `ChangeEvent` or a typed message (`{"type": ...}`); binary frames go to whichever consumer registered via `engine.onBinaryFrame(handler)`. The Loro CRDT integration uses this for binary CRDT updates.
+
+The first frame on every connection (WebSocket, SSE stream, or relay socket) is `{"type":"sync-ready"}`. The server sends it when the connection is registered for change fan-out, so every change committed after it reaches the connection. The engine holds the connection's changes until a pull that started after `sync-ready` has finished, then applies the held changes that the pull did not already deliver. A change committed between an earlier pull and the connection's registration therefore arrives through that pull. Against an older server that does not send `sync-ready`, the engine pulls after 2 seconds.
+
+The hold keeps at most 10,000 changes or 16 MiB. Past that, and after a text frame the engine cannot read, the engine applies no more live changes until a pull catches up.
 
 Reconnect uses full-jitter exponential backoff: `random(0, base * 2^attempts)`, capped at 30s. The backoff counter resets only after a connection has been stable for 5s, so an auth-failure-then-disconnect loop can't tight-loop reconnect.
 

@@ -2437,7 +2437,7 @@ export class SyncEngine {
   private static readonly CONNECTION_HOLD_MAX_EVENTS = 10_000;
   private static readonly CONNECTION_HOLD_MAX_BYTES = 16 * 1024 * 1024;
   /** How long a new connection waits for `sync-ready` before it pulls
-   *  anyway. Servers before 0.23 never send it. */
+   *  anyway. Older servers never send it. */
   private static readonly SYNC_READY_TIMEOUT_MS = 2_000;
 
   /** A socket opened: hold its frames, wait for `sync-ready`, then pull

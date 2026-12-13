@@ -127,9 +127,34 @@ final class AppLifecycleTests: XCTestCase {
         }
     }
 
+    /// An SSE stream that sends nothing until closed.
+    final class EventStream: PylonEventStream, @unchecked Sendable {
+        private let lock = NSLock()
+        private var closed = false
+        private let stream: AsyncThrowingStream<String, Error>
+        private let continuation: AsyncThrowingStream<String, Error>.Continuation
+        init() { (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream() }
+        var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
+        func connect() {}
+        func messages() -> AsyncThrowingStream<String, Error> { stream }
+        func close() {
+            lock.lock(); closed = true; lock.unlock()
+            continuation.finish()
+        }
+    }
+
+    final class EventStreams: @unchecked Sendable {
+        private let lock = NSLock()
+        private var opened: [EventStream] = []
+        var openCount: Int { lock.lock(); defer { lock.unlock() }; return opened.filter { !$0.isClosed }.count }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return opened.count }
+        func add(_ s: EventStream) { lock.lock(); opened.append(s); lock.unlock() }
+    }
+
     private func makeEngine(
         _ server: Server,
         _ sockets: Sockets,
+        streams: EventStreams = EventStreams(),
         reconnectBaseDelay: TimeInterval = 60,
         transport: SyncEngineConfig.TransportType = .websocket,
         pollInterval: TimeInterval = 1,
@@ -152,11 +177,21 @@ final class AppLifecycleTests: XCTestCase {
             reconnectBaseDelay: reconnectBaseDelay,
             followsAppLifecycle: false
         )
-        return await SyncEngine(config: cfg, client: client, persistence: persistence) { _, _ in
-            let socket = Socket()
-            sockets.add(socket)
-            return socket
-        }
+        return await SyncEngine(
+            config: cfg,
+            client: client,
+            persistence: persistence,
+            webSocketFactory: { _, _ in
+                let socket = Socket()
+                sockets.add(socket)
+                return socket
+            },
+            sseStreamFactory: { _, _ in
+                let stream = EventStream()
+                streams.add(stream)
+                return stream
+            }
+        )
     }
 
     private func waitUntil(
@@ -255,6 +290,28 @@ final class AppLifecycleTests: XCTestCase {
         ok = await engine.syncNow()
         XCTAssertFalse(ok, "a failed pull is reported")
         XCTAssertEqual(sockets.count, 1, "syncNow opens no socket in the background")
+        await engine.stop()
+    }
+
+    func testForegroundAndNetworkRecoveryLeaveOneSSEStreamOpen() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let streams = EventStreams()
+        let engine = await makeEngine(server, sockets, streams: streams, transport: .sse)
+        await engine.start()
+        await engine.enterBackground()
+        await server.closeGate()
+        let foreground = Task { await engine.enterForeground() }
+        try await waitUntil("the foreground pull starts") { await server.gatedPulls == 1 }
+        let network = Task { await engine.networkBecameAvailable() }
+        try await waitUntil("the recovery pull starts") { await server.gatedPulls == 2 }
+        await server.openOne()
+        await foreground.value
+        await server.openGate()
+        await network.value
+        XCTAssertEqual(streams.openCount, 1, "one live stream")
+        // One at start, one on return: recovery does not replace it.
+        XCTAssertEqual(streams.count, 2)
         await engine.stop()
     }
 

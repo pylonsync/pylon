@@ -9,18 +9,32 @@ import FoundationNetworking
 /// SSE spec. Mirror of the parser path in `connectSse()` in the TS
 /// engine — we keep it simple (no `event:` typing, no retry hints).
 public struct SSEParser {
-    private var buffer = ""
+    /// Bytes not yet ending in a blank line. Kept as bytes: a network
+    /// chunk can end inside a multibyte character.
+    private var buffer = Data()
 
     public init() {}
 
-    /// Append a chunk of UTF-8 text and return any complete events.
-    /// One event = one or more `data:` lines terminated by a blank line.
+    /// Append a chunk of text and return any complete events.
     public mutating func feed(_ chunk: String) -> [String] {
-        buffer += chunk
+        feed(Data(chunk.utf8))
+    }
+
+    /// Append a chunk of bytes and return any complete events. One event =
+    /// one or more `data:` lines terminated by a blank line. An event that
+    /// is not valid UTF-8 comes back as an empty string, which the engine
+    /// reports as an unreadable frame.
+    public mutating func feed(_ chunk: Data) -> [String] {
+        buffer.append(chunk)
         var events: [String] = []
-        while let range = buffer.range(of: "\n\n") {
-            let frame = buffer[buffer.startIndex..<range.lowerBound]
+        let separator = Data("\n\n".utf8)
+        while let range = buffer.range(of: separator) {
+            let bytes = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
             buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+            guard let frame = String(data: bytes, encoding: .utf8) else {
+                events.append("")
+                continue
+            }
             // Strip leading "data:" prefix on each line, trim, join with \n.
             let lines: [String] = frame
                 .split(separator: "\n", omittingEmptySubsequences: false)
@@ -47,11 +61,21 @@ public struct SSEParser {
 /// Open the stream with `connect()`. The `messages()` async stream yields
 /// one `String` per JSON event, mirroring the WebSocket text path so the
 /// engine can hand them to the same dispatcher.
-public final class SSEStream: @unchecked Sendable {
+public protocol PylonEventStream: AnyObject, Sendable {
+    func connect()
+    /// One string per event's `data:`. One consumer.
+    func messages() -> AsyncThrowingStream<String, Error>
+    func close()
+}
+
+public final class SSEStream: PylonEventStream, @unchecked Sendable {
     private let url: URL
     private let token: String?
     private let session: URLSession
     private var task: URLSessionDataTask?
+    /// Made with the stream, before any network I/O: an event that arrives
+    /// before the engine calls `messages()` is buffered, not dropped.
+    private let stream: AsyncThrowingStream<String, Error>
     private var continuation: AsyncThrowingStream<String, Error>.Continuation?
     private let lock = NSLock()
     private var parser = SSEParser()
@@ -64,6 +88,9 @@ public final class SSEStream: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = .infinity
         cfg.timeoutIntervalForResource = .infinity
         self.session = session ?? URLSession(configuration: cfg, delegate: nil, delegateQueue: nil)
+        let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+        self.stream = stream
+        self.continuation = continuation
     }
 
     public func connect() {
@@ -75,10 +102,9 @@ public final class SSEStream: @unchecked Sendable {
         }
         let delegate = SSEDelegate(onChunk: { [weak self] data in
             guard let self else { return }
-            guard let chunk = String(data: data, encoding: .utf8) else { return }
             let events: [String] = {
                 self.lock.lock(); defer { self.lock.unlock() }
-                return self.parser.feed(chunk)
+                return self.parser.feed(data)
             }()
             let cont = self.snapshotContinuation()
             for e in events { cont?.yield(e) }
@@ -102,11 +128,7 @@ public final class SSEStream: @unchecked Sendable {
     }
 
     public func messages() -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { cont in
-            self.lock.lock()
-            self.continuation = cont
-            self.lock.unlock()
-        }
+        stream
     }
 
     public func close() {

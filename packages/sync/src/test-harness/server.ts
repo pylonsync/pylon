@@ -577,8 +577,8 @@ export class TestServer {
     this.beforePullHook = hook;
   }
 
-  /** Send `sync-ready` once a socket is registered. Servers before
-   *  0.23 did not. */
+  /** Send `sync-ready` once a socket is registered. Older servers do
+   *  not. */
   sendsSyncReady = true;
   /** While set, a new socket opens but is not registered for fan-out
    *  (and gets no `sync-ready`) until the promise resolves. */

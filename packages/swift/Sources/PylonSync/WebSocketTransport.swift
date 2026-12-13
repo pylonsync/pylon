@@ -36,6 +36,9 @@ public final class URLSessionWebSocket: PylonWebSocket, @unchecked Sendable {
     private let token: String?
     private let session: URLSession
     private var task: URLSessionWebSocketTask?
+    /// Made with the socket, before any network I/O: a frame that arrives
+    /// before the engine calls `messages()` is buffered, not dropped.
+    private let stream: AsyncThrowingStream<WSMessage, Error>
     private var continuation: AsyncThrowingStream<WSMessage, Error>.Continuation?
     private let lock = NSLock()
 
@@ -43,6 +46,9 @@ public final class URLSessionWebSocket: PylonWebSocket, @unchecked Sendable {
         self.url = url
         self.token = token
         self.session = session
+        let (stream, continuation) = AsyncThrowingStream<WSMessage, Error>.makeStream()
+        self.stream = stream
+        self.continuation = continuation
     }
 
     public func connect() async throws {
@@ -77,12 +83,9 @@ public final class URLSessionWebSocket: PylonWebSocket, @unchecked Sendable {
         try await task.send(.data(binary))
     }
 
+    /// The socket's frames. One consumer.
     public func messages() -> AsyncThrowingStream<WSMessage, Error> {
-        AsyncThrowingStream { cont in
-            lock.lock()
-            self.continuation = cont
-            lock.unlock()
-        }
+        stream
     }
 
     public func close() {

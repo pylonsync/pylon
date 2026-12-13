@@ -112,6 +112,28 @@ public actor SyncEngine {
     nonisolated let lifecycleCounter = LifecycleCounter()
     /// Startup has read the saved cursor (or there is no persistence).
     private var persistenceLoaded = false
+
+    /// Live frames from the current connection, held from the moment it
+    /// opens until a pull that started after the server's `sync-ready`
+    /// frame has landed. The server sends `sync-ready` once the connection
+    /// gets every later change; a held frame applied after an earlier pull
+    /// could move the cursor past a change committed in between. Parity
+    /// with the TS `connectionHold`.
+    private struct ConnectionHold {
+        let generation: UInt64
+        var events: [ChangeEvent] = []
+        var bytes = 0
+        /// The hold passed its limit or saw an unreadable frame: catch up
+        /// through a pull instead of applying it.
+        var overflowed = false
+    }
+    private var connectionHold: ConnectionHold?
+    /// The current connection's wait for `sync-ready`.
+    private var syncReadyWaiter: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)?
+    private static let connectionHoldMaxEvents = 10_000
+    private static let connectionHoldMaxBytes = 16 * 1024 * 1024
+    /// Older servers never send `sync-ready`.
+    private static let syncReadyTimeoutNanos: UInt64 = 2_000_000_000
     /// `syncNow()` is running: a push does not start its own catch-up pull.
     private var syncNowInProgress = false
     /// The pending backoff reconnect. Cancelled when the transport closes
@@ -206,7 +228,7 @@ public actor SyncEngine {
     private var inFlightPush: Task<Void, Never>?
     private var stableTimer: Task<Void, Never>?
     private var persistence: SyncPersistence?
-    private var sseStream: SSEStream?
+    private var sseStream: PylonEventStream?
     private var sseTask: Task<Void, Never>?
     private var wsConnected = false
     /// Set when `/api/sync/relay-token` answers 404: the server does not
@@ -289,13 +311,16 @@ public actor SyncEngine {
 
     /// Optional WebSocket factory. Default is `URLSessionWebSocket`.
     private let webSocketFactory: @Sendable (URL, String?) -> PylonWebSocket
+    private let sseStreamFactory: @Sendable (URL, String?) -> PylonEventStream
 
     public init(
         config: SyncEngineConfig,
         client: PylonClient,
         persistence: SyncPersistence? = nil,
-        webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil
+        webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil,
+        sseStreamFactory: (@Sendable (URL, String?) -> PylonEventStream)? = nil
     ) async {
+        self.sseStreamFactory = sseStreamFactory ?? { url, token in SSEStream(url: url, token: token) }
         self.config = config
         self.client = client
         self.store = LocalStore()
@@ -511,6 +536,7 @@ public actor SyncEngine {
         // A connect attempt waiting on a token sees the new number and
         // opens nothing.
         transportGeneration &+= 1
+        closeConnection()
         ws?.close()
         ws = nil
         wsConnected = false
@@ -1320,6 +1346,7 @@ public actor SyncEngine {
             return
         }
         wsConnected = true
+        openConnection(generation: generation)
         // Sweep rows that changed while disconnected — the WS only delivers
         // LIVE events, so a delete/update that landed during the outage is
         // otherwise missed. Skip right after a cold snapshot (already
@@ -1360,6 +1387,7 @@ public actor SyncEngine {
     /// and does not schedule its own reconnect.
     private func cycleTransport() {
         guard running else { return }
+        closeConnection()
         switch config.transport {
         case .websocket:
             guard ws != nil else { return }
@@ -1408,6 +1436,7 @@ public actor SyncEngine {
         // the current generation drives a reconnect.
         guard generation == transportGeneration else { return }
         wsConnected = false
+        closeConnection()
         scheduleReconnect()
     }
 
@@ -1438,8 +1467,9 @@ public actor SyncEngine {
         guard current() else { return }
         sseTask?.cancel()
         sseStream?.close()
-        let stream = SSEStream(url: url, token: token)
+        let stream = sseStreamFactory(url, token)
         sseStream = stream
+        openConnection(generation: generation)
         stream.connect()
         if !lastPullStartedFromZero {
             Task { [weak self] in await self?.reconcile() }
@@ -1450,7 +1480,7 @@ public actor SyncEngine {
         }
     }
 
-    private func consumeSse(stream: SSEStream, generation: UInt64) async {
+    private func consumeSse(stream: PylonEventStream, generation: UInt64) async {
         do {
             for try await event in stream.messages() {
                 await handleTextFrame(event)
@@ -1460,9 +1490,91 @@ public actor SyncEngine {
         }
         guard generation == transportGeneration else { return }
         sseStream = nil
+        closeConnection()
         // Same exponential backoff as the WS path so SSE clients don't form
         // a second reconnect wave on server restart.
         scheduleReconnect()
+    }
+
+    // MARK: - Connection fence
+
+    /// A connection opened: hold its frames, wait for `sync-ready`, then
+    /// pull and release them.
+    private func openConnection(generation: UInt64) {
+        endSyncReadyWait()
+        connectionHold = ConnectionHold(generation: generation)
+        Task { [weak self] in await self?.runConnectionPull(generation: generation) }
+    }
+
+    /// The connection closed: drop the fence. Held events are above the
+    /// cursor; the next connection's pull delivers them.
+    private func closeConnection() {
+        connectionHold = nil
+        endSyncReadyWait()
+    }
+
+    private func endSyncReadyWait(generation: UInt64? = nil) {
+        guard let waiter = syncReadyWaiter else { return }
+        if let generation, waiter.generation != generation { return }
+        syncReadyWaiter = nil
+        waiter.continuation.resume()
+    }
+
+    private func runConnectionPull(generation: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            syncReadyWaiter = (generation, continuation)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: SyncEngine.syncReadyTimeoutNanos)
+                await self?.endSyncReadyWait(generation: generation)
+            }
+        }
+        guard connectionHold?.generation == generation else { return }
+        let ok = await pull()
+        // A newer connection owns the fence now.
+        guard let hold = connectionHold, hold.generation == generation else { return }
+        connectionHold = nil
+        if !ok {
+            // The pull's retry delivers the held events from the log.
+            catchUpRequired = true
+            return
+        }
+        if hold.overflowed {
+            catchUpRequired = true
+            await pull()
+            return
+        }
+        // Events the pull already applied are below the cursor and skipped.
+        for change in hold.events {
+            await applyLiveEvent(change)
+        }
+    }
+
+    /// Hold a live change while the connection is being set up. Returns
+    /// false when no fence is up.
+    private func holdForConnection(_ change: ChangeEvent, bytes: Int) -> Bool {
+        guard var hold = connectionHold else { return false }
+        if !hold.overflowed {
+            hold.events.append(change)
+            hold.bytes += bytes
+            if hold.events.count > SyncEngine.connectionHoldMaxEvents
+                || hold.bytes > SyncEngine.connectionHoldMaxBytes {
+                hold.overflowed = true
+                hold.events = []
+                hold.bytes = 0
+            }
+        }
+        connectionHold = hold
+        return true
+    }
+
+    /// A live frame could not be read. Later frames must not move the
+    /// cursor past it: stop applying them and catch up through a pull.
+    private func onMalformedFrame() {
+        connectionHold?.overflowed = true
+        catchUpRequired = true
+        if running, !suspended {
+            Task { [weak self] in await self?.pull() }
+        }
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —
@@ -1470,11 +1582,29 @@ public actor SyncEngine {
     func handleTextFrame(_ text: String) async {
         guard let data = text.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(WSEnvelope.self, from: data) else {
+            // A typed message whose fields have other shapes is skipped, as
+            // before. Anything else may be a change.
+            let object = text.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            let typed = (object as? [String: Any])?["type"] is String
+            if !typed || looksLikeChange(object) { onMalformedFrame() }
+            return
+        }
+        if parsed.type == "sync-ready" {
+            endSyncReadyWait()
+            return
+        }
+        // Change-shaped, but not a whole change; or neither a change nor a
+        // typed message.
+        if parsed.toChangeEvent() == nil,
+           (parsed.seq != nil && parsed.entity != nil && parsed.kind != nil) || parsed.type == nil {
+            onMalformedFrame()
             return
         }
         if let change = parsed.toChangeEvent() {
             // Reset fence (see `resetDepth`).
             if resetDepth > 0 { return }
+            // Connection fence (see `connectionHold`).
+            if holdForConnection(change, bytes: data.count) { return }
             // Pull fence: while a pull is in flight, hold live frames so
             // they can't advance the cursor past rows the pull hasn't
             // delivered yet (see `pullHold`). Replayed after the pull.
@@ -2005,6 +2135,12 @@ public actor SyncEngine {
 
 /// Internal type used to peek at WebSocket frames before deciding whether
 /// they're sync `ChangeEvent`s or control messages.
+/// A JSON object with a numeric `seq` and string `entity` and `kind`.
+private func looksLikeChange(_ object: Any?) -> Bool {
+    guard let dict = object as? [String: Any] else { return false }
+    return dict["seq"] is NSNumber && dict["entity"] is String && dict["kind"] is String
+}
+
 private struct WSEnvelope: Decodable {
     let seq: Int64?
     let entity: String?
