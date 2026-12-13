@@ -593,6 +593,71 @@ test("rolling back copies from the stored queue keeps rows the server sent", asy
   }
 });
 
+test("rolling back an insert and an update copied onto a server row restores the server row", async () => {
+  const { leader, followerMem, ctl, mem } = await followerOverStoredQueue();
+  mem.queued = [
+    STORED,
+    {
+      id: "op-edit",
+      change: { entity: "Workout", row_id: "w-off", kind: "update", data: { title: "Edited" }, op_id: "op-edit" },
+      status: "pending",
+      owner: null,
+      prevRow: { id: "w-off", title: "Offline" },
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ];
+  engine = makeEngine(followerMem);
+  try {
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-off", kind: "insert",
+      data: { id: "w-off", title: "From server" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    expect(engine.store.get("Workout", "w-off")).toMatchObject({ title: "Edited" });
+    ctl.failReads = true;
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-off")).toMatchObject({ title: "From server" });
+  } finally {
+    leader.stop();
+  }
+});
+
+test("a follower started again records its rows again before rolling back", async () => {
+  const { leader, followerMem, ctl, mem } = await followerOverStoredQueue();
+  mem.queued = [
+    {
+      id: "op-edit",
+      change: { entity: "Workout", row_id: "w-srv", kind: "update", data: { title: "Old local" }, op_id: "op-edit" },
+      status: "pending",
+      owner: null,
+      prevRow: { id: "w-srv", title: "Before" },
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ];
+  engine = makeEngine(followerMem);
+  try {
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-srv", kind: "insert",
+      data: { id: "w-srv", title: "Before" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    await engine.stop();
+    engine.store.applyChange({
+      seq: 5, entity: "Workout", row_id: "w-srv", kind: "update",
+      data: { id: "w-srv", title: "Server new" }, timestamp: "2026-01-01T00:00:01Z",
+    });
+    await engine.start();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Old local" });
+    ctl.failReads = true;
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Server new" });
+  } finally {
+    leader.stop();
+  }
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

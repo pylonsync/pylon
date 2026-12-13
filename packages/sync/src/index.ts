@@ -1037,6 +1037,7 @@ export class SyncEngine {
       refreshedBaseSeq,
       refreshedBaseEpoch,
       isAutoBase,
+      current,
     );
     const change = this.mutations.get(newId)!.change;
     if (kind === "insert") {
@@ -1105,28 +1106,35 @@ export class SyncEngine {
     // In queue order, the order the server gets them.
     for (const m of this.mutations.pending()) {
       const { entity, row_id: rowId, kind, data } = m.change;
-      let inserted = false;
+      if (this.mutations.isMirrored(m.id)) this.recordMirroredRow(entity, rowId);
       if (kind === "insert") {
         if (!this.store.get(entity, rowId)) {
           this.store.optimisticInsertWithId(entity, rowId, data ?? { id: rowId });
-          inserted = true;
         }
       } else if (kind === "update") {
         this.store.optimisticUpdate(entity, rowId, data ?? {});
       } else {
         this.store.optimisticDelete(entity, rowId);
       }
-      if (this.mutations.isMirrored(m.id) && !this.mirroredApplied.has(m.id)) {
-        this.mirroredApplied.set(m.id, { inserted, seq: this.store.rowSeq(entity, rowId) });
-      }
     }
   }
 
-  /** How this tab applied each copy shown from the stored queue: whether
-   *  it inserted the row, and the row's server seq then. `rollBackDropped`
-   *  undoes only what this tab did, and only while no server change for
-   *  the row has arrived since. */
-  private mirroredApplied = new Map<string, { inserted: boolean; seq: number | undefined }>();
+  /** Each row a copy from the stored queue changed: the row before this
+   *  tab first applied a copy to it (`null` when absent), and the row's
+   *  server seq then. `rollBackDropped` puts that row back, and only while
+   *  no server change for the row has arrived since. */
+  private mirroredRows = new Map<string, { entity: string; id: string; before: Row | null; seq: number | undefined }>();
+
+  /** Record the row before a copy is applied to it. A server change since
+   *  the last record makes the current row the one to go back to. */
+  private recordMirroredRow(entity: string, id: string): void {
+    const key = tableRowKey(entity, id);
+    const seq = this.store.rowSeq(entity, id);
+    const known = this.mirroredRows.get(key);
+    if (known && known.seq === seq) return;
+    const row = this.store.get(entity, id);
+    this.mirroredRows.set(key, { entity, id, before: row ? { ...row } : null, seq });
+  }
 
   /**
    * Mutate connection status + notify subscribers. Idempotent — same-
@@ -1275,6 +1283,7 @@ export class SyncEngine {
     // queue is read, so it cannot replace what another engine stored.
     this.mutations.holdSavesForStorage();
     this.mutations.resetReadFailure();
+    this.mirroredRows.clear();
     this.mutations.resume();
     this.queueStorage = null;
     if (shouldPersist) {
@@ -2027,23 +2036,18 @@ export class SyncEngine {
       // could not read: they stay stored for the next run.
       this.rollBackDropped(this.mutations.dropMirrored());
     }
-    this.mirroredApplied.clear();
+    this.mirroredRows.clear();
     this.reapplyPendingWrites();
   }
 
-  /** Undo the optimistic rows of writes taken out of the queue unsent,
-   *  newest first. */
+  /** Put back the rows that writes taken out of the queue unsent had
+   *  changed. The writes still queued are applied again after this. */
   private rollBackDropped(dropped: PendingMutation[]): void {
-    for (const m of dropped.reverse()) {
-      const applied = this.mirroredApplied.get(m.id);
-      this.mirroredApplied.delete(m.id);
-      const { entity, row_id: rowId, kind } = m.change;
-      if (!applied || this.store.rowSeq(entity, rowId) !== applied.seq) continue;
-      if (kind === "insert") {
-        if (applied.inserted) this.store.rollbackOptimisticInsert(entity, rowId);
-      } else if (m.prevRow !== undefined) {
-        this.store.restoreRow(entity, rowId, m.prevRow);
-      }
+    const rows = new Set(dropped.map((m) => tableRowKey(m.change.entity, m.change.row_id)));
+    for (const key of rows) {
+      const known = this.mirroredRows.get(key);
+      if (!known || this.store.rowSeq(known.entity, known.id) !== known.seq) continue;
+      this.store.restoreRow(known.entity, known.id, known.before);
     }
   }
 
@@ -6357,6 +6361,11 @@ const MIN_PULL_RETRY_MS = 250;
 /** How long a follower tab's insert/update/delete waits for the leader's
  *  verdict before it resolves as queued. */
 const FOLLOWER_OUTCOME_TIMEOUT_MS = 5_000;
+
+/** One key per row: entity and id, which cannot contain NUL. */
+function tableRowKey(entity: string, id: string): string {
+  return `${entity}\u0000${id}`;
+}
 
 /** A rejected write, as `mutations-failed` sends it to other tabs. */
 type WriteFailure = {

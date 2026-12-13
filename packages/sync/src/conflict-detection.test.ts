@@ -514,6 +514,52 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     await expect(engine.retryWrite(failed!.id, { title: "Fixed" })).resolves.toBeString();
   });
 
+  test("a guest's write retried after sign-in belongs to the account", async () => {
+    let currentUser = "guest_1";
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload(currentUser));
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      }
+      if (url.includes("/api/sync/push")) {
+        if (currentUser === "rep1" && init?.body && String(init.body).includes("Fixed")) {
+          return Promise.reject(new TypeError("network down"));
+        }
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        return jsonResponse({
+          applied: 0,
+          deduped: 0,
+          errors: ["invalid"],
+          results: [
+            {
+              op_id: c.op_id, entity: c.entity, row_id: c.row_id, kind: c.kind, status: "error",
+              error: { code: "VALIDATION", message: "title is required" },
+            },
+          ],
+          cursor: { last_seq: 0 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    engine = new SyncEngine({
+      baseUrl: "http://test.invalid",
+      transport: "poll",
+      pollInterval: 60_000,
+      persist: false,
+      multiTab: false,
+    });
+    await engine.start();
+    await engine.insert("Note", { title: "" }).catch(() => {});
+    const [failed] = engine.outbox().failed;
+    currentUser = "rep1";
+    await engine.notifySessionChanged();
+    const retried = await engine.retryWrite(failed!.id, { title: "Fixed" });
+    const queue = (engine as unknown as { mutations: { get(id: string): { owner?: string | null } | undefined } })
+      .mutations;
+    expect(queue.get(retried)?.owner).toBe("rep1");
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

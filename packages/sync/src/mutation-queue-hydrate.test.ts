@@ -450,6 +450,38 @@ test("a read from an earlier run that fails after a restart does not stop the ne
   expect(queue.storageRead()).toBe(true);
 });
 
+test("a restart does not undo a wipe whose save was still running", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  let gate: Promise<void> | null = null;
+  const backend: MutationQueuePersistence = {
+    ...disk.store,
+    saveChanges: async (upserts, removed) => {
+      if (gate) await gate;
+      await disk.store.saveChanges!(upserts, removed);
+    },
+  };
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  queue.add(change("a"));
+  await queue.saved();
+  let open!: () => void;
+  gate = new Promise<void>((r) => (open = r));
+  queue.clearAll();
+  await Promise.resolve();
+  // stop() then start() while the wipe's save runs.
+  queue.resetReadFailure();
+  open();
+  await queue.saved();
+  gate = null;
+  // Another engine stores a write after the wipe.
+  disk.stored.set("other", { id: "other", change: change("other"), status: "pending" });
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["other"]);
+});
+
 test("saves stay held for a new backend whose read failed", async () => {
   const disk = mapStore();
   const queue = new MutationQueue();

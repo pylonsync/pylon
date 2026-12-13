@@ -273,6 +273,9 @@ export class MutationQueue {
   /** A read of the stored queue failed this run. Later reads are skipped
    *  until a wipe saves (see `hydrate`). */
   private readFailed = false;
+  /** Bumped when the engine starts again: a read from an earlier run
+   *  does not count. Saves are not affected. */
+  private readGeneration = 0;
   /** `storedAll()` callers. */
   private storedWaiters: { ids: string[]; resolve: (stored: boolean) => void }[] = [];
 
@@ -374,7 +377,7 @@ export class MutationQueue {
    *  still running from the earlier run no longer counts. */
   resetReadFailure(): void {
     this.readFailed = false;
-    this.attachment += 1;
+    this.readGeneration += 1;
   }
 
   private holdsStored(ids: string[]): boolean {
@@ -449,6 +452,9 @@ export class MutationQueue {
     const persistence = this.persistence;
     if (!persistence) return settled;
     const attachment = this.attachment;
+    const generation = this.readGeneration;
+    // This read is still the current one: same backend, same run.
+    const current = () => this.attachment === attachment && this.readGeneration === generation;
     this.holdSavesForStorage();
     this.storage = "reading";
     try {
@@ -464,7 +470,7 @@ export class MutationQueue {
         if (!this.readFailed) {
           console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
         }
-        if (this.attachment === attachment) {
+        if (current()) {
           this.readFailed = true;
           this.storage = "unread";
           // Unread, the stored queue takes only a wipe.
@@ -474,8 +480,9 @@ export class MutationQueue {
         this.scheduleSave();
         return settled;
       }
-      // Detached during the read: another tab writes the stored queue.
-      if (this.attachment !== attachment) return settled;
+      // Detached during the read (another tab writes the stored queue),
+      // or the engine started again.
+      if (!current()) return settled;
       // The merged queue is in queue order (`queuedAt`), whatever order
       // the backend returns entries in. An entry stored without one (by
       // an older client) keeps its place after the stored entries before
@@ -518,7 +525,7 @@ export class MutationQueue {
       this.changed();
       return settled;
     } finally {
-      if (this.attachment === attachment) {
+      if (current()) {
         this.finishHydration?.();
         this.finishHydration = null;
         // No save follows the read: release callers waiting for one.
@@ -672,6 +679,7 @@ export class MutationQueue {
     baseSeq?: number | null,
     baseEpoch?: string | null,
     autoBaseSeq?: boolean,
+    owner?: string | null,
   ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
@@ -702,7 +710,10 @@ export class MutationQueue {
       createdAt: m.createdAt,
       queuedAt: this.nextQueuedAt(),
     };
-    if (m.owner !== undefined) entry.owner = m.owner;
+    // The replacement is the signed-in user's write (a guest's write
+    // retried after sign-in becomes the account's).
+    const nextOwner = owner !== undefined ? owner : m.owner;
+    if (nextOwner !== undefined) entry.owner = nextOwner;
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.delete(id);
     this.enqueue(entry);
