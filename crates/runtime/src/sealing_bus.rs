@@ -3,12 +3,20 @@
 //! relay bus in Durable Object storage, so an event leaves this machine
 //! as [`Runtime::seal_event`] writes it to the change log, and a peer
 //! opens it ([`Runtime::open_logged_event`]) before it logs or delivers it.
+//!
+//! A sealed event travels as a [`SEALED_CHANGE`] envelope. A machine on
+//! an earlier release ignores that kind, so during a rolling deploy it
+//! never takes ciphertext for a field value; it reads those events from
+//! the shared change log.
 
 use std::sync::{Arc, Weak};
 
 use pylon_cluster::{ClusterBus, Envelope, SubscriberHandler};
 
 use crate::Runtime;
+
+/// The envelope kind of a change event with sealed fields.
+pub const SEALED_CHANGE: &str = "change-sealed";
 
 pub struct SealingBus {
     inner: Arc<dyn ClusterBus>,
@@ -42,7 +50,10 @@ impl SealingBus {
             return Outgoing::Withheld;
         };
         match runtime.seal_event(&mut event) {
-            Ok(()) => Outgoing::Sealed(Envelope::change(&envelope.instance_id, &event)),
+            Ok(()) => Outgoing::Sealed(Envelope {
+                kind: SEALED_CHANGE.to_string(),
+                ..Envelope::change(&envelope.instance_id, &event)
+            }),
             Err(e) => {
                 tracing::error!(
                     "[cluster] change {} of {} not sent: {}",
@@ -56,10 +67,10 @@ impl SealingBus {
     }
 }
 
-/// Whether `envelope` is a change of an entity with encrypted fields,
-/// read without decoding the event.
+/// Whether `envelope` is a change (sealed or not) of an entity with
+/// encrypted fields, read without decoding the event.
 fn carries_sealed_fields(runtime: &Runtime, envelope: &Envelope) -> bool {
-    envelope.kind == "change"
+    (envelope.kind == "change" || envelope.kind == SEALED_CHANGE)
         && envelope
             .payload
             .get("entity")
@@ -99,7 +110,8 @@ impl ClusterBus for SealingBus {
             if !carries_sealed_fields(&runtime, &envelope) {
                 return handler(envelope);
             }
-            let Some(event) = envelope.as_change() else {
+            let Ok(event) = serde_json::from_value::<pylon_sync::ChangeEvent>(envelope.payload)
+            else {
                 return;
             };
             // An event that does not open is not delivered: read rules
@@ -212,10 +224,15 @@ mod tests {
         }));
 
         bus.publish(&change("Customer", "123-45-6789"));
+        assert_eq!(wire.carried.lock().unwrap()[0].kind, SEALED_CHANGE);
+        // A machine on an earlier release decodes changes with `as_change`,
+        // which does not take this kind.
+        assert!(wire.carried.lock().unwrap()[0].as_change().is_none());
         let carried = wire.carried.lock().unwrap()[0].payload.to_string();
         assert!(!carried.contains("123-45-6789"), "{carried}");
         assert!(carried.contains("enc:v2:"), "{carried}");
         assert!(carried.contains("Ann"), "{carried}");
+        // Subscribers get an ordinary change envelope.
         let event = received.lock().unwrap()[0].as_change().unwrap();
         assert_eq!(event.data.unwrap()["ssn"], "123-45-6789");
 
@@ -240,7 +257,9 @@ mod tests {
         let count = received.clone();
         bus.subscribe(Arc::new(move |_| *count.lock().unwrap() += 1));
         // Sealed by a machine with another key.
-        wire.publish(&change("Customer", "enc:v2:other:AAAA:BBBB"));
+        let mut sealed = change("Customer", "enc:v2:other:AAAA:BBBB");
+        sealed.kind = SEALED_CHANGE.into();
+        wire.publish(&sealed);
         assert_eq!(*received.lock().unwrap(), 0);
     }
 }
