@@ -43,11 +43,11 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
-    /// When the entry entered the queue, in ms since the epoch. Times rise
-    /// in queue order, and the store applies the writes in it. Missing on
-    /// entries queued by an older client; reading the stored queue gives
-    /// those (and any time at or before the entry ahead of it) a time just
-    /// after the entry ahead. Parity with TS `PendingMutation.queuedAt`.
+    /// When the entry entered the queue (a `WriteClock` time, ms since the
+    /// epoch). The queue is kept in this order, and the store applies the
+    /// writes in it. Missing on entries queued by an older client; reading
+    /// the stored queue gives those the time of the stored entry before
+    /// them. Parity with TS `PendingMutation.queuedAt`.
     public var queuedAt: Double?
     /// The row as the app showed it before the write, for update/delete.
     /// `nil` for inserts and for writes on a row that was not shown.
@@ -155,8 +155,12 @@ public actor MutationQueue {
     /// Call `hydrate()` once at startup, before adding writes: with a
     /// backend that only takes full snapshots, a save before the read
     /// replaces what is stored.
-    public init(persistence: MutationQueuePersistence? = nil) {
+    /// Gives queue times; the engine shares it with its store.
+    private let clock: WriteClock
+
+    public init(persistence: MutationQueuePersistence? = nil, clock: WriteClock = WriteClock()) {
         self.persistence = persistence
+        self.clock = clock
     }
 
     public func attachPersistence(_ p: MutationQueuePersistence) {
@@ -236,21 +240,21 @@ public actor MutationQueue {
             // Added before storage attached, or during the read.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
-        // Queue times rise in queue order. An entry without one (from an
-        // older client), or one at or before the entry ahead of it (the
-        // clock moved back between runs), takes the next time and is saved
-        // with it.
-        var previous = -Double.infinity
-        for i in merged.indices {
-            if let at = merged[i].queuedAt, at > previous {
-                previous = at
-                continue
+        // Queue order is queue-time order, as the store applies the writes.
+        // A stored entry without a time (from an older client) takes the
+        // time of the stored entry before it.
+        var previous: Double = 0
+        for i in merged.indices where stored.contains(merged[i].id) {
+            if let at = merged[i].queuedAt {
+                previous = max(previous, at)
+            } else {
+                merged[i].queuedAt = previous
             }
-            previous = previous == -.infinity ? 0 : previous.nextUp
-            merged[i].queuedAt = previous
-            mark(merged[i].id, merged[i])
         }
-        lastQueuedAt = max(lastQueuedAt, previous)
+        merged = merged.enumerated()
+            .sorted { ($0.element.queuedAt ?? 0, $0.offset) < ($1.element.queuedAt ?? 0, $1.offset) }
+            .map(\.element)
+        clock.observe(merged.map { $0.queuedAt ?? 0 }.max() ?? 0)
         queue = merged
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
@@ -297,7 +301,7 @@ public actor MutationQueue {
         var changeWithOp = change
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
-        entry.queuedAt = nextQueuedAt()
+        entry.queuedAt = clock.next()
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
@@ -311,14 +315,6 @@ public actor MutationQueue {
         onQueued?(entry)
         await flush(upserts: [entry])
         return id
-    }
-
-    private var lastQueuedAt: Double = 0
-
-    /// Now in ms, after every time handed out so far.
-    private func nextQueuedAt() -> Double {
-        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, lastQueuedAt.nextUp)
-        return lastQueuedAt
     }
 
     public func pending() -> [PendingMutation] {

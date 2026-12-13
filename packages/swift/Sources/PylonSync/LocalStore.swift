@@ -26,8 +26,7 @@ public final class LocalStore: @unchecked Sendable {
     private struct LocalWrite {
         var opId: String
         /// Writes on a row apply in this order: `PendingMutation.queuedAt`
-        /// for a queued write; for another write, the time it was made
-        /// (ms), and no earlier than any write before it.
+        /// for a queued write, a `WriteClock` time for another write.
         var order: Double
         var kind: ChangeKind
         var data: Row?
@@ -46,9 +45,8 @@ public final class LocalStore: @unchecked Sendable {
     private var tables: [String: [String: Row]] = [:]
     /// Local writes per row, sorted by `order`.
     private var writes: [String: [String: [LocalWrite]]] = [:]
-    /// The highest order handed to a write; writes outside the queue come
-    /// after it even when the clock moves back.
-    private var latestOrder: Double = 0
+    /// Orders writes; shared with the engine's mutation queue.
+    private let clock: WriteClock
     /// `entity -> row ids` with an acknowledged write, for `releaseAcked`.
     private var ackedRows: [String: Set<String>] = [:]
 
@@ -73,7 +71,9 @@ public final class LocalStore: @unchecked Sendable {
     /// row. Use to write through to SQLite or another durable store.
     public var persistFn: (@Sendable (ChangeEvent) async -> Void)?
 
-    public init() {}
+    public init(clock: WriteClock = WriteClock()) {
+        self.clock = clock
+    }
 
     private func withLock<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
@@ -191,7 +191,7 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
-        latestOrder = max(latestOrder, write.order)
+        clock.observe(write.order)
         var ws = (writes[entity]?[id] ?? []).filter { $0.opId != write.opId }
         let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
         ws.insert(write, at: at)
@@ -199,15 +199,13 @@ public final class LocalStore: @unchecked Sendable {
         refreshLocked(entity: entity, id: id)
     }
 
-    private static func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
-
     /// Show a queued write over its row. Writes apply in queue order
-    /// (`queuedAt`; without one, now). Applying the same op id again
+    /// (`queuedAt`; without one, the next clock time). Applying the same op id again
     /// replaces the earlier copy. Mirrors the TS `applyPendingWrite`.
     public func applyPendingWrite(opId: String, change: ClientChange, queuedAt: Double? = nil) {
         mutate {
             addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
-                opId: opId, order: queuedAt ?? Self.nowMs(), kind: change.kind, data: change.data,
+                opId: opId, order: queuedAt ?? clock.next(), kind: change.kind, data: change.data,
                 queued: true, ackedSeq: nil))
         }
     }
@@ -283,7 +281,7 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
         addWriteLocked(entity: entity, id: id, LocalWrite(
-            opId: "local_\(UUID().uuidString)", order: max(Self.nowMs(), latestOrder), kind: kind, data: data,
+            opId: "local_\(UUID().uuidString)", order: clock.next(), kind: kind, data: data,
             queued: false, ackedSeq: nil))
     }
 

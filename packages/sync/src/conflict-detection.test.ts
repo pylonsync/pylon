@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import {
   MutationRejectedError,
@@ -978,6 +978,24 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     });
     store.optimisticDelete("Note", "n1");
     expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("a queued delete after the clock moves back hides an optimistic row", async () => {
+    globalThis.fetch = (async (_input: RequestInfo | URL) => jsonResponse({ error: "offline" }, 503)) as typeof fetch;
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      store.optimisticInsertWithId("Note", "a", { title: "a" });
+      clock.mockReturnValue(now - 60_000);
+      store.optimisticInsertWithId("Note", "b", { title: "b" });
+      void engine.delete("Note", "b").catch(() => {});
+      await flushMicrotasks();
+      expect(store.get("Note", "b")).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("outbox hides another account's failed writes", async () => {

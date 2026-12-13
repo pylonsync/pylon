@@ -16,6 +16,7 @@ import {
   type TransportConfig,
 } from "./transport";
 import { LocalStore } from "./local-store";
+import { WriteClock } from "./write-clock";
 import {
   byCreatedAt,
   MutationQueue,
@@ -83,6 +84,7 @@ export {
 } from "./transport";
 export type { PylonRequestInit, TransportConfig } from "./transport";
 export { LocalStore } from "./local-store";
+export { WriteClock } from "./write-clock";
 export {
   MutationQueue,
   MutationRejectedError,
@@ -1136,8 +1138,10 @@ export class SyncEngine {
 
   constructor(config: SyncEngineConfig) {
     this.config = config;
-    this.store = new LocalStore();
-    this.mutations = new MutationQueue();
+    // One clock orders queued writes and writes outside the queue.
+    const clock = new WriteClock();
+    this.store = new LocalStore(clock);
+    this.mutations = new MutationQueue(undefined, clock);
     this.mutations.setChangeListener(() => this.store.notify(OUTBOX_CHANNEL));
     this.mutations.setStorageLostListener(() => this.onQueueStorageLost());
     this.uploads = new UploadManager(

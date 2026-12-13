@@ -10,6 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
+import { WriteClock } from "./write-clock";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -259,9 +260,6 @@ export class MutationQueue {
   private saveWaiters: { count: number; resolve: () => void }[] = [];
   /** `savedElsewhere()` callers, by op id. */
   private remoteSaveWaiters = new Map<string, (() => void)[]>();
-  /** The last queue time this queue gave out. Queue times never go back,
-   *  so entries made here keep the order they were made in. */
-  private lastQueuedAt = 0;
   /** At least the queue time of the last entry: an entry at or after it
    *  is appended without a search. */
   private tailQueuedAt = 0;
@@ -283,7 +281,11 @@ export class MutationQueue {
   /** Call `hydrate()` once at startup, before adding writes: with a
    *  backend that only takes full snapshots, a save before the read
    *  replaces what is stored. */
-  constructor(persistence?: MutationQueuePersistence) {
+  /** `clock` gives queue times; the engine shares it with its store. */
+  constructor(
+    persistence?: MutationQueuePersistence,
+    private readonly clock: WriteClock = new WriteClock(),
+  ) {
     this.persistence = persistence;
     // The caller owns the order: writes before `hydrate()` save at once.
     if (persistence) this.storage = "read";
@@ -522,7 +524,7 @@ export class MutationQueue {
       }
       merged.sort((x, y) => x.at - y.at);
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
-      this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
+      this.clock.observe(latest);
       this.tailQueuedAt = merged.at(-1)?.at ?? 0;
       // Copies of stored entries are this queue's own entries now.
       this.mirrored.clear();
@@ -571,7 +573,7 @@ export class MutationQueue {
       status: "pending",
       prevRow,
       createdAt: createdAt ?? Date.now(),
-      queuedAt: queuedAt ?? this.nextQueuedAt(),
+      queuedAt: queuedAt ?? this.clock.next(),
     };
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
@@ -606,6 +608,7 @@ export class MutationQueue {
   /** Put an entry in its place in queue order. */
   private enqueue(entry: PendingMutation): void {
     const at = queueTime(entry);
+    this.clock.observe(at);
     if (at >= this.tailQueuedAt) {
       this.queue.set(entry.id, entry);
       this.tailQueuedAt = at;
@@ -622,11 +625,6 @@ export class MutationQueue {
     this.queue = new Map(entries.map((m) => [m.id, m]));
   }
 
-  /** A queue time after every one this queue gave out before. */
-  private nextQueuedAt(): number {
-    this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt);
-    return this.lastQueuedAt;
-  }
 
   /** Pending entries a follower forwards to the leader: those it made,
    *  not the ones it copied from the stored queue, which the leader reads
@@ -709,7 +707,7 @@ export class MutationQueue {
       status: "pending",
       prevRow,
       createdAt: m.createdAt,
-      queuedAt: this.nextQueuedAt(),
+      queuedAt: this.clock.next(),
     };
     // The replacement is the signed-in user's write (a guest's write
     // retried after sign-in becomes the account's).

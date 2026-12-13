@@ -343,8 +343,10 @@ public actor SyncEngine {
         self.sseStreamFactory = sseStreamFactory ?? { url, token in SSEStream(url: url, token: token) }
         self.config = config
         self.client = client
-        self.store = LocalStore()
-        self.mutations = MutationQueue()
+        // One clock orders queued writes and writes outside the queue.
+        let clock = WriteClock()
+        self.store = LocalStore(clock: clock)
+        self.mutations = MutationQueue(clock: clock)
         self.persistence = persistence
         self.webSocketFactory = webSocketFactory ?? { url, token in
             URLSessionWebSocket(url: url, token: token)

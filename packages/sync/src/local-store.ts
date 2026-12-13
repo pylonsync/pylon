@@ -14,13 +14,13 @@
 // ---------------------------------------------------------------------------
 
 import type { ChangeEvent, ClientChange, Row } from "./types";
+import { WriteClock } from "./write-clock";
 
 /** A local write applied over a row. */
 interface LocalWrite {
   opId: string;
   /** Writes apply in this order: `PendingMutation.queuedAt` for a queued
-   *  write; for another write, the time it was made (ms), and no earlier
-   *  than any write before it. */
+   *  write, a `WriteClock` time for another write. */
   order: number;
   kind: ClientChange["kind"];
   data?: Row;
@@ -40,6 +40,9 @@ export interface QueuedWrite {
 }
 
 export class LocalStore {
+  /** Orders writes; shared with the engine's mutation queue. */
+  constructor(private readonly clock: WriteClock = new WriteClock()) {}
+
   /** Server rows. */
   private server: Map<string, Map<string, Row>> = new Map();
   /** Rows as readers see them: the server row with its local writes. A row
@@ -244,12 +247,8 @@ export class LocalStore {
     if (!ws.some((w) => w.ackedSeq !== undefined)) this.ackedRows.delete(`${entity}\u0000${id}`);
   }
 
-  /** The highest order handed to a write; writes outside the queue come
-   *  after it even when the clock moves back. */
-  private latestOrder = 0;
-
   private addWrite(entity: string, id: string, write: LocalWrite): void {
-    this.latestOrder = Math.max(this.latestOrder, write.order);
+    this.clock.observe(write.order);
     const ws = (this.writesOn(entity, id) ?? []).filter((w) => w.opId !== write.opId);
     let at = ws.length;
     while (at > 0 && ws[at - 1]!.order > write.order) at--;
@@ -262,13 +261,13 @@ export class LocalStore {
   /**
    * Show a queued write over its row. Applying the same op id again
    * replaces the earlier copy. Writes apply in queue order (`queuedAt`;
-   * without one, now).
+   * without one, the next clock time).
    */
   applyPendingWrite(m: QueuedWrite): void {
     const { entity, row_id: id, kind, data } = m.change;
     this.addWrite(entity, id, {
       opId: m.id,
-      order: m.queuedAt ?? Date.now(),
+      order: m.queuedAt ?? this.clock.next(),
       kind,
       ...(data ? { data } : {}),
       queued: true,
@@ -339,7 +338,7 @@ export class LocalStore {
   private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
     this.addWrite(entity, id, {
       opId: `local_${++this.unqueuedCount}`,
-      order: Math.max(Date.now(), this.latestOrder),
+      order: this.clock.next(),
       kind,
       ...(data ? { data } : {}),
       queued: false,
