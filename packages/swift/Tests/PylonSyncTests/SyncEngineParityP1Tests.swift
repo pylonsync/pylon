@@ -437,6 +437,17 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "writes outside the queue go after a queued write timed
+    /// ahead of the clock".
+    func testUnqueuedWritesGoAfterAQueuedWriteAheadOfTheClock() {
+        let store = LocalStore()
+        store.applyPendingWrite(
+            opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "queued"]),
+            queuedAt: Date().timeIntervalSince1970 * 1000 + 5 * 60_000)
+        store.optimisticDelete("Note", id: "n1")
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// A reconcile whose fetch ran out of pages removes no row. Parity with
     /// the TS truncated fetch.
     func testATruncatedReconcileRemovesNoRow() async throws {

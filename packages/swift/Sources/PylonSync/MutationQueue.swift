@@ -43,11 +43,11 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
-    /// When the entry entered the queue, in ms since the epoch. The queue
-    /// is kept in this order, and the store applies the writes in it.
-    /// Missing on entries queued by an older client; reading the stored
-    /// queue gives those the time of the stored entry before them. Parity
-    /// with TS `PendingMutation.queuedAt`.
+    /// When the entry entered the queue, in ms since the epoch. Times rise
+    /// in queue order, and the store applies the writes in it. Missing on
+    /// entries queued by an older client; reading the stored queue gives
+    /// those (and any time at or before the entry ahead of it) a time just
+    /// after the entry ahead. Parity with TS `PendingMutation.queuedAt`.
     public var queuedAt: Double?
     /// The row as the app showed it before the write, for update/delete.
     /// `nil` for inserts and for writes on a row that was not shown.
@@ -225,22 +225,32 @@ public actor MutationQueue {
         for m in queue where live[m.id] == nil { live[m.id] = m }
         var merged: [PendingMutation] = []
         var seen = Set<String>()
-        var latest: Double = 0
         for m in loaded where seen.insert(m.id).inserted {
             let current = live[m.id]
             // Removed here while saves were held: the next save deletes it.
             if current == nil, dirty[m.id] != nil { continue }
-            var entry = current ?? m
-            if entry.queuedAt == nil { entry.queuedAt = latest }
-            latest = max(latest, entry.queuedAt ?? 0)
-            merged.append(entry)
+            merged.append(current ?? m)
         }
-        lastQueuedAt = max(lastQueuedAt, latest)
         for m in queue where seen.insert(m.id).inserted {
             merged.append(m)
             // Added before storage attached, or during the read.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
+        // Queue times rise in queue order. An entry without one (from an
+        // older client), or one at or before the entry ahead of it (the
+        // clock moved back between runs), takes the next time and is saved
+        // with it.
+        var previous = -Double.infinity
+        for i in merged.indices {
+            if let at = merged[i].queuedAt, at > previous {
+                previous = at
+                continue
+            }
+            previous = previous == -.infinity ? 0 : previous.nextUp
+            merged[i].queuedAt = previous
+            mark(merged[i].id, merged[i])
+        }
+        lastQueuedAt = max(lastQueuedAt, previous)
         queue = merged
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.

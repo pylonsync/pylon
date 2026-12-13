@@ -26,7 +26,8 @@ public final class LocalStore: @unchecked Sendable {
     private struct LocalWrite {
         var opId: String
         /// Writes on a row apply in this order: `PendingMutation.queuedAt`
-        /// for a queued write, the time it was made (ms) for another write.
+        /// for a queued write; for another write, the time it was made
+        /// (ms), and no earlier than any write before it.
         var order: Double
         var kind: ChangeKind
         var data: Row?
@@ -45,6 +46,9 @@ public final class LocalStore: @unchecked Sendable {
     private var tables: [String: [String: Row]] = [:]
     /// Local writes per row, sorted by `order`.
     private var writes: [String: [String: [LocalWrite]]] = [:]
+    /// The highest order handed to a write; writes outside the queue come
+    /// after it even when the clock moves back.
+    private var latestOrder: Double = 0
     /// `entity -> row ids` with an acknowledged write, for `releaseAcked`.
     private var ackedRows: [String: Set<String>] = [:]
 
@@ -187,6 +191,7 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
+        latestOrder = max(latestOrder, write.order)
         var ws = (writes[entity]?[id] ?? []).filter { $0.opId != write.opId }
         let at = ws.firstIndex(where: { $0.order > write.order }) ?? ws.count
         ws.insert(write, at: at)
@@ -278,7 +283,7 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
         addWriteLocked(entity: entity, id: id, LocalWrite(
-            opId: "local_\(UUID().uuidString)", order: Self.nowMs(), kind: kind, data: data,
+            opId: "local_\(UUID().uuidString)", order: max(Self.nowMs(), latestOrder), kind: kind, data: data,
             queued: false, ackedSeq: nil))
     }
 

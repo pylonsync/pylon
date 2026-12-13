@@ -552,7 +552,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     }
 
     /// Writes get increasing queue times; a stored entry without one
-    /// takes the time of the stored entry before it.
+    /// takes a time just after the stored entry before it.
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -564,11 +564,33 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
-        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.0"])
+        XCTAssertEqual(Array(times.prefix(2)), ["legacy0=0.0", "timed=100.0"])
+        let legacy = await queue.pending()[2].queuedAt!
+        XCTAssertEqual(legacy, 100.0.nextUp)
         let all = await queue.pending()
         let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
         XCTAssertGreaterThan(ta, 100)
         XCTAssertGreaterThan(tb, ta)
+    }
+
+    /// A write made before the read with a time before a stored entry's
+    /// (the clock moved back) gets a later time, saved with it.
+    func testQueueTimesRiseAfterTheClockMovesBack() async throws {
+        var ahead = stored("ahead")
+        ahead.queuedAt = Date().timeIntervalSince1970 * 1000 + 5 * 60_000
+        let disk = GatedSnapshotStore([ahead])
+        await disk.release()
+        let queue = MutationQueue()
+        let live = await queue.add(change("live"))
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let entries = await queue.pending()
+        let times = entries.map { $0.queuedAt! }
+        XCTAssertEqual(entries.map(\.id), ["ahead", live])
+        XCTAssertGreaterThan(times[1], times[0])
+        let savedEntries = await disk.stored
+        let saved = savedEntries.first { $0.id == live }?.queuedAt
+        XCTAssertEqual(saved, times[1])
     }
 
     func testTwoFailedWipesStillRemoveTheFirstWipesEntries() async throws {

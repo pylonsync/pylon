@@ -19,7 +19,8 @@ import type { ChangeEvent, ClientChange, Row } from "./types";
 interface LocalWrite {
   opId: string;
   /** Writes apply in this order: `PendingMutation.queuedAt` for a queued
-   *  write, the time it was made (ms) for another write. */
+   *  write; for another write, the time it was made (ms), and no earlier
+   *  than any write before it. */
   order: number;
   kind: ClientChange["kind"];
   data?: Row;
@@ -243,7 +244,12 @@ export class LocalStore {
     if (!ws.some((w) => w.ackedSeq !== undefined)) this.ackedRows.delete(`${entity}\u0000${id}`);
   }
 
+  /** The highest order handed to a write; writes outside the queue come
+   *  after it even when the clock moves back. */
+  private latestOrder = 0;
+
   private addWrite(entity: string, id: string, write: LocalWrite): void {
+    this.latestOrder = Math.max(this.latestOrder, write.order);
     const ws = (this.writesOn(entity, id) ?? []).filter((w) => w.opId !== write.opId);
     let at = ws.length;
     while (at > 0 && ws[at - 1]!.order > write.order) at--;
@@ -329,12 +335,11 @@ export class LocalStore {
     this.setWrites(entity, id, ws.filter((w) => w.queued));
   }
 
-  /** Add a write outside the mutation queue, ordered by the time it was
-   *  made. */
+  /** Add a write outside the mutation queue, after every write so far. */
   private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
     this.addWrite(entity, id, {
       opId: `local_${++this.unqueuedCount}`,
-      order: Date.now(),
+      order: Math.max(Date.now(), this.latestOrder),
       kind,
       ...(data ? { data } : {}),
       queued: false,
