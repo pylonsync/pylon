@@ -87,6 +87,41 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
     }
 
+    /// Parity with "a rejected edit leaves the fields the server changed
+    /// while it was in flight".
+    func testARebaseKeepsServerFieldsChangedAfterTheEdit() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "done": false]))
+        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
+        store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": true]))
+        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: []))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "done": true])
+    }
+
+    /// Parity with "a rejected delete brings back the row as the server
+    /// changed it while the delete was in flight".
+    func testARebaseOfADeleteBringsBackTheServersRow() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a"]))
+        store.optimisticDelete("Note", id: "n1")
+        store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["title": "b"]))
+        XCTAssertNil(store.get("Note", id: "n1"))
+        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: []))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "b"])
+    }
+
+    /// Parity with "a rejected edit keeps the other edits on the row still
+    /// pending".
+    func testARebaseKeepsTheOtherPendingEdits() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "a", "body": "x"]))
+        store.optimisticUpdate("Note", id: "n1", ["title": "mine"])
+        store.optimisticUpdate("Note", id: "n1", ["body": "y"])
+        let second = ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["body": "y"])
+        XCTAssertTrue(store.rebaseRow("Note", id: "n1", pending: [second]))
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "body": "y"])
+    }
+
     func testTombstoneBlocksStaleResurrect() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .delete))

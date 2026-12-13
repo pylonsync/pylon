@@ -688,6 +688,116 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toMatchObject({ title: "re-created" });
   });
 
+  /** An engine whose push waits for `release()` and then rejects every
+   *  write with `code`. Returns the pushed changes. */
+  async function rejectingEngine(code: string, opts: { conflictDetection?: boolean } = {}) {
+    let release!: () => void;
+    const pushed: ClientChange[] = [];
+    let hold = true;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/auth/me")) return jsonResponse(sessionPayload("u1"));
+      if (url.includes("/api/sync/pull")) return jsonResponse({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        const c = (JSON.parse(String(init?.body ?? "{}")) as { changes: ClientChange[] }).changes[0]!;
+        pushed.push(c);
+        if (hold) await new Promise<void>((r) => (release = r));
+        return jsonResponse({
+          applied: 0, deduped: 0, errors: [`${c.kind} ${c.entity}/${c.row_id}: rejected`],
+          results: [{
+            op_id: c.op_id, entity: c.entity, row_id: c.row_id, kind: c.kind, status: "error",
+            error: { code, message: "rejected" },
+          }],
+          cursor: { last_seq: 0 },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    const e = new SyncEngine({
+      baseUrl: "http://test.invalid", transport: "poll", pollInterval: 60_000,
+      persist: false, multiTab: false, conflictDetection: opts.conflictDetection ?? false,
+    });
+    await e.start();
+    return {
+      e,
+      pushed,
+      noHold: () => { hold = false; },
+      release: async () => {
+        for (let i = 0; i < 100 && !release; i++) await flushMicrotasks();
+        release();
+      },
+    };
+  }
+
+  test("a rejected edit leaves the fields the server changed while it was in flight", async () => {
+    const r = await rejectingEngine("FORBIDDEN");
+    engine = r.e;
+    engine.store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", done: false }, timestamp: "" });
+    const updating = engine.update("Note", "n1", { title: "mine" }).catch(() => {});
+    engine.store.applyChange({ seq: 2, entity: "Note", row_id: "n1", kind: "update", data: { done: true }, timestamp: "" });
+    await r.release();
+    await updating;
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "a", done: true });
+  });
+
+  test("a rejected delete brings back the row as the server changed it while the delete was in flight", async () => {
+    const r = await rejectingEngine("FORBIDDEN");
+    engine = r.e;
+    engine.store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "" });
+    const deleting = engine.delete("Note", "n1").catch(() => {});
+    engine.store.applyChange({ seq: 2, entity: "Note", row_id: "n1", kind: "update", data: { title: "b" }, timestamp: "" });
+    expect(engine.store.get("Note", "n1")).toBeFalsy();
+    await r.release();
+    await deleting;
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "b" });
+  });
+
+  test("a rejected edit keeps the other edits on the row still pending", async () => {
+    const r = await rejectingEngine("FORBIDDEN");
+    engine = r.e;
+    engine.store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a", body: "x" }, timestamp: "" });
+    const first = engine.update("Note", "n1", { title: "mine" }).catch(() => {});
+    for (let i = 0; i < 100 && r.pushed.length === 0; i++) await flushMicrotasks();
+    const second = engine.update("Note", "n1", { body: "y" }).catch(() => {});
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "mine", body: "y" });
+    r.noHold();
+    await r.release();
+    await first;
+    expect(engine.store.get("Note", "n1")).toMatchObject({ title: "a" });
+    await second;
+  });
+
+  test("a conflict snapshot at the seq of a server delete does not bring the row back", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "" });
+    store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
+    expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "stale" }, 5)).toBe(false);
+    expect(store.get("Note", "n1")).toBeFalsy();
+  });
+
+  test("subscribers see a conflict snapshot's seq when they are notified", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "" });
+    let seen: number | undefined;
+    store.subscribe(() => { seen = store.serverSeq("Note", "n1"); }, "Note");
+    store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "server" }, 7);
+    expect(seen).toBe(7);
+  });
+
+  test("a retry after a rejection uses the seq of the last reconcile as its base", async () => {
+    const r = await rejectingEngine("VALIDATION", { conflictDetection: true });
+    engine = r.e;
+    r.noHold();
+    engine.store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "a" }, timestamp: "" });
+    engine.store.applyReconcileInMemory("Note", [{ id: "n1", title: "a" }], [], 10);
+    await engine.update("Note", "n1", { title: "" }).catch(() => {});
+    const failed = engine.outbox().failed[0]!;
+    await engine.retryWrite(failed.id, { title: "fixed" }).catch(() => {});
+    expect(r.pushed.at(-1)!.base_seq).toBe(10);
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

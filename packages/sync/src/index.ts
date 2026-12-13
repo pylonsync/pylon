@@ -1020,12 +1020,13 @@ export class SyncEngine {
           refreshedBaseSeq =
             m.serverRow !== undefined
               ? m.serverSeq
-              : (this.store.rowSeq(entity, rowId) ??
-                m.change.base_seq ??
-                this.cursor.last_seq);
+              : this.store.serverSeq(entity, rowId) ||
+                (m.change.base_seq ?? this.cursor.last_seq);
         } else {
+          // The latest server version of the row this tab saw, from a
+          // change event or a reconcile (0 = none seen).
           refreshedBaseSeq =
-            this.store.rowSeq(entity, rowId) ?? this.cursor.last_seq;
+            this.store.serverSeq(entity, rowId) || this.cursor.last_seq;
         }
         refreshedBaseEpoch = this.logEpoch;
         isAutoBase = Boolean(this.config.conflictDetection);
@@ -1104,6 +1105,30 @@ export class SyncEngine {
    *  written offline vanished from the screen on reload (it was still
    *  queued and still reached the server later). Oldest first, so an
    *  update of a row inserted offline finds the row. */
+  /** The changes of the pending writes on `m`'s row other than `m`, in
+   *  queue order. */
+  private otherPendingOnRow(m: PendingMutation): ClientChange[] {
+    const { entity, row_id } = m.change;
+    return this.mutations
+      .pending()
+      .filter((p) => p.id !== m.id && p.change.entity === entity && p.change.row_id === row_id)
+      .map((p) => p.change);
+  }
+
+  /** After writes are applied: rows with no pending write left stop
+   *  keeping their server version. */
+  private settleRows(opIds: string[]): void {
+    const pending = new Set(
+      this.mutations.pending().map((p) => `${p.change.entity}/${p.change.row_id}`),
+    );
+    for (const id of opIds) {
+      const m = this.mutations.get(id);
+      if (!m) continue;
+      const { entity, row_id } = m.change;
+      if (!pending.has(`${entity}/${row_id}`)) this.store.settleRow(entity, row_id);
+    }
+  }
+
   private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
     // In queue order, the order the server gets them.
     for (const m of pending) {
@@ -1721,6 +1746,7 @@ export class SyncEngine {
       },
       onMutationsAcked: (opIds: string[], deletes: ConfirmedDelete[] = []) => {
         this.mutations.markAppliedMany(opIds);
+        this.settleRows(opIds);
         this.mutations.clear();
         this.confirmDeletes(deletes);
       },
@@ -2084,6 +2110,7 @@ export class SyncEngine {
     }
     if (acked.length > 0) {
       this.mutations.markAppliedMany(acked);
+      this.settleRows(acked);
       this.mutations.clear();
       this.broadcastToTabs({ type: "mutations-acked", opIds: acked });
     }
@@ -5137,6 +5164,7 @@ export class SyncEngine {
       }
 
       this.mutations.markAppliedMany(appliedIds);
+      this.settleRows(appliedIds);
       this.confirmDeletes(confirmedDeletes);
       // Compose consecutive dependent same-row acknowledgements so if a push
       // commits e1 (base 10 → seq 11) and e2 (base 10 → seq 12), a third edit
@@ -5465,6 +5493,10 @@ export class SyncEngine {
             meta.serverSeq,
           );
         }
+        this.store.rebaseRow(entity, row_id, this.otherPendingOnRow(m));
+      } else if (this.store.rebaseRow(entity, row_id, this.otherPendingOnRow(m))) {
+        // Rebuilt from the server's version of the row and the writes on
+        // it still pending.
       } else if (m.prevRow !== undefined) {
         // Guard rollback against overwriting a fresher live update that arrived
         // while this rejected push was in flight (e.g. a conflict where the

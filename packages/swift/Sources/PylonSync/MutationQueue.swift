@@ -303,6 +303,13 @@ public actor MutationQueue {
 
     public func all() -> [PendingMutation] { queue }
 
+    /// Whether any write on this row is still waiting for the server.
+    public func hasPendingWrite(entity: String, rowId: String) -> Bool {
+        queue.contains {
+            $0.status == .pending && $0.change.entity == entity && $0.change.row_id == rowId
+        }
+    }
+
     /// Whether a delete of this row is still waiting for the server.
     public func hasPendingDelete(entity: String, rowId: String) -> Bool {
         queue.contains {

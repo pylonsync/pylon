@@ -1145,6 +1145,7 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
+                        await settleRow(of: m)
                         // At once: a live insert of the id that arrives while
                         // the rest of the batch settles must not meet the guard.
                         if m.change.kind == .delete, let seq = r.seq {
@@ -1166,6 +1167,7 @@ public actor SyncEngine {
                 for (i, m) in pending.enumerated() {
                     if i < resp.applied {
                         await mutations.markApplied(m.id)
+                        await settleRow(of: m)
                     } else if i - resp.applied < resp.errors.count {
                         await failPushedMutation(m, error: resp.errors[i - resp.applied])
                     } else {
@@ -1269,12 +1271,28 @@ public actor SyncEngine {
         for m in pending { await mutations.settleQueued(m.id) }
     }
 
+    /// After a write is applied: a row with no pending write left stops
+    /// keeping its server version. Mirrors the TS `settleRows`.
+    private func settleRow(of m: PendingMutation) async {
+        let entity = m.change.entity, rowId = m.change.row_id
+        if !(await mutations.hasPendingWrite(entity: entity, rowId: rowId)) {
+            store.settleRow(entity, id: rowId)
+        }
+    }
+
     private func failPushedMutation(_ m: PendingMutation, error: String, code: String? = nil) async {
         switch m.change.kind {
         case .insert:
             store.rollbackOptimisticInsert(m.change.entity, id: m.change.row_id)
         case .update, .delete:
-            store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow, prevSeq: m.prevSeq)
+            // Rebuilt from the server's version of the row and the writes on
+            // it still pending; without one, from the write's snapshot.
+            let others = await mutations.pending()
+                .filter { $0.id != m.id && $0.change.entity == m.change.entity && $0.change.row_id == m.change.row_id }
+                .map(\.change)
+            if !store.rebaseRow(m.change.entity, id: m.change.row_id, pending: others) {
+                store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow, prevSeq: m.prevSeq)
+            }
         }
         await mutations.markFailed(m.id, error: error, code: code)
     }

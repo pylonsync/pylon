@@ -119,6 +119,100 @@ public final class LocalStore: @unchecked Sendable {
     /// TS `rowSeqs`.
     private var rowSeqs: [String: [String: Int64]] = [:]
 
+    /// The server's version of each row that has a local write on it
+    /// (`.some(nil)` = the server has no such row). Set by the first
+    /// optimistic write to a row; server changes to the row update it, even
+    /// while a pending delete hides the row. A rejected write rebuilds the
+    /// row from it (`rebaseRow`). Dropped once no write on the row is
+    /// pending. Mirrors the TS `serverRows`.
+    private var serverRows: [String: [String: Row?]] = [:]
+
+    private func keepServerRowLocked(entity: String, id: String) {
+        if serverRows[entity]?[id] != nil { return }
+        serverRows[entity, default: [:]][id] = .some(tables[entity]?[id])
+    }
+
+    private func setServerRowLocked(entity: String, id: String, row: Row?) {
+        guard serverRows[entity]?[id] != nil else { return }
+        var copy = row
+        copy?["id"] = .string(id)
+        serverRows[entity]?[id] = .some(copy)
+    }
+
+    /// Apply a change to the kept server version of the row, if any. A
+    /// pending delete's guard does not apply: the server row moves on.
+    private func applyToServerRowLocked(_ change: ChangeEvent) {
+        guard let kept = serverRows[change.entity]?[change.row_id] else { return }
+        if change.kind == .delete {
+            serverRows[change.entity]?[change.row_id] = .some(nil)
+            return
+        }
+        if let tomb = tombstones[change.entity]?[change.row_id], change.seq < tomb { return }
+        guard let data = change.data else { return }
+        var row: Row = change.kind == .update ? (kept ?? ["id": .string(change.row_id)]) : [:]
+        for (k, v) in data { row[k] = v }
+        row["id"] = .string(change.row_id)
+        serverRows[change.entity]?[change.row_id] = .some(row)
+    }
+
+    /// Rebuild a row after the server rejected a write on it: the server's
+    /// version of the row, then `pending` (the writes on the row still
+    /// waiting, in queue order). Returns false when the store has no server
+    /// version of the row; the caller then uses the write's `prevRow`.
+    /// Mirrors the TS `rebaseRow`.
+    public func rebaseRow(_ entity: String, id: String, pending: [ClientChange]) -> Bool {
+        let result = withLock {
+            () -> (ChangeEvent, [@Sendable () -> Void], (@Sendable (ChangeEvent) async -> Void)?)? in
+            guard let kept = serverRows[entity]?[id] else { return nil }
+            var row = kept
+            var deleting = false
+            for c in pending {
+                switch c.kind {
+                case .delete:
+                    row = nil
+                    deleting = true
+                case .update:
+                    if var r = row {
+                        for (k, v) in c.data ?? [:] { r[k] = v }
+                        r["id"] = .string(id)
+                        row = r
+                    }
+                case .insert:
+                    if row == nil {
+                        var r = c.data ?? [:]
+                        r["id"] = .string(id)
+                        row = r
+                        deleting = false
+                    }
+                }
+            }
+            if deleting {
+                optimisticTombstones[entity, default: []].insert(id)
+            } else {
+                optimisticTombstones[entity]?.remove(id)
+            }
+            if pending.isEmpty { serverRows[entity]?.removeValue(forKey: id) }
+            let snap: ChangeEvent
+            if let row {
+                tables[entity, default: [:]][id] = row
+                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .insert, data: row, timestamp: "")
+            } else {
+                tables[entity]?.removeValue(forKey: id)
+                snap = ChangeEvent(seq: 0, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: "")
+            }
+            return (snap, Array(self.listeners.values), persistFn)
+        }
+        guard let (snapshot, listeners, persist) = result else { return false }
+        for l in listeners { l() }
+        if let persist { Task.detached { await persist(snapshot) } }
+        return true
+    }
+
+    /// No write on the row is pending: stop keeping its server version.
+    public func settleRow(_ entity: String, id: String) {
+        withLock { _ = serverRows[entity]?.removeValue(forKey: id) }
+    }
+
     /// The fetch cursor of the last reconcile that wrote each row. Kept
     /// apart from `rowSeqs`: the cursor can be past the row's real version.
     /// Mirrors the TS `reconciledAt`.
@@ -152,6 +246,7 @@ public final class LocalStore: @unchecked Sendable {
         if tables[change.entity] == nil {
             tables[change.entity] = [:]
         }
+        applyToServerRowLocked(change)
         if (change.kind == .insert || change.kind == .update),
            isTombstonedLocked(entity: change.entity, id: change.row_id, atSeq: change.seq) {
             return
@@ -219,6 +314,7 @@ public final class LocalStore: @unchecked Sendable {
     public func optimisticInsertWithId(_ entity: String, id: String, _ data: Row) {
         lock.lock()
         if tables[entity] == nil { tables[entity] = [:] }
+        keepServerRowLocked(entity: entity, id: id)
         var copy = data
         copy["id"] = .string(id)
         tables[entity]?[id] = copy
@@ -232,6 +328,7 @@ public final class LocalStore: @unchecked Sendable {
         guard var existing = tables[entity]?[id] else {
             lock.unlock(); return
         }
+        keepServerRowLocked(entity: entity, id: id)
         for (k, v) in data { existing[k] = v }
         tables[entity]?[id] = existing
         let listeners = Array(self.listeners.values)
@@ -246,6 +343,7 @@ public final class LocalStore: @unchecked Sendable {
     /// still lands once the server's delete has cleared it.
     public func optimisticDelete(_ entity: String, id: String) {
         lock.lock()
+        keepServerRowLocked(entity: entity, id: id)
         tables[entity]?.removeValue(forKey: id)
         if optimisticTombstones[entity] == nil { optimisticTombstones[entity] = [] }
         optimisticTombstones[entity]?.insert(id)
@@ -304,6 +402,7 @@ public final class LocalStore: @unchecked Sendable {
         optimisticTombstones.removeAll()
         rowSeqs.removeAll()
         reconciledAt.removeAll()
+        serverRows.removeAll()
         let listeners = Array(self.listeners.values)
         lock.unlock()
         for l in listeners { l() }
@@ -348,6 +447,7 @@ public final class LocalStore: @unchecked Sendable {
                 var merged = row
                 merged["id"] = .string(id)
                 tables[entity]?[id] = merged
+                setServerRowLocked(entity: entity, id: id, row: merged)
                 if (reconciledAt[entity]?[id] ?? -1) < tombstoneSeq {
                     reconciledAt[entity, default: [:]][id] = tombstoneSeq
                 }
@@ -356,6 +456,7 @@ public final class LocalStore: @unchecked Sendable {
             for id in removalIds {
                 if tables[entity]?.removeValue(forKey: id) != nil {
                     recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq)
+                    setServerRowLocked(entity: entity, id: id, row: nil)
                     snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .delete, data: nil, timestamp: ""))
                 }
             }
@@ -378,6 +479,7 @@ public final class LocalStore: @unchecked Sendable {
         let guarded = optimisticTombstones[entity]?.contains(id) == true
         var removed = false
         if serverSeqLocked(entity: entity, id: id) <= seq {
+            setServerRowLocked(entity: entity, id: id, row: nil)
             removed = tables[entity]?.removeValue(forKey: id) != nil
         }
         recordTombstoneLocked(entity: entity, id: id, seq: seq)
@@ -396,6 +498,7 @@ public final class LocalStore: @unchecked Sendable {
         lock.lock()
         let removed = tables[entity]?.removeValue(forKey: id) != nil
         recordTombstoneLocked(entity: entity, id: id, seq: tombstoneSeq)
+        setServerRowLocked(entity: entity, id: id, row: nil)
         let listeners = removed ? Array(self.listeners.values) : []
         lock.unlock()
         for l in listeners { l() }

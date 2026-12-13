@@ -78,7 +78,7 @@ await engine.update("Todo", id, { done: true });
 await engine.delete("Todo", id);
 ```
 
-If the server rejects a mutation, the engine rolls it back and keeps it in the queue as `failed`. `engine.outbox()` lists the writes that are not on the server:
+If the server rejects a mutation, the engine rolls it back and keeps it in the queue as `failed`. The rolled-back row is the server's current version of the row with the other pending writes on it applied again. Server changes that arrived while the write was in flight stay. `engine.outbox()` lists the writes that are not on the server:
 
 ```typescript
 const { pending, failed } = engine.outbox();

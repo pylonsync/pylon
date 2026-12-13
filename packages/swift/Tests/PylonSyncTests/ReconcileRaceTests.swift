@@ -345,6 +345,44 @@ final class ReconcileRaceTests: XCTestCase {
         return engine
     }
 
+    /// Parity with "a rejected edit leaves the fields the server changed
+    /// while it was in flight": the engine rebuilds the row on rejection.
+    func testARejectedEditKeepsServerFieldsChangedWhileItWasInFlight() async throws {
+        let mock = MockTransport()
+        mock.setHandler { req in
+            switch req.url?.path ?? "" {
+            case "/api/auth/me":
+                let body: [String: Any] = ["user_id": "u1", "tenant_id": NSNull(), "is_admin": false, "roles": []]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            case "/api/sync/push":
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                return (403, Data(#"{"error":{"code":"FORBIDDEN","message":"denied"}}"#.utf8))
+            default:
+                return (404, Data("{}".utf8))
+            }
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let engine = await SyncEngine(
+            config: SyncEngineConfig(baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60),
+            client: client)
+        await engine.refreshResolvedSession()
+        let store = await engine.store
+        store.applyChange(ChangeEvent(
+            seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+            data: ["id": .string("n1"), "title": .string("a"), "done": .bool(false)], timestamp: ""))
+        let updating = Task { try? await engine.update("Note", id: "n1", ["title": .string("mine")]) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        store.applyChange(ChangeEvent(
+            seq: 2, entity: "Note", row_id: "n1", kind: .update, data: ["done": .bool(true)], timestamp: ""))
+        await updating.value
+        XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "a", "done": true])
+    }
+
     /// A delete confirmed while a reconcile fetch runs: the fetch read the
     /// row before the delete and must not put it back.
     func testAReconcileRunningWhenADeleteIsConfirmedDoesNotRestoreTheRow() async throws {
