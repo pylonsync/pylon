@@ -187,6 +187,8 @@ public actor SyncEngine {
     private var lastSucceededPullStart = 0
     /// The catch-up pull an unreadable frame started, while it runs.
     private var catchUpPullTask: Task<Void, Never>?
+    /// The queue's stop from `stop()`, which `start()` waits for.
+    private var queueStop: Task<Void, Never>?
     /// Failed pulls in a row, for the retry backoff.
     private var pullFailureCount = 0
     private var pullRetryTask: Task<Void, Never>? = nil
@@ -375,6 +377,8 @@ public actor SyncEngine {
         // A write made before the queue's storage is read is saved by its
         // hydrate, and returns only then.
         var queueStored = false
+        await queueStop?.value
+        queueStop = nil
         if persistence != nil { await mutations.holdSavesForStorage() }
         if let persistence {
             do {
@@ -440,6 +444,9 @@ public actor SyncEngine {
         closeTransport()
         initialSyncFallback?.cancel()
         initialSyncFallback = nil
+        // No save retries from a stopped engine. `start()` waits for this.
+        let queue = mutations
+        queueStop = Task { await queue.stop() }
     }
 
     /// The app is going to the background. Sends queued writes, saves the
@@ -1697,15 +1704,21 @@ public actor SyncEngine {
         }
     }
 
-    /// The catch-up pull finished. If it succeeded but could not lift the
-    /// fence (it lost the hold to another pull, or started too early) and
-    /// no other pull is out, start another. A failed pull is retried by
-    /// the error policy in `pull()`.
+    /// The catch-up pull finished without lifting the fence (it lost the
+    /// hold to another pull, or started too early), and no other pull or
+    /// retry is out. After a success, start another now; after a failure,
+    /// retry with backoff.
     private func endCatchUpPull(succeeded: Bool) {
         catchUpPullTask = nil
-        guard succeeded, catchUpRequired, pullHoldOwner == nil,
+        guard catchUpRequired, pullHoldOwner == nil, pullRetryTask == nil,
               lastSucceededPullStart <= catchUpAfter else { return }
-        startCatchUpPull()
+        if succeeded {
+            startCatchUpPull()
+        } else {
+            // It failed after losing the hold, so `pull()` scheduled no
+            // retry for it.
+            schedulePullRetry()
+        }
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —

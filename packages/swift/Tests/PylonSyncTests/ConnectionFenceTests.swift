@@ -123,7 +123,9 @@ final class ConnectionFenceTests: XCTestCase {
         func add(_ s: Socket) { lock.lock(); opened.append(s); lock.unlock() }
     }
 
-    private func makeEngine(_ server: LogServer, _ sockets: Sockets) async -> SyncEngine {
+    private func makeEngine(
+        _ server: LogServer, _ sockets: Sockets, retryBase: TimeInterval = 60
+    ) async -> SyncEngine {
         let http = MockTransport { req in try await server.handle(req) }
         let client = PylonClient(
             config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
@@ -134,7 +136,7 @@ final class ConnectionFenceTests: XCTestCase {
         let cfg = SyncEngineConfig(
             baseURL: URL(string: "http://test.invalid")!,
             transport: .websocket,
-            reconnectBaseDelay: 60,
+            reconnectBaseDelay: retryBase,
             followsAppLifecycle: false
         )
         return await SyncEngine(config: cfg, client: client) { _, _ in
@@ -486,4 +488,30 @@ final class ConnectionFenceTests: XCTestCase {
         XCTAssertLessThanOrEqual(pulls, 2)
         await engine.stop()
     }
+
+    func testACatchUpPullThatLostTheHoldAndFailedIsRetried() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets, retryBase: 0.25)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        let socket = sockets.last!
+        // The catch-up pull for the first unreadable frame fails slowly.
+        await server.setSlowFailure(nanos: 200_000_000)
+        socket.deliver(#"{"seq":1,"#)
+        try await settle(20)
+        // A manual pull lands first; a second unreadable frame arrives
+        // while the slow pull is still out.
+        await engine.pull()
+        socket.deliver(#"{"seq":2,"#)
+        try await settle(800)
+        let live = await server.insert("t1")
+        socket.deliver(live)
+        try await settle(100)
+        let t1 = await row(engine, "t1")
+        XCTAssertTrue(t1, "live frames apply again")
+        await engine.stop()
+    }
 }
+
