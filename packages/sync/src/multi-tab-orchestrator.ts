@@ -84,6 +84,11 @@ export interface MultiTabOrchestratorHooks {
   /** Leader → follower: op_ids the leader has saved in the stored
    *  queue. */
   onMutationsStored(opIds: string[]): void;
+  /** Follower → leader: wipe the stored queue (the follower's identity
+   *  changed). */
+  onQueueWipeRequested(): void;
+  /** Leader → followers: the stored queue was wiped. */
+  onQueueWiped(): void;
   /** Leader → follower: op_ids that were successfully pushed. */
   onMutationsAcked(opIds: string[]): void;
   /** Leader → follower: op_ids that failed server-side validation. */
@@ -416,6 +421,15 @@ export class MultiTabOrchestrator {
       case "mutations-stored": {
         const opIds = msg.opIds as string[] | undefined;
         if (Array.isArray(opIds)) this.hooks.onMutationsStored(opIds);
+        break;
+      }
+      case "mutations-wipe": {
+        if (!this._isLeader) return;
+        this.hooks.onQueueWipeRequested();
+        break;
+      }
+      case "mutations-wiped": {
+        this.hooks.onQueueWiped();
         break;
       }
       case "mutations-acked": {

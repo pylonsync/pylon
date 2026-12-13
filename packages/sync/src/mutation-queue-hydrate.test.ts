@@ -864,3 +864,46 @@ test("a replica clear keeps the stored queue's writer", async () => {
   expect((await new IndexedDBMutationPersistence(db).loadAll()).map((m) => m.change.row_id)).toEqual(["a"]);
   db.connection?.close();
 });
+
+test("a follower's copy of the stored queue keeps an older client's order", () => {
+  const queue = new MutationQueue();
+  queue.mirror(
+    ([["a", 1], ["b", 5], ["retry", 1]] as const).map(([id, createdAt]) => ({
+      id, change: change(id), status: "pending" as const, createdAt,
+    })),
+  );
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "retry"]);
+});
+
+test("storedAll waits through failed saves, and answers false when the backend is detached", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  disk.fail(1);
+  const a = queue.add(own("a"));
+  let stored = null as boolean | null;
+  void queue.storedAll([a]).then((v) => {
+    stored = v;
+  });
+  await queue.saved();
+  expect(stored).toBeNull();
+  await new Promise((r) => setTimeout(r, 1_100));
+  expect(stored).toBe(true);
+  disk.fail(1);
+  const b = queue.add(own("b"));
+  const later = queue.storedAll([b]);
+  await queue.saved();
+  void queue.detachPersistence();
+  expect(await later).toBe(false);
+});
+
+test("a read returns the stored result of a write pending here", async () => {
+  const queue = new MutationQueue();
+  queue.add({ ...own("x"), op_id: "mut_x" });
+  const disk = mapStore();
+  disk.stored.set("mut_x", { id: "mut_x", change: { ...own("x"), op_id: "mut_x" }, status: "failed", error: "denied" });
+  queue.attachPersistence(disk.store);
+  const settled = await queue.hydrate();
+  expect(settled.map((m) => [m.id, m.status])).toEqual([["mut_x", "failed"]]);
+  expect(queue.get("mut_x")?.status).toBe("pending");
+});

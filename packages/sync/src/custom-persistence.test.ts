@@ -217,12 +217,15 @@ type Hooks = {
   onMutationsQueued(opIds: string[]): void;
   onMutationsStored(opIds: string[]): void;
   onMutationsForwarded(ops: PendingMutation[]): void;
+  onQueueWipeRequested(): void;
+  onQueueWiped(): void;
 };
 
 function tabInternals(e: SyncEngine) {
   const internals = e as unknown as {
     multiTabHooks(): Hooks;
     broadcastToTabs(payload: unknown): void;
+    takeQueueStorage(): Promise<void>;
     mutations: {
       add(change: PendingMutation["change"]): string;
       get(id: string): PendingMutation | undefined;
@@ -234,7 +237,12 @@ function tabInternals(e: SyncEngine) {
   internals.broadcastToTabs = (payload) => {
     sent.push(payload as { type: string });
   };
-  return { hooks: internals.multiTabHooks(), mutations: internals.mutations, sent };
+  return {
+    hooks: internals.multiTabHooks(),
+    mutations: internals.mutations,
+    sent,
+    takeQueueStorage: () => internals.takeQueueStorage(),
+  };
 }
 
 test("a follower's write resolves once the leader says it saved it", async () => {
@@ -399,4 +407,124 @@ test("a follower shows the writes waiting in the stored queue without saving the
   } finally {
     leader.stop();
   }
+});
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+test("a follower's write resolves when the leader reports the save before the push result", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  let resolved = false;
+  const write = engine.insert("Workout", { title: "Early" }).then(() => {
+    resolved = true;
+  });
+  await until(() => tab.sent.some((m) => m.type === "mutations"));
+  const id = tab.mutations.pending()[0]!.id;
+  tab.hooks.onMutationsStored([id]);
+  tab.hooks.onMutationsQueued([id]);
+  await until(() => resolved);
+  expect(resolved).toBe(true);
+  await write;
+});
+
+test("a leader reports a forwarded write saved only after a save that succeeded", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let failing = false;
+  mem.mutationPersistence = () => ({
+    loadAll: inner.loadAll,
+    saveAll: async (rows) => {
+      if (failing) throw new Error("disk busy");
+      await inner.saveAll(rows);
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  failing = true;
+  tab.hooks.onMutationsForwarded([
+    {
+      id: "mut_follower",
+      change: { entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" }, op_id: "mut_follower" },
+      status: "pending",
+      createdAt: 1,
+      queuedAt: 1,
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 100));
+  expect(tab.sent.some((m) => m.type === "mutations-stored")).toBe(false);
+  failing = false;
+  // The retry after 1 second saves it.
+  await until(() => tab.sent.some((m) => m.type === "mutations-stored"));
+  expect(tab.sent).toContainEqual({ type: "mutations-stored", opIds: ["mut_follower"] });
+  expect(mem.queued.map((m) => m.id)).toContain("mut_follower");
+}, 10_000);
+
+test("a follower whose identity changes asks the leader to wipe the stored queue and waits", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  let done = false;
+  const reset = engine.resetReplica({ wipeMutations: true }).then(() => {
+    done = true;
+  });
+  await until(() => tab.sent.some((m) => m.type === "mutations-wipe"));
+  await new Promise((r) => setTimeout(r, 50));
+  expect(done).toBe(false);
+  tab.hooks.onQueueWiped();
+  await reset;
+});
+
+test("a leader wipes the stored queue for a follower and reports it", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.mutations.add({ entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" } });
+  await until(() => mem.queued.length === 1);
+  tab.hooks.onQueueWipeRequested();
+  await until(() => tab.sent.some((m) => m.type === "mutations-wiped"));
+  expect(mem.queued).toEqual([]);
+  expect(tab.mutations.pending()).toEqual([]);
+});
+
+test("a tab that takes over the stored queue settles writes the earlier leader saw rejected", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onDemote();
+  // As a follower: an insert, then an update of the same row.
+  const insert = engine.insert("Workout", { title: "A" });
+  insert.catch(() => {});
+  await until(() => tab.mutations.pending().length === 1);
+  const rowId = tab.mutations.pending()[0]!.change.row_id;
+  const update = engine.update("Workout", rowId, { title: "B" });
+  update.catch(() => {});
+  await until(() => tab.mutations.pending().length === 2);
+  // The leader saved both as rejected, then closed before telling this tab.
+  mem.queued = tab.mutations.pending().map((m) => ({ ...m, status: "failed" as const, error: "denied" }));
+  await tab.takeQueueStorage();
+  expect(engine.store.get("Workout", rowId)).toBeNull();
+  expect(tab.mutations.pending()).toEqual([]);
+  await expect(insert).rejects.toThrow("denied");
+  await expect(update).rejects.toThrow("denied");
+  expect(tab.sent.some((m) => m.type === "mutations-failed")).toBe(true);
 });

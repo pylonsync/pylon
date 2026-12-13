@@ -5,7 +5,6 @@ import type {
   MutationQueuePersistence,
   PendingMutation,
 } from "./index";
-import { generateId } from "./ids";
 import { QueueWriterChangedError } from "./mutation-queue";
 
 // ---------------------------------------------------------------------------
@@ -437,8 +436,8 @@ export async function persistChange(
  * hydration and identity reset, and remain available to custom backends.
  */
 export class IndexedDBMutationPersistence implements MutationQueuePersistence {
-  /** This backend's writer id, recorded by `claim`. */
-  private readonly writer = generateId();
+  /** This backend's writer id, recorded by `claim`. Unique across tabs. */
+  private readonly writer = writerId();
 
   constructor(private readonly parent: IndexedDBPersistence) {}
 
@@ -515,4 +514,13 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
       req.onerror = () => reject(req.error ?? new Error("mutation queue load failed"));
     });
   }
+}
+
+/** A random id. `crypto.randomUUID` is missing outside secure contexts. */
+function writerId(): string {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }

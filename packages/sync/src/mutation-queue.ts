@@ -264,6 +264,11 @@ export class MutationQueue {
   /** The last queue time this queue gave out. Queue times never go back,
    *  so entries made here keep the order they were made in. */
   private lastQueuedAt = 0;
+  /** At least the queue time of the last entry: an entry at or after it
+   *  is appended without a search. */
+  private tailQueuedAt = 0;
+  /** `storedAll()` callers. */
+  private storedWaiters: { ids: string[]; resolve: (stored: boolean) => void }[] = [];
 
   /** Call `hydrate()` once at startup, before adding writes: with a
    *  backend that only takes full snapshots, a save before the read
@@ -329,7 +334,36 @@ export class MutationQueue {
     this.finishHydration?.();
     this.finishHydration = null;
     if (!this.saving) this.releaseWaiters(Infinity);
+    const stored = this.storedWaiters;
+    this.storedWaiters = [];
+    for (const w of stored) w.resolve(false);
     return saving;
+  }
+
+  /**
+   * Resolves `true` once the stored queue holds each of these entries as
+   * queued here (or the entry left the queue and its removal is saved),
+   * and any wipe asked for is done. Failed saves do not resolve it; the
+   * retries do. Resolves `false` if the backend is detached first.
+   */
+  storedAll(ids: string[]): Promise<boolean> {
+    if (this.holdsStored(ids)) return Promise.resolve(true);
+    if (!this.persistence) return Promise.resolve(false);
+    return new Promise((resolve) => this.storedWaiters.push({ ids, resolve }));
+  }
+
+  private holdsStored(ids: string[]): boolean {
+    if (!this.persistence || this.storage !== "read" || this.wipePending) return false;
+    return ids.every((id) => !this.dirty.has(id));
+  }
+
+  private releaseStored(): void {
+    const waiting = this.storedWaiters;
+    this.storedWaiters = [];
+    for (const w of waiting) {
+      if (this.holdsStored(w.ids)) w.resolve(true);
+      else this.storedWaiters.push(w);
+    }
   }
 
   /**
@@ -372,13 +406,22 @@ export class MutationQueue {
     if (this.saveFailures > 0) this.scheduleSave();
   }
 
-  /** Load persisted queue state. Call once at startup. */
-  async hydrate(): Promise<void> {
+  /**
+   * Load persisted queue state. Call once at startup, and when this queue
+   * starts writing the stored queue. Returns the stored copies of entries
+   * pending here that the stored queue records as applied or failed (the
+   * tab that wrote it got the server's answer first). The entries here
+   * stay pending; the caller settles them. With `wipeStored`, stored
+   * entries that are not queued here are dropped and deleted.
+   */
+  async hydrate(opts: { wipeStored?: boolean } = {}): Promise<PendingMutation[]> {
+    const settled: PendingMutation[] = [];
     const persistence = this.persistence;
-    if (!persistence) return;
+    if (!persistence) return settled;
     const attachment = this.attachment;
     this.holdSavesForStorage();
     this.storage = "reading";
+    if (opts.wipeStored) this.wipePending = true;
     try {
       // A restart reads what this queue's earlier saves wrote.
       if (this.saving) await this.saving;
@@ -390,10 +433,10 @@ export class MutationQueue {
         if (this.attachment === attachment) this.storage = "unread";
         // A wipe's save reads the backend itself.
         this.scheduleSave();
-        return;
+        return settled;
       }
       // Detached during the read: another tab writes the stored queue.
-      if (this.attachment !== attachment) return;
+      if (this.attachment !== attachment) return settled;
       // The merged queue is in queue order (`queuedAt`), whatever order
       // the backend returns entries in. An entry stored without one (by
       // an older client) keeps its place after the stored entries before
@@ -401,19 +444,18 @@ export class MutationQueue {
       // entries go first. An entry also queued here keeps its live
       // object: this queue's state is the newer one.
       const live = this.queue;
-      const storedIds = new Set(loaded.map((m) => m.id));
+      const ordered = storedOrder(loaded);
+      const storedIds = new Set(ordered.map(({ entry }) => entry.id));
       const merged: Array<{ entry: PendingMutation; at: number }> = [];
-      const seen = new Set<string>();
-      let previous = 0;
-      for (const m of loaded) {
-        if (seen.has(m.id)) continue;
-        seen.add(m.id);
-        const at = m.queuedAt ?? Math.max(previous, m.createdAt ?? 0);
-        previous = Math.max(previous, at);
+      let latest = 0;
+      for (const { entry: m, at } of ordered) {
+        latest = Math.max(latest, at);
         const current = live.get(m.id);
         // Removed here while saves were held, or dropped by a wipe: the
         // next save deletes it.
         if (!current && (this.dirty.has(m.id) || this.wipePending)) continue;
+        // Only another writer can have settled a write pending here.
+        if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
         if (m.queuedAt === undefined) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
@@ -427,10 +469,13 @@ export class MutationQueue {
       }
       merged.sort((x, y) => x.at - y.at);
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
-      this.lastQueuedAt = Math.max(this.lastQueuedAt, previous);
+      this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
+      this.tailQueuedAt = merged.at(-1)?.at ?? 0;
       this.storage = "read";
       this.scheduleSave();
+      this.releaseStored();
       this.changed();
+      return settled;
     } finally {
       if (this.attachment === attachment) {
         this.finishHydration?.();
@@ -494,9 +539,9 @@ export class MutationQueue {
    */
   mirror(entries: PendingMutation[]): void {
     let added = false;
-    for (const m of entries) {
-      if (this.queue.has(m.id)) continue;
-      this.enqueue({ ...m, queuedAt: queueTime(m) });
+    for (const { entry, at } of storedOrder(entries)) {
+      if (this.queue.has(entry.id)) continue;
+      this.enqueue({ ...entry, queuedAt: at });
       added = true;
     }
     if (added) this.changed();
@@ -505,10 +550,16 @@ export class MutationQueue {
   /** Put an entry in its place in queue order. */
   private enqueue(entry: PendingMutation): void {
     const at = queueTime(entry);
+    if (at >= this.tailQueuedAt) {
+      this.queue.set(entry.id, entry);
+      this.tailQueuedAt = at;
+      return;
+    }
     const entries = [...this.queue.values()];
     const index = entries.findIndex((m) => queueTime(m) > at);
     if (index === -1) {
       this.queue.set(entry.id, entry);
+      this.tailQueuedAt = at;
       return;
     }
     entries.splice(index, 0, entry);
@@ -787,10 +838,6 @@ export class MutationQueue {
     }
   }
 
-  /** Release every `savedElsewhere` caller: this tab saved the queue. */
-  confirmAllSaved(): void {
-    this.confirmSaved([...this.remoteSaveWaiters.keys()]);
-  }
 
   /**
    * Prune applied mutations. Failed mutations are KEPT so the UI can
@@ -872,6 +919,7 @@ export class MutationQueue {
   clearAll(): void {
     const dropped = this.queue;
     this.queue = new Map();
+    this.tailQueuedAt = 0;
     // Stored entries go too, including ones this queue never read. A
     // write made after the wipe is queued, and a wipe keeps queued
     // entries. Without storage, and none coming, there is nothing to
@@ -1047,6 +1095,7 @@ export class MutationQueue {
     this.saveFailures = 0;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.releaseStored();
     return true;
   }
 
@@ -1073,6 +1122,25 @@ function newOpId(): string {
   opCounter = (opCounter + 1) % 36 ** 6;
   const count = opCounter.toString(36).padStart(6, "0");
   return `mut_${Date.now()}_${count}${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Stored entries in queue order, each with its queue time. An entry
+ * stored without one (by an older client) keeps its place after the
+ * stored entries before it. Duplicate ids keep the first copy.
+ */
+function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
+  const out: Array<{ entry: PendingMutation; at: number }> = [];
+  const seen = new Set<string>();
+  let previous = 0;
+  for (const m of loaded) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    const at = m.queuedAt ?? Math.max(previous, m.createdAt ?? 0);
+    previous = Math.max(previous, at);
+    out.push({ entry: m, at });
+  }
+  return out.sort((x, y) => x.at - y.at);
 }
 
 /** When an entry entered the queue (see `queuedAt`). */
