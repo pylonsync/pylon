@@ -354,7 +354,7 @@ Run on every manifest change. Add to your build script.
 
 WAL mode for concurrent reads while writes happen. All access serialized through a `DispatchQueue` so async callers don't hold a sync lock across `await`.
 
-The write queue saves changes as deltas (`IncrementalMutationQueuePersistence.saveChanges`): an entry this build cannot decode stays in the table, and only a wipe on an identity change deletes it. The table keeps the queue's order: a changed entry is updated in place. The queue saves nothing until it has read the stored queue, and the read waits for earlier saves to finish. A write made before or during that read returns after the read and its save. If a save fails, the next save writes those entries again. If the read fails, writes stay in memory for that session.
+The write queue saves changes as deltas (`IncrementalMutationQueuePersistence.saveChanges`): an entry this build cannot decode stays in the table, and only a wipe on an identity change deletes it. The table keeps the queue's order: a changed entry is updated in place. The queue saves nothing until it has read the stored queue, and the read waits for earlier saves to finish. A write made before or during that read returns after the read and its save. If a save fails, the queue writes those entries again, in queue order, after 1 second (doubling up to 30 seconds) or with the next save. An entry that cannot be encoded as JSON (a NaN, for example) stays in memory only and does not block the others. If the read fails, writes stay in memory for that session.
 
 A custom backend can conform to `MutationQueuePersistence` only (`saveAll` and `loadAll`). The queue then writes the whole queue each time, one save at a time, in order.
 

@@ -27,6 +27,9 @@ final class ConnectionFenceTests: XCTestCase {
         /// Answer pulls with `has_more` and a cursor that does not move.
         private var stuck = false
         func setStuck(_ on: Bool = true) { stuck = on }
+        /// Every pull answers 403.
+        private var forbidden = false
+        func setForbidden() { forbidden = true }
         /// While set, /api/auth/me waits for `openMe()`.
         private var meGated = false
         private var meWaiters: [CheckedContinuation<Void, Never>] = []
@@ -54,6 +57,9 @@ final class ConnectionFenceTests: XCTestCase {
             switch req.url?.path ?? "" {
             case "/api/sync/pull":
                 pulls += 1
+                if forbidden {
+                    return (403, Data(#"{"error":{"code":"FORBIDDEN","message":"no"}}"#.utf8))
+                }
                 if pullDelay > 0 { try await Task.sleep(nanoseconds: pullDelay) }
                 if failNextPull {
                     failNextPull = false
@@ -462,6 +468,22 @@ final class ConnectionFenceTests: XCTestCase {
         try await settle(100)
         let t1 = await row(engine, "t1")
         XCTAssertTrue(t1, "live frames apply again")
+        await engine.stop()
+    }
+
+    func testACatchUpPullThatFailsIsNotRestartedAtOnce() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        try await settle()
+        await server.setForbidden()
+        let before = await server.pulls
+        sockets.last!.deliver(#"{"seq":1,"#)
+        try await settle(200)
+        let pulls = await server.pulls - before
+        XCTAssertLessThanOrEqual(pulls, 2)
         await engine.stop()
     }
 }

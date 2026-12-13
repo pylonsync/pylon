@@ -1692,17 +1692,18 @@ public actor SyncEngine {
     private func startCatchUpPull() {
         guard running, !suspended, catchUpPullTask == nil else { return }
         catchUpPullTask = Task { [weak self] in
-            await self?.pull()
-            await self?.endCatchUpPull()
+            let ok = await self?.pull() ?? false
+            await self?.endCatchUpPull(succeeded: ok)
         }
     }
 
-    /// The catch-up pull finished. If it could not lift the fence (it lost
-    /// the hold to another pull, or started too early) and no other pull
-    /// or retry is out, start another.
-    private func endCatchUpPull() {
+    /// The catch-up pull finished. If it succeeded but could not lift the
+    /// fence (it lost the hold to another pull, or started too early) and
+    /// no other pull is out, start another. A failed pull is retried by
+    /// the error policy in `pull()`.
+    private func endCatchUpPull(succeeded: Bool) {
         catchUpPullTask = nil
-        guard catchUpRequired, pullHoldOwner == nil, pullRetryTask == nil,
+        guard succeeded, catchUpRequired, pullHoldOwner == nil,
               lastSucceededPullStart <= catchUpAfter else { return }
         startCatchUpPull()
     }

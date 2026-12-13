@@ -198,33 +198,157 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW, "the unreadable entry is still stored")
     }
 
-    /// Delta saves; the first one fails.
-    actor FlakyDeltaStore: IncrementalMutationQueuePersistence {
-        private(set) var stored: [String: PendingMutation] = [:]
-        private var failNext = true
-        func saveAll(_ mutations: [PendingMutation]) async throws {
-            stored = Dictionary(uniqueKeysWithValues: mutations.map { ($0.id, $0) })
-        }
-        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
-            if failNext {
-                failNext = false
+    /// Delta saves in insertion order (like SQLite rowids). `failures`
+    /// fails that many writes; `delay` slows the next write.
+    actor OrderedStore: IncrementalMutationQueuePersistence {
+        private(set) var stored: [PendingMutation] = []
+        private(set) var writes = 0
+        var failures = 0
+        var delay: UInt64 = 0
+        func fail(_ n: Int) { failures = n }
+        func slowNext(nanos: UInt64) { delay = nanos }
+        func put(_ m: PendingMutation) { stored.append(m) }
+        private func check() async throws {
+            writes += 1
+            if delay > 0 {
+                let d = delay
+                delay = 0
+                try await Task.sleep(nanoseconds: d)
+            }
+            if failures > 0 {
+                failures -= 1
                 throw NSError(domain: "disk busy", code: 5)
             }
-            for m in upserts { stored[m.id] = m }
-            for id in removedIds { stored[id] = nil }
         }
-        func loadAll() async throws -> [PendingMutation] { Array(stored.values) }
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            try await check()
+            stored = mutations
+        }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            try await check()
+            for m in upserts {
+                if let i = stored.firstIndex(where: { $0.id == m.id }) { stored[i] = m } else { stored.append(m) }
+            }
+            stored.removeAll { removedIds.contains($0.id) }
+        }
+        func loadAll() async throws -> [PendingMutation] { stored }
+        var ids: [String] { stored.map(\.id) }
     }
 
-    func testAFailedDeltaWriteIsWrittenAgainByTheNextSave() async throws {
-        let store = FlakyDeltaStore()
+    func testAFailedDeltaWriteIsWrittenAgainByTheNextSaveInQueueOrder() async throws {
+        let store = OrderedStore()
         let queue = MutationQueue()
         await queue.attachPersistence(store)
         await queue.hydrate()
+        await store.fail(1)
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
-        let ids = await store.stored.keys.sorted()
-        XCTAssertEqual(ids, [a, b].sorted())
+        let ids = await store.ids
+        XCTAssertEqual(ids, [a, b])
+    }
+
+    func testAFailureOfASaveStillOutIsRetriedByTheNextSave() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        await store.fail(1)
+        await store.slowNext(nanos: 50_000_000)
+        let first = Task { await queue.add(self.change("insert")) }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        let b = await queue.add(change("update"))
+        let a = await first.value
+        let ids = await store.ids
+        XCTAssertEqual(ids, [a, b])
+    }
+
+    func testAFailedSaveIsRetriedWithoutAnotherWrite() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        await store.fail(1)
+        let a = await queue.add(change("a"))
+        let none = await store.ids
+        XCTAssertEqual(none, [])
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        let ids = await store.ids
+        XCTAssertEqual(ids, [a])
+    }
+
+    func testAFailedWipeIsRetriedWithoutDeletingAWriteStoredSince() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        _ = await queue.add(change("old user"))
+        await store.fail(1)
+        await queue.wipeAll()
+        // Another process stores a write before the retry.
+        await store.put(stored("other"))
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        let ids = await store.ids
+        XCTAssertEqual(ids, ["other"])
+    }
+
+    func testTheReadDoesNotWriteBackEntriesAlreadyStored() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        _ = await queue.add(change("a"))
+        let before = await store.writes
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let after = await store.writes
+        XCTAssertEqual(after, before)
+    }
+
+    func testAWriteRemovedWhileSavesAreHeldStaysRemoved() async throws {
+        let store = OrderedStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let id = await queue.add(change("dismissed"))
+        await queue.holdSavesForStorage()
+        let removal = Task { await queue.remove(id) }
+        for _ in 0..<200 where await queue.all().count > 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        await removal.value
+        let left = await queue.all().count
+        let ids = await store.ids
+        XCTAssertEqual(left, 0)
+        XCTAssertEqual(ids, [])
+    }
+
+    func testReleasedSavesStayBlockedForABackendThatWasNeverRead() async throws {
+        let store = SlowStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        let hydration = Task { await queue.hydrate() }
+        try await waitForLoad(store)
+        await store.finishLoad(.failure(NSError(domain: "read", code: 1)))
+        await hydration.value
+        // A later start fails before it reads the queue again.
+        await queue.holdSavesForStorage()
+        await queue.releaseSaves()
+        _ = await queue.add(change("new"))
+        let saves = await store.saves
+        XCTAssertEqual(saves, [])
+    }
+
+    func testSQLiteStoresTheOtherEntriesWhenOneCannotBeEncoded() async throws {
+        let path = NSTemporaryDirectory() + "pylon_queue_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let disk = try SQLitePersistence(path: path)
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        _ = await queue.add(ClientChange(entity: "A", row_id: "nan", kind: .update, data: ["n": .double(.nan)]))
+        let ok = await queue.add(change("fine"))
+        let ids = try await disk.loadAll().map(\.id)
+        XCTAssertEqual(ids, [ok])
     }
 
     func testAWriteAddedBeforeStorageAttachesIsSavedByTheRead() async throws {

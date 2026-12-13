@@ -108,12 +108,20 @@ public actor MutationQueue {
     private var unsaved = Set<String>()
     /// For tests: how many ids wait for the read's save.
     var unsavedCount: Int { unsaved.count }
-    /// Ids whose last delta write failed; the next save writes them again.
+    /// Ids a failed save did not store (upserts or removals). The retry,
+    /// or the next save, writes them again.
     private var retryIds = Set<String>()
-    /// A full snapshot write failed; the next save is a full snapshot.
+    /// A full snapshot failed; the retry, or the next save, is a full
+    /// snapshot.
     private var fullSaveNeeded = false
+    private var saveRetryTask: Task<Void, Never>?
+    private var saveFailures = 0
+    /// The stored queue has been read at least once.
+    private var storageRead = false
     /// `wipeAll` ran while saves were blocked: the stored entries go too.
     private var wipePending = false
+    /// Ids the pending wipe drops from memory.
+    private var wipedWhileBlocked = Set<String>()
     /// The stored queue is being read (or is about to be). A change made
     /// meanwhile returns once the read and the save after it finish.
     private var hydrationPending = false
@@ -151,12 +159,14 @@ public actor MutationQueue {
     }
 
     /// No storage came after `holdSavesForStorage()`: the queue lives in
-    /// memory, and writes waiting on the read are released.
+    /// memory, and writes waiting on the read are released. Saves stay
+    /// blocked if a backend from an earlier start was never read.
     public func releaseSaves() {
         guard hydrationPending else { return }
         unsaved.removeAll()
         wipePending = false
-        savesBlocked = false
+        wipedWhileBlocked.removeAll()
+        savesBlocked = persistence != nil && !storageRead
         finishHydration()
     }
 
@@ -177,22 +187,28 @@ public actor MutationQueue {
         } catch {
             unsaved.removeAll()
             // A wipe asked for during the read still has to reach the disk.
-            if wipePending { await saveWipe() }
+            // What is stored is unknown, so it replaces everything.
+            if wipePending { await saveWipe(nil) }
             return
         }
+        storageRead = true
         if wipePending {
-            await saveWipe()
+            await saveWipe(Set(loaded.map(\.id)).union(wipedWhileBlocked))
             return
         }
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
-        // Every live entry may be missing from disk: it was added before
-        // storage attached, or during the read.
-        unsaved.formUnion(live.keys)
+        let stored = Set(loaded.map(\.id))
+        // A live entry missing from disk was added before storage attached
+        // or during the read.
+        unsaved.formUnion(live.keys.filter { !stored.contains($0) })
         var seen = Set<String>()
         var merged: [PendingMutation] = []
         for m in loaded where seen.insert(m.id).inserted {
-            merged.append(live[m.id] ?? m)
+            let current = live[m.id]
+            // Removed while saves were held: the delta below deletes it.
+            if current == nil, unsaved.contains(m.id) { continue }
+            merged.append(current ?? m)
         }
         for m in queue where seen.insert(m.id).inserted {
             merged.append(m)
@@ -203,10 +219,11 @@ public actor MutationQueue {
         // takes one.
         let ids = unsaved
         unsaved.removeAll()
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty || !retryIds.isEmpty || fullSaveNeeded else { return }
         if persistence is IncrementalMutationQueuePersistence {
+            let queued = Set(queue.map(\.id))
             await flush(upserts: queue.filter { ids.contains($0.id) },
-                        removedIds: ids.filter { id in !queue.contains { $0.id == id } })
+                        removedIds: ids.filter { !queued.contains($0) })
         } else {
             await flush()
         }
@@ -221,11 +238,13 @@ public actor MutationQueue {
 
     /// Replace the stored queue with this one (empty after a wipe). Needs
     /// no read: nothing stored is kept. Saves are unblocked after it.
-    private func saveWipe() async {
+    /// `wiped` names the stored entries the wipe removes (nil: unknown).
+    private func saveWipe(_ wiped: Set<String>?) async {
         wipePending = false
+        wipedWhileBlocked.removeAll()
         unsaved.removeAll()
         savesBlocked = false
-        await flush()
+        await flush(wiped: wiped)
     }
 
     /// Append a mutation. Returns the `op_id` for caller bookkeeping.
@@ -366,12 +385,13 @@ public actor MutationQueue {
             // settles. After a failed read, nothing is pending: write it now.
             if hydrationPending {
                 wipePending = true
+                wipedWhileBlocked.formUnion(dropped.map(\.id))
                 await waitForHydration()
             } else {
-                await saveWipe()
+                await saveWipe(nil)
             }
         } else {
-            await flush()
+            await flush(wiped: Set(dropped.map(\.id)))
         }
         // Nobody will push these writes any more. Fail their waiters so a
         // caller awaiting the outcome does not hang.
@@ -430,12 +450,16 @@ public actor MutationQueue {
     }
 
     /// Save a change: `upserts` and `removedIds` as a delta when the
-    /// backend takes one, else the whole queue. With no arguments, the
-    /// whole queue. Returns once the write has finished (a failed write is
-    /// dropped; the entries stay queued in memory and the next change
-    /// writes them again). While saves are blocked, records the ids and
+    /// backend takes one, else the whole queue. With no upserts, the whole
+    /// queue (`wiped` names the stored entries a wipe removes). Returns
+    /// once the write has finished; a failed write is retried (see
+    /// `noteFailedSave`). While saves are blocked, records the ids and
     /// returns once the read and the save after it finish.
-    private func flush(upserts: [PendingMutation]? = nil, removedIds: [String] = []) async {
+    private func flush(
+        upserts: [PendingMutation]? = nil,
+        removedIds: [String] = [],
+        wiped: Set<String>? = nil
+    ) async {
         if savesBlocked {
             // Only a pending read saves these later. After a failed read
             // the queue is memory-only and nothing is recorded.
@@ -445,57 +469,77 @@ public actor MutationQueue {
             await waitForHydration()
             return
         }
-        guard let persistence else { return }
-        let (upserts, removedIds) = withEarlierFailures(upserts, removedIds)
-        let write: @Sendable () async throws -> Void
-        let retryOnFailure: Set<String>?
-        if let delta = upserts, let incremental = persistence as? IncrementalMutationQueuePersistence {
-            let removed = removedIds
-            write = { try await incremental.saveChanges(upserts: delta, removedIds: removed) }
-            retryOnFailure = Set(delta.map(\.id)).union(removedIds)
-        } else {
-            let snapshot = queue
-            write = { try await persistence.saveAll(snapshot) }
-            retryOnFailure = nil
-        }
+        guard persistence != nil else { return }
         let previous = lastSave
         let save = Task {
             await previous?.value
-            do {
-                try await write()
-            } catch {
-                // The entries stay queued in memory; the next save writes
-                // them again.
-                self.noteFailedSave(retryOnFailure)
-            }
+            // Decided after the previous save: a failure it had is retried
+            // here, in queue order.
+            await self.write(upserts: upserts, removedIds: removedIds, wiped: wiped)
         }
         lastSave = save
         await save.value
     }
 
-    /// Add what earlier failed saves did not store. After a failed full
-    /// snapshot the next save is a full snapshot (`nil` upserts).
-    private func withEarlierFailures(
-        _ upserts: [PendingMutation]?, _ removedIds: [String]
-    ) -> ([PendingMutation]?, [String]) {
-        if fullSaveNeeded {
+    /// One save, with what earlier failed saves did not store.
+    private func write(upserts: [PendingMutation]?, removedIds: [String], wiped: Set<String>?) async {
+        guard let persistence else { return }
+        let incremental = persistence as? IncrementalMutationQueuePersistence
+        var delta: [PendingMutation]? = nil
+        var removed: [String] = []
+        if let upserts, incremental != nil, !fullSaveNeeded {
+            var ids = retryIds
+            retryIds.removeAll()
+            ids.formUnion(upserts.map(\.id))
+            ids.formUnion(removedIds)
+            let current = queue.filter { ids.contains($0.id) }
+            let queued = Set(current.map(\.id))
+            delta = current
+            removed = ids.filter { !queued.contains($0) }
+            if current.isEmpty, removed.isEmpty { return }
+        } else {
             fullSaveNeeded = false
             retryIds.removeAll()
-            return (nil, removedIds)
         }
-        guard let upserts, !retryIds.isEmpty else { return (upserts, removedIds) }
-        let extra = retryIds.subtracting(upserts.map(\.id)).subtracting(removedIds)
-        retryIds.removeAll()
-        let kept = queue.filter { extra.contains($0.id) }
-        let keptIds = Set(kept.map(\.id))
-        return (upserts + kept, removedIds + extra.filter { !keptIds.contains($0) })
+        do {
+            if let delta, let incremental {
+                try await incremental.saveChanges(upserts: delta, removedIds: removed)
+            } else {
+                try await persistence.saveAll(queue)
+            }
+            saveFailures = 0
+        } catch {
+            noteFailedSave(delta: delta, removed: removed, wiped: wiped)
+        }
     }
 
-    private func noteFailedSave(_ ids: Set<String>?) {
-        if let ids {
-            retryIds.formUnion(ids)
+    /// Record what a failed save did not store, and schedule its retry.
+    /// The entries stay queued in memory meanwhile.
+    private func noteFailedSave(delta: [PendingMutation]?, removed: [String], wiped: Set<String>?) {
+        let incremental = persistence is IncrementalMutationQueuePersistence
+        if incremental, let delta {
+            retryIds.formUnion(delta.map(\.id))
+            retryIds.formUnion(removed)
+        } else if incremental, let wiped {
+            // Retry the wipe as removals of what it dropped (and upserts of
+            // what is queued now), so a write another process stored since
+            // stays.
+            retryIds.formUnion(wiped)
+            retryIds.formUnion(queue.map(\.id))
         } else {
             fullSaveNeeded = true
         }
+        guard saveRetryTask == nil else { return }
+        let delay = min(30.0, pow(2.0, Double(min(saveFailures, 5))))
+        saveFailures += 1
+        saveRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            await self?.retrySave()
+        }
+    }
+
+    private func retrySave() async {
+        saveRetryTask = nil
+        await flush(upserts: [])
     }
 }

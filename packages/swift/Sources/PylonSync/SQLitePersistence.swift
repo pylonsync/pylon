@@ -223,8 +223,10 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
             do {
                 try self.exec("DELETE FROM mutations")
                 for m in mutations {
-                    let payload = try self.encoder.encode(m)
-                    guard let s = String(data: payload, encoding: .utf8) else { continue }
+                    // An entry JSON cannot hold (a NaN, say) stays in
+                    // memory only: it must not fail the other entries.
+                    guard let payload = try? self.encoder.encode(m),
+                          let s = String(data: payload, encoding: .utf8) else { continue }
                     try self.execStatement(
                         "INSERT INTO mutations (id, payload) VALUES (?, ?)"
                     ) { stmt in
@@ -245,8 +247,10 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
             try self.exec("BEGIN")
             do {
                 for m in upserts {
-                    let payload = try self.encoder.encode(m)
-                    guard let s = String(data: payload, encoding: .utf8) else { continue }
+                    // An entry JSON cannot hold (a NaN, say) stays in
+                    // memory only: it must not fail the other entries.
+                    guard let payload = try? self.encoder.encode(m),
+                          let s = String(data: payload, encoding: .utf8) else { continue }
                     try self.execStatement(
                         // Update in place: the row keeps its rowid, which
                         // is the queue's order.
