@@ -86,9 +86,11 @@ pub(crate) fn build_persistent_change_log(
     // locally-committed event also ships to the relay. Dual-write —
     // the machine's own WS/SSE fan-out is untouched.
     if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&runtime.manifest().name) {
-        if let Some(sink) = start_relay(runtime, cfg) {
-            change_log_builder = change_log_builder.with_sink(sink);
-        }
+        let sink: Arc<dyn pylon_sync::ChangeLogSink> = match start_relay(runtime, cfg) {
+            RelayStart::Shipping(sink) => sink,
+            RelayStart::Disabled(disabler) => disabler,
+        };
+        change_log_builder = change_log_builder.with_sink(sink);
     }
 
     let change_log = Arc::new(change_log_builder);
@@ -120,16 +122,18 @@ pub(crate) fn build_persistent_change_log(
     Ok(change_log)
 }
 
-/// Start shipping committed events to the sync relay. `None` when the
+enum RelayStart {
+    Shipping(Arc<crate::sync_relay::SyncRelaySink>),
+    Disabled(Arc<crate::sync_relay::RelayDisabler>),
+}
+
+/// Start shipping committed events to the sync relay. `Disabled` when the
 /// relay cannot filter this app's changes as the server does (it would
 /// deliver a different set of changes, or grant access through a negated
-/// rule it cannot resolve): no event goes to the relay,
-/// `/api/sync/relay-token` answers 404, and clients sync over the server's
-/// own WebSocket.
-fn start_relay(
-    runtime: &Arc<Runtime>,
-    cfg: crate::sync_relay::RelayConfig,
-) -> Option<Arc<crate::sync_relay::SyncRelaySink>> {
+/// rule it cannot resolve): no event goes to the relay, the relay is told
+/// to close its client sockets, `/api/sync/relay-token` answers 404, and
+/// clients sync over the server's own WebSocket.
+fn start_relay(runtime: &Arc<Runtime>, cfg: crate::sync_relay::RelayConfig) -> RelayStart {
     let manifest = runtime.manifest();
     let limits = pylon_router::relay_limits(manifest, &PolicyEngine::from_manifest(manifest));
     if !limits.is_empty() {
@@ -139,8 +143,9 @@ fn start_relay(
              https://docs.pylonsync.com/operations/sync-relay",
             limits.join("; ")
         );
-        crate::sync_relay::disable_relay(cfg, limits);
-        return None;
+        return RelayStart::Disabled(Arc::new(crate::sync_relay::RelayDisabler::start(
+            cfg, limits,
+        )));
     }
     // `app` inside the signed manifest binds this policy payload to its
     // target app so a captured manifest push can't be replayed to another
@@ -154,7 +159,7 @@ fn start_relay(
     // The relay stores the events it receives: encrypted fields go
     // sealed. They are server-only, so no subscriber gets them.
     let sealer = Arc::clone(runtime);
-    Some(crate::sync_relay::SyncRelaySink::start(
+    RelayStart::Shipping(crate::sync_relay::SyncRelaySink::start(
         cfg,
         manifest_json,
         move |event| sealer.seal_event(event),
@@ -536,6 +541,9 @@ mod tests {
             secret: "s".into(),
             app: "relay-refused".into(),
         };
-        assert!(start_relay(&runtime, cfg).is_none());
+        assert!(matches!(
+            start_relay(&runtime, cfg),
+            RelayStart::Disabled(_)
+        ));
     }
 }

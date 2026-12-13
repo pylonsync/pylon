@@ -73,26 +73,45 @@ const REASSERT_INTERVAL: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
-/// Tell the relay this app's changes are not sent to it: it drops its
-/// manifest, closes its client sockets (code 4409) and refuses new ones,
-/// so clients reconnect and sync over the server's own socket. Sent from
-/// a background thread at boot and every [`REASSERT_INTERVAL`] after.
-pub fn disable_relay(cfg: RelayConfig, reasons: Vec<String>) {
-    let body = serde_json::json!({ "app": &cfg.app, "reasons": reasons }).to_string();
-    thread::Builder::new()
-        .name("pylon-sync-relay-disable".into())
-        .spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(10))
-                .build();
-            loop {
-                if let Err(e) = signed_post(&agent, &cfg, "disable", &body) {
-                    tracing::warn!("[sync-relay] disable failed: {e}");
+/// Tells the relay this app's changes are not sent to it: the relay drops
+/// its manifest, closes its client sockets (code 4409) and refuses new
+/// ones, so clients reconnect and sync over the server's own socket.
+///
+/// A background thread sends `disable` at start and every
+/// [`REASSERT_INTERVAL`] after, until this value is dropped. Attach it to
+/// the change log as a sink so it stops with the server; it ships no events.
+#[derive(Debug)]
+pub struct RelayDisabler {
+    _stop: SyncSender<()>,
+}
+
+impl RelayDisabler {
+    pub fn start(cfg: RelayConfig, reasons: Vec<String>) -> Self {
+        let (stop, stopped) = sync_channel::<()>(0);
+        let body = serde_json::json!({ "app": &cfg.app, "reasons": reasons }).to_string();
+        thread::Builder::new()
+            .name("pylon-sync-relay-disable".into())
+            .spawn(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(10))
+                    .build();
+                loop {
+                    if let Err(e) = signed_post(&agent, &cfg, "disable", &body) {
+                        tracing::warn!("[sync-relay] disable failed: {e}");
+                    }
+                    match stopped.recv_timeout(REASSERT_INTERVAL) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => return,
+                    }
                 }
-                thread::sleep(REASSERT_INTERVAL);
-            }
-        })
-        .expect("spawn pylon-sync-relay-disable thread");
+            })
+            .expect("spawn pylon-sync-relay-disable thread");
+        Self { _stop: stop }
+    }
+}
+
+impl ChangeLogSink for RelayDisabler {
+    fn push(&self, _event: &ChangeEvent) {}
 }
 
 #[derive(Clone)]
@@ -362,11 +381,12 @@ fn run_shipper(
         // not, since a replica on another release can replace it or disable
         // the relay. That refresh tries once, so it cannot hold up the
         // batches behind it.
+        if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+            manifest_ok = push_manifest(1);
+            manifest_sent_at = Instant::now();
+        }
         if !manifest_ok && !batch.is_empty() {
             manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
-            manifest_sent_at = Instant::now();
-        } else if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
-            manifest_ok = push_manifest(1);
             manifest_sent_at = Instant::now();
         }
         if batch.is_empty() {
@@ -751,7 +771,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = capture_requests(listener, |_| 200);
-        disable_relay(
+        let disabler = RelayDisabler::start(
             RelayConfig {
                 base_url: format!("http://{addr}"),
                 secret: "s".into(),
@@ -766,6 +786,49 @@ mod tests {
             assert_eq!(body["app"], "demo");
             assert_eq!(body["reasons"][0], "Doc read rule uses exists()");
         }
+
+        // A server that stopped stops disabling the relay: another server
+        // for the same app may use it.
+        drop(disabler);
+        while captured.recv_timeout(Duration::from_millis(50)).is_ok() {}
+        assert!(
+            captured.recv_timeout(REASSERT_INTERVAL * 3).is_err(),
+            "a dropped disabler still sends disable"
+        );
+    }
+
+    /// A refresh that fails while a batch waits retries the manifest in
+    /// full and sends the batch; it does not drop it.
+    #[test]
+    fn a_failed_refresh_with_a_batch_waiting_does_not_drop_it() {
+        static MANIFESTS: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The boot manifest lands; the next one (the scheduled refresh)
+        // fails; every later one lands.
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/manifest") && MANIFESTS.fetch_add(1, Ordering::SeqCst) == 1 {
+                500
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "refresh-fails".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        expect_requests(&captured, 1);
+        thread::sleep(REASSERT_INTERVAL + Duration::from_millis(50));
+        sink.push(&customer_event("123-45-6789"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.pushed.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the batch was dropped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
+        assert!(MANIFESTS.load(Ordering::SeqCst) >= 3);
     }
 
     #[test]

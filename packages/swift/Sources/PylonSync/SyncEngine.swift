@@ -1054,11 +1054,17 @@ public actor SyncEngine {
     /// upgrade on its main port, so a proxy that forwards `/api/*` carries
     /// the socket too. Same as the TS transport's `deriveWsUrl`.
     static func sameOriginWsURL(_ baseURL: URL) -> URL {
-        var components = URLComponents()
+        // Start from the base URL's own components: `URL.host` returns an IPv6
+        // literal without brackets, and a URL built from it is invalid.
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true) else {
+            return baseURL
+        }
         components.scheme = baseURL.scheme == "https" ? "wss" : "ws"
-        components.host = baseURL.host
-        components.port = baseURL.port
+        components.user = nil
+        components.password = nil
         components.path = "/api/sync/ws"
+        components.query = nil
+        components.fragment = nil
         return components.url ?? baseURL
     }
 

@@ -71,6 +71,8 @@ const CLOSE_RELAY_DISABLED: u16 = 4409;
 const MANIFEST_KEY: &str = "mf";
 /// Present while the app's server has disabled the relay.
 const DISABLED_KEY: &str = "off";
+/// [`EventRing::floor`]: the newest seq a manifest change dropped.
+const RING_FLOOR_KEY: &str = "ring_floor";
 
 #[durable_object]
 pub struct PylonSync {
@@ -232,6 +234,10 @@ impl PylonSync {
         if let Ok(Some(_)) = storage.get::<Option<String>>(DISABLED_KEY).await {
             *self.disabled.borrow_mut() = true;
         }
+        let ring_floor = match storage.get::<Option<u64>>(RING_FLOOR_KEY).await {
+            Ok(Some(floor)) => floor,
+            _ => 0,
+        };
         if let Ok(payload) = storage.get::<String>(MANIFEST_KEY).await {
             match RelayFilter::from_manifest_payload(&payload) {
                 Ok(f) => {
@@ -272,7 +278,7 @@ impl PylonSync {
                 }
             }
         });
-        *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner());
+        *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor);
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
             let mut conn_map = self.conns.borrow_mut();
@@ -415,11 +421,17 @@ impl PylonSync {
                 let mut storage = self.state.storage();
                 // The ring's events were delivered under the read rules of
                 // the manifest they were sent with. Replaying them under
-                // other rules is not allowed: drop them, and a reconnecting
-                // client gets them from the server's pull.
+                // other rules is not allowed: drop them and raise the
+                // floor, so a client with an older cursor is sent to the
+                // server's pull.
                 let changed = self.manifest_digest.borrow().as_deref() != Some(digest.as_str());
                 if changed {
-                    let seqs = self.ring.borrow_mut().clear();
+                    let (seqs, floor) = {
+                        let mut ring = self.ring.borrow_mut();
+                        let seqs = ring.clear();
+                        (seqs, ring.floor())
+                    };
+                    storage.put(RING_FLOOR_KEY, floor).await?;
                     for seq in seqs {
                         storage.delete(&event_key(seq)).await?;
                     }
@@ -846,6 +858,7 @@ impl PylonSync {
             "ring_len": ring.len(),
             "oldest_seq": ring.oldest_seq(),
             "latest_seq": ring.latest_seq(),
+            "ring_floor": ring.floor(),
             "ring_capacity": RING_CAPACITY,
             "sockets": sockets.len(),
             "cluster": {

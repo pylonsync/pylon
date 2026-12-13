@@ -67,6 +67,9 @@ final class RelayFallbackTests: XCTestCase {
         XCTAssertEqual(
             SyncEngine.sameOriginWsURL(URL(string: "http://localhost:4321")!),
             URL(string: "ws://localhost:4321/api/sync/ws")!)
+        XCTAssertEqual(
+            SyncEngine.sameOriginWsURL(URL(string: "http://[::1]:8080/app?x=1#y")!),
+            URL(string: "ws://[::1]:8080/api/sync/ws")!)
     }
 
     private final class Gate: @unchecked Sendable {

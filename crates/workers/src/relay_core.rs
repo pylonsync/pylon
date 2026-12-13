@@ -158,14 +158,20 @@ impl RelayFilter {
 #[derive(Default)]
 pub struct EventRing {
     events: std::collections::VecDeque<ChangeEvent>,
+    /// Events at or below this seq were dropped by [`EventRing::clear`]:
+    /// a cursor below it cannot be served from the ring, and such events
+    /// are not accepted again.
+    floor: u64,
 }
 
 impl EventRing {
-    pub fn hydrate(events: Vec<ChangeEvent>) -> Self {
+    pub fn hydrate(events: Vec<ChangeEvent>, floor: u64) -> Self {
         let mut events = events;
+        events.retain(|e| e.seq > floor);
         events.sort_by_key(|e| e.seq);
         let mut ring = Self {
             events: events.into(),
+            floor,
         };
         while ring.events.len() > RING_CAPACITY {
             ring.events.pop_front();
@@ -189,6 +195,10 @@ impl EventRing {
         self.events.is_empty()
     }
 
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
     /// Accept an event; returns evicted seqs the caller must delete
     /// from storage, or `None` when the event is a duplicate or has
     /// already fallen below the ring floor.
@@ -206,6 +216,9 @@ impl EventRing {
         // churn storage. Only reject once the ring is full — before
         // that oldest_seq() is 0 and everything is in-window.
         if self.events.len() >= RING_CAPACITY && event.seq < self.oldest_seq() {
+            return None;
+        }
+        if event.seq <= self.floor {
             return None;
         }
         // Duplicate (machine retry re-push, or a peer echo).
@@ -230,9 +243,11 @@ impl EventRing {
         Some(evicted)
     }
 
-    /// Drop every event; returns their seqs for the caller to delete from
-    /// storage.
+    /// Drop every event and raise the floor to the newest one, so a cursor
+    /// before it is sent to the server's pull. Returns the dropped seqs for
+    /// the caller to delete from storage.
     pub fn clear(&mut self) -> Vec<u64> {
+        self.floor = self.floor.max(self.latest_seq());
         self.events.drain(..).map(|e| e.seq).collect()
     }
 
@@ -240,6 +255,9 @@ impl EventRing {
     /// cursor pre-dates the ring (caller must direct the client to the
     /// machine's `/api/sync/pull` instead — deep history is not ours).
     pub fn since(&self, since: u64) -> Option<Vec<&ChangeEvent>> {
+        if since < self.floor {
+            return None;
+        }
         if self.events.is_empty() {
             return Some(Vec::new());
         }
@@ -670,5 +688,33 @@ mod tests {
     fn event_key_orders_lexicographically() {
         assert!(event_key(2) < event_key(10));
         assert_eq!(parse_event_key(&event_key(42)), Some(42));
+    }
+
+    /// A cleared ring cannot serve a cursor older than what it dropped,
+    /// and does not take those events back.
+    #[test]
+    fn a_cleared_ring_sends_older_cursors_to_the_server() {
+        let ev = |seq: u64| {
+            let mut ev = note_event(ChangeKind::Insert, serde_json::json!({}), None);
+            ev.seq = seq;
+            ev
+        };
+        let mut ring = EventRing::default();
+        for seq in [3, 4, 5] {
+            ring.push(ev(seq));
+        }
+        assert_eq!(ring.clear(), vec![3, 4, 5]);
+        assert_eq!(ring.floor(), 5);
+        assert!(ring.since(2).is_none(), "events 3-5 were dropped");
+        assert!(ring.since(4).is_none(), "event 5 was dropped");
+        assert_eq!(ring.since(5).map(|v| v.len()), Some(0));
+        assert!(ring.push(ev(4)).is_none(), "below the floor");
+        assert!(ring.push(ev(6)).is_some());
+        assert_eq!(ring.since(5).unwrap()[0].seq, 6);
+
+        // The floor survives a restart.
+        let ring = EventRing::hydrate(vec![ev(4), ev(6)], 5);
+        assert!(ring.since(4).is_none());
+        assert_eq!(ring.len(), 1);
     }
 }
