@@ -51,6 +51,16 @@ use pylon_sync::{ChangeEvent, ChangeLogSink};
 const CHANNEL_CAPACITY: usize = 4096;
 const BATCH_MAX: usize = 200;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The result of sending the manifest to the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestPush {
+    Accepted,
+    /// Every try failed.
+    Failed,
+    /// Not sent: the sink closed.
+    Closed,
+}
 /// One retry after a short pause, then drop the batch. The relay ring
 /// is a cache of the log; persistence lives on the machine.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
@@ -392,18 +402,18 @@ fn run_shipper(
                 thread::sleep(MANIFEST_RETRY_PAUSE * (1 << (attempt - 1).min(4)));
             }
             if closed.load(Ordering::SeqCst) {
-                return false;
+                return ManifestPush::Closed;
             }
             match signed_post(&agent, &cfg, "manifest", &manifest_json) {
-                Ok(()) => return true,
+                Ok(()) => return ManifestPush::Accepted,
                 Err(e) => {
                     tracing::warn!("[sync-relay] manifest push attempt {attempt} failed: {e}");
                 }
             }
         }
-        false
+        ManifestPush::Failed
     };
-    let mut manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+    let mut manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
     let mut manifest_sent_at = Instant::now();
     if !manifest_ok {
         tracing::error!(
@@ -432,14 +442,18 @@ fn run_shipper(
         // not, since a replica on another release can replace it or disable
         // the relay. That refresh tries once, so it cannot hold up the
         // batches behind it.
-        // A closed sink keeps the last manifest result for the batches it
-        // still holds.
-        if !closed.load(Ordering::SeqCst) && manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
-            manifest_ok = push_manifest(1);
+        // A refresh skipped because the sink closed keeps the last result,
+        // for the batches the sink still holds.
+        if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+            match push_manifest(1) {
+                ManifestPush::Accepted => manifest_ok = true,
+                ManifestPush::Failed => manifest_ok = false,
+                ManifestPush::Closed => {}
+            }
             manifest_sent_at = Instant::now();
         }
         if !manifest_ok && !batch.is_empty() {
-            manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+            manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
             manifest_sent_at = Instant::now();
         }
         if batch.is_empty() {
@@ -474,7 +488,7 @@ fn run_shipper(
                 // another release disabled the relay or sent its own, or the
                 // DO lost it. Send ours and retry the batch.
                 Err(PostError::Status(409)) if attempt == 0 => {
-                    manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+                    manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
                     manifest_sent_at = Instant::now();
                     if !manifest_ok {
                         break;
@@ -891,10 +905,15 @@ mod tests {
     fn a_closed_shipper_sends_its_queued_events_when_a_refresh_is_due() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        static SINK: std::sync::OnceLock<Arc<SyncRelaySink>> = std::sync::OnceLock::new();
         static PUSHES: AtomicU64 = AtomicU64::new(0);
         let captured = capture_requests(listener, |line| {
-            // The first push is slow: a refresh is due when it returns.
             if line.contains("/sync/push") && PUSHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Before the first push is answered: the server queues one
+                // more event and stops, and a manifest refresh comes due.
+                let sink = SINK.get().expect("sink");
+                sink.push(&customer_event("987-65-4321"));
+                sink.close();
                 thread::sleep(REASSERT_INTERVAL + Duration::from_millis(100));
             }
             200
@@ -905,19 +924,27 @@ mod tests {
             app: "closed-refresh".into(),
         };
         let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
-        expect_requests(&captured, 1);
-        sink.push(&customer_event("123-45-6789"));
-        // While the first push is out, queue a second event and close.
+        let _ = SINK.set(Arc::clone(&sink));
         let (line, _) = expect_requests(&captured, 1).remove(0);
-        assert!(line.contains("/sync/push"), "{line}");
-        sink.push(&customer_event("987-65-4321"));
-        sink.close();
+        assert!(line.contains("/sync/manifest"), "{line}");
+        sink.push(&customer_event("123-45-6789"));
         let deadline = Instant::now() + Duration::from_secs(5);
         while sink.pushed.load(Ordering::Relaxed) < 2 {
             assert!(Instant::now() < deadline, "the queued batch was dropped");
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
+        let lines: Vec<String> = std::iter::from_fn(|| {
+            captured
+                .recv_timeout(Duration::from_millis(300))
+                .ok()
+                .map(|(line, _)| line)
+        })
+        .collect();
+        assert!(
+            lines.iter().all(|line| !line.contains("/sync/manifest")),
+            "a closed sink sent a manifest: {lines:?}"
+        );
     }
 
     /// A batch refused with 409 after the sink closed does not send the
