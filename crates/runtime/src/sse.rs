@@ -151,19 +151,28 @@ impl SseShard {
         let writer = runtime
             .spawn(async move {
                 let _guard = guard;
-                while let Some(frame) = rx.recv().await {
+                // The ready frame goes out before the writer reads the
+                // queue, so it precedes every change this stream gets and
+                // does not count against the change byte budget.
+                let ready = format!("data: {}\n\n", crate::ws::SYNC_READY_FRAME);
+                let mut next: Option<Arc<str>> = Some(Arc::from(ready));
+                loop {
+                    let (data, _bytes) = match next.take() {
+                        Some(data) => (data, None),
+                        None => match rx.recv().await {
+                            Some(frame) => (frame.data, Some(frame._bytes)),
+                            None => break,
+                        },
+                    };
                     let result = if let Some(deadline) = timeout {
-                        match tokio::time::timeout(
-                            deadline,
-                            stream.write_all(frame.data.as_bytes()),
-                        )
-                        .await
+                        match tokio::time::timeout(deadline, stream.write_all(data.as_bytes()))
+                            .await
                         {
                             Ok(result) => result,
                             Err(_) => break,
                         }
                     } else {
-                        stream.write_all(frame.data.as_bytes()).await
+                        stream.write_all(data.as_bytes()).await
                     };
                     if result.is_err() {
                         break;
@@ -182,11 +191,6 @@ impl SseShard {
             #[cfg(test)]
             timeout,
         };
-        // First frame, queued under the map lock before the client joins
-        // the fan-out: it precedes every change this stream gets. See
-        // `crate::ws::SYNC_READY_FRAME`.
-        let ready: Arc<str> = Arc::from(format!("data: {}\n\n", crate::ws::SYNC_READY_FRAME));
-        client.enqueue(&ready);
         clients.insert(id, client);
     }
 
@@ -1037,6 +1041,32 @@ mod tests {
                 first_plain = Some(frame);
             }
         }
+    }
+
+    #[test]
+    fn a_full_size_change_fits_while_the_ready_frame_is_being_written() {
+        use tokio::io::AsyncReadExt;
+        let shard = Arc::new(SseShard::new());
+        // A buffer smaller than the ready frame: the writer stays inside
+        // that frame until the reader drains it.
+        let (mut reader, writer) = tokio::io::duplex(16);
+        let rt = crate::io_runtime::runtime().unwrap();
+        shard.add_writer(1, writer, AuthContext::user("u".into()), None, None, rt);
+        let big: Arc<str> = Arc::from(format!("data: {}\n\n", "x".repeat(CLIENT_QUEUE_BYTES)));
+        assert!(
+            shard.clients.lock().unwrap().get(&1).unwrap().enqueue(&big),
+            "the ready frame does not use the change byte budget"
+        );
+        let ready = format!("data: {}\n\n", crate::ws::SYNC_READY_FRAME);
+        let mut got = vec![0u8; ready.len() + big.len()];
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
+                .await
+                .expect("both frames arrive")
+                .unwrap();
+        });
+        assert_eq!(&got[..ready.len()], ready.as_bytes());
+        assert_eq!(&got[ready.len()..], big.as_bytes());
     }
 
     #[test]

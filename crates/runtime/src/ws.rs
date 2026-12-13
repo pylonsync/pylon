@@ -3727,12 +3727,33 @@ mod tests {
         let other = queued_client(&shard, 4);
         drop(disconnected.outbound_rx.lock().unwrap().take().unwrap());
         let text: Arc<str> = Arc::from("room update");
-        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH {
-            full.outbound_tx
-                .try_send(OutboundMessage::Text(text.clone()))
-                .unwrap();
+        // The channel has one slot for the ready frame on top of the
+        // change budget; that slot is free once the frame is taken.
+        let filler: Arc<str> = Arc::from("filler");
+        let mut queued = 0;
+        while full
+            .outbound_tx
+            .try_send(OutboundMessage::Text(filler.clone()))
+            .is_ok()
+        {
+            queued += 1;
         }
+        assert_eq!(queued, PER_CLIENT_OUTBOUND_DEPTH + 1);
         shard.send_text_to_many(&[1, 2, 3, 999], &text);
+        {
+            let rx = full.outbound_rx.lock().unwrap();
+            let rx = rx.as_ref().unwrap();
+            for _ in 0..queued {
+                match rx.try_recv().unwrap() {
+                    OutboundMessage::Text(t) => assert!(Arc::ptr_eq(&t, &filler)),
+                    message => panic!("unexpected message: {message:?}"),
+                }
+            }
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "a full queue does not take the batch message"
+            );
+        }
         let rx = healthy.outbound_rx.lock().unwrap().take().unwrap();
         match rx.try_recv().unwrap() {
             OutboundMessage::Text(queued) => assert!(Arc::ptr_eq(&text, &queued)),
