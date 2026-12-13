@@ -104,6 +104,10 @@ public actor SyncEngine {
     /// connection is closed and does not reconnect until
     /// `enterForeground()`.
     private var suspended = false
+    /// Highest lifecycle notification applied. See `applyLifecycle`.
+    private var lifecycleSequence: UInt64 = 0
+    /// `syncNow()` is running: a push does not start its own catch-up pull.
+    private var syncNowInProgress = false
     /// The pending backoff reconnect. Cancelled when the transport closes
     /// or reconnects at once.
     private var reconnectTask: Task<Void, Never>?
@@ -313,6 +317,11 @@ public actor SyncEngine {
         guard !running else { return }
         running = true
         stopped = false
+        // Before the first await: a background notification during the
+        // startup requests must not be missed.
+        if config.followsAppLifecycle, lifecycle == nil {
+            lifecycle = AppLifecycleObserver(engine: self)
+        }
 
         if let persistence {
             do {
@@ -364,9 +373,6 @@ public actor SyncEngine {
         }
 
         await connectTransport()
-        if config.followsAppLifecycle, lifecycle == nil {
-            lifecycle = AppLifecycleObserver(engine: self)
-        }
     }
 
     public func stop() {
@@ -389,9 +395,30 @@ public actor SyncEngine {
         suspended = true
         closeTransport()
         await push()
+        await saveCursorUnlessDegraded()
+    }
+
+    /// Save the cursor once queued row writes are on disk. After a failed
+    /// row write the cursor stays frozen, so a restart pulls the gap again.
+    private func saveCursorUnlessDegraded() async {
         await waitForPersistIdle()
-        if let persistence {
+        if let persistence, !persistDegraded {
             try? await persistence.saveCursor(cursor)
+        }
+    }
+
+    enum LifecycleEvent: Sendable { case background, foreground }
+
+    /// Apply a lifecycle notification. `sequence` numbers notifications in
+    /// the order the system posted them; one older than the last applied
+    /// is dropped, so a background step that runs late cannot close the
+    /// connection of an app that is already back.
+    func applyLifecycle(_ event: LifecycleEvent, sequence: UInt64) async {
+        guard sequence > lifecycleSequence else { return }
+        lifecycleSequence = sequence
+        switch event {
+        case .background: await enterBackground()
+        case .foreground: await enterForeground()
         }
     }
 
@@ -419,8 +446,19 @@ public actor SyncEngine {
             reconnectTask?.cancel()
             reconnectTask = nil
             await pull()
+            // A foreground step can connect during the pull.
+            guard running, !suspended, !wsConnected else { return }
             await connectWs()
-        case .sse, .poll:
+        case .sse:
+            guard sseStream == nil else {
+                await pull()
+                return
+            }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await pull()
+            await connectSse()
+        case .poll:
             await pull()
         }
     }
@@ -432,14 +470,14 @@ public actor SyncEngine {
     @discardableResult
     public func syncNow() async -> Bool {
         guard running else { return false }
+        syncNowInProgress = true
         await push()
+        syncNowInProgress = false
         await pull()
-        await waitForPersistIdle()
-        if let persistence {
-            try? await persistence.saveCursor(cursor)
-        }
+        let pulled = !catchUpRequired
+        await saveCursorUnlessDegraded()
         let unsent = await mutations.pending()
-        return !catchUpRequired && unsent.isEmpty
+        return pulled && unsent.isEmpty
     }
 
     private func connectTransport() async {
@@ -979,7 +1017,9 @@ public actor SyncEngine {
             // side defaults, linked-row side effects), pull NOW instead of
             // waiting for the WS rebroadcast (which may be slow or dropped).
             let maxApplied = resp.max_applied_seq ?? resp.cursor.last_seq
-            if maxApplied > cursor.last_seq {
+            // syncNow pulls right after its push and reports that pull;
+            // a background engine pulls on foreground.
+            if maxApplied > cursor.last_seq, !syncNowInProgress, !suspended {
                 Task { await self.pull() }
             }
             if inFlightDedupe {
@@ -1038,13 +1078,18 @@ public actor SyncEngine {
         await pushUnlessStopped()
     }
 
+    /// Running and not in the background: automatic work may run.
+    private var isLive: Bool { running && !suspended }
+
+    /// For automatic retries. A backgrounded engine skips them; the
+    /// foreground pull and push cover what they would have done.
     private func pushUnlessStopped() async {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         await push()
     }
 
     private func pullUnlessStopped() async {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         await pull()
     }
 
@@ -1233,6 +1278,11 @@ public actor SyncEngine {
             return
         }
         guard current() else { return }
+        // A second connect (foreground and network recovery at once)
+        // replaces the first socket; close it so only one stays open.
+        receiveTask?.cancel()
+        receiveTask = nil
+        ws?.close()
         let socket = webSocketFactory(url, token)
         ws = socket
         do {
@@ -1355,12 +1405,18 @@ public actor SyncEngine {
 
     private func connectSse() async {
         guard running, !suspended else { return }
-        await refreshResolvedSession()
-        guard running, !suspended else { return }
-        let url = deriveSseURL()
-        let token = await client.currentToken()
         transportGeneration &+= 1
         let generation = transportGeneration
+        // The engine may stop or go to the background, or start another
+        // attempt, during each await.
+        func current() -> Bool { running && !suspended && generation == transportGeneration }
+        await refreshResolvedSession()
+        guard current() else { return }
+        let url = deriveSseURL()
+        let token = await client.currentToken()
+        guard current() else { return }
+        sseTask?.cancel()
+        sseStream?.close()
         let stream = SSEStream(url: url, token: token)
         sseStream = stream
         stream.connect()
@@ -1382,6 +1438,7 @@ public actor SyncEngine {
             // Connection ended with an error — fall through to backoff.
         }
         guard generation == transportGeneration else { return }
+        sseStream = nil
         // Same exponential backoff as the WS path so SSE clients don't form
         // a second reconnect wave on server restart.
         scheduleReconnect()
@@ -1526,10 +1583,11 @@ public actor SyncEngine {
     }
 
     private func startPolling() {
+        guard running, !suspended else { return }
         let interval = config.pollInterval
         pollTask?.cancel()
         pollTask = Task { [weak self] in
-            while let self, await self.running {
+            while let self, await self.isLive {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 if Task.isCancelled { return }
                 // Push then pull, like the TS `performPollTick`. No
@@ -1741,6 +1799,8 @@ public actor SyncEngine {
 
     private func runIdentityRetry() async {
         identityRetryScheduled = false
+        // enterForeground refreshes the session.
+        guard !suspended else { return }
         await refreshResolvedSession()
         if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { scheduleIdentityRetry() }
     }
