@@ -193,16 +193,27 @@ export class MutationQueue {
   private _version = 0;
 
   /**
-   * True while the saved queue has not been read. A save writes the
-   * whole queue in place of what is stored, so it waits until `hydrate()`
-   * has merged the stored entries. After a failed read it stays true and
-   * the queue lives in memory only, leaving the stored entries for the
-   * next launch.
+   * True from `attachPersistence()` or the start of `hydrate()` until the
+   * stored queue has been read: a save could replace stored entries this
+   * queue has not seen. `hydrate()` saves what changed in the meantime. After a failed read it stays true and the
+   * queue lives in memory only, leaving the stored entries for the next
+   * launch, until a wipe replaces them (`clearAll`).
    */
   private savesBlocked = false;
+  /** Ids added, changed or removed while saves were blocked. */
+  private unsaved = new Set<string>();
+  /** `clearAll` ran while saves were blocked: the stored entries go too. */
+  private wipePending = false;
+  /** Settles when the stored queue has been read and merged (or the read
+   *  failed). `saved()` waits for it. */
+  private hydrated: Promise<void> = Promise.resolve();
+  private finishHydration: (() => void) | null = null;
   /** The newest save. See `saved()`. */
   private lastSave: Promise<void> = Promise.resolve();
 
+  /** Call `hydrate()` once at startup, before adding writes: with a
+   *  backend that only takes full snapshots, a save before the read
+   *  replaces what is stored. */
   constructor(persistence?: MutationQueuePersistence) {
     this.persistence = persistence;
   }
@@ -230,37 +241,74 @@ export class MutationQueue {
    */
   attachPersistence(persistence: MutationQueuePersistence): void {
     this.persistence = persistence;
+    this.blockSavesUntilHydrated();
+  }
+
+  private blockSavesUntilHydrated(): void {
     this.savesBlocked = true;
+    if (this.finishHydration) return;
+    this.hydrated = new Promise((resolve) => {
+      this.finishHydration = resolve;
+    });
   }
 
   /** Load persisted queue state. Call once at startup. */
   async hydrate(): Promise<void> {
     if (!this.persistence) return;
-    let loaded: PendingMutation[];
+    this.blockSavesUntilHydrated();
     try {
-      loaded = await this.persistence.loadAll();
-    } catch (err) {
-      // Keep running on a memory-only queue; a save now would replace
-      // the stored entries with this session's.
-      this.savesBlocked = true;
-      console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
-      return;
+      let loaded: PendingMutation[];
+      try {
+        loaded = await this.persistence.loadAll();
+      } catch (err) {
+        console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
+        // A wipe asked for during the read still has to reach the disk.
+        if (this.wipePending) this.saveWipe();
+        return;
+      }
+      if (this.wipePending) {
+        this.saveWipe();
+        return;
+      }
+      // Stored entries go first: they were queued before anything this
+      // session added while the read was out, and the queue sends in
+      // order. An entry in both keeps its live object.
+      const live = this.queue;
+      this.queue = new Map();
+      for (const m of loaded) {
+        if (!this.queue.has(m.id)) this.queue.set(m.id, live.get(m.id) ?? m);
+      }
+      for (const [id, m] of live) {
+        if (!this.queue.has(id)) this.queue.set(id, m);
+      }
+      this.savesBlocked = false;
+      // Save what changed during the read. As a delta where the backend
+      // takes one, so entries another tab stored meanwhile stay.
+      const ids = [...this.unsaved];
+      this.unsaved.clear();
+      const upserts = ids.flatMap((id) => {
+        const m = this.queue.get(id);
+        return m ? [m] : [];
+      });
+      const removed = ids.filter((id) => !this.queue.has(id));
+      if (upserts.length > 0 || removed.length > 0) {
+        if (this.persistence.saveChanges) this.flush(upserts, removed);
+        else this.flush();
+      }
+      this.changed();
+    } finally {
+      this.finishHydration?.();
+      this.finishHydration = null;
     }
-    // Stored entries go first: they were queued before anything this
-    // session added while the read was out, and the queue sends in
-    // order. An entry in both keeps its live object.
-    const live = this.queue;
-    this.queue = new Map();
-    for (const m of loaded) {
-      if (!this.queue.has(m.id)) this.queue.set(m.id, live.get(m.id) ?? m);
-    }
-    for (const [id, m] of live) {
-      if (!this.queue.has(id)) this.queue.set(id, m);
-    }
+  }
+
+  /** Replace the stored queue with this one (empty after a wipe). Needs
+   *  no read: nothing stored is kept. Saves are unblocked after it. */
+  private saveWipe(): void {
+    this.wipePending = false;
+    this.unsaved.clear();
     this.savesBlocked = false;
-    // Always: writes added while the read was out were not saved.
     this.flush();
-    this.changed();
   }
 
   /** Add a pending mutation. Returns the op_id used for server
@@ -617,7 +665,14 @@ export class MutationQueue {
   clearAll(): void {
     const dropped = this.queue;
     this.queue = new Map();
-    this.flush();
+    if (this.savesBlocked && this.persistence) {
+      // Before or during the read, the wipe lands when the read settles.
+      // After a failed read, nothing is pending: write it now.
+      if (this.finishHydration) this.wipePending = true;
+      else this.saveWipe();
+    } else {
+      this.flush();
+    }
     if (dropped.size > 0) this.changed();
     // Nobody will push these writes any more. Reject their waiters so a
     // caller awaiting the outcome does not hang.
@@ -645,21 +700,39 @@ export class MutationQueue {
    * it before it confirms a write.
    */
   saved(): Promise<void> {
-    return this.lastSave;
+    // A write queued during the read is saved when the read settles.
+    return this.hydrated.then(() => this.lastSave);
   }
 
-  /** Start a persistence write. See `saved()`. */
+  /** Start a persistence write. A backend with `saveChanges` applies
+   *  writes in the order they start; for one without it, each full
+   *  snapshot starts after the previous one settles, so an older snapshot
+   *  cannot land last. See `saved()`. */
   private flush(upserts?: PendingMutation[], removedIds: string[] = []): void {
-    if (!this.persistence || this.savesBlocked) return;
-    // Copy mutable status/owner fields before handing data to an async backend.
-    const write = upserts && this.persistence.saveChanges
-      ? this.persistence.saveChanges(upserts.map((m) => ({ ...m })), removedIds)
-      : this.persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
-    const settled = write.catch((err) => {
+    const persistence = this.persistence;
+    if (!persistence) return;
+    if (this.savesBlocked) {
+      for (const m of upserts ?? []) this.unsaved.add(m.id);
+      for (const id of removedIds) this.unsaved.add(id);
+      return;
+    }
+    const logFailure = (err: unknown) => {
       console.warn("[sync] mutation-queue persist failed:", err);
-    });
-    const previous = this.lastSave;
-    this.lastSave = Promise.all([previous, settled]).then(() => {});
+    };
+    if (persistence.saveChanges) {
+      // Copy mutable status/owner fields before handing data to an async backend.
+      const write = upserts
+        ? persistence.saveChanges(upserts.map((m) => ({ ...m })), removedIds)
+        : persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
+      const settled = write.catch(logFailure);
+      this.lastSave = Promise.all([this.lastSave, settled]).then(() => {});
+      return;
+    }
+    // Copy now: the write starts after later changes to the queue.
+    const snapshot = Array.from(this.queue.values(), (m) => ({ ...m }));
+    this.lastSave = this.lastSave
+      .then(() => persistence.saveAll(snapshot))
+      .catch(logFailure);
   }
 }
 

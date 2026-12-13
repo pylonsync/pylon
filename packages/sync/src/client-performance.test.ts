@@ -254,6 +254,7 @@ test("custom mutation backends keep full snapshots and batch acknowledgements", 
   const a = queue.add({ entity: "A", row_id: "1", kind: "delete" });
   const b = queue.add({ entity: "A", row_id: "2", kind: "delete" });
   queue.markAppliedMany([a, b]);
+  await queue.saved();
   expect(snapshots).toHaveLength(3);
   expect(snapshots[1]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "pending" })]));
   expect(snapshots[2]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "applied" })]));
@@ -299,8 +300,10 @@ test("hydration preserves live entry identity and deduplicates stored IDs in ord
   expect(queue.get("live")).toBe(live);
   expect(queue.pending().map((m) => m.id)).toEqual(["live", "saved"]);
   queue.markAppliedMany(["saved", "live"]);
+  await queue.saved();
   expect(snapshots.at(-1)?.map((m) => m.id)).toEqual(["live", "saved"]);
   queue.clear();
+  await queue.saved();
   expect(snapshots.at(-1)).toEqual([]);
 });
 

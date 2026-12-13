@@ -37,12 +37,15 @@ export class SseTransport implements Transport {
     try {
       const es = new EventSource(sseUrl);
       this.es = es;
+      // A replaced stream's events belong to a closed connection.
       es.onopen = () => {
+        if (this.es !== es) return;
         this.host.setStatus("connected");
         this.backoff.reset();
         this.host.onConnected();
       };
       es.onmessage = (event) => {
+        if (this.es !== es) return;
         const frame = parseLiveFrame(event.data as string);
         switch (frame.kind) {
           case "change":

@@ -211,3 +211,42 @@ test("an offline write resolves only after the queue is on disk", async () => {
   await write;
   expect(mem.queued.length).toBe(1);
 });
+
+test("a follower's write resolves only after the queue is on disk", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let saving: (() => void) | null = null;
+  let slow = false;
+  mem.mutationPersistence = () => ({
+    loadAll: inner.loadAll,
+    saveAll: async (mutations) => {
+      if (slow) await new Promise<void>((r) => {
+        saving = r;
+      });
+      await inner.saveAll(mutations);
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  // Another tab leads; this one forwards its writes.
+  const internals = engine as unknown as {
+    isMultiTabLeader: boolean;
+    mutations: { pending(): PendingMutation[]; settleQueued(id: string): void };
+  };
+  internals.isMultiTabLeader = false;
+  slow = true;
+  let resolved = false;
+  const write = engine.insert("Workout", { title: "From a follower" }).then(() => {
+    resolved = true;
+  });
+  for (let i = 0; i < 50 && !saving; i++) await new Promise((r) => setTimeout(r, 10));
+  // The leader reports the write as queued.
+  internals.mutations.settleQueued(internals.mutations.pending()[0]!.id);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(resolved).toBe(false);
+  saving!();
+  await write;
+  expect(mem.queued.length).toBe(1);
+});

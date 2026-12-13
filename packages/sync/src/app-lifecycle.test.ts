@@ -217,3 +217,25 @@ test("a write the server still has in flight finishes in the background", async 
   expect(settled).toBe("done");
   expect(e.engine.pendingCount()).toBe(0);
 });
+
+test("syncNow resolves a session that never resolved at startup", async () => {
+  env = await createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const inner = globalThis.fetch;
+  let failMe = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (failMe && String(input).includes("/api/auth/me")) throw new TypeError("network down");
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  await env.engine.start();
+  await env.flush(20);
+  await env.engine.insert("Todo", { title: "held for the session" });
+  expect(env.engine.pendingCount()).toBe(1);
+  await env.engine.enterBackground();
+  failMe = false;
+  expect(await env.engine.syncNow()).toBe(true);
+  expect(env.engine.pendingCount()).toBe(0);
+});

@@ -658,6 +658,13 @@ export class SyncEngine {
    * The next pull delivers the live events from the log.
    */
   private catchUpRequired = false;
+  /** Only a pull with a start number above this lifts `catchUpRequired`.
+   *  A pull that started before an unreadable frame may not hold the
+   *  change that frame carried. See `requireCatchUp`. */
+  private catchUpAfter = 0;
+  /** A connection's first pull failed; its reconcile runs after the
+   *  catch-up pull (generation of that connection). */
+  private reconcileAfterCatchUp: number | null = null;
 
   /**
    * Live frames from the current socket, held from the moment it opens
@@ -676,6 +683,13 @@ export class SyncEngine {
   } | null = null;
   /** Numbers live connections; a fence belongs to one of them. */
   private connectionGeneration = 0;
+  /** A connection is open (between `openConnection` and
+   *  `closeConnection`). */
+  private connectionOpen = false;
+  /** `pullStarts` when the open connection's `sync-ready` arrived; null
+   *  before it does. A pull numbered above it started after the server
+   *  registered the connection. */
+  private connectionReadyAt: number | null = null;
   /** Resolves the current connection's wait for `sync-ready`. */
   private syncReadyWaiter: (() => void) | null = null;
   /** Pulls started (leader only). See `pullStartedAfter`. */
@@ -2409,8 +2423,11 @@ export class SyncEngine {
     await this.starting?.catch(() => {});
     if (!this.running) return false;
     // Writes made before the session resolved wait for it; the automatic
-    // identity retry does not run in the background.
-    if (this.identityPending) await this.refreshResolvedSession();
+    // identity retry does not run in the background. That covers a
+    // session that never resolved (an offline cold start).
+    if (this.identityPending || !this.session.hasObserved()) {
+      await this.refreshResolvedSession();
+    }
     if (this.mutations.pending().length > 0) await this.push();
     const pulled = await this.pullStartedAfter(this.pullStarts);
     return pulled && this.mutations.pending().length === 0;
@@ -2422,8 +2439,12 @@ export class SyncEngine {
    * already running, which may have started before `mark`; the second
    * call then starts a new one.
    */
-  private async pullStartedAfter(mark: number): Promise<boolean> {
+  private async pullStartedAfter(
+    mark: number,
+    live: () => boolean = () => this.running,
+  ): Promise<boolean> {
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (!live()) return false;
       await this.pull();
       if (this.lastSucceededPullStart > mark) return true;
       // The pull that just finished started after the mark, and failed.
@@ -2445,6 +2466,8 @@ export class SyncEngine {
   private async openConnection(): Promise<boolean> {
     this.connectionGeneration += 1;
     const generation = this.connectionGeneration;
+    this.connectionOpen = true;
+    this.connectionReadyAt = null;
     this.connectionHold = { generation, events: [], bytes: 0, overflowed: false };
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, SyncEngine.SYNC_READY_TIMEOUT_MS);
@@ -2455,19 +2478,36 @@ export class SyncEngine {
     });
     if (generation !== this.connectionGeneration) return false;
     this.syncReadyWaiter = null;
-    const ok = await this.pullStartedAfter(this.pullStarts);
-    // A newer connection owns the fence now.
-    if (generation !== this.connectionGeneration) return ok;
+    return this.fenceConnection(generation);
+  }
+
+  /** Pull until a pull that started after `sync-ready` (or after the wait
+   *  for it ran out) has succeeded, then apply the held frames. */
+  private async fenceConnection(generation: number): Promise<boolean> {
+    const current = () => this.running && generation === this.connectionGeneration;
+    for (;;) {
+      const mark = this.pullStarts;
+      const ok = await this.pullStartedAfter(mark, current);
+      if (!current()) return false;
+      if (!ok) {
+        // The held events are above the cursor; the pull's retry reads
+        // them from the log. The reconcile waits for that pull.
+        this.connectionHold = null;
+        this.requireCatchUp(mark);
+        this.reconcileAfterCatchUp = generation;
+        return false;
+      }
+      // `sync-ready` arrived while that pull ran, so the pull may have
+      // started before the server registered the connection.
+      if (this.connectionReadyAt !== null && this.connectionReadyAt > mark) continue;
+      break;
+    }
     const hold = this.connectionHold;
     this.connectionHold = null;
-    if (!ok) {
-      // The pull's retry delivers the held events from the log.
-      this.catchUpRequired = true;
-      return false;
-    }
     if (hold?.overflowed) {
-      this.catchUpRequired = true;
-      void this.pull();
+      const mark = this.pullStarts;
+      this.requireCatchUp(mark);
+      void this.pullStartedAfter(mark, current);
     } else if (hold && hold.events.length > 0) {
       // Events the pull already applied are below the cursor and skipped.
       await this.enqueueApply(hold.events);
@@ -2475,10 +2515,62 @@ export class SyncEngine {
     return true;
   }
 
+  /** The open connection's `sync-ready` frame. */
+  private onSyncReady(): void {
+    if (!this.connectionOpen || this.connectionReadyAt !== null) return;
+    this.connectionReadyAt = this.pullStarts;
+    if (this.syncReadyWaiter) {
+      this.syncReadyWaiter();
+      this.syncReadyWaiter = null;
+      return;
+    }
+    // A fence still up re-pulls on its own (see `fenceConnection`).
+    if (this.connectionHold) return;
+    // The wait ran out and the fence came down before the server
+    // registered the connection. A change committed in between reached
+    // neither that pull nor this socket: fence again and pull.
+    const generation = this.connectionGeneration;
+    this.connectionHold = { generation, events: [], bytes: 0, overflowed: false };
+    void this.fenceConnection(generation);
+  }
+
+  /** Stop applying live frames until a pull started after pull number
+   *  `mark` succeeds. */
+  private requireCatchUp(mark: number): void {
+    this.catchUpRequired = true;
+    this.catchUpAfter = Math.max(this.catchUpAfter, mark);
+  }
+
+  /** The first pull of a connection landed: sweep for rows deleted
+   *  while it was down, unless that pull read a whole snapshot. */
+  private afterConnectionSynced(): Promise<void> | void {
+    // Cold-load fast-path: skip reconcile only when this WAS a
+    // true cold start (no IDB cache → the pull-from-0 returned
+    // every visible row, reconcile would refetch the same set).
+    // A returning user whose pull happened to start from 0
+    // (cursor rolled back, partial cache wipe) MUST still run
+    // reconcile to catch rows deleted on the server while the
+    // tab was closed — the snapshot path only returns currently-
+    // visible rows, never tombstones, so ghost rows on the
+    // cached side persist without the reconcile pass.
+    if (this.lastPullStartedFromZero && !this._hadCachedReplica) {
+      this.lastPullStartedFromZero = false;
+      return;
+    }
+    this.lastPullStartedFromZero = false;
+    // A complete snapshot or a full reconcile in the last few
+    // minutes already matched the replica to the server, deletions
+    // included (see `autoReconcileIntervalMs`).
+    if (!this.autoReconcileDue()) return;
+    return this.reconcile();
+  }
+
   /** The socket closed or the engine stopped: drop the fence. Held
    *  events are below no cursor yet; the next connection pulls them. */
   private closeConnection(): void {
     this.connectionGeneration += 1;
+    this.connectionOpen = false;
+    this.connectionReadyAt = null;
     this.connectionHold = null;
     this.syncReadyWaiter?.();
     this.syncReadyWaiter = null;
@@ -2489,8 +2581,13 @@ export class SyncEngine {
   private onMalformedFrame(): void {
     console.warn("[sync] unreadable live frame; catching up with a pull");
     if (this.connectionHold) this.connectionHold.overflowed = true;
-    this.catchUpRequired = true;
-    if (this.running && !this.suspended) void this.pull();
+    // A pull already running may have read the log before this frame's
+    // change: only a pull that starts now can lift the fence.
+    const mark = this.pullStarts;
+    this.requireCatchUp(mark);
+    if (this.running && !this.suspended) {
+      void this.pullStartedAfter(mark, () => this.running && !this.suspended);
+    }
   }
 
   /** Stop the sync engine. */
@@ -3070,11 +3167,22 @@ export class SyncEngine {
       // so events newer than what the pull delivered apply and older ones
       // (already delivered by the pull) are deduped. Clearing `pullHold`
       // first means this replay applies normally (it isn't re-held).
-      this.catchUpRequired = false;
-      if (this.pullHold) {
-        const held = this.pullHold;
+      if (pullStart > this.catchUpAfter) {
+        this.catchUpRequired = false;
+        if (this.pullHold) {
+          const held = this.pullHold;
+          this.pullHold = null;
+          if (held.length > 0) await this.enqueueApply(held);
+        }
+        if (this.reconcileAfterCatchUp === this.connectionGeneration) {
+          this.reconcileAfterCatchUp = null;
+          if (this.running && !this.suspended) void this.afterConnectionSynced();
+        }
+      } else {
+        // This pull started before the frame that set the fence, so it
+        // may not hold that frame's change. The held events stay in the
+        // log for the pull that lifts the fence.
         this.pullHold = null;
-        if (held.length > 0) await this.enqueueApply(held);
       }
       this.pullFailureCount = 0;
       this.lastSucceededPullStart = Math.max(this.lastSucceededPullStart, pullStart);
@@ -5188,9 +5296,9 @@ export class SyncEngine {
       } finally {
         clearTimeout(timer);
       }
-      return;
+    } else {
+      await outcome;
     }
-    await outcome;
     // A write the server has not applied yet is confirmed only once the
     // queue holding it is on disk, so an app kill now cannot lose it.
     await this.mutations.saved();
@@ -5687,26 +5795,7 @@ export class SyncEngine {
         // reconnect-after-disconnect paths invoke reconcile() directly
         // (not gated by this flag) so the safety net still triggers.
         void this.openConnection().then((ok) => {
-          if (!ok) return;
-          // Cold-load fast-path: skip reconcile only when this WAS a
-          // true cold start (no IDB cache → the pull-from-0 returned
-          // every visible row, reconcile would refetch the same set).
-          // A returning user whose pull happened to start from 0
-          // (cursor rolled back, partial cache wipe) MUST still run
-          // reconcile to catch rows deleted on the server while the
-          // tab was closed — the snapshot path only returns currently-
-          // visible rows, never tombstones, so ghost rows on the
-          // cached side persist without the reconcile pass.
-          if (this.lastPullStartedFromZero && !this._hadCachedReplica) {
-            this.lastPullStartedFromZero = false;
-            return;
-          }
-          this.lastPullStartedFromZero = false;
-          // A complete snapshot or a full reconcile in the last few
-          // minutes already matched the replica to the server, deletions
-          // included (see `autoReconcileIntervalMs`).
-          if (!this.autoReconcileDue()) return;
-          return this.reconcile();
+          if (ok) return this.afterConnectionSynced();
         });
       },
       onDisconnected: () => {
@@ -5739,8 +5828,7 @@ export class SyncEngine {
    *  onChangeEvent → enqueueApply). Anything else lands here. */
   private dispatchInboundMessage(msg: Record<string, unknown>): void {
     if (msg.type === "sync-ready") {
-      this.syncReadyWaiter?.();
-      this.syncReadyWaiter = null;
+      this.onSyncReady();
       return;
     }
     // Presence event.

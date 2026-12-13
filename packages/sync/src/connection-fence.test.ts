@@ -136,3 +136,158 @@ test("a hold that passes its limit catches up instead", async () => {
   expect(env.engine.store.list("Todo").length).toBe(10_050);
   expect(cursorOf(env)).toBe(env.server.currentSeq());
 });
+
+test("sync-ready that arrives after the wait ran out fences again", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const registration = gate();
+  env.server.registrationGate = registration.promise;
+  await env.engine.start();
+  // The wait runs out and its pull finishes before the server registers
+  // the socket.
+  await new Promise((r) => setTimeout(r, 2_200));
+  await env.flush();
+  // Reaches neither that pull nor the socket.
+  env.server.insert("Todo", { id: "t1", title: "between" });
+  registration.open();
+  await env.flush();
+  env.server.insert("Todo", { id: "t2", title: "after registration" });
+  await env.flush();
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+  expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
+  expect(cursorOf(env)).toBe(env.server.currentSeq());
+});
+
+test("a pull that started before an unreadable frame does not lift the fence", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  await env.engine.start();
+  await env.flush();
+  // After a pull reads the log, t1's frame arrives unreadable and t2's
+  // arrives intact, both before that pull's answer.
+  env.server.afterPull = () => {
+    env!.server.afterPull = null;
+    env!.server.corruptNextBroadcast = true;
+    env!.server.insert("Todo", { id: "t1", title: "lost on the wire" });
+    env!.server.insert("Todo", { id: "t2", title: "later" });
+  };
+  await env.engine.pull();
+  await env.flush(50);
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+  expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
+  expect(cursorOf(env)).toBe(env.server.currentSeq());
+});
+
+test("a stopped engine starts no further connection pull", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const registration = gate();
+  env.server.registrationGate = registration.promise;
+  await env.engine.start();
+  await env.flush();
+  // A pull is out when sync-ready arrives, so the connection needs a
+  // second one.
+  const slowPull = gate();
+  env.server.setBeforePull(() => slowPull.promise);
+  const running = env.engine.pull();
+  await env.flush();
+  registration.open();
+  await env.flush();
+  const before = env.server.pullUrls.length;
+  env.engine.stop();
+  env.server.setBeforePull(undefined);
+  slowPull.open();
+  await running;
+  await env.flush(50);
+  expect(env.server.pullUrls.length).toBe(before);
+});
+
+/** Count calls to the engine's reconcile. */
+function countReconciles(e: TestEnv): { count: number } {
+  const counter = { count: 0 };
+  const engine = e.engine as unknown as { reconcile: () => Promise<void> };
+  const inner = engine.reconcile.bind(engine);
+  engine.reconcile = () => {
+    counter.count += 1;
+    return inner();
+  };
+  return counter;
+}
+
+/** Make the automatic reconcile due on the next connection. */
+function reconcileDue(e: TestEnv): void {
+  (e.engine as unknown as { sweepNeeded: boolean }).sweepNeeded = true;
+}
+
+/** Run `hook` before pull number `n` from now (1 = the next pull). */
+function onPull(e: TestEnv, n: number, hook: () => Promise<void> | void): void {
+  let calls = 0;
+  e.server.setBeforePull(() => {
+    calls += 1;
+    if (calls === n) return hook();
+  });
+}
+
+test("a connection replaced during its pull does not reconcile", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  env.server.insert("Todo", { id: "t1" });
+  await env.engine.start();
+  await env.flush();
+  await env.engine.enterBackground();
+  reconcileDue(env);
+  const reconciles = countReconciles(env);
+  // Pull 1 is the foreground pull; pull 2 is the connection's.
+  const slowPull = gate();
+  onPull(env, 2, () => slowPull.promise);
+  await env.engine.enterForeground();
+  await env.flush();
+  // The connection's pull is out; the app goes away again.
+  await env.engine.enterBackground();
+  slowPull.open();
+  await env.flush(50);
+  expect(reconciles.count).toBe(0);
+});
+
+test("a failed connection pull reconciles after the retry lands", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  env.server.insert("Todo", { id: "t1" });
+  await env.engine.start();
+  await env.flush();
+  await env.engine.enterBackground();
+  reconcileDue(env);
+  const reconciles = countReconciles(env);
+  // The connection's pull (the second) fails.
+  onPull(env, 1, () => env!.server.primeNextPullStatus(503));
+  await env.engine.enterForeground();
+  await env.flush();
+  expect(reconciles.count).toBe(0);
+  await env.engine.pull();
+  await env.flush(50);
+  expect(reconciles.count).toBe(1);
+});
+
+test("sync-ready that arrives while the fallback pull is out pulls again", async () => {
+  env = createTestEnv({ transport: "websocket", reconnectDelay: 60_000 });
+  env.signIn({ userId: "u1" });
+  const registration = gate();
+  env.server.registrationGate = registration.promise;
+  await env.engine.start();
+  await env.flush();
+  // The wait runs out. After its pull reads the log, a change commits
+  // and then the server registers the socket, before the pull answers.
+  env.server.afterPull = async () => {
+    env!.server.afterPull = null;
+    env!.server.insert("Todo", { id: "t1", title: "between" });
+    registration.open();
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  await new Promise((r) => setTimeout(r, 2_200));
+  await env.flush(50);
+  env.server.insert("Todo", { id: "t2", title: "after registration" });
+  await env.flush();
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+  expect(env.engine.store.get("Todo", "t2")).toBeTruthy();
+  expect(cursorOf(env)).toBe(env.server.currentSeq());
+});
