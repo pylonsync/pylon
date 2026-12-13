@@ -690,6 +690,27 @@ test("a promotion whose queue read fails does not apply this tab's writes again"
   }
 });
 
+test("a follower restarted with a failed queue read keeps its own edits on screen, and so does its promotion", async () => {
+  const { leader, followerMem, ctl } = await followerOverStoredQueue();
+  followerMem.entities = new Map([["Workout", new Map([["w1", { id: "w1", title: "Cached" }]])]]);
+  engine = makeEngine(followerMem);
+  try {
+    await engine.start();
+    const tab = tabInternals(engine);
+    tab.mutations.add({ entity: "Workout", row_id: "w1", kind: "update", data: { title: "Edited offline" } });
+    engine.store.optimisticUpdate("Workout", "w1", { title: "Edited offline" });
+    await engine.stop();
+    followerMem.entities = new Map([["Workout", new Map([["w1", { id: "w1", title: "Cached" }]])]]);
+    ctl.failReads = true;
+    await engine.start();
+    expect(engine.store.get("Workout", "w1")).toMatchObject({ title: "Edited offline" });
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w1")).toMatchObject({ title: "Edited offline" });
+  } finally {
+    leader.stop();
+  }
+});
+
 test("a read of the stored queue cut off by a demotion keeps the copies a follower shows", async () => {
   const { leader, followerMem, ctl } = await followerOverStoredQueue();
   engine = makeEngine(followerMem);

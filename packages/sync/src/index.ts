@@ -1418,14 +1418,19 @@ export class SyncEngine {
       this.mutations.releaseSaves();
       // Show the writes waiting in the stored queue, as the leader does.
       // They go to the leader with this tab's own writes below.
+      let shown = false;
       if (this.queueStorage) {
         try {
           this.mutations.mirror(await this.queueStorage.loadAll());
           this.reapplyPendingWrites();
+          shown = true;
         } catch {
-          // They show once the leader's pushes apply.
+          // The stored writes show once the leader's pushes apply.
         }
       }
+      // This tab's own writes go back over the rows just loaded from the
+      // replica.
+      if (!shown) this.reapplyPendingWrites(this.mutations.forwardable());
       // Follower path: rely on the leader's broadcasts for session +
       // applied changes. The broker is wired to forward inbound
       // messages into the engine. The sessionPromise we kicked off

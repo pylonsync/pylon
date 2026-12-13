@@ -508,9 +508,8 @@ final class ConnectionFenceTests: XCTestCase {
         try await settle(800)
         let live = await server.insert("t1")
         socket.deliver(live)
-        try await settle(100)
-        let t1 = await row(engine, "t1")
-        XCTAssertTrue(t1, "live frames apply again")
+        // The retry runs on a timer; under load it can land after a fixed wait.
+        try await waitUntil("live frames apply again") { await row(engine, "t1") }
         await engine.stop()
     }
 

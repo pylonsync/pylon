@@ -191,6 +191,55 @@ final class ReconcileRaceTests: XCTestCase {
         XCTAssertEqual(fetches.value, 2)
     }
 
+    /// A requested entity with no local rows and no observer keeps its
+    /// retry when a full sweep is queued behind the cut-off fetch.
+    func testARequestedEntityCutOffBySessionIsFetchedWithAQueuedFullSweep() async throws {
+        let box = EngineBox()
+        let user = UserBox()
+        let ghostFetches = Counter()
+        let mock = MockTransport()
+        mock.setHandler { req in
+            let path = req.url?.path ?? ""
+            switch path {
+            case "/api/auth/me":
+                let body: [String: Any] = [
+                    "user_id": user.get(), "tenant_id": NSNull(), "is_admin": false, "roles": [],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            case "/api/sync/pull":
+                let resp: [String: Any] = ["changes": [], "cursor": ["last_seq": 0], "has_more": false]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            case "/api/entities/Ghost/cursor":
+                ghostFetches.bump()
+                if ghostFetches.value == 1, let engine = box.get() {
+                    user.set("u2")
+                    await engine.refreshResolvedSession()
+                    // A full sweep asked for while this fetch runs.
+                    Task { await engine.reconcile() }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                let resp: [String: Any] = ["data": [], "has_more": false, "next_cursor": NSNull()]
+                return (200, try JSONSerialization.data(withJSONObject: resp))
+            default:
+                return (404, Data("{}".utf8))
+            }
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
+        let engine = await SyncEngine(config: cfg, client: client)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        box.set(engine)
+        await engine.reconcile(["Ghost"])
+        XCTAssertEqual(ghostFetches.value, 2)
+    }
+
     func testAFetchThatAReplicaResetInterruptedIsNotApplied() async throws {
         let fetches = Counter()
         // The reset wipes the replica; the pull that follows it refills it.

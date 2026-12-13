@@ -913,8 +913,16 @@ public actor SyncEngine {
             let scoped = pendingScopedReconcile
             pendingFullReconcile = false
             pendingScopedReconcile = []
-            if full { ranFull = true }
-            pendingScopedReconcile.formUnion(await reconcileInner(full ? nil : Array(scoped)))
+            let cutOff: [String]
+            if full {
+                ranFull = true
+                // A full sweep covers local and observed entities; requested
+                // ones outside those are fetched with it.
+                cutOff = await reconcileInner(nil, also: scoped)
+            } else {
+                cutOff = await reconcileInner(Array(scoped))
+            }
+            pendingScopedReconcile.formUnion(cutOff)
         }
         reconcileInFlight = false
         if ranFull { lastReconcileAt = Date() }
@@ -943,8 +951,9 @@ public actor SyncEngine {
     }
 
     /// Returns the entities whose fetch a session change cut off.
-    private func reconcileInner(_ entities: [String]?) async -> [String] {
-        let names = entities ?? Array(Set(store.entityNames()).union(observedEntities))
+    private func reconcileInner(_ entities: [String]?, also extra: Set<String> = []) async -> [String] {
+        let names = entities.map { Array(Set($0).union(extra)) }
+            ?? Array(Set(store.entityNames()).union(observedEntities).union(extra))
         if names.isEmpty { return [] }
         var cutOff: [String] = []
         // Tombstone any local row the server omits at the current cursor, so
