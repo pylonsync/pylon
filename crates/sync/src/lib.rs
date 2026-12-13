@@ -969,9 +969,11 @@ impl ChangeLog {
         base_epoch: Option<&str>,
         excluded_seqs: &std::collections::HashSet<u64>,
     ) -> RowConflictCheck {
-        // A base number above this log's may come from another server.
-        if base_seq > self.current_seq() {
-            self.read_head();
+        // Another server may have committed past this log's number, and
+        // its events may not have reached this ring. Read the store's head
+        // first, so its numbers count as history to check.
+        if self.read_head() == StoreHead::Unavailable {
+            return RowConflictCheck::StoreUnavailable;
         }
         let (current_seq, ring_seqs, missing_until, store) = {
             let events = self.events.lock().unwrap();
@@ -1427,7 +1429,11 @@ impl ChangeLog {
         let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
         if limit == 0 {
             drop(events);
-            return Ok(self.page(cursor, Vec::new(), cursor.last_seq < current_seq));
+            let more = cursor.last_seq < current_seq
+                || self
+                    .durable_head(floor)
+                    .is_some_and(|head| head > cursor.last_seq);
+            return Ok(self.page(cursor, Vec::new(), more));
         }
 
         // A cursor ahead of every number this ring has seen is valid when
@@ -3408,6 +3414,48 @@ mod tests {
         let page = log.pull(&SyncCursor { last_seq: 3 }, 0).unwrap();
         assert!(page.changes.is_empty());
         assert_eq!(page.cursor.last_seq, 3);
+        assert!(page.has_more);
+    }
+
+    // B pulled through 5; A then changed the row at 6, and the event did
+    // not reach B. A push to B based on 5 conflicts.
+    #[test]
+    fn a_conflict_check_sees_a_change_another_server_committed() {
+        let store = SharedLog::with(1..=5);
+        let log = ChangeLog::new().with_store(store.clone());
+        log.append_committed((1..=5).map(committed).collect());
+        let mut change = committed(6);
+        change.row_id = "row".into();
+        store.events.lock().unwrap().push(change.clone());
+        *store.head.lock().unwrap() = Some(6);
+
+        let check = log.check_row_conflict_excluding(
+            &change.entity,
+            "row",
+            5,
+            None,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(check, RowConflictCheck::Modified { server_seq: 6 });
+    }
+
+    // When the head cannot be read, a guarded write cannot be verified:
+    // retry, do not resync.
+    #[test]
+    fn a_failed_head_read_makes_a_conflict_check_retryable() {
+        let store = SharedLog::with(1..=5);
+        let log = ChangeLog::new().with_store(store.clone());
+        log.append_committed((1..=3).map(committed).collect());
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let check = log.check_row_conflict_excluding(
+            "Doc",
+            "row",
+            5,
+            None,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(check, RowConflictCheck::StoreUnavailable);
     }
 
     /// A head read that blocks the first call until released.
