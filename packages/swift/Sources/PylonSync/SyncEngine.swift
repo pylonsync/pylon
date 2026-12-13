@@ -379,8 +379,10 @@ public actor SyncEngine {
         var queueStored = false
         await queueStop?.value
         queueStop = nil
-        await mutations.resume()
+        // Hold first: a failed save is tried again only after the stored
+        // queue is read, so it cannot replace what another engine stored.
         if persistence != nil { await mutations.holdSavesForStorage() }
+        await mutations.resume()
         if let persistence {
             do {
                 let cached = try await persistence.loadAllRows()

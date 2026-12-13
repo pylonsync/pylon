@@ -467,6 +467,70 @@ final class AppLifecycleTests: XCTestCase {
         func loadAll() async throws -> [PendingMutation] { try await inner.loadAll() }
     }
 
+    /// Rows in SQLite; the write queue in memory, saved only as whole
+    /// snapshots. The next save after `failNext()` fails after 30 ms.
+    final class SnapshotQueuePersistence: SyncPersistence, @unchecked Sendable {
+        let inner: SQLitePersistence
+        private let lock = NSLock()
+        private var queue: [PendingMutation] = []
+        private var failing = false
+        init(path: String) throws { inner = try SQLitePersistence(path: path) }
+        func failNext() { lock.lock(); failing = true; lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return queue.count }
+        func loadAllRows() async throws -> [String: [Row]] { try await inner.loadAllRows() }
+        func loadCursor() async throws -> SyncCursor? { try await inner.loadCursor() }
+        func saveCursor(_ cursor: SyncCursor) async throws { try await inner.saveCursor(cursor) }
+        func persist(_ change: ChangeEvent) async throws { try await inner.persist(change) }
+        func clearRows() async throws { try await inner.clearRows() }
+        func persistBatch(_ changes: [ChangeEvent], cursor: SyncCursor?) async throws {
+            try await inner.persistBatch(changes, cursor: cursor)
+        }
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            lock.lock()
+            let fail = failing
+            failing = false
+            lock.unlock()
+            if fail {
+                try await Task.sleep(nanoseconds: 30_000_000)
+                throw URLError(.cannotWriteToFile)
+            }
+            lock.lock()
+            queue = mutations
+            lock.unlock()
+        }
+        func loadAll() async throws -> [PendingMutation] {
+            lock.lock()
+            defer { lock.unlock() }
+            return queue
+        }
+    }
+
+    func testARestartReadsTheStoredQueueBeforeItRetriesAFailedSave() async throws {
+        let path = NSTemporaryDirectory() + "pylon_lifecycle_\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let persistence = try SnapshotQueuePersistence(path: path)
+        let server = Server()
+        await server.setOffline(true)
+        let first = await makeEngine(server, Sockets(), persistence: persistence)
+        await first.start()
+        persistence.failNext()
+        let lost = Task { _ = try? await first.insert("Todo", ["title": .string("not saved")]) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await first.stop()
+        await lost.value
+        // Another engine stores a write while the first is stopped.
+        let second = await makeEngine(server, Sockets(), persistence: persistence)
+        await second.start()
+        _ = try? await second.insert("Todo", ["title": .string("other engine")])
+        await second.stop()
+        XCTAssertEqual(persistence.count, 1)
+        // The first engine starts again.
+        await first.start()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await first.stop()
+        XCTAssertEqual(persistence.count, 2)
+    }
+
     func testBackgroundDuringStartupKeepsTheSavedCursor() async throws {
         let path = NSTemporaryDirectory() + "pylon_lifecycle_\(UUID().uuidString).db"
         defer { try? FileManager.default.removeItem(atPath: path) }
