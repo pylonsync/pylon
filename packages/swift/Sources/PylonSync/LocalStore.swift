@@ -124,6 +124,15 @@ public final class LocalStore: @unchecked Sendable {
         rowSeqs[entity, default: [:]][id] = seq
     }
 
+    /// The server's last word on this row is a delete: a tombstone no older
+    /// than the row's last server write. A row the server wrote again after
+    /// a delete is live. Mirrors the TS `deletedByServer`.
+    private func deletedByServerLocked(entity: String, id: String) -> Bool {
+        guard let tomb = tombstones[entity]?[id] else { return false }
+        guard let rowSeq = rowSeqs[entity]?[id] else { return true }
+        return rowSeq <= tomb
+    }
+
     private func applyChangeLocked(_ change: ChangeEvent) {
         if tables[change.entity] == nil {
             tables[change.entity] = [:]
@@ -323,6 +332,8 @@ public final class LocalStore: @unchecked Sendable {
                 var merged = row
                 merged["id"] = .string(id)
                 tables[entity]?[id] = merged
+                // The row as the server had it at the fetch cursor.
+                recordRowSeqLocked(entity: entity, id: id, seq: tombstoneSeq)
                 snaps.append(ChangeEvent(seq: tombstoneSeq, entity: entity, row_id: id, kind: .insert, data: merged, timestamp: ""))
             }
             for id in removalIds {
@@ -397,7 +408,7 @@ public final class LocalStore: @unchecked Sendable {
             // The failed mutation's own optimistic fence always clears.
             optimisticTombstones[entity]?.remove(id)
             let snap: ChangeEvent
-            if tombstones[entity]?[id] != nil {
+            if deletedByServerLocked(entity: entity, id: id) {
                 // The server removed this row while the rejected push was in
                 // flight; its delete outranks the local rollback.
                 tables[entity]?.removeValue(forKey: id)

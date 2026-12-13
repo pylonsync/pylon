@@ -187,6 +187,16 @@ export class LocalStore {
     }
   }
 
+  /** The server's last word on this row is a delete: a tombstone no older
+   *  than the row's last server write. A row the server wrote again after
+   *  a delete is live. */
+  private deletedByServer(entity: string, id: string): boolean {
+    const tombSeq = this.tombstones.get(entity)?.get(id);
+    if (tombSeq === undefined) return false;
+    const rowSeq = this.rowSeq(entity, id);
+    return rowSeq === undefined || rowSeq <= tombSeq;
+  }
+
   private isTombstoned(entity: string, id: string, at_seq?: number): boolean {
     if (this.optimisticTombstones.get(entity)?.has(id)) return true;
     const tombSeq = this.tombstones.get(entity)?.get(id);
@@ -473,7 +483,7 @@ export class LocalStore {
   restoreRow(entity: string, id: string, prev: Row | null): void {
     // The failed mutation's own optimistic fence always clears.
     this.optimisticTombstones.get(entity)?.delete(id);
-    if (this.tombstones.get(entity)?.has(id)) {
+    if (this.deletedByServer(entity, id)) {
       // Server authoritatively removed this row mid-flight — its
       // deletion outranks our local rollback.
       this.tables.get(entity)?.delete(id);
@@ -515,10 +525,11 @@ export class LocalStore {
     if (this.isTombstoned(entity, id, serverSeq)) {
       return false;
     }
-    this.restoreRow(entity, id, serverRow);
+    // Recorded before restoreRow, which keeps a row newer than a server delete.
     if (serverSeq !== undefined) {
       this.recordRowSeq(entity, id, serverSeq);
     }
+    this.restoreRow(entity, id, serverRow);
     return true;
   }
 
@@ -575,6 +586,8 @@ export class LocalStore {
       if (this.isTombstoned(entity, id, tombstoneSeq + 1)) continue;
       const merged = { ...row, id };
       table.set(id, merged);
+      // The row as the server had it at the fetch cursor.
+      this.recordRowSeq(entity, id, tombstoneSeq);
       this.touch(entity, id);
       applied.push({ id, row: merged });
     }

@@ -296,6 +296,14 @@ public actor MutationQueue {
 
     public func all() -> [PendingMutation] { queue }
 
+    /// Whether a delete of this row is still waiting for the server.
+    public func hasPendingDelete(entity: String, rowId: String) -> Bool {
+        queue.contains {
+            $0.status == .pending && $0.change.kind == .delete
+                && $0.change.entity == entity && $0.change.row_id == rowId
+        }
+    }
+
     /// `"{entity}/{row_id}"` keys for every pending OR failed mutation.
     /// Reconcile must NOT sweep or overwrite these rows — an offline insert
     /// that hasn't pushed yet would otherwise look like a phantom local row

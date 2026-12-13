@@ -947,9 +947,7 @@ public actor SyncEngine {
     /// since the push (`epoch`) leaves the new replica unchanged. Mirrors
     /// the TS `confirmDeletes`.
     private func confirmDelete(entity: String, rowId: String, seq: Int64, epoch: UInt64) async {
-        let stillDeleting = await mutations.pending().contains {
-            $0.change.kind == .delete && $0.change.entity == entity && $0.change.row_id == rowId
-        }
+        let stillDeleting = await mutations.hasPendingDelete(entity: entity, rowId: rowId)
         // Checked after the last suspension, right before the store changes.
         guard replicaEpoch == epoch else { return }
         noteTouchedForReconcile(entity: entity, rowId: rowId)

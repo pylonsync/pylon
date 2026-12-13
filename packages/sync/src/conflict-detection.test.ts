@@ -618,6 +618,33 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toMatchObject({ title: "new" });
   });
 
+  test("a rollback after a late delete confirmation keeps a row the server wrote after the delete", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
+    store.confirmDelete("Note", "n1", 5);
+    store.restoreRow("Note", "n1", { id: "n1", title: "before edit" });
+    expect(store.get("Note", "n1")).toMatchObject({ title: "before edit" });
+  });
+
+  test("a conflict snapshot newer than a confirmed delete puts the row back", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 6, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "new" }, timestamp: "" });
+    store.confirmDelete("Note", "n1", 5);
+    expect(store.applyConflictSnapshot("Note", "n1", { id: "n1", title: "server" }, 7)).toBe(true);
+    expect(store.get("Note", "n1")).toMatchObject({ title: "server" });
+  });
+
+  test("a late delete confirmation keeps a row a reconcile brought back", () => {
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    store.applyChange({ seq: 5, entity: "Note", row_id: "n1", kind: "delete", timestamp: "" });
+    store.applyReconcileInMemory("Note", [{ id: "n1", title: "re-created" }], [], 6);
+    store.confirmDelete("Note", "n1", 5);
+    expect(store.get("Note", "n1")).toMatchObject({ title: "re-created" });
+  });
+
   test("outbox hides another account's failed writes", async () => {
     let currentUser = "alice";
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

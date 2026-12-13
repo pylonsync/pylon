@@ -54,6 +54,26 @@ final class LocalStoreTests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"), "the server tombstone outranks the rollback")
     }
 
+    /// Parity with "a rollback after a late delete confirmation keeps a row
+    /// the server wrote after the delete".
+    func testARollbackAfterALateDeleteConfirmationKeepsANewerRow() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 6, entity: "Note", row_id: "n1", kind: .insert, data: ["id": "n1", "title": "new"]))
+        store.confirmDelete("Note", id: "n1", seq: 5)
+        store.restoreRow("Note", id: "n1", prev: ["id": "n1", "title": "before edit"])
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "before edit")
+    }
+
+    /// Parity with "a late delete confirmation keeps a row a reconcile
+    /// brought back".
+    func testALateDeleteConfirmationKeepsARowAReconcileBroughtBack() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 5, entity: "Note", row_id: "n1", kind: .delete))
+        store.applyReconcileBatch("Note", upserts: [["id": "n1", "title": "re-created"]], removalIds: [], tombstoneSeq: 6)
+        store.confirmDelete("Note", id: "n1", seq: 5)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "re-created")
+    }
+
     func testTombstoneBlocksStaleResurrect() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 5, entity: "Todo", row_id: "t1", kind: .delete))
