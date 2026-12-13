@@ -251,7 +251,7 @@ Native clients hit the same HTTP and WebSocket endpoints as browsers. Keep these
 
 - **CORS does not apply.** Native HTTP clients skip CORS entirely. `PYLON_CORS_ORIGIN` does not affect them.
 - **TLS is required on iOS.** App Transport Security rejects `ws://` and `http://` to non-localhost hosts. Always use `wss://` and `https://` in production. Self-signed certificates work in dev with an ATS exception in `Info.plist`.
-- **Background sessions.** For large file uploads or downloads that should continue when the app is backgrounded, configure `URLSessionConfiguration.background(...)` in your transport. See [Swift SDK](/clients/swift).
+- **Background.** iOS suspends a backgrounded app and closes its sockets. The Swift sync engine sends queued writes before that, reconnects when the app comes back, and can sync from a background refresh task or a silent push. See [Background and foreground](/clients/swift#background-and-foreground).
 
 ## Scale-out
 

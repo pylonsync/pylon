@@ -354,21 +354,44 @@ Run on every manifest change. Add to your build script.
 
 WAL mode for concurrent reads while writes happen. All access serialized through a `DispatchQueue` so async callers don't hold a sync lock across `await`.
 
-## Background sessions
+## Background and foreground
 
-For long-running uploads / downloads, use a background `URLSessionConfiguration`:
+iOS suspends an app a few seconds after it goes to the background, and its sockets close. The sync engine follows the app's lifecycle so that the user does not see stale data when they come back:
+
+- **Going to the background:** the engine sends queued writes, saves its cursor, and closes the live connection. The work runs as an expiring activity, so the system gives it time before it suspends the app. Writes that do not finish stay in the on-disk queue.
+- **Coming back:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
+- **Network back:** when the device goes from no network to a network, the engine connects again at once.
+
+This is on by default on iOS, iPadOS, tvOS, visionOS and watchOS. To call the steps yourself, turn it off:
 
 ```swift
-let cfg = URLSessionConfiguration.background(withIdentifier: "com.your-app.uploads")
-let session = URLSession(configuration: cfg)
-let transport = URLSessionTransport(session: session)
-let client = PylonClient(
-    config: PylonClientConfig(baseURL: URL(string: "https://your-app.com")!),
-    transport: transport
-)
+var config = SyncEngineConfig(baseURL: URL(string: "https://your-app.com")!)
+config.followsAppLifecycle = false
+
+// Later, from your own lifecycle code:
+await engine.enterBackground()
+await engine.enterForeground()
 ```
 
-Use for large file uploads that should continue even when the app is backgrounded.
+### Sync while the app is in the background
+
+The engine does not sync while the app is suspended. To refresh data in the background, call `syncNow()` from a background app refresh task or a silent push notification. It sends queued writes, pulls once, and saves the cursor. It returns `true` when the pull succeeded and no write is still waiting.
+
+```swift
+import BackgroundTasks
+
+BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.your-app.sync", using: nil) { task in
+    let work = Task {
+        let ok = await engine.syncNow()
+        task.setTaskCompleted(success: ok)
+    }
+    task.expirationHandler = { work.cancel() }
+}
+```
+
+Add `com.your-app.sync` to `BGTaskSchedulerPermittedIdentifiers` in your `Info.plist`, and submit a `BGAppRefreshTaskRequest` when the app goes to the background. iOS decides when the task runs.
+
+For a silent push (`content-available: 1`), call `syncNow()` in `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` and pass `.newData` or `.failed` to the completion handler.
 
 ## Storage adapters
 
@@ -391,7 +414,7 @@ let client = PylonClient(
 
 - **Actor isolation:** `PylonClient` and `SyncEngine` are `actor`s, so calls into them require `await`
 - **Codable everywhere:** entities decode into your Swift structs at the boundary; no JSON-as-`Any` values
-- **Background sessions:** Apple's `URLSession.background` works
+- **App lifecycle:** the engine closes its connection in the background and reconnects on foreground; see [Background and foreground](#background-and-foreground)
 - **No bundler:** Swift Package Manager handles versioning, no webpack/esbuild
 - **Linux-compatible:** server-side Swift apps can use the same SDK
 

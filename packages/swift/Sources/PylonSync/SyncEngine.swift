@@ -37,6 +37,13 @@ public struct SyncEngineConfig: Sendable {
     /// room, CRDT, and reactive subscriptions need the direct machine
     /// WS. Parity with the TS engine's `relay` config.
     public var relay: Bool
+    /// Follow the app's lifecycle on iOS, iPadOS, tvOS and visionOS. When
+    /// the app goes to the background, the engine sends queued writes,
+    /// saves its cursor and closes the live connection. When the app
+    /// comes back, it pulls and connects again at once, without backoff.
+    /// It also reconnects when the network comes back. Default `true`. Set
+    /// `false` to call `enterBackground()` and `enterForeground()` yourself.
+    public var followsAppLifecycle: Bool
 
     public enum TransportType: String, Sendable {
         case websocket
@@ -53,7 +60,8 @@ public struct SyncEngineConfig: Sendable {
         reconnectBaseDelay: TimeInterval = 1.0,
         appName: String = "default",
         resetOnTenantFlip: Bool = true,
-        relay: Bool = false
+        relay: Bool = false,
+        followsAppLifecycle: Bool = true
     ) {
         self.baseURL = baseURL
         self.wsURL = wsURL
@@ -64,6 +72,7 @@ public struct SyncEngineConfig: Sendable {
         self.appName = appName
         self.resetOnTenantFlip = resetOnTenantFlip
         self.relay = relay
+        self.followsAppLifecycle = followsAppLifecycle
     }
 }
 
@@ -91,6 +100,15 @@ public actor SyncEngine {
     /// check it, so a stopped engine makes no further requests. (Not
     /// `running`: an engine used without `start()` still retries.)
     private var stopped = false
+    /// The app is in the background (`enterBackground()`): the live
+    /// connection is closed and does not reconnect until
+    /// `enterForeground()`.
+    private var suspended = false
+    /// The pending backoff reconnect. Cancelled when the transport closes
+    /// or reconnects at once.
+    private var reconnectTask: Task<Void, Never>?
+    /// App lifecycle and network observers (`followsAppLifecycle`).
+    private var lifecycle: AppLifecycleObserver?
     private var ws: PylonWebSocket?
     private var reconnectAttempts = 0
     private var consecutive410s = 0
@@ -345,6 +363,86 @@ public actor SyncEngine {
             try? await persistence.saveCursor(cursor)
         }
 
+        await connectTransport()
+        if config.followsAppLifecycle, lifecycle == nil {
+            lifecycle = AppLifecycleObserver(engine: self)
+        }
+    }
+
+    public func stop() {
+        running = false
+        stopped = true
+        suspended = false
+        lifecycle?.cancel()
+        lifecycle = nil
+        closeTransport()
+        initialSyncFallback?.cancel()
+        initialSyncFallback = nil
+    }
+
+    /// The app is going to the background. Sends queued writes, saves the
+    /// cursor, and closes the live connection, which iOS would otherwise
+    /// cut when it suspends the app. Called automatically when
+    /// `followsAppLifecycle` is on.
+    public func enterBackground() async {
+        guard running, !suspended else { return }
+        suspended = true
+        closeTransport()
+        await push()
+        await waitForPersistIdle()
+        if let persistence {
+            try? await persistence.saveCursor(cursor)
+        }
+    }
+
+    /// The app is back in the foreground. Pulls what changed while it was
+    /// away, sends queued writes, and connects again at once. Called
+    /// automatically when `followsAppLifecycle` is on.
+    public func enterForeground() async {
+        guard running, suspended else { return }
+        suspended = false
+        reconnectAttempts = 0
+        await refreshResolvedSession()
+        await push()
+        await pull()
+        await connectTransport()
+    }
+
+    /// The network came back. If the live connection is down, connect
+    /// again at once instead of waiting out the backoff, and pull.
+    func networkBecameAvailable() async {
+        guard running, !suspended else { return }
+        reconnectAttempts = 0
+        switch config.transport {
+        case .websocket:
+            guard !wsConnected else { return }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await pull()
+            await connectWs()
+        case .sse, .poll:
+            await pull()
+        }
+    }
+
+    /// Send queued writes and pull once, then save the cursor. For work the
+    /// app runs while in the background: a `BGAppRefreshTask`, or a silent
+    /// push notification. Returns `true` when the pull succeeded and no
+    /// write is still waiting to be sent.
+    @discardableResult
+    public func syncNow() async -> Bool {
+        guard running else { return false }
+        await push()
+        await pull()
+        await waitForPersistIdle()
+        if let persistence {
+            try? await persistence.saveCursor(cursor)
+        }
+        let unsent = await mutations.pending()
+        return !catchUpRequired && unsent.isEmpty
+    }
+
+    private func connectTransport() async {
         switch config.transport {
         case .websocket:
             await connectWs()
@@ -355,9 +453,9 @@ public actor SyncEngine {
         }
     }
 
-    public func stop() {
-        running = false
-        stopped = true
+    /// Close the live connection and cancel every timer that would reopen
+    /// it or send requests.
+    private func closeTransport() {
         // A connect attempt waiting on a token sees the new number and
         // opens nothing.
         transportGeneration &+= 1
@@ -366,6 +464,8 @@ public actor SyncEngine {
         wsConnected = false
         receiveTask?.cancel()
         receiveTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         pollTask?.cancel()
         pollTask = nil
         stableTimer?.cancel()
@@ -374,8 +474,6 @@ public actor SyncEngine {
         sseStream = nil
         sseTask?.cancel()
         sseTask = nil
-        initialSyncFallback?.cancel()
-        initialSyncFallback = nil
         pullRetryTask?.cancel()
         pullRetryTask = nil
     }
@@ -585,7 +683,7 @@ public actor SyncEngine {
     /// a tight loop), capped at 30s, plus up to 20% jitter. Parity with the
     /// TS engine's pull retry.
     private func schedulePullRetry(minimum: TimeInterval = 0) {
-        guard running else { return }
+        guard running, !suspended else { return }
         let attempt = pullFailureCount
         pullFailureCount += 1
         let base = max(0.25, config.reconnectBaseDelay)
@@ -1103,11 +1201,12 @@ public actor SyncEngine {
     }
 
     private func connectWs() async {
-        guard running else { return }
+        guard running, !suspended else { return }
         transportGeneration &+= 1
         let generation = transportGeneration
-        // The engine may stop, or start another attempt, during each await.
-        func current() -> Bool { running && generation == transportGeneration }
+        // The engine may stop or go to the background, or start another
+        // attempt, during each await.
+        func current() -> Bool { running && !suspended && generation == transportGeneration }
         // Re-auth before (re)opening the socket: detect a tenant/token change
         // that happened while it was closed (sign-out→in, org switch) so we
         // open with fresh credentials + a reset replica instead of streaming
@@ -1238,9 +1337,7 @@ public actor SyncEngine {
         // the current generation drives a reconnect.
         guard generation == transportGeneration else { return }
         wsConnected = false
-        if running {
-            scheduleReconnect()
-        }
+        scheduleReconnect()
     }
 
     // MARK: - SSE transport (fallback)
@@ -1257,8 +1354,9 @@ public actor SyncEngine {
     }
 
     private func connectSse() async {
-        guard running else { return }
+        guard running, !suspended else { return }
         await refreshResolvedSession()
+        guard running, !suspended else { return }
         let url = deriveSseURL()
         let token = await client.currentToken()
         transportGeneration &+= 1
@@ -1284,18 +1382,9 @@ public actor SyncEngine {
             // Connection ended with an error — fall through to backoff.
         }
         guard generation == transportGeneration else { return }
-        if running {
-            // Same exponential backoff as the WS path so SSE clients
-            // don't form a second reconnect wave on server restart.
-            reconnectAttempts += 1
-            let delay = computeBackoff(attempts: reconnectAttempts, baseDelay: config.reconnectBaseDelay)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard let self else { return }
-                await self.pull()
-                await self.connectSse()
-            }
-        }
+        // Same exponential backoff as the WS path so SSE clients don't form
+        // a second reconnect wave on server restart.
+        scheduleReconnect()
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —
@@ -1418,22 +1507,31 @@ public actor SyncEngine {
     }
 
     private func scheduleReconnect() {
-        guard running else { return }
+        guard running, !suspended else { return }
         reconnectAttempts += 1
         let delay = computeBackoff(attempts: reconnectAttempts, baseDelay: config.reconnectBaseDelay)
-        Task { [weak self] in
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self else { return }
-            await self.pull()
-            await self.connectWs()
+            guard !Task.isCancelled, let self else { return }
+            await self.reconnectAfterBackoff()
         }
+    }
+
+    private func reconnectAfterBackoff() async {
+        reconnectTask = nil
+        guard running, !suspended else { return }
+        await pull()
+        await connectTransport()
     }
 
     private func startPolling() {
         let interval = config.pollInterval
+        pollTask?.cancel()
         pollTask = Task { [weak self] in
             while let self, await self.running {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                if Task.isCancelled { return }
                 // Push then pull, like the TS `performPollTick`. No
                 // reconcile here: a full per-entity refetch every tick
                 // re-downloaded every table on every poll.
