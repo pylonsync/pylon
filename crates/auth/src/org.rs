@@ -859,22 +859,27 @@ impl OrgStore {
         accepting_user_id: &str,
         accepting_email: &str,
     ) -> Result<Membership, AcceptError> {
-        let mut outcome = Err(AcceptError::NotFound);
+        // `None` until the transaction runs the closure: a store that fails
+        // before then reports its own error, not a refusal.
+        let mut outcome = None;
         let written = self.store.write_atomically(&mut |tx| {
-            outcome = self.accept_in(tx, row, accepting_user_id, accepting_email);
-            match outcome {
+            let accepted = self.accept_in(tx, row, accepting_user_id, accepting_email);
+            let kept = match accepted {
                 Ok(_) => Ok(()),
                 // Nothing of a refused accept is kept.
                 Err(_) => Err(DataError {
                     code: "INVITE_NOT_ACCEPTED".into(),
                     message: "the invite was not accepted".into(),
                 }),
-            }
+            };
+            outcome = Some(accepted);
+            kept
         });
-        match written {
-            Ok(()) => outcome,
-            Err(_) if outcome.is_err() => outcome,
-            Err(e) => {
+        match (written, outcome) {
+            (Ok(()), Some(accepted)) => accepted,
+            (Err(_), Some(Err(refused))) => Err(refused),
+            (Ok(()), None) => Err(AcceptError::Store("INVITE_NOT_ACCEPTED".into())),
+            (Err(e), _) => {
                 tracing::warn!("[org] invite accept failed: {} {}", e.code, e.message);
                 Err(AcceptError::Store(e.code))
             }
@@ -1146,6 +1151,9 @@ mod tests {
         rows: Mutex<HashMap<String, HashMap<String, serde_json::Value>>>,
         next_id: Mutex<u64>,
         tx: Mutex<()>,
+        /// Fail the next transaction before it runs its closure, as a
+        /// busy database or an exhausted pool does.
+        fail_begin: std::sync::atomic::AtomicBool,
     }
 
     impl InMemStore {
@@ -1166,6 +1174,7 @@ mod tests {
                 rows: Mutex::new(HashMap::new()),
                 next_id: Mutex::new(0),
                 tx: Mutex::new(()),
+                fail_begin: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -1244,6 +1253,15 @@ mod tests {
             &self,
             f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
         ) -> Result<(), DataError> {
+            if self
+                .fail_begin
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(DataError {
+                    code: "SQLITE_BUSY".into(),
+                    message: "database is locked".into(),
+                });
+            }
             let _tx = self.tx.lock().unwrap();
             let before = self.rows.lock().unwrap().clone();
             let result = f(self);
@@ -1498,6 +1516,28 @@ mod tests {
             .unwrap();
         assert_eq!(membership.role, OrgRole::Admin);
         assert_eq!(s.role_of(&org.id, "u-bob"), Some(OrgRole::Admin));
+    }
+
+    /// A transaction that fails before it starts reports the store's error,
+    /// not a missing invite, and the invite stays open.
+    #[test]
+    fn a_store_failure_before_the_accept_starts_is_a_store_error() {
+        let mem = InMemStore::new();
+        let s = OrgStore::new(mem.clone(), ManifestAuthOrgConfig::default());
+        let org = s.create("Acme", "u-alice").unwrap();
+        let invited = s
+            .create_invite(&org.id, "bob@example.com", OrgRole::Member, "u-alice")
+            .unwrap();
+        mem.fail_begin
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = s.accept_invite(&invited.token, "u-bob", "bob@example.com");
+        assert!(
+            matches!(&failed, Err(AcceptError::Store(code)) if code == "SQLITE_BUSY"),
+            "{failed:?}"
+        );
+        assert_eq!(s.role_of(&org.id, "u-bob"), None);
+        s.accept_invite(&invited.token, "u-bob", "bob@example.com")
+            .unwrap();
     }
 
     #[test]
