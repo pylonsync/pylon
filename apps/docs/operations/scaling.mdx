@@ -86,6 +86,9 @@ event before it logs or delivers it, and drops an event that none of its
 keys decrypt. Give every machine the same `PYLON_ENCRYPTION_KEY` and
 `PYLON_ENCRYPTION_PREVIOUS_KEYS`.
 
+During a rolling deploy, a machine on an earlier release ignores sealed
+events and reads those changes from the shared change log on its next pull.
+
 ## Shared sync state
 
 Postgres provides one global sequence for all changes. It also stores
@@ -96,6 +99,17 @@ The cluster bus mirrors a peer event into each process's local ring.
 As a result, a write on machine A is available from
 `/api/sync/pull?since=N` on machine B. If the local ring does not cover
 the requested range, the pull reads the shared Postgres change log.
+
+When that read fails and no events are ready to return, the pull answers
+503 and the client retries with the same cursor:
+
+| Code | Cause |
+| --- | --- |
+| `SYNC_LOG_UNAVAILABLE` | The database query failed or timed out. |
+| `CHANGE_LOG_UNREADABLE` | A logged event is malformed, or no configured key decrypts it. |
+
+When some events are ready, the pull returns them with `has_more: true`,
+and the next pull reads from there.
 
 The client-side `reconcile()` pass remains a safety check. On reconnect
 or a visibility change, it compares the local replica with the

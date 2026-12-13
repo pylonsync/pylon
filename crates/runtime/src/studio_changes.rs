@@ -156,6 +156,8 @@ pub(crate) fn run(
                 after = log.durable_seq();
                 out.push_str(&status_frame("resync", log));
             }
+            // The next tick reads the same cursor again.
+            Err(PullError::Store(_)) => {}
         }
         if out.is_empty() && last_write.elapsed() >= KEEP_ALIVE {
             out.push_str(&status_frame("status", log));

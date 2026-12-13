@@ -718,6 +718,47 @@ describe("sync scenarios", () => {
     expect(env.engine.store.get("Note", "live_1")).not.toBeNull();
   });
 
+  // FAILED PULL, THEN A LIVE FRAME (pins `catchUpRequired`). The pull
+  // fails (a 503 for an event the server cannot read, say) and its hold is
+  // dropped. A live frame for the newest write then used to apply and move
+  // the cursor past the events the pull never delivered: the next pull
+  // started after them, and they never applied.
+  test("a live frame after a failed pull does not move the cursor past the gap", async () => {
+    env = createTestEnv({ transport: "poll", reconnectDelay: 60_000 });
+    env.signIn({ userId: "u1" });
+    await env.start();
+    await env.flush();
+
+    env.server.insert("Note", { id: "gap_1", title: "one" });
+    env.server.insert("Note", { id: "gap_2", title: "two" });
+    env.server.primeNextPullStatus(503);
+    await env.engine.pull();
+    await env.flush();
+    expect(env.engine.store.get("Note", "gap_1")).toBeNull();
+
+    // The live frame for the newest write.
+    env.server.insert("Note", { id: "live", title: "live" });
+    await (
+      env.engine as unknown as { enqueueApply(c: unknown[]): Promise<void> }
+    ).enqueueApply([
+      {
+        seq: env.server.currentSeq(),
+        entity: "Note",
+        row_id: "live",
+        kind: "insert",
+        data: { id: "live", title: "live" },
+        timestamp: "",
+      },
+    ]);
+    await env.flush();
+
+    await env.engine.pull();
+    await env.flush();
+    expect(env.engine.store.get("Note", "gap_1")).not.toBeNull();
+    expect(env.engine.store.get("Note", "gap_2")).not.toBeNull();
+    expect(env.engine.store.get("Note", "live")).not.toBeNull();
+  });
+
   // OFFLINE WRITES (pins the transient/permanent split in pushInner).
   // A push that fails with a NETWORK error (offline — fetch rejects, no
   // HTTP status) must keep the mutation `pending` and the optimistic

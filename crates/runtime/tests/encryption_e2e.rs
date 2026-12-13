@@ -664,6 +664,78 @@ fn a_logged_event_that_does_not_decrypt_is_not_served() {
         let rt = open_with_keys(path, OLD_KEY, "");
         log_insert_and_update(&rt, "abababababababababababababababababababab")[0].seq
     };
-    let rt = open_with_keys(path, NEW_KEY, "");
-    assert!(rt.sqlite_change_log_pull_range(first - 1, 10).is_none());
+    let rt = std::sync::Arc::new(open_with_keys(path, NEW_KEY, ""));
+    assert_unreadable_events_fail_the_pull(rt, first, false);
+}
+
+#[test]
+fn a_postgres_logged_event_that_does_not_decrypt_is_not_served() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"Customer\" CASCADE")
+        .unwrap();
+    let plan = adapter
+        .plan_from_live(&manifest_with_encrypted_ssn())
+        .unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let open = |key: &str| {
+        std::env::set_var("PYLON_ENCRYPTION_KEY", key);
+        let rt = Runtime::open_postgres(&url, manifest_with_encrypted_ssn()).unwrap();
+        std::env::remove_var("PYLON_ENCRYPTION_KEY");
+        rt
+    };
+    let first =
+        log_insert_and_update(&open(OLD_KEY), "acacacacacacacacacacacacacacacacacacacac")[0].seq;
+    let rt = std::sync::Arc::new(open(NEW_KEY));
+    assert_unreadable_events_fail_the_pull(std::sync::Arc::clone(&rt), first, true);
+    // Other tests read this table under other keys.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM pylon_change_log WHERE seq >= $1",
+            &[&(first as i64)],
+        )
+        .unwrap();
+}
+
+/// After a restart with a key that cannot open events logged after
+/// `first - 1`, the range reader reports them unreadable, and a pull from
+/// before them fails with that error (the endpoint answers 503) instead
+/// of telling the client it is current.
+fn assert_unreadable_events_fail_the_pull(rt: std::sync::Arc<Runtime>, first: u64, postgres: bool) {
+    use pylon_sync::{ChangeLog, ChangeLogStore, PullError, StoreReadError, SyncCursor};
+    let read = if postgres {
+        rt.pg_change_log_pull_range(first - 1, 10)
+    } else {
+        rt.sqlite_change_log_pull_range(first - 1, 10)
+    };
+    assert!(matches!(read, Err(StoreReadError::Unreadable)), "{read:?}");
+    let head = rt.bootstrap_change_log().unwrap();
+    let store: std::sync::Arc<dyn ChangeLogStore> = if postgres {
+        std::sync::Arc::new(pylon_runtime::change_log_store::PgChangeLogStore::new(
+            std::sync::Arc::clone(&rt),
+        ))
+    } else {
+        std::sync::Arc::new(pylon_runtime::change_log_store::SqliteChangeLogStore::new(
+            std::sync::Arc::clone(&rt),
+        ))
+    };
+    let log = ChangeLog::new()
+        .with_initial_seq(head.seq)
+        .with_gap_floor(head.gap_floor)
+        .with_store(store);
+    let pulled = log.pull(
+        &SyncCursor {
+            last_seq: first - 1,
+        },
+        100,
+    );
+    assert!(
+        matches!(pulled, Err(PullError::Store(StoreReadError::Unreadable))),
+        "{pulled:?}"
+    );
 }

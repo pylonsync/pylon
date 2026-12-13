@@ -38,6 +38,9 @@ export class WebSocketTransport implements Transport {
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private resolvingRelay = false;
+  /** Numbers relay-target lookups. `stop()` moves it on, so a lookup
+   *  that answers after a stop (or a lost leadership) opens nothing. */
+  private relayAttempt = 0;
   private readonly backoff: ReconnectBackoff;
 
   constructor(host: TransportHost) {
@@ -59,11 +62,14 @@ export class WebSocketTransport implements Transport {
     // credential out of proxy/CDN access logs.
     if (this.host.getRelayTarget) {
       this.resolvingRelay = true;
+      const attempt = ++this.relayAttempt;
+      const current = () => attempt === this.relayAttempt;
       this.host
         .getRelayTarget()
         .then((target) => {
+          if (!current()) return;
           this.resolvingRelay = false;
-          if (!this.host.isRunning() || this.ws) return;
+          if (!this.host.isRunning() || !this.host.isLeader() || this.ws) return;
           if (!target) {
             this.scheduleReconnect();
             return;
@@ -78,6 +84,7 @@ export class WebSocketTransport implements Transport {
           // getRelayTarget shouldn't reject (the engine's impl catches
           // to null), but a custom host might — never wedge on a stuck
           // resolvingRelay flag.
+          if (!current()) return;
           this.resolvingRelay = false;
           this.scheduleReconnect();
         });
@@ -213,7 +220,8 @@ export class WebSocketTransport implements Transport {
         /* socket may already be torn down */
       }
     }
-    // A relay-target resolution in flight must not re-open after stop.
+    // A relay-target lookup in flight must not open a socket after stop.
+    this.relayAttempt++;
     this.resolvingRelay = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

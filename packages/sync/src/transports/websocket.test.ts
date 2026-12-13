@@ -236,6 +236,36 @@ describe("WebSocketTransport", () => {
     expect(fakeSockets[0].protocols).toBe("bearer.tok_abc");
   });
 
+  test("a relay lookup that answers after stop opens no socket", async () => {
+    const answers: Array<(target: "origin") => void> = [];
+    const { host } = makeHost({
+      getRelayTarget: () => new Promise<"origin">((resolve) => answers.push(resolve)),
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    // The tab loses leadership: the engine stops this transport and keeps
+    // running. A restart before the old lookup answers starts its own.
+    t.stop();
+    t.start();
+    expect(answers.length).toBe(2);
+    answers[0]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(0);
+    answers[1]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+    t.stop();
+    answers.length = 0;
+    t.start();
+    t.stop();
+    answers[0]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+  });
+
   test("relay mint failure backs off instead of dialing", async () => {
     const { host } = makeHost({ getRelayTarget: async () => null });
     t = new WebSocketTransport(host);

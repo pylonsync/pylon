@@ -230,6 +230,12 @@ impl EventRing {
         Some(evicted)
     }
 
+    /// Drop every event; returns their seqs for the caller to delete from
+    /// storage.
+    pub fn clear(&mut self) -> Vec<u64> {
+        self.events.drain(..).map(|e| e.seq).collect()
+    }
+
     /// Events strictly after `since`, oldest first. `None` when the
     /// cursor pre-dates the ring (caller must direct the client to the
     /// machine's `/api/sync/pull` instead — deep history is not ours).

@@ -42,6 +42,21 @@ const APP_SECRET_CONTEXT: &[u8] = b"pylon-relay-app-v1\0";
 /// read its own environment. The control plane gives each machine this
 /// derived value instead. The worker derives the same value from the routed
 /// app id before it verifies a request or auth blob.
+/// SHA-256 hex of a relay manifest payload (`{"manifest":…,"auth_user":…}`
+/// exactly as sent). A server sends it with each batch of events, and the
+/// relay delivers the batch only while it holds that manifest, so every
+/// event is filtered with the read rules of the server that wrote it.
+pub fn manifest_digest(manifest_payload: &str) -> String {
+    use sha2::Digest;
+    let bytes = Sha256::digest(manifest_payload.as_bytes());
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes.iter() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub fn derive_app_secret(root_secret: &str, app: &str) -> String {
     let mut mac =
         HmacSha256::new_from_slice(root_secret.as_bytes()).expect("HMAC accepts any key length");
@@ -242,6 +257,14 @@ mod tests {
         c.roles = vec!["member".into(), "admin:org_1".into()];
         c.tenant_id = Some("org_1".into());
         c
+    }
+
+    #[test]
+    fn manifest_digests_name_the_exact_payload() {
+        let a = manifest_digest(r#"{"manifest":{"name":"a"}}"#);
+        assert_eq!(a.len(), 64);
+        assert_eq!(a, manifest_digest(r#"{"manifest":{"name":"a"}}"#));
+        assert_ne!(a, manifest_digest(r#"{"manifest":{"name":"b"}}"#));
     }
 
     #[test]

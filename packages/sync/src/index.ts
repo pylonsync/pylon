@@ -652,6 +652,14 @@ export class SyncEngine {
   private pullHold: ChangeEvent[] | null = null;
 
   /**
+   * A pull failed, so the cursor is behind events the log holds. Until a
+   * pull succeeds, live frames are not applied: one would move the cursor
+   * past the events the pull could not read, and they would never apply.
+   * The next pull delivers the live events from the log.
+   */
+  private catchUpRequired = false;
+
+  /**
    * Serialized channel for outbound network ops (pull, push, reconcile,
    * refresh, resetReplica). Replaces the per-op `inFlightX` mutexes +
    * the fire-and-forget `void refreshResolvedSession()` calls that used
@@ -2000,6 +2008,11 @@ export class SyncEngine {
       this.pullHold.push(...changes);
       return Promise.resolve();
     }
+    // Catch-up fence (see `catchUpRequired`). A leader's broadcast already
+    // passed the leader's own fences.
+    if (this.catchUpRequired && !opts.isPull && !opts.fromBroadcast) {
+      return Promise.resolve();
+    }
     // Reset fence (see `resetDepth`): live frames from the socket being
     // replaced. The leader's broadcasts to a follower are NOT fenced:
     // after its `reset` they already describe the new replica.
@@ -2856,6 +2869,7 @@ export class SyncEngine {
       // so events newer than what the pull delivered apply and older ones
       // (already delivered by the pull) are deduped. Clearing `pullHold`
       // first means this replay applies normally (it isn't re-held).
+      this.catchUpRequired = false;
       if (this.pullHold) {
         const held = this.pullHold;
         this.pullHold = null;
@@ -2939,20 +2953,27 @@ export class SyncEngine {
         // forever when the WebSocket happens to stay open.
         const attempt = this.pullFailureCount;
         this.pullFailureCount += 1;
-        const baseMs = this.config.reconnectDelay ?? 1_000;
+        // A floor so `reconnectDelay: 0` cannot retry in a tight loop, and
+        // up to 20% jitter so clients a server failed together spread out.
+        const baseMs = Math.max(MIN_PULL_RETRY_MS, this.config.reconnectDelay ?? 1_000);
         let delayMs = Math.min(30_000, baseMs * 2 ** Math.min(attempt, 5));
         if (status === 429) delayMs = Math.max(delayMs, 4_000);
-        this.schedulePullRetry(delayMs);
+        this.schedulePullRetry(delayMs * (1 + Math.random() * 0.2));
       }
     } finally {
       // Pull failed (network error / 410 mid-fetch): DISCARD any still-held
       // live events rather than applying them. The cursor never reached the
       // held seqs, so the next pull re-fetches those events from the log;
       // applying them here would advance the cursor over the un-pulled gap
-      // (the exact leapfrog the hold exists to prevent). On success the try
-      // already drained + nulled the hold, so this is a no-op there — and
-      // the 410 recursion drained or re-owned it before we got here.
-      if (this.pullHold !== null) this.pullHold = null;
+      // (the exact leapfrog the hold exists to prevent). Live events that
+      // arrive before the next pull succeeds are not applied either
+      // (`catchUpRequired`). On success the try already drained + nulled
+      // the hold, so this is a no-op there — and the 410 recursion drained
+      // or re-owned it before we got here.
+      if (this.pullHold !== null) {
+        this.pullHold = null;
+        this.catchUpRequired = true;
+      }
       this.setProgress({ pulling: false });
     }
   }
@@ -5758,6 +5779,8 @@ export class SyncEngine {
 
 /** Default timeout for SyncEngine HTTP requests (ms). */
 const DEFAULT_SYNC_REQUEST_TIMEOUT_MS = 15_000;
+/** The shortest wait before a failed pull is retried. */
+const MIN_PULL_RETRY_MS = 250;
 
 // ---------------------------------------------------------------------------
 // SSR / Hydration types

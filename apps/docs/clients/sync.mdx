@@ -226,6 +226,8 @@ Each text frame is a JSON `ChangeEvent`; binary frames go to whichever consumer 
 
 Reconnect uses full-jitter exponential backoff: `random(0, base * 2^attempts)`, capped at 30s. The backoff counter resets only after a connection has been stable for 5s, so an auth-failure-then-disconnect loop can't tight-loop reconnect.
 
+A pull that fails with a network error, 408, 429 or a 5xx is retried with the same cursor. The wait starts at `reconnectDelay` (at least 250ms), doubles on each failure up to 30s, and adds up to 20% jitter. Until a pull succeeds, the engine does not apply live events: one would move the cursor past the events the failed pull did not deliver. The next successful pull delivers them from the log.
+
 ### SSE (fallback)
 
 `transport: "sse"` connects to `http://host:port+2/events` (port + 2). The server emits one JSON `ChangeEvent` per `data:` line.

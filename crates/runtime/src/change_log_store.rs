@@ -38,7 +38,11 @@ impl ChangeLogStore for SqliteChangeLogStore {
     fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
         self.runtime.sqlite_change_log_load_recent(limit, max_bytes)
     }
-    fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+    fn pull_range(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<ChangeEvent>, pylon_sync::StoreReadError> {
         self.runtime.sqlite_change_log_pull_range(since, limit)
     }
 }
@@ -69,7 +73,11 @@ impl ChangeLogStore for PgChangeLogStore {
     fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
         self.runtime.pg_change_log_load_recent(limit, max_bytes)
     }
-    fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+    fn pull_range(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<ChangeEvent>, pylon_sync::StoreReadError> {
         self.runtime.pg_change_log_pull_range(since, limit)
     }
     fn head(&self) -> pylon_sync::StoreHead {

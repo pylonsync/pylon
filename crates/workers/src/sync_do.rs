@@ -13,7 +13,15 @@
 //! - `POST /sync/manifest` (machine, HMAC) — `{"manifest":…,
 //!   "auth_user":…}`. Stored; the `PolicyEngine` compiles from it.
 //!   Until it arrives the DO fails CLOSED: sockets are accepted but no
-//!   frame is delivered.
+//!   frame is delivered, and pushes are refused with 409.
+//!   A push names the manifest it was written under
+//!   (`manifest_digest`); a push for another manifest is refused with
+//!   409 too. A changed manifest empties the replay ring.
+//! - `POST /sync/disable` (machine, HMAC) — `{"app":…, "reasons":[…]}`.
+//!   The app's server does not use the relay (its read rules need what
+//!   the relay cannot run). Drops the manifest, closes client sockets
+//!   with 4409, and refuses new ones until a manifest is accepted again.
+//!   Machine-to-machine cluster sockets stay open.
 //! - `POST /sync/push` (machine, HMAC) — `{"events":[ChangeEvent…]}`
 //!   with RAW `data`/`prev_data`. Ring-buffered + fanned out filtered.
 //! - `GET /sync/ws?app=…[&since=<seq>]` (client) — WebSocket upgrade.
@@ -57,8 +65,12 @@ use pylon_sync::ChangeEvent;
 const CLOSE_TOKEN_EXPIRED: u16 = 4401;
 const CLOSE_RESYNC_REQUIRED: u16 = 4410;
 const CLOSE_CLUSTER_RESYNC_REQUIRED: u16 = 4411;
+/// The server does not use the relay for this app: sync over its socket.
+const CLOSE_RELAY_DISABLED: u16 = 4409;
 
 const MANIFEST_KEY: &str = "mf";
+/// Present while the app's server has disabled the relay.
+const DISABLED_KEY: &str = "off";
 
 #[durable_object]
 pub struct PylonSync {
@@ -76,6 +88,11 @@ pub struct PylonSync {
     conns: RefCell<HashMap<String, RelayAuthClaims>>,
     conn_counter: RefCell<u32>,
     hydrated: RefCell<bool>,
+    /// The app's server has disabled the relay (`POST /sync/disable`).
+    disabled: RefCell<bool>,
+    /// [`pylon_auth::relay_blob::manifest_digest`] of the manifest
+    /// `filter` was built from.
+    manifest_digest: RefCell<Option<String>>,
 }
 
 #[durable_object]
@@ -90,6 +107,8 @@ impl DurableObject for PylonSync {
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
             hydrated: RefCell::new(false),
+            disabled: RefCell::new(false),
+            manifest_digest: RefCell::new(None),
         }
     }
 
@@ -100,6 +119,7 @@ impl DurableObject for PylonSync {
         let method = req.method();
         match (method, path.as_str()) {
             (Method::Post, "/sync/manifest") => self.handle_manifest(&mut req).await,
+            (Method::Post, "/sync/disable") => self.handle_disable(&mut req).await,
             (Method::Post, "/sync/push") => self.handle_push(&mut req).await,
             (Method::Post, "/sync/cluster/push") => self.handle_cluster_push(&mut req).await,
             (Method::Get, "/sync/cluster/ws") => self.handle_cluster_ws(&req).await,
@@ -209,9 +229,16 @@ impl PylonSync {
         // event). The loads are idempotent, so a double-hydrate before
         // the flag flips is harmless; a premature "done" is not.
         let storage = self.state.storage();
+        if let Ok(Some(_)) = storage.get::<Option<String>>(DISABLED_KEY).await {
+            *self.disabled.borrow_mut() = true;
+        }
         if let Ok(payload) = storage.get::<String>(MANIFEST_KEY).await {
             match RelayFilter::from_manifest_payload(&payload) {
-                Ok(f) => *self.filter.borrow_mut() = Some(f),
+                Ok(f) => {
+                    *self.filter.borrow_mut() = Some(f);
+                    *self.manifest_digest.borrow_mut() =
+                        Some(pylon_auth::relay_blob::manifest_digest(&payload));
+                }
                 Err(e) => worker::console_log!("[pylon-sync] stored manifest unusable: {e}"),
             }
         }
@@ -384,18 +411,79 @@ impl PylonSync {
         }
         match RelayFilter::from_manifest_payload(&body) {
             Ok(filter) => {
-                let _ = self.state.storage().put(MANIFEST_KEY, body).await;
+                let digest = pylon_auth::relay_blob::manifest_digest(&body);
+                let mut storage = self.state.storage();
+                // The ring's events were delivered under the read rules of
+                // the manifest they were sent with. Replaying them under
+                // other rules is not allowed: drop them, and a reconnecting
+                // client gets them from the server's pull.
+                let changed = self.manifest_digest.borrow().as_deref() != Some(digest.as_str());
+                if changed {
+                    let seqs = self.ring.borrow_mut().clear();
+                    for seq in seqs {
+                        storage.delete(&event_key(seq)).await?;
+                    }
+                }
+                storage.put(MANIFEST_KEY, body).await?;
+                storage.delete(DISABLED_KEY).await?;
+                *self.disabled.borrow_mut() = false;
                 *self.filter.borrow_mut() = Some(filter);
+                *self.manifest_digest.borrow_mut() = Some(digest);
                 Response::from_json(&serde_json::json!({ "ok": true }))
             }
             // An older manifest's read rules are not the sender's: deliver
             // nothing until a manifest is accepted.
             Err(e) => {
-                let _ = self.state.storage().delete(MANIFEST_KEY).await;
                 *self.filter.borrow_mut() = None;
+                *self.manifest_digest.borrow_mut() = None;
+                self.state.storage().delete(MANIFEST_KEY).await?;
                 Response::error(format!("bad manifest payload: {e}"), 400)
             }
         }
+    }
+
+    async fn handle_disable(&self, req: &mut Request) -> Result<Response> {
+        let app = routed_app(req);
+        let body = match self.verified_body(req, &app).await {
+            Ok(b) => b,
+            Err(resp) => return Ok(resp),
+        };
+        #[derive(serde::Deserialize)]
+        struct Disable {
+            #[serde(default)]
+            app: String,
+            #[serde(default)]
+            reasons: Vec<String>,
+        }
+        let disable: Disable = match serde_json::from_str(&body) {
+            Ok(d) => d,
+            Err(e) => return Response::error(format!("bad disable payload: {e}"), 400),
+        };
+        if disable.app != app {
+            return Response::error("disable app mismatch", 403);
+        }
+        // Stored before the sockets close, so a socket that reconnects is
+        // refused even after a hibernation wake.
+        let mut storage = self.state.storage();
+        storage
+            .put(DISABLED_KEY, disable.reasons.join("; "))
+            .await?;
+        storage.delete(MANIFEST_KEY).await?;
+        *self.disabled.borrow_mut() = true;
+        *self.filter.borrow_mut() = None;
+        *self.manifest_digest.borrow_mut() = None;
+        let mut closed = 0usize;
+        for ws in self.state.get_websockets() {
+            // Client sockets only; cluster sockets carry machine traffic.
+            if conn_id_of(&self.state, &ws).is_some() {
+                let _ = ws.close(
+                    Some(CLOSE_RELAY_DISABLED),
+                    Some("the server does not use the relay for this app"),
+                );
+                closed += 1;
+            }
+        }
+        Response::from_json(&serde_json::json!({ "ok": true, "closed": closed }))
     }
 
     async fn handle_push(&self, req: &mut Request) -> Result<Response> {
@@ -408,6 +496,10 @@ impl PylonSync {
         struct Push {
             #[serde(default)]
             app: String,
+            /// The manifest the sender wrote these events under. Servers
+            /// on releases before it was added send none.
+            #[serde(default)]
+            manifest_digest: Option<String>,
             events: Vec<ChangeEvent>,
         }
         let push: Push = match serde_json::from_str(&body) {
@@ -416,6 +508,19 @@ impl PylonSync {
         };
         if push.app != app {
             return Response::error("push app mismatch", 403);
+        }
+        // No read rules to filter with (disabled, or the manifest has not
+        // arrived): refuse the batch, and the server sends its manifest
+        // and the batch again.
+        if self.filter.borrow().is_none() {
+            return Response::error("the relay holds no manifest for this app", 409);
+        }
+        // Written under another manifest (a replica on another release):
+        // its read rules are not the ones this DO would filter with.
+        if let Some(sent) = push.manifest_digest.as_deref() {
+            if self.manifest_digest.borrow().as_deref() != Some(sent) {
+                return Response::error("the relay holds another manifest for this app", 409);
+            }
         }
 
         let mut accepted: Vec<ChangeEvent> = Vec::with_capacity(push.events.len());
@@ -438,13 +543,20 @@ impl PylonSync {
             let _ = self.state.storage().delete(&event_key(seq)).await;
         }
 
-        // Fan out — per-subscriber filtered, expired sockets closed.
+        // Fan out — per-subscriber filtered, expired sockets closed. A
+        // disable or another manifest that landed during the storage writes
+        // above: deliver nothing.
+        if let Some(sent) = push.manifest_digest.as_deref() {
+            if self.manifest_digest.borrow().as_deref() != Some(sent) {
+                return Response::from_json(&serde_json::json!({
+                    "accepted": accepted.len(), "delivered": 0
+                }));
+            }
+        }
         let filter = self.filter.borrow();
         let Some(filter) = filter.as_ref() else {
-            // No manifest yet: events are ringed for later catch-up,
-            // nothing is delivered (fail closed).
             return Response::from_json(&serde_json::json!({
-                "accepted": accepted.len(), "delivered": 0, "filtered": "no-manifest"
+                "accepted": accepted.len(), "delivered": 0
             }));
         };
         let now = now_secs();
@@ -589,6 +701,11 @@ impl PylonSync {
 
     async fn handle_ws(&self, req: &Request) -> Result<Response> {
         let app = routed_app(req);
+        // Tokens minted before the server disabled the relay still verify;
+        // refuse them so the client returns to the server's socket.
+        if *self.disabled.borrow() {
+            return Response::error("the server does not use the relay for this app", 409);
+        }
         let secrets = self.app_secrets(&app);
         if secrets.is_empty() {
             return Response::error("PYLON_RELAY_SECRET not configured", 503);

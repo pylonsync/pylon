@@ -156,6 +156,9 @@ impl LifecycleHarness {
                         "unexpected ResyncRequired (oldest_seq={oldest_seq}) pulling from cursor={cursor}"
                     );
                 }
+                Err(PullError::Store(e)) => {
+                    panic!("unexpected store error {e:?} pulling from cursor={cursor}");
+                }
             }
         }
         out

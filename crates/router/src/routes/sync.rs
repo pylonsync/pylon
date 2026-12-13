@@ -14,7 +14,7 @@
 //! filter shared by both pull paths.
 
 use crate::mutate::{apply_mutation, MutationCtx, MutationError, MutationOp};
-use crate::{gdpr_export, gdpr_purge, json_error_safe, require_admin, RouterContext};
+use crate::{gdpr_export, gdpr_purge, json_error, json_error_safe, require_admin, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::{ChangeEvent, ChangeKind, SyncCursor};
 
@@ -1086,6 +1086,22 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
                 // already accumulated: return the page (contiguous from
                 // `since`) with has_more so the NEXT request surfaces
                 // the 410 cleanly on its own.
+                has_more = true;
+                break;
+            }
+            Err(pylon_sync::PullError::Store(e)) => {
+                if changes.is_empty() && cursor_seq == since {
+                    // The cursor does not move; the client retries it.
+                    return (
+                        503,
+                        json_error(
+                            e.code(),
+                            "The change log could not be read past this cursor. Retry.",
+                        ),
+                    );
+                }
+                // Serve what was read, and the cursor past events the
+                // caller may not see; the next request reports the error.
                 has_more = true;
                 break;
             }

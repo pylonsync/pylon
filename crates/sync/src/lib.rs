@@ -180,13 +180,36 @@ pub struct PullResponse {
 }
 
 /// Error returned by [`ChangeLog::pull`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullError {
     /// The caller's cursor has fallen off the back of the retention window.
     /// The client should do a full re-sync from entity-list state rather than
     /// trusting the delta stream — events between `cursor.last_seq` and
     /// `oldest_seq` were evicted and cannot be replayed.
     ResyncRequired { oldest_seq: u64, cursor: SyncCursor },
+    /// The durable log could not be read past the cursor. Nothing was
+    /// served beyond it; the client retries the same cursor.
+    Store(StoreReadError),
+}
+
+/// Why a durable change-log read failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreReadError {
+    /// The store did not answer (lock, query or connection failure).
+    Unavailable,
+    /// The store holds an event this server cannot read: a value no
+    /// configured key decrypts, or a malformed row.
+    Unreadable,
+}
+
+impl StoreReadError {
+    /// The error code a sync endpoint answers with.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "SYNC_LOG_UNAVAILABLE",
+            Self::Unreadable => "CHANGE_LOG_UNREADABLE",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,18 +314,20 @@ pub trait ChangeLogStore: Send + Sync + std::fmt::Debug {
     /// disconnected long enough for the ring to roll past their
     /// cursor.
     ///
-    /// Returns `None` when the read FAILED (lock poisoned, query error,
-    /// backend unavailable) — strictly distinct from `Some(vec![])`,
-    /// which means the store was read successfully and genuinely holds
-    /// no matching events (pruned past retention). [`ChangeLog::pull`]
-    /// depends on this split: a confirmed-empty gap forces a full
-    /// resync (the events are unrecoverable), but a read FAILURE must
-    /// NOT — otherwise a transient store blip turns every reconnecting
-    /// client into a simultaneous full-snapshot resync, the exact
-    /// thundering-herd that ran up a 280GB egress bill. On `None` the
-    /// caller returns a no-progress page so the client retries the same
-    /// cursor once the store recovers.
-    fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>>;
+    /// A read stops before an event the store cannot read, so the events
+    /// before it are served; it is an `Unreadable` error only as the first
+    /// event after `since`.
+    ///
+    /// An error when the read FAILED: strictly distinct from
+    /// `Ok(vec![])`, which means the store was read and holds no matching
+    /// events (pruned past retention). [`ChangeLog::pull`] depends on this
+    /// split: a confirmed-empty gap forces a full resync (the events are
+    /// unrecoverable), but a read failure must NOT, or a transient store
+    /// blip turns every reconnecting client into a simultaneous
+    /// full-snapshot resync, the thundering herd that ran up a 280GB
+    /// egress bill. On an error the pull fails with [`PullError::Store`]
+    /// and the client retries the same cursor.
+    fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError>;
 
     /// The highest number any server has committed to the log, for a
     /// store that several servers write (Postgres). [`ChangeLog::pull`]
@@ -1060,7 +1085,7 @@ impl ChangeLog {
         // Verify combined (disk ∪ ring) coverage strictly across
         // `(base_seq, missing_until]`. A seq already held in `ring_seqs`
         // satisfies coverage even if disk doesn't hold it, and a transient
-        // store error (`None`) returns `StoreUnavailable` instead of forcing
+        // store error returns `StoreUnavailable` instead of forcing
         // a client replica reset.
         const PAGE_SIZE: usize = 512;
         let mut needed = base_seq.saturating_add(1);
@@ -1070,7 +1095,7 @@ impl ChangeLog {
                 needed = needed.saturating_add(1);
                 continue;
             }
-            let Some(page) = store.pull_range(needed.saturating_sub(1), PAGE_SIZE) else {
+            let Ok(page) = store.pull_range(needed.saturating_sub(1), PAGE_SIZE) else {
                 return match latest_match {
                     Some(server_seq) => RowConflictCheck::Modified { server_seq },
                     None => RowConflictCheck::StoreUnavailable,
@@ -1150,7 +1175,8 @@ impl ChangeLog {
         let store = store?;
         let since = target_seq.saturating_sub(1);
         store
-            .pull_range(since, 16)?
+            .pull_range(since, 16)
+            .ok()?
             .into_iter()
             .find(|e| e.seq == target_seq && e.entity == entity && e.row_id == row_id)
             .and_then(|e| e.data)
@@ -1429,24 +1455,22 @@ impl ChangeLog {
         let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
         if limit == 0 {
             drop(events);
-            let more = cursor.last_seq < current_seq
-                || self
-                    .durable_head(floor)
-                    .is_some_and(|head| head > cursor.last_seq);
+            let more =
+                cursor.last_seq < current_seq || self.store_may_hold_after(floor, cursor.last_seq);
             return Ok(self.page(cursor, Vec::new(), more));
         }
 
         // A cursor ahead of every number this ring has seen is valid when
         // another server committed that number. Otherwise it comes from an
         // earlier log lifetime: force a resync. When the head cannot be
-        // read, keep the cursor and let the client retry.
+        // read, fail the pull and let the client retry the cursor.
         if cursor.last_seq > current_seq {
             drop(events);
             return match self.read_head() {
                 StoreHead::At(head) if cursor.last_seq <= head => {
                     self.pull_store(cursor, limit, Vec::new(), None, head, true, 0)
                 }
-                StoreHead::Unavailable => Ok(self.page(cursor, Vec::new(), false)),
+                StoreHead::Unavailable => Err(PullError::Store(StoreReadError::Unavailable)),
                 _ => Err(PullError::ResyncRequired {
                     oldest_seq: current_seq.saturating_add(1),
                     cursor: cursor.clone(),
@@ -1511,14 +1535,57 @@ impl ChangeLog {
         // The ring holds nothing past this page. Another server may have
         // committed more, and its events may not reach this ring (the
         // cluster bus can drop them), so check the store before saying so.
+        // A store only this process writes has this log's number as its
+        // head: a head past the ring means the ring is missing events (its
+        // boot load stopped at one it could not read).
         let last_seq = changes.last().map_or(cursor.last_seq, |e| e.seq);
-        match self.durable_head(floor) {
-            Some(head) if head > last_seq && changes.is_empty() => {
+        let head = match self.read_head() {
+            StoreHead::At(head) => Some(head),
+            StoreHead::Unsupported if self.store.is_some() => Some(current_seq),
+            StoreHead::Unsupported => None,
+            // Whether more was committed is unknown: never report the
+            // client current.
+            StoreHead::Unavailable if changes.is_empty() => {
+                return Err(PullError::Store(StoreReadError::Unavailable));
+            }
+            StoreHead::Unavailable => return Ok(self.page(cursor, changes, true)),
+        };
+        match head {
+            Some(head) if head > floor && head > last_seq && changes.is_empty() => {
                 self.pull_store(cursor, limit, changes, None, head, true, front_seq)
             }
-            Some(head) if head > last_seq => Ok(self.page(cursor, changes, true)),
+            Some(head) if head > floor && head > last_seq => Ok(self.page(cursor, changes, true)),
+            // A head at or below the floor can be a number the old
+            // allocator took and never logged, or an event the ring did not
+            // load because it could not read it. The log tells them apart.
+            Some(head) if head > last_seq && changes.is_empty() => {
+                self.pull_below_floor(cursor, limit, head)
+            }
             _ => Ok(self.page(cursor, changes, false)),
         }
+    }
+
+    /// Read the log after `cursor` up to a `head` at or below the gap
+    /// floor. Jumps below the floor are holes the old allocator left, so
+    /// the events need not follow each other; an empty log means `head`
+    /// was never logged and the client is current.
+    fn pull_below_floor(
+        &self,
+        cursor: &SyncCursor,
+        limit: usize,
+        head: u64,
+    ) -> Result<PullResponse, PullError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(self.page(cursor, Vec::new(), false));
+        };
+        let stored: Vec<ChangeEvent> = store
+            .pull_range(cursor.last_seq, limit)
+            .map_err(PullError::Store)?
+            .into_iter()
+            .take_while(|e| e.seq <= head)
+            .collect();
+        let more = stored.last().is_some_and(|e| e.seq < head);
+        Ok(self.page(cursor, stored, more))
     }
 
     /// Read the store's head, and raise this log's number to it, so the
@@ -1538,13 +1605,15 @@ impl ChangeLog {
         head
     }
 
-    /// The store's head, when it is above the gap floor. A head at or
-    /// below the floor can be a number the old allocator took and never
+    /// Whether the store may hold events after `last`: its head is past
+    /// it and above the gap floor, or the head cannot be read. A head at
+    /// or below the floor can be a number the old allocator took and never
     /// logged, and every event another server commits is above the floor.
-    fn durable_head(&self, floor: u64) -> Option<u64> {
+    fn store_may_hold_after(&self, floor: u64, last: u64) -> bool {
         match self.read_head() {
-            StoreHead::At(head) if head > floor => Some(head),
-            _ => None,
+            StoreHead::At(head) => head > floor && head > last,
+            StoreHead::Unavailable => true,
+            StoreHead::Unsupported => false,
         }
     }
 
@@ -1599,10 +1668,12 @@ impl ChangeLog {
         match store.pull_range(cursor.last_seq, limit) {
             // The read failed. Do not force a resync: a database blip would
             // send every reconnecting client into a full snapshot at once.
-            // Serve the unbroken ring run (possibly empty) and keep the
-            // cursor before the gap.
-            None => Ok(self.page(cursor, ring, false)),
-            Some(stored) => {
+            // Serve the unbroken ring run and keep the cursor before the
+            // gap; with no run to serve, the pull fails and the client
+            // retries the same cursor.
+            Err(e) if ring.is_empty() => Err(PullError::Store(e)),
+            Err(_) => Ok(self.page(cursor, ring, true)),
+            Ok(stored) => {
                 let unbroken = stored.first().is_some_and(|first| {
                     cursor.last_seq == 0 || follows(cursor.last_seq, first.seq, floor)
                 }) && stored
@@ -1618,9 +1689,8 @@ impl ChangeLog {
                     let last = stored.last().map_or(cursor.last_seq, |e| e.seq);
                     // A page that reaches this ring's tip may not reach
                     // the store's head.
-                    let more = last < tip
-                        || (!tip_is_durable
-                            && self.durable_head(floor).is_some_and(|head| head > last));
+                    let more =
+                        last < tip || (!tip_is_durable && self.store_may_hold_after(floor, last));
                     return Ok(self.page(cursor, stored, more));
                 }
                 if !ring.is_empty() {
@@ -2058,6 +2128,7 @@ mod tests {
             .pull(&SyncCursor { last_seq: 999 }, 100)
             .expect_err("future cursors must signal resync");
         match err {
+            PullError::Store(e) => panic!("unexpected store error {e:?}"),
             PullError::ResyncRequired { cursor, .. } => {
                 assert_eq!(cursor.last_seq, 999);
             }
@@ -2085,6 +2156,7 @@ mod tests {
         // Client knew up to seq 1 — seq 2 is unrecoverable, so RESYNC.
         let err = log.pull(&SyncCursor { last_seq: 1 }, 100).unwrap_err();
         match err {
+            PullError::Store(e) => panic!("unexpected store error {e:?}"),
             PullError::ResyncRequired { oldest_seq, .. } => {
                 assert_eq!(oldest_seq, 3);
             }
@@ -2493,17 +2565,16 @@ mod tests {
             let v = self.events.lock().unwrap();
             newest_within(v.iter().rev().take(limit).cloned(), max_bytes)
         }
-        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
-            Some(
-                self.events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.seq > since)
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-            )
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.seq > since)
+                .take(limit)
+                .cloned()
+                .collect())
         }
     }
 
@@ -2596,7 +2667,7 @@ mod tests {
         fn load_recent(&self, limit: usize, max_bytes: usize) -> Vec<ChangeEvent> {
             self.inner.load_recent(limit, max_bytes)
         }
-        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
             self.inner.pull_range(since, limit.min(self.max_page))
         }
     }
@@ -2653,8 +2724,12 @@ mod tests {
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
-        fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
-            Some(Vec::new())
+        fn pull_range(
+            &self,
+            _since: u64,
+            _limit: usize,
+        ) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            Ok(Vec::new())
         }
     }
 
@@ -2667,8 +2742,12 @@ mod tests {
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
-        fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
-            None
+        fn pull_range(
+            &self,
+            _since: u64,
+            _limit: usize,
+        ) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            Err(StoreReadError::Unavailable)
         }
     }
 
@@ -2690,6 +2769,7 @@ mod tests {
             .pull(&SyncCursor { last_seq: 1 }, 10)
             .expect_err("an unfillable gap must force resync, not an empty page");
         match err {
+            PullError::Store(e) => panic!("unexpected store error {e:?}"),
             PullError::ResyncRequired { oldest_seq, cursor } => {
                 assert_eq!(oldest_seq, 4, "oldest retained ring seq");
                 assert_eq!(cursor.last_seq, 1);
@@ -2700,32 +2780,24 @@ mod tests {
     /// When the cursor is behind the ring front AND the store READ FAILS
     /// (transient backend blip, not pruning), pull must NOT force a
     /// resync — that would turn one struggling-DB blip into a fleet-wide
-    /// full-snapshot storm (the 280GB-egress failure mode). It returns a
-    /// no-progress page so the client retries the same cursor once the
-    /// store recovers. Regression for the store-read-error → resync storm.
+    /// full-snapshot storm (the 280GB-egress failure mode). It fails with
+    /// a store error, so the client retries the same cursor once the store
+    /// recovers. Regression for the store-read-error → resync storm.
     #[test]
-    fn pull_with_evicted_cursor_and_failing_store_returns_no_progress() {
+    fn pull_with_evicted_cursor_and_failing_store_fails_without_resync() {
         let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(FailingStore));
         for i in 1..=5 {
             commit(&log, |_| {}, "A", &format!("a{}", i), None);
         }
-        // Ring holds [4, 5]; the store read FAILS (returns None). A cursor
-        // of 1 is behind the front — the gap can't be confirmed pruned, so
-        // we must not 410.
-        let resp = log
+        // Ring holds [4, 5]; the store read fails. A cursor of 1 is behind
+        // the front: the gap cannot be confirmed pruned, so no 410, and
+        // nothing past the cursor can be served.
+        let err = log
             .pull(&SyncCursor { last_seq: 1 }, 10)
-            .expect("a transient store read failure must NOT force resync");
+            .expect_err("nothing can be served past the cursor");
         assert!(
-            resp.changes.is_empty(),
-            "no-progress page carries no changes"
-        );
-        assert_eq!(
-            resp.cursor.last_seq, 1,
-            "cursor must stay put so the client retries the same delta"
-        );
-        assert!(
-            !resp.has_more,
-            "has_more=false so the client doesn't spin a tight retry loop"
+            matches!(err, PullError::Store(StoreReadError::Unavailable)),
+            "a store read failure must not force a resync: {err:?}"
         );
     }
 
@@ -2751,17 +2823,16 @@ mod tests {
             let v = self.events.lock().unwrap();
             newest_within(v.iter().rev().take(limit).cloned(), max_bytes)
         }
-        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
-            Some(
-                self.events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.seq > since)
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-            )
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.seq > since)
+                .take(limit)
+                .cloned()
+                .collect())
         }
     }
 
@@ -2789,6 +2860,7 @@ mod tests {
             .pull(&SyncCursor { last_seq: 1 }, 10)
             .expect_err("a seq gap in the persisted delta must force resync, not a silent skip");
         match err {
+            PullError::Store(e) => panic!("unexpected store error {e:?}"),
             PullError::ResyncRequired { cursor, .. } => {
                 assert_eq!(cursor.last_seq, 1, "echoes the caller's cursor");
             }
@@ -3069,8 +3141,12 @@ mod tests {
             fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
                 Vec::new()
             }
-            fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
-                None // transient read failure
+            fn pull_range(
+                &self,
+                _since: u64,
+                _limit: usize,
+            ) -> Result<Vec<ChangeEvent>, StoreReadError> {
+                Err(StoreReadError::Unavailable) // transient read failure
             }
         }
         let log = ChangeLog::with_capacity(2).with_store(std::sync::Arc::new(FailingStore));
@@ -3093,15 +3169,18 @@ mod tests {
             fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
                 Vec::new()
             }
-            fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
-                Some(
-                    self.0
-                        .iter()
-                        .filter(|e| e.seq > since)
-                        .take(limit)
-                        .cloned()
-                        .collect(),
-                )
+            fn pull_range(
+                &self,
+                since: u64,
+                limit: usize,
+            ) -> Result<Vec<ChangeEvent>, StoreReadError> {
+                Ok(self
+                    .0
+                    .iter()
+                    .filter(|e| e.seq > since)
+                    .take(limit)
+                    .cloned()
+                    .collect())
             }
         }
         let ev = |seq: u64, row: &str| ChangeEvent {
@@ -3183,7 +3262,7 @@ mod tests {
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
-        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
             let mut rows: Vec<ChangeEvent> = self
                 .0
                 .lock()
@@ -3194,7 +3273,7 @@ mod tests {
                 .collect();
             rows.sort_by_key(|e| e.seq);
             rows.truncate(limit);
-            Some(rows)
+            Ok(rows)
         }
     }
 
@@ -3206,6 +3285,8 @@ mod tests {
         head: Mutex<Option<u64>>,
         /// The head read fails.
         down: std::sync::atomic::AtomicBool,
+        /// Events from this number on cannot be read.
+        unreadable_from: Mutex<Option<u64>>,
     }
 
     impl SharedLog {
@@ -3221,17 +3302,22 @@ mod tests {
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
-        fn pull_range(&self, since: u64, limit: usize) -> Option<Vec<ChangeEvent>> {
-            Some(
-                self.events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.seq > since)
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-            )
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            let unreadable_from = *self.unreadable_from.lock().unwrap();
+            let readable: Vec<ChangeEvent> = self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.seq > since)
+                .take(limit)
+                .take_while(|e| unreadable_from.is_none_or(|bad| e.seq < bad))
+                .cloned()
+                .collect();
+            if readable.is_empty() && unreadable_from.is_some_and(|bad| bad > since) {
+                return Err(StoreReadError::Unreadable);
+            }
+            Ok(readable)
         }
         fn head(&self) -> StoreHead {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3246,6 +3332,63 @@ mod tests {
 
     fn seqs(page: &PullResponse) -> Vec<u64> {
         page.changes.iter().map(|e| e.seq).collect()
+    }
+
+    // The ring holds 1 and 3, the log 1 to 5, and the head cannot be read.
+    // A store page that reaches the ring's tip does not report the client
+    // current: the log may hold more.
+    #[test]
+    fn a_store_page_at_the_ring_tip_with_an_unread_head_has_more() {
+        let store = SharedLog::with(1..=5);
+        let log = ChangeLog::new().with_store(store.clone());
+        log.append_committed(vec![committed(1), committed(3)]);
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let page = log.pull(&SyncCursor { last_seq: 1 }, 2).unwrap();
+        assert_eq!(seqs(&page), [2, 3]);
+        assert!(page.has_more);
+        let probe = log.pull(&SyncCursor { last_seq: 3 }, 0).unwrap();
+        assert!(probe.has_more);
+    }
+
+    // The head sits at the gap floor and the ring is empty: its boot load
+    // stopped at an event it could not read. A pull from before it reads
+    // the log and fails; it does not report the client current.
+    #[test]
+    fn an_unreadable_event_at_the_floor_fails_the_pull() {
+        let store = SharedLog::with(1..=10);
+        *store.unreadable_from.lock().unwrap() = Some(10);
+        let log = ChangeLog::new()
+            .with_initial_seq(10)
+            .with_gap_floor(10)
+            .with_store(store);
+        let pulled = log.pull(&SyncCursor { last_seq: 9 }, 10);
+        assert_eq!(
+            pulled.unwrap_err(),
+            PullError::Store(StoreReadError::Unreadable)
+        );
+        // The events before it are served.
+        let page = log.pull(&SyncCursor { last_seq: 7 }, 10).unwrap();
+        assert_eq!(seqs(&page), [8, 9]);
+        assert!(page.has_more);
+    }
+
+    // A head at the floor that the old allocator took and never logged
+    // leaves the client current, without a resync.
+    #[test]
+    fn an_unlogged_head_at_the_floor_leaves_the_client_current() {
+        let store = SharedLog::with(1..=7);
+        *store.head.lock().unwrap() = Some(10);
+        let log = ChangeLog::new()
+            .with_initial_seq(10)
+            .with_gap_floor(10)
+            .with_store(store);
+        let page = log.pull(&SyncCursor { last_seq: 7 }, 10).unwrap();
+        assert!(page.changes.is_empty());
+        assert!(!page.has_more);
+        // Holes below the floor are crossed.
+        let page = log.pull(&SyncCursor { last_seq: 3 }, 10).unwrap();
+        assert_eq!(seqs(&page), [4, 5, 6, 7]);
     }
 
     // Another server committed 11, and its event never reached this ring.
@@ -3391,18 +3534,41 @@ mod tests {
         assert_eq!(log.current_seq(), 14);
     }
 
-    // A cursor ahead of this ring, while the head cannot be read, keeps
-    // its place: a database blip must not resync every client.
+    // A cursor ahead of this ring, while the head cannot be read, fails
+    // the pull: no resync (a database blip must not resync every client),
+    // and no page that reports the client current.
     #[test]
-    fn a_failed_head_read_keeps_a_cursor_ahead_of_the_ring() {
+    fn a_failed_head_read_fails_a_pull_ahead_of_the_ring() {
         let store = SharedLog::with(1..=11);
         let log = ChangeLog::new().with_store(store.clone());
         log.append_committed((1..=10).map(committed).collect());
         store.down.store(true, std::sync::atomic::Ordering::SeqCst);
 
-        let page = log.pull(&SyncCursor { last_seq: 11 }, 10).unwrap();
-        assert!(page.changes.is_empty());
-        assert_eq!(page.cursor.last_seq, 11);
+        let pulled = log.pull(&SyncCursor { last_seq: 11 }, 10);
+        assert_eq!(
+            pulled.unwrap_err(),
+            PullError::Store(StoreReadError::Unavailable)
+        );
+    }
+
+    // At the end of the ring, a head that cannot be read may hide events
+    // another server committed and the bus lost: a page with events says
+    // there may be more, and an empty one fails.
+    #[test]
+    fn a_failed_head_read_at_the_end_of_the_ring_never_reports_current() {
+        let store = SharedLog::with(1..=12);
+        let log = ChangeLog::new().with_store(store.clone());
+        log.append_committed((1..=10).map(committed).collect());
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let page = log.pull(&SyncCursor { last_seq: 8 }, 10).unwrap();
+        assert_eq!(page.cursor.last_seq, 10);
+        assert!(page.has_more);
+        let pulled = log.pull(&SyncCursor { last_seq: 10 }, 10);
+        assert_eq!(
+            pulled.unwrap_err(),
+            PullError::Store(StoreReadError::Unavailable)
+        );
     }
 
     #[test]
@@ -3469,8 +3635,12 @@ mod tests {
         fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
             Vec::new()
         }
-        fn pull_range(&self, _since: u64, _limit: usize) -> Option<Vec<ChangeEvent>> {
-            Some(Vec::new())
+        fn pull_range(
+            &self,
+            _since: u64,
+            _limit: usize,
+        ) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            Ok(Vec::new())
         }
         fn head(&self) -> StoreHead {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

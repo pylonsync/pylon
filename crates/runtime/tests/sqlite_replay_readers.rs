@@ -69,11 +69,8 @@ fn replay_reads_do_not_wait_for_the_writer() {
 #[test]
 fn replay_reads_in_memory_find_no_rows() {
     let runtime = Runtime::in_memory(AppManifest::default()).unwrap();
-    assert_eq!(runtime.sqlite_change_log_pull_range(0, 2), Some(Vec::new()));
+    assert_eq!(runtime.sqlite_change_log_pull_range(0, 2), Ok(Vec::new()));
     seed(&runtime);
-    assert_eq!(
-        runtime.sqlite_change_log_pull_range(0, 10),
-        Some(Vec::new())
-    );
+    assert_eq!(runtime.sqlite_change_log_pull_range(0, 10), Ok(Vec::new()));
     assert!(!runtime.sqlite_change_log_has_entity("Item"));
 }

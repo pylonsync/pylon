@@ -139,6 +139,7 @@ fn start_relay(
              https://docs.pylonsync.com/operations/sync-relay",
             limits.join("; ")
         );
+        crate::sync_relay::disable_relay(cfg, limits);
         return None;
     }
     // `app` inside the signed manifest binds this policy payload to its

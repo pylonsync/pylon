@@ -32,13 +32,19 @@
 //!
 //! POST {url}/sync/manifest?app={app}     (once at boot)
 //!   {"manifest":AppManifest, "auth_user":ManifestAuthUserConfig}
+//!
+//! POST {url}/sync/disable?app={app}      (at boot, then every minute)
+//!   {"app":..., "reasons":[...]}
 //! ```
+//!
+//! A server whose read rules the relay cannot run sends `disable`
+//! instead of a manifest and ships no events ([`disable_relay`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pylon_sync::{ChangeEvent, ChangeLogSink};
 
@@ -56,6 +62,38 @@ const MANIFEST_RETRY_PAUSE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
+/// How often a server sends its relay state again: its manifest, or
+/// `disable` when the relay cannot serve it. During a rolling deploy,
+/// replicas on two releases can disagree; the relay holds the newer
+/// release's state within this interval of the last older replica
+/// stopping.
+const REASSERT_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
+
+/// Tell the relay this app's changes are not sent to it: it drops its
+/// manifest, closes its client sockets (code 4409) and refuses new ones,
+/// so clients reconnect and sync over the server's own socket. Sent from
+/// a background thread at boot and every [`REASSERT_INTERVAL`] after.
+pub fn disable_relay(cfg: RelayConfig, reasons: Vec<String>) {
+    let body = serde_json::json!({ "app": &cfg.app, "reasons": reasons }).to_string();
+    thread::Builder::new()
+        .name("pylon-sync-relay-disable".into())
+        .spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(10))
+                .build();
+            loop {
+                if let Err(e) = signed_post(&agent, &cfg, "disable", &body) {
+                    tracing::warn!("[sync-relay] disable failed: {e}");
+                }
+                thread::sleep(REASSERT_INTERVAL);
+            }
+        })
+        .expect("spawn pylon-sync-relay-disable thread");
+}
 
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -201,12 +239,30 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Why a signed request to the relay failed.
+#[derive(Debug)]
+enum PostError {
+    /// The relay answered with this HTTP status.
+    Status(u16),
+    /// The request did not complete.
+    Transport(String),
+}
+
+impl std::fmt::Display for PostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code) => write!(f, "HTTP {code}"),
+            Self::Transport(e) => f.write_str(e),
+        }
+    }
+}
+
 fn signed_post(
     agent: &ureq::Agent,
     cfg: &RelayConfig,
     path: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), PostError> {
     let ts = now_secs();
     let sig = pylon_auth::trusted_mint::sign(&cfg.secret, ts, body.as_bytes());
     let url = format!(
@@ -222,8 +278,8 @@ fn signed_post(
         .send_string(body)
         .map(|_| ())
         .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("HTTP {code}"),
-            other => other.to_string(),
+            ureq::Error::Status(code, _) => PostError::Status(code),
+            other => PostError::Transport(other.to_string()),
         })
 }
 
@@ -252,28 +308,34 @@ fn run_shipper(
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .build();
+    // Each batch names the manifest it was written under; the DO refuses a
+    // batch while it holds another one (409), and this server sends its
+    // manifest and the batch again.
+    let manifest_digest = pylon_auth::relay_blob::manifest_digest(&manifest_json);
 
     // Manifest first. Until the DO accepts this server's manifest it may
     // hold an older one, whose read rules are not this server's, so no
     // event is sent until it does: the events of a batch sent without it
     // are dropped and counted as failed. Clients get them from the
     // server's pull.
-    let push_manifest = |manifest_ok: &mut bool| {
-        for attempt in 0..MANIFEST_ATTEMPTS {
+    // Up to `attempts` tries, with a pause that doubles between them.
+    // Events queue in the channel while this runs.
+    let push_manifest = |attempts: u32| {
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                thread::sleep(MANIFEST_RETRY_PAUSE * (1 << (attempt - 1).min(4)));
+            }
             match signed_post(&agent, &cfg, "manifest", &manifest_json) {
-                Ok(()) => {
-                    *manifest_ok = true;
-                    return;
-                }
+                Ok(()) => return true,
                 Err(e) => {
                     tracing::warn!("[sync-relay] manifest push attempt {attempt} failed: {e}");
-                    thread::sleep(MANIFEST_RETRY_PAUSE * (1 << attempt.min(4)));
                 }
             }
         }
+        false
     };
-    let mut manifest_ok = false;
-    push_manifest(&mut manifest_ok);
+    let mut manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+    let mut manifest_sent_at = Instant::now();
     if !manifest_ok {
         tracing::error!(
             "[sync-relay] initial manifest push failed — retrying on the next event; the relay denies frames until it lands"
@@ -295,15 +357,20 @@ fn run_shipper(
                 Err(_) => break,
             }
         }
+        // A batch waiting on a failed manifest retries it in full. The
+        // manifest is also sent again every `REASSERT_INTERVAL`, idle or
+        // not, since a replica on another release can replace it or disable
+        // the relay. That refresh tries once, so it cannot hold up the
+        // batches behind it.
+        if !manifest_ok && !batch.is_empty() {
+            manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+            manifest_sent_at = Instant::now();
+        } else if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+            manifest_ok = push_manifest(1);
+            manifest_sent_at = Instant::now();
+        }
         if batch.is_empty() {
             continue;
-        }
-        // A DO that restarted loses its in-memory manifest (it re-reads
-        // from storage on wake, but a fresh DO instance has none). If
-        // the initial manifest never landed, re-push before delivering
-        // — otherwise these events ring but never fan out.
-        if !manifest_ok {
-            push_manifest(&mut manifest_ok);
         }
         if !manifest_ok {
             tracing::warn!(
@@ -317,7 +384,12 @@ fn run_shipper(
         // `app` inside the signed body binds this push to its target
         // app: the DO rejects it if the routed `?app=` differs, so a
         // captured signed push can't be replayed to another app's DO.
-        let body = serde_json::json!({ "app": cfg.app, "events": batch }).to_string();
+        let body = serde_json::json!({
+            "app": cfg.app,
+            "manifest_digest": manifest_digest,
+            "events": batch,
+        })
+        .to_string();
         let mut ok = false;
         for attempt in 0..2u32 {
             match signed_post(&agent, &cfg, "push", &body) {
@@ -325,19 +397,25 @@ fn run_shipper(
                     ok = true;
                     break;
                 }
-                Err(e) => {
-                    if attempt == 0 {
-                        thread::sleep(RETRY_PAUSE);
-                    } else {
-                        // A push failure can mean the DO restarted and
-                        // dropped its manifest — force a re-push before
-                        // the next batch so delivery self-heals.
-                        manifest_ok = false;
-                        tracing::warn!(
-                            "[sync-relay] push of {} event(s) dropped after retry: {e}",
-                            batch.len()
-                        );
+                // The DO holds no manifest or another server's: a replica on
+                // another release disabled the relay or sent its own, or the
+                // DO lost it. Send ours and retry the batch.
+                Err(PostError::Status(409)) if attempt == 0 => {
+                    manifest_ok = push_manifest(MANIFEST_ATTEMPTS);
+                    manifest_sent_at = Instant::now();
+                    if !manifest_ok {
+                        break;
                     }
+                }
+                Err(_) if attempt == 0 => thread::sleep(RETRY_PAUSE),
+                Err(e) => {
+                    // A push failure can mean the DO restarted and dropped
+                    // its manifest: send it again before the next batch.
+                    manifest_ok = false;
+                    tracing::warn!(
+                        "[sync-relay] push of {} event(s) dropped after retry: {e}",
+                        batch.len()
+                    );
                 }
             }
         }
@@ -563,6 +641,91 @@ mod tests {
         assert!(captured.try_recv().is_err());
     }
 
+    /// An idle server sends its manifest again on schedule, so a relay that
+    /// another replica disabled comes back without a write.
+    #[test]
+    fn an_idle_server_sends_its_manifest_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "idle".into(),
+        };
+        let _sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        let requests = expect_requests(&captured, 3);
+        assert!(
+            requests
+                .iter()
+                .all(|(line, _)| line.contains("/sync/manifest")),
+            "{requests:?}"
+        );
+    }
+
+    /// A push the relay refuses with 409 (it holds no manifest) sends the
+    /// manifest and then the same batch again.
+    #[test]
+    fn a_push_refused_for_no_manifest_sends_the_manifest_and_retries() {
+        static PUSHES: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/push") && PUSHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                409
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "refused-push".into(),
+        };
+        let manifest = r#"{"manifest":{"name":"refused-push"}}"#;
+        let sink = SyncRelaySink::start(cfg, manifest.into(), |_| Ok(()));
+        sink.push(&customer_event("123-45-6789"));
+        let captured_requests = expect_requests(&captured, 4);
+        // Each batch names the manifest it was written under.
+        for (line, body) in &captured_requests {
+            if line.contains("/sync/push") {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(
+                    body["manifest_digest"],
+                    pylon_auth::relay_blob::manifest_digest(manifest)
+                );
+            }
+        }
+        let requests: Vec<String> = captured_requests
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        let paths: Vec<&str> = requests
+            .iter()
+            .map(|line| {
+                if line.contains("/sync/manifest") {
+                    "manifest"
+                } else {
+                    "push"
+                }
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            ["manifest", "push", "manifest", "push"],
+            "{requests:?}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.pushed.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the batch was not sent"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
+    }
+
     /// An event that cannot be sealed is not sent.
     #[test]
     fn an_event_that_cannot_be_sealed_is_dropped() {
@@ -579,6 +742,30 @@ mod tests {
         });
         sink.push(&customer_event("123-45-6789"));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    /// A server the relay cannot serve sends a signed `disable` at boot and
+    /// keeps sending it.
+    #[test]
+    fn a_server_the_relay_cannot_serve_keeps_disabling_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        disable_relay(
+            RelayConfig {
+                base_url: format!("http://{addr}"),
+                secret: "s".into(),
+                app: "demo".into(),
+            },
+            vec!["Doc read rule uses exists()".into()],
+        );
+        let requests = expect_requests(&captured, 2);
+        for (line, body) in &requests {
+            assert!(line.starts_with("POST /sync/disable?app=demo"), "{line}");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["app"], "demo");
+            assert_eq!(body["reasons"][0], "Doc read rule uses exists()");
+        }
     }
 
     #[test]

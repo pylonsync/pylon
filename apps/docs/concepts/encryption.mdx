@@ -212,8 +212,8 @@ working until they're rewritten.
 
 The change log, the sync relay and the cluster bus between machines
 also hold encrypted values as ciphertext. A logged event that no
-configured key decrypts is not served: sync reads report the log as
-unavailable until the key is configured again. A rotation pass
+configured key decrypts is not served: `/api/sync/pull` from before it
+answers 503 `CHANGE_LOG_UNREADABLE` until the key is configured again. A rotation pass
 re-encrypts the values in the change log too, and `log_events_scanned`
 counts the logged events it checked.
 

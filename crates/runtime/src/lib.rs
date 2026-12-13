@@ -1132,8 +1132,8 @@ fn pg_row_to_change_event(row: &postgres::Row) -> Option<pylon_sync::ChangeEvent
     let row_id: String = row.try_get(2).ok()?;
     let kind_str: String = row.try_get(3).ok()?;
     let kind = change_kind_from_str(&kind_str)?;
-    let data: Option<serde_json::Value> = row.try_get(4).ok();
-    let prev_data: Option<serde_json::Value> = row.try_get(5).ok();
+    let data: Option<serde_json::Value> = row.try_get(4).ok()?;
+    let prev_data: Option<serde_json::Value> = row.try_get(5).ok()?;
     let timestamp: String = row.try_get(6).ok()?;
     Some(pylon_sync::ChangeEvent {
         seq: seq as u64,
@@ -1146,24 +1146,44 @@ fn pg_row_to_change_event(row: &postgres::Row) -> Option<pylon_sync::ChangeEvent
     })
 }
 
-/// rusqlite row → `Option<ChangeEvent>` mapper shared by the two
-/// SELECT helpers. Returns `None` if the persisted `kind` doesn't
-/// match a known variant (would indicate schema drift).
+/// rusqlite row → `ChangeEvent` mapper shared by the change-log
+/// readers. `Ok(None)` is a malformed row: a column of the wrong type,
+/// an unknown `kind`, or a `data`/`prev_data` value that is not JSON.
+/// `Err` is a failure to read the row.
 fn change_log_row_map(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Option<pylon_sync::ChangeEvent>> {
-    let seq: i64 = row.get(0)?;
-    let entity: String = row.get(1)?;
-    let row_id: String = row.get(2)?;
-    let kind_str: String = row.get(3)?;
-    let data_blob: Option<Vec<u8>> = row.get(4)?;
-    let prev_blob: Option<Vec<u8>> = row.get(5)?;
-    let timestamp: String = row.get(6)?;
+    use rusqlite::types::ValueRef;
+    fn text(v: ValueRef<'_>) -> Option<String> {
+        match v {
+            ValueRef::Text(t) => String::from_utf8(t.to_vec()).ok(),
+            _ => None,
+        }
+    }
+    /// `Some(None)` for SQL NULL, `None` for a value that is not JSON.
+    fn json(v: ValueRef<'_>) -> Option<Option<serde_json::Value>> {
+        match v {
+            ValueRef::Null => Some(None),
+            ValueRef::Blob(b) | ValueRef::Text(b) => serde_json::from_slice(b).ok().map(Some),
+            _ => None,
+        }
+    }
+    let ValueRef::Integer(seq) = row.get_ref(0)? else {
+        return Ok(None);
+    };
+    let (Some(entity), Some(row_id), Some(kind_str), Some(data), Some(prev_data), Some(timestamp)) = (
+        text(row.get_ref(1)?),
+        text(row.get_ref(2)?),
+        text(row.get_ref(3)?),
+        json(row.get_ref(4)?),
+        json(row.get_ref(5)?),
+        text(row.get_ref(6)?),
+    ) else {
+        return Ok(None);
+    };
     let Some(kind) = change_kind_from_str(&kind_str) else {
         return Ok(None);
     };
-    let data = data_blob.and_then(|b| serde_json::from_slice(&b).ok());
-    let prev_data = prev_blob.and_then(|b| serde_json::from_slice(&b).ok());
     Ok(Some(pylon_sync::ChangeEvent {
         seq: seq as u64,
         entity,
@@ -1535,11 +1555,14 @@ impl Runtime {
                         })?;
                     let Some(last) = rows.last() else { break };
                     before = last.try_get(0).unwrap_or(i64::MIN);
+                    // Newest first: an event that is malformed or does not
+                    // decrypt ends the load, so the ring holds no event
+                    // older than one it is missing. A pull that needs it
+                    // reads the log and reports it unreadable.
                     for r in &rows {
-                        let Some(ev) = pg_row_to_change_event(r) else {
-                            continue;
-                        };
-                        let Some(ev) = self.open_logged_event(ev) else {
+                        let Some(ev) =
+                            pg_row_to_change_event(r).and_then(|ev| self.open_logged_event(ev))
+                        else {
                             break 'pages;
                         };
                         bytes += pylon_sync::event_bytes(&ev);
@@ -1555,22 +1578,21 @@ impl Runtime {
         result.unwrap_or_default()
     }
 
-    /// Read events `seq > since` from `pylon_change_log`. Backs the
-    /// pull-fallback path when the in-memory ring no longer covers
-    /// the cursor.
-    /// Read persisted change-log events with `seq > since`, oldest first.
-    /// Returns `None` on a backend mismatch or query failure so the
-    /// caller won't mistake a transient PG error for a confirmed-empty
-    /// (pruned) gap and force a resync storm. See
-    /// [`pylon_sync::ChangeLogStore::pull_range`].
+    /// Read events with `seq > since` from `pylon_change_log`, oldest
+    /// first, at most `limit`, stopping before an event that is malformed
+    /// or does not decrypt. A backend mismatch or query failure is
+    /// `Unavailable`; such an event as the first one after `since` is
+    /// `Unreadable`. See [`pylon_sync::ChangeLogStore::pull_range`].
     pub fn pg_change_log_pull_range(
         &self,
         since: u64,
         limit: usize,
-    ) -> Option<Vec<pylon_sync::ChangeEvent>> {
+    ) -> Result<Vec<pylon_sync::ChangeEvent>, pylon_sync::StoreReadError> {
+        use pylon_sync::StoreReadError;
         let RuntimeBackend::Postgres(pg) = &self.backend else {
-            return None;
+            return Err(StoreReadError::Unavailable);
         };
+        let mut unreadable = false;
         let result: Result<Vec<pylon_sync::ChangeEvent>, pylon_http::DataError> =
             pg.store.with_client(|c| {
                 let rows = c
@@ -1585,21 +1607,35 @@ impl Runtime {
                     })?;
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
-                    if let Some(ev) = pg_row_to_change_event(&r) {
-                        out.push(self.open_logged_event(ev).ok_or_else(|| {
-                            pylon_http::DataError {
-                                code: "CHANGE_LOG_DECRYPT_FAILED".into(),
-                                message: format!(
-                                    "logged event {} does not decrypt",
-                                    r.get::<_, i64>(0)
-                                ),
-                            }
-                        })?);
-                    }
+                    let Some(event) =
+                        pg_row_to_change_event(&r).and_then(|ev| self.open_logged_event(ev))
+                    else {
+                        // Serve the events before it; a read that starts
+                        // at it reports it.
+                        if !out.is_empty() {
+                            break;
+                        }
+                        unreadable = true;
+                        return Err(pylon_http::DataError {
+                            code: "CHANGE_LOG_UNREADABLE".into(),
+                            message: format!(
+                                "logged event {} is malformed or does not decrypt",
+                                r.try_get::<_, i64>(0).unwrap_or_default()
+                            ),
+                        });
+                    };
+                    out.push(event);
                 }
                 Ok(out)
             });
-        result.ok()
+        result.map_err(|e| {
+            tracing::error!("[change_log] range read failed: {}", e.message);
+            if unreadable {
+                StoreReadError::Unreadable
+            } else {
+                StoreReadError::Unavailable
+            }
+        })
     }
 
     /// The last number any server committed to `pylon_change_log`.
@@ -1863,46 +1899,65 @@ impl Runtime {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        // Newest first: an event that does not decrypt ends the load.
+        // Newest first: an event that cannot be read or is malformed or
+        // does not decrypt ends the load, as on Postgres.
         pylon_sync::newest_within(
-            rows.flatten()
-                .flatten()
-                .map_while(|event| self.open_logged_event(event)),
+            rows.map_while(|row| {
+                row.ok()
+                    .flatten()
+                    .and_then(|event| self.open_logged_event(event))
+            }),
             max_bytes,
         )
     }
 
-    /// Read events with seq > `since` from `_pylon_change_log`,
-    /// ordered ascending, capped at `limit`. Used by the pull
-    /// fallback when the in-memory ring no longer covers the
-    /// requested cursor range.
-    /// Read persisted change-log events with `seq > since`, oldest first.
-    /// Returns `None` on any storage failure (wrong backend, poisoned
-    /// lock, prepare/query error) so the caller can distinguish "store
-    /// momentarily unreadable" from "store confirmed empty" — only the
-    /// latter should force a client resync. See [`pylon_sync::ChangeLogStore::pull_range`].
+    /// Read persisted change-log events with `seq > since`, oldest first,
+    /// at most `limit`, stopping before an event that is malformed or does
+    /// not decrypt. A query failure is `Unavailable`; such an event as the
+    /// first one after `since` is `Unreadable`. See
+    /// [`pylon_sync::ChangeLogStore::pull_range`].
     pub fn sqlite_change_log_pull_range(
         &self,
         since: u64,
         limit: usize,
-    ) -> Option<Vec<pylon_sync::ChangeEvent>> {
-        let conn = self.lock_read_conn().ok()?;
+    ) -> Result<Vec<pylon_sync::ChangeEvent>, pylon_sync::StoreReadError> {
+        use pylon_sync::StoreReadError;
+        let unavailable = |e: &dyn std::fmt::Display| {
+            tracing::error!("[change_log] range read failed: {e}");
+            StoreReadError::Unavailable
+        };
+        let conn = self.lock_read_conn().map_err(|e| unavailable(&e.message))?;
         let mut stmt = conn
             .prepare(
                 "SELECT seq, entity, row_id, kind, data, prev_data, timestamp \
                  FROM _pylon_change_log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
             )
-            .ok()?;
+            .map_err(|e| unavailable(&e))?;
         let rows = stmt
             .query_map(
                 rusqlite::params![since as i64, limit as i64],
                 change_log_row_map,
             )
-            .ok()?;
-        rows.flatten()
-            .flatten()
-            .map(|event| self.open_logged_event(event))
-            .collect()
+            .map_err(|e| unavailable(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let Some(event) = row
+                .map_err(|e| unavailable(&e))?
+                .and_then(|event| self.open_logged_event(event))
+            else {
+                // Serve the events before it; a read that starts at it
+                // reports it.
+                if !out.is_empty() {
+                    break;
+                }
+                tracing::error!(
+                    "[change_log] the logged event after {since} is malformed or does not decrypt"
+                );
+                return Err(StoreReadError::Unreadable);
+            };
+            out.push(event);
+        }
+        Ok(out)
     }
 
     /// Filesystem path to the SQLite database, if this runtime is file-backed.

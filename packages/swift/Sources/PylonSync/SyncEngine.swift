@@ -7,10 +7,9 @@ import FoundationNetworking
 
 public struct SyncEngineConfig: Sendable {
     public var baseURL: URL
-    /// Override for the WebSocket URL. Falls back to a derivation from
-    /// `baseURL` (port + 1 if explicit port is set, else same hostname on
-    /// `wss`/`ws`). Set this when the WebSocket is exposed on a different
-    /// host or port (e.g. behind a separate Fly service).
+    /// Override for the WebSocket URL. Defaults to `/api/sync/ws` on the
+    /// `baseURL` origin (`wss` for `https`), which the server accepts on its
+    /// main port. Set this when the WebSocket is on a different host or port.
     public var wsURL: URL?
     /// Override for the SSE endpoint. Falls back to `baseURL` host with
     /// port + 2 and path `/events` (matches `pylon dev` convention).
@@ -115,6 +114,15 @@ public actor SyncEngine {
     /// pull they're discarded — the cursor never reached their seqs, so
     /// the next pull re-fetches them from the log.
     private var pullHold: [ChangeEvent]? = nil
+    /// A pull failed, so the cursor is behind events the log holds. Until
+    /// a pull succeeds, live frames are not applied: one would move the
+    /// cursor past the events the pull could not read, and they would
+    /// never apply. The next pull delivers them from the log. Parity with
+    /// the TS engine's `catchUpRequired`.
+    private var catchUpRequired = false
+    /// Failed pulls in a row, for the retry backoff.
+    private var pullFailureCount = 0
+    private var pullRetryTask: Task<Void, Never>? = nil
     // Group commit (TS parity: live frames share one IndexedDB
     // transaction). Rows and the cursor queue here and a single writer
     // drains them: everything queued while a write is in flight goes to
@@ -350,6 +358,9 @@ public actor SyncEngine {
     public func stop() {
         running = false
         stopped = true
+        // A connect attempt waiting on a token sees the new number and
+        // opens nothing.
+        transportGeneration &+= 1
         ws?.close()
         ws = nil
         wsConnected = false
@@ -365,6 +376,8 @@ public actor SyncEngine {
         sseTask = nil
         initialSyncFallback?.cancel()
         initialSyncFallback = nil
+        pullRetryTask?.cancel()
+        pullRetryTask = nil
     }
 
     /// True when the WebSocket transport is currently connected. SSE/poll
@@ -418,9 +431,12 @@ public actor SyncEngine {
         pullHold = pullHold ?? []
         pullHoldOwner = holdOwner
         defer {
+            // Still the owner here means this pull did not land: discard
+            // the held frames and fence later ones (`catchUpRequired`).
             if pullHoldOwner == holdOwner {
                 pullHold = nil
                 pullHoldOwner = nil
+                catchUpRequired = true
             }
         }
         // Fetch/apply pipelining (parity with the TS engine): page N's
@@ -500,7 +516,14 @@ public actor SyncEngine {
             // now-advanced cursor, so frames the pull already delivered
             // dedupe and genuinely newer ones apply. Nil FIRST so the
             // replay isn't re-held.
-            if pullHoldOwner == holdOwner, let held = pullHold {
+            // Only the pull that owns the hold settles it: an older pull that
+            // lands after a newer one failed must not lift the newer fence.
+            if pullHoldOwner == holdOwner {
+                catchUpRequired = false
+                pullFailureCount = 0
+                pullRetryTask?.cancel()
+                pullRetryTask = nil
+                let held = pullHold ?? []
                 pullHold = nil
                 pullHoldOwner = nil
                 for change in held {
@@ -519,9 +542,16 @@ public actor SyncEngine {
             // landing after the wipe would resurrect stale rows and
             // advance the cursor under the recursive re-pull.
             if let pending = pendingApply { await pending.value }
+            // A newer pull owns the hold and schedules its own retries.
+            let owner = pullHoldOwner == holdOwner
             switch error.httpStatus {
             case 429:
                 reconnectAttempts += 3
+                if owner { schedulePullRetry(minimum: 4) }
+            case let status? where status >= 500 || status == 408:
+                if owner { schedulePullRetry() }
+            case nil:
+                if owner { schedulePullRetry() }
             case 410:
                 let attempt = consecutive410s
                 consecutive410s += 1
@@ -543,10 +573,29 @@ public actor SyncEngine {
                 break
             }
         } catch {
-            // Other transport errors swallow — caller will retry on next
-            // tick. Still settle an in-flight apply so its rows and
+            // A network failure. Settle an in-flight apply so its rows and
             // cursor advance land before the next pull reads the cursor.
             if let pending = pendingApply { await pending.value }
+            if pullHoldOwner == holdOwner { schedulePullRetry() }
+        }
+    }
+
+    /// Retry a failed pull with exponential backoff from
+    /// `reconnectBaseDelay` (at least 0.25s, so a zero base cannot retry in
+    /// a tight loop), capped at 30s, plus up to 20% jitter. Parity with the
+    /// TS engine's pull retry.
+    private func schedulePullRetry(minimum: TimeInterval = 0) {
+        guard running else { return }
+        let attempt = pullFailureCount
+        pullFailureCount += 1
+        let base = max(0.25, config.reconnectBaseDelay)
+        let delay = max(minimum, min(30, base * pow(2, Double(min(attempt, 5)))))
+        let jittered = delay * Double.random(in: 1...1.2)
+        pullRetryTask?.cancel()
+        pullRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            await self.pullUnlessStopped()
         }
     }
 
@@ -998,16 +1047,19 @@ public actor SyncEngine {
     // MARK: - WebSocket
 
     private func deriveWsURL() -> URL {
-        if let override = config.wsURL { return override }
-        var components = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)!
-        let isHttps = components.scheme == "https"
-        components.scheme = isHttps ? "wss" : "ws"
-        components.path = ""
-        if let port = components.port {
-            // pylon dev convention: WS on port + 1.
-            components.port = port + 1
-        }
-        return components.url ?? config.baseURL
+        config.wsURL ?? Self.sameOriginWsURL(config.baseURL)
+    }
+
+    /// `/api/sync/ws` on the origin of `baseURL`. The server accepts the
+    /// upgrade on its main port, so a proxy that forwards `/api/*` carries
+    /// the socket too. Same as the TS transport's `deriveWsUrl`.
+    static func sameOriginWsURL(_ baseURL: URL) -> URL {
+        var components = URLComponents()
+        components.scheme = baseURL.scheme == "https" ? "wss" : "ws"
+        components.host = baseURL.host
+        components.port = baseURL.port
+        components.path = "/api/sync/ws"
+        return components.url ?? baseURL
     }
 
     /// Where a relay-mode socket connects. Mirrors the TS transport's
@@ -1046,11 +1098,16 @@ public actor SyncEngine {
 
     private func connectWs() async {
         guard running else { return }
+        transportGeneration &+= 1
+        let generation = transportGeneration
+        // The engine may stop, or start another attempt, during each await.
+        func current() -> Bool { running && generation == transportGeneration }
         // Re-auth before (re)opening the socket: detect a tenant/token change
         // that happened while it was closed (sign-out→in, org switch) so we
         // open with fresh credentials + a reset replica instead of streaming
         // the old identity's rows.
         await refreshResolvedSession()
+        guard current() else { return }
         let url: URL
         let token: String?
         // Relay mode: mint a fresh signed connect target for THIS attempt.
@@ -1065,22 +1122,28 @@ public actor SyncEngine {
             url = deriveWsURL()
             token = await client.currentToken()
         case .retry:
+            guard current() else { return }
             wsConnected = false
             scheduleReconnect()
             return
         }
-        transportGeneration &+= 1
-        let generation = transportGeneration
+        guard current() else { return }
         let socket = webSocketFactory(url, token)
         ws = socket
         do {
             try await socket.connect()
-            wsConnected = true
         } catch {
-            wsConnected = false
-            if generation == transportGeneration { scheduleReconnect() }
+            if generation == transportGeneration {
+                wsConnected = false
+                if running { scheduleReconnect() }
+            }
             return
         }
+        guard current() else {
+            socket.close()
+            return
+        }
+        wsConnected = true
         // Sweep rows that changed while disconnected — the WS only delivers
         // LIVE events, so a delete/update that landed during the outage is
         // otherwise missed. Skip right after a cold snapshot (already
@@ -1246,6 +1309,8 @@ public actor SyncEngine {
                 pullHold?.append(change)
                 return
             }
+            // Catch-up fence (see `catchUpRequired`).
+            if catchUpRequired { return }
             await applyLiveEvent(change)
         } else if parsed.type == "presence" {
             store.notify()
