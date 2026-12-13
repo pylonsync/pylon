@@ -169,3 +169,51 @@ test("a repeated 410 does not retry the pull in the background", async () => {
   await new Promise((r) => setTimeout(r, 2_200));
   expect(urls.filter((u) => u.includes("/api/sync/pull"))).toEqual([]);
 });
+
+test("syncNow resolves a pending session before it pushes", async () => {
+  const e = await started();
+  const inner = globalThis.fetch;
+  let failMe = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (failMe && String(input).includes("/api/auth/me")) throw new TypeError("network down");
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  e.signIn({ userId: "u1" }); // token rotation; the refresh fails
+  await e.engine.pull();
+  await e.flush(20);
+  await e.engine.insert("Todo", { title: "held for the session" });
+  expect(e.engine.pendingCount()).toBe(1);
+  await e.engine.enterBackground();
+  failMe = false;
+  expect(await e.engine.syncNow()).toBe(true);
+  expect(e.engine.pendingCount()).toBe(0);
+});
+
+test("an engine in the background still runs timers that are not requests", async () => {
+  const e = await started();
+  await e.engine.enterBackground();
+  let ran = false;
+  (e.engine as unknown as { later(ms: number, fn: () => void): void }).later(5, () => {
+    ran = true;
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(ran).toBe(true);
+});
+
+test("a write the server still has in flight finishes in the background", async () => {
+  const e = await started();
+  await e.engine.enterBackground();
+  // A background task writes; the server answers that the op is still
+  // in flight, so the engine pushes again 250 ms later.
+  e.server.primeNextPushOutcome({ kind: "inFlight" });
+  const write = e.engine.insert("Todo", { title: "from a background task" });
+  const settled = await Promise.race([
+    write.then(() => "done"),
+    new Promise((r) => setTimeout(() => r("waiting"), 1_000)),
+  ]);
+  expect(settled).toBe("done");
+  expect(e.engine.pendingCount()).toBe(0);
+});

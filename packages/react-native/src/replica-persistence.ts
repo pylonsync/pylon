@@ -197,15 +197,16 @@ export class AsyncStorageMutationPersistence implements MutationQueuePersistence
     return write;
   }
 
+  /** Throws when the stored value cannot be read, so the queue keeps
+   *  it on disk instead of saving over it. */
   async loadAll(): Promise<PendingMutation[]> {
     await this.last;
     const raw = await AsyncStorage.getItem(this.key);
     if (!raw) return [];
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as PendingMutation[]) : [];
-    } catch {
-      return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`the stored write queue at ${this.key} is not a list`);
     }
+    return parsed as PendingMutation[];
   }
 }

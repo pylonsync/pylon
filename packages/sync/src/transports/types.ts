@@ -117,6 +117,9 @@ export interface TransportHost {
    *  every Loro-mode write; the engine routes via its binaryHandlers
    *  + multi-tab forwarders. */
   onBinaryFrame(bytes: Uint8Array): void;
+  /** Inbound: a text frame that is not a change or a typed message.
+   *  A change may be lost, so the engine catches up through a pull. */
+  onMalformedFrame(): void;
 
   /** Lifecycle: the transport just connected. Engine uses this to
    *  replay active subscriptions, fire a catch-up pull + reconcile,

@@ -660,6 +660,32 @@ export class SyncEngine {
   private catchUpRequired = false;
 
   /**
+   * Live frames from the current socket, held from the moment it opens
+   * until a pull that started after the server's `sync-ready` frame has
+   * landed. The server sends `sync-ready` once the socket gets every
+   * later change; a pull started before that can miss a change committed
+   * in between, and a held frame applied after such a pull would move
+   * the cursor past it. `null` when no connection is being set up.
+   */
+  private connectionHold: {
+    generation: number;
+    events: ChangeEvent[];
+    bytes: number;
+    /** The hold passed its limit and dropped frames: catch up instead. */
+    overflowed: boolean;
+  } | null = null;
+  /** Numbers live connections; a fence belongs to one of them. */
+  private connectionGeneration = 0;
+  /** Resolves the current connection's wait for `sync-ready`. */
+  private syncReadyWaiter: (() => void) | null = null;
+  /** Pulls started (leader only). See `pullStartedAfter`. */
+  private pullStarts = 0;
+  /** Start number of the newest pull that succeeded. */
+  private lastSucceededPullStart = 0;
+  /** Start number of the pull that finished last, failed or not. */
+  private lastFinishedPullStart = 0;
+
+  /**
    * Between `enterBackground()` and `enterForeground()`: the live
    * connection is closed and does not reconnect.
    */
@@ -1193,8 +1219,7 @@ export class SyncEngine {
 
   /** The startup run by the last `start()`, for callers that need it done. */
   private starting: Promise<void> | null = null;
-  /** Leader pulls that finished cleanly. `syncNow()` compares it. */
-  private completedPulls = 0;
+  
 
   private async startInner(): Promise<void> {
     this.running = true;
@@ -2016,6 +2041,26 @@ export class SyncEngine {
     // replayed in arrival (≈seq) order once the pull lands. Synchronous +
     // before the queue chain so held events never interleave into the
     // applyQueue.
+    // Connection fence (see `connectionHold`). A follower's broadcasts
+    // come from the leader, which applied them behind its own fences.
+    const hold = this.connectionHold;
+    if (hold !== null && !opts.isPull && !opts.fromBroadcast) {
+      if (!hold.overflowed) {
+        for (const change of changes) {
+          hold.events.push(change);
+          hold.bytes += approximateBytes(change);
+        }
+        if (
+          hold.events.length > SyncEngine.CONNECTION_HOLD_MAX_EVENTS ||
+          hold.bytes > SyncEngine.CONNECTION_HOLD_MAX_BYTES
+        ) {
+          hold.overflowed = true;
+          hold.events = [];
+          hold.bytes = 0;
+        }
+      }
+      return Promise.resolve();
+    }
     if (this.pullHold !== null && !opts.isPull) {
       this.pullHold.push(...changes);
       return Promise.resolve();
@@ -2320,6 +2365,7 @@ export class SyncEngine {
     if (!this.running || this.suspended) return;
     this.suspended = true;
     this.transport?.stop();
+    this.closeConnection();
     this.cancelPullRetry();
     // The server can change rows while the connection is closed; on
     // return the automatic reconcile runs if it is due.
@@ -2362,10 +2408,89 @@ export class SyncEngine {
   async syncNow(): Promise<boolean> {
     await this.starting?.catch(() => {});
     if (!this.running) return false;
+    // Writes made before the session resolved wait for it; the automatic
+    // identity retry does not run in the background.
+    if (this.identityPending) await this.refreshResolvedSession();
     if (this.mutations.pending().length > 0) await this.push();
-    const before = this.completedPulls;
-    await this.pull();
-    return this.completedPulls > before && this.mutations.pending().length === 0;
+    const pulled = await this.pullStartedAfter(this.pullStarts);
+    return pulled && this.mutations.pending().length === 0;
+  }
+
+  /**
+   * Run pulls until one that started after pull number `mark` finished,
+   * and report whether it succeeded. `pull()` hands a caller the pull
+   * already running, which may have started before `mark`; the second
+   * call then starts a new one.
+   */
+  private async pullStartedAfter(mark: number): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.pull();
+      if (this.lastSucceededPullStart > mark) return true;
+      // The pull that just finished started after the mark, and failed.
+      if (this.lastFinishedPullStart > mark) return false;
+    }
+    return false;
+  }
+
+  /** Limits on `connectionHold`. Past either, the hold is dropped and
+   *  the engine catches up through a pull. */
+  private static readonly CONNECTION_HOLD_MAX_EVENTS = 10_000;
+  private static readonly CONNECTION_HOLD_MAX_BYTES = 16 * 1024 * 1024;
+  /** How long a new connection waits for `sync-ready` before it pulls
+   *  anyway. Servers before 0.23 never send it. */
+  private static readonly SYNC_READY_TIMEOUT_MS = 2_000;
+
+  /** A socket opened: hold its frames, wait for `sync-ready`, then pull
+   *  and release them. Resolves `true` when the pull succeeded. */
+  private async openConnection(): Promise<boolean> {
+    this.connectionGeneration += 1;
+    const generation = this.connectionGeneration;
+    this.connectionHold = { generation, events: [], bytes: 0, overflowed: false };
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, SyncEngine.SYNC_READY_TIMEOUT_MS);
+      this.syncReadyWaiter = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    if (generation !== this.connectionGeneration) return false;
+    this.syncReadyWaiter = null;
+    const ok = await this.pullStartedAfter(this.pullStarts);
+    // A newer connection owns the fence now.
+    if (generation !== this.connectionGeneration) return ok;
+    const hold = this.connectionHold;
+    this.connectionHold = null;
+    if (!ok) {
+      // The pull's retry delivers the held events from the log.
+      this.catchUpRequired = true;
+      return false;
+    }
+    if (hold?.overflowed) {
+      this.catchUpRequired = true;
+      void this.pull();
+    } else if (hold && hold.events.length > 0) {
+      // Events the pull already applied are below the cursor and skipped.
+      await this.enqueueApply(hold.events);
+    }
+    return true;
+  }
+
+  /** The socket closed or the engine stopped: drop the fence. Held
+   *  events are below no cursor yet; the next connection pulls them. */
+  private closeConnection(): void {
+    this.connectionGeneration += 1;
+    this.connectionHold = null;
+    this.syncReadyWaiter?.();
+    this.syncReadyWaiter = null;
+  }
+
+  /** A live frame could not be read. Later frames must not move the
+   *  cursor past it: stop applying them and catch up through a pull. */
+  private onMalformedFrame(): void {
+    console.warn("[sync] unreadable live frame; catching up with a pull");
+    if (this.connectionHold) this.connectionHold.overflowed = true;
+    this.catchUpRequired = true;
+    if (this.running && !this.suspended) void this.pull();
   }
 
   /** Stop the sync engine. */
@@ -2373,6 +2498,7 @@ export class SyncEngine {
     this.running = false;
     this.suspended = false;
     this.starting = null;
+    this.closeConnection();
     this.cancelPendingReconcile();
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
@@ -2775,6 +2901,8 @@ export class SyncEngine {
     // bootstrap reconcile (the snapshot path already returned every
     // policy-visible row, per-entity refetch right after is waste).
     const startedFromZero = this.cursor.last_seq === 0;
+    this.pullStarts += 1;
+    const pullStart = this.pullStarts;
     this.setProgress({ pulling: true, snapshot: false, rows: 0, pages: 0 });
     // Open the live-event hold for the pull's whole (possibly multi-page)
     // duration so a racing WS frame can't leapfrog the cursor — past the
@@ -2949,7 +3077,7 @@ export class SyncEngine {
         if (held.length > 0) await this.enqueueApply(held);
       }
       this.pullFailureCount = 0;
-      this.completedPulls += 1;
+      this.lastSucceededPullStart = Math.max(this.lastSucceededPullStart, pullStart);
       if (startedFromZero) {
         this.recoveryGeneration += 1;
       }
@@ -3013,8 +3141,9 @@ export class SyncEngine {
           );
           this.later(delayMs, () => {
             // Retry after the delay; a delta success resets the counter,
-            // a repeat 410 extends the backoff (no snapshot).
-            void this.pull();
+            // a repeat 410 extends the backoff (no snapshot). A
+            // backgrounded engine pulls on foreground.
+            if (!this.suspended) void this.pull();
           });
         }
       } else if (
@@ -3048,6 +3177,7 @@ export class SyncEngine {
         this.pullHold = null;
         this.catchUpRequired = true;
       }
+      this.lastFinishedPullStart = pullStart;
       this.setProgress({ pulling: false });
     }
   }
@@ -4756,8 +4886,10 @@ export class SyncEngine {
         // we'll get the canonical seq on next push, or pick it up via
         // WS rebroadcast) or Fail (the entry is forgotten, our retry
         // takes the Proceed slot). 250ms is short enough that user
-        // perception doesn't notice, long enough to not hot-loop.
-        this.schedulePushRetry(250);
+        // perception doesn't notice, long enough to not hot-loop. A
+        // caller may be waiting on these ops, so it runs in the
+        // background too.
+        this.schedulePushRetry(250, { inBackground: true });
       }
     } catch (err) {
       // Whole-request failure. CRITICAL distinction:
@@ -4869,24 +5001,25 @@ export class SyncEngine {
     this.pushRetryTimer = null;
   }
 
-  private schedulePushRetry(ms: number): void {
+  private schedulePushRetry(ms: number, opts: { inBackground?: boolean } = {}): void {
     this.cancelPushRetry();
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
       this.pushRetryTimer = null;
       // A backgrounded engine pushes on foreground or from syncNow().
-      if (this.running && !this.suspended) void this.push();
+      if (this.running && (!this.suspended || opts.inBackground)) void this.push();
     }, ms);
     this.pushRetryTimer = timer;
     this.retryTimers.add(timer);
   }
 
-  /** Run `fn` after `ms` unless the engine stops or goes to the
-   *  background first. */
+  /** Run `fn` after `ms` unless the engine stops first. A retry from a
+   *  stopped engine would otherwise still reach the network. A callback
+   *  that sends a request checks `suspended` itself. */
   private later(ms: number, fn: () => void): void {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
-      if (this.running && !this.suspended) fn();
+      if (this.running) fn();
     }, ms);
     this.retryTimers.add(timer);
   }
@@ -5033,8 +5166,9 @@ export class SyncEngine {
     return id;
   }
 
-  /** Push, then wait for the mutation's outcome. The wait starts before
-   *  the push so an outcome that lands during the push is not missed. */
+  /** Push, then wait for the mutation's outcome and for the queue save.
+   *  The wait starts before the push so an outcome that lands during the
+   *  push is not missed. */
   private async sendAndAwait(opId: string): Promise<void> {
     const outcome = this.mutations.waitForOutcome(opId);
     // Mark the promise handled: push() can settle it before we await it.
@@ -5057,6 +5191,9 @@ export class SyncEngine {
       return;
     }
     await outcome;
+    // A write the server has not applied yet is confirmed only once the
+    // queue holding it is on disk, so an app kill now cannot lose it.
+    await this.mutations.saved();
   }
 
   /** Update a row with optimistic local update. Settles like `insert`:
@@ -5549,7 +5686,8 @@ export class SyncEngine {
         // ~60ms × N entities. Skip it once; visibility-change and
         // reconnect-after-disconnect paths invoke reconcile() directly
         // (not gated by this flag) so the safety net still triggers.
-        void this.pull().then(() => {
+        void this.openConnection().then((ok) => {
+          if (!ok) return;
           // Cold-load fast-path: skip reconcile only when this WAS a
           // true cold start (no IDB cache → the pull-from-0 returned
           // every visible row, reconcile would refetch the same set).
@@ -5576,7 +5714,9 @@ export class SyncEngine {
         // connection-status flip already happened inside the transport.
         // Record the gap: the next automatic sweep may be due.
         this.offlineSinceMatch = true;
+        this.closeConnection();
       },
+      onMalformedFrame: () => this.onMalformedFrame(),
       setStatus: (s) => this.setConnectionStatus(s),
       performPollTick: async () => {
         if (this.pushRetryTimer === null) await this.push();
@@ -5598,6 +5738,11 @@ export class SyncEngine {
    *  transport already filtered out ChangeEvents (those go through
    *  onChangeEvent → enqueueApply). Anything else lands here. */
   private dispatchInboundMessage(msg: Record<string, unknown>): void {
+    if (msg.type === "sync-ready") {
+      this.syncReadyWaiter?.();
+      this.syncReadyWaiter = null;
+      return;
+    }
     // Presence event.
     if (msg.type === "presence") {
       this.store.notify();
@@ -6089,4 +6234,9 @@ export function createSyncEngine(
     ...(options ?? {}),
     baseUrl: resolved,
   });
+}
+
+/** Rough size of a held change, for the hold's byte limit. */
+function approximateBytes(change: ChangeEvent): number {
+  return 64 + (change.data == null ? 0 : JSON.stringify(change.data).length);
 }

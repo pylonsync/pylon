@@ -177,3 +177,37 @@ test("queued writes survive a restart through the adapter", async () => {
   expect(engine.pendingCount()).toBe(1);
   expect(engine.store.list("Workout").some((r) => r.title === "Offline Session")).toBe(true);
 });
+
+test("an offline write resolves only after the queue is on disk", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  const inner = mem.mutationPersistence();
+  let saving: (() => void) | null = null;
+  let slow = false;
+  mem.mutationPersistence = () => ({
+    loadAll: inner.loadAll,
+    saveAll: async (mutations) => {
+      // The disk is slow once the engine has started.
+      if (slow) await new Promise<void>((r) => {
+        saving = r;
+      });
+      await inner.saveAll(mutations);
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  slow = true;
+  let resolved = false;
+  const write = engine.insert("Workout", { title: "Offline Session" }).then(() => {
+    resolved = true;
+  });
+  for (let i = 0; i < 50 && !saving; i++) await new Promise((r) => setTimeout(r, 10));
+  // Long enough for the offline push to fail and settle the write.
+  await new Promise((r) => setTimeout(r, 300));
+  expect(resolved).toBe(false);
+  expect(mem.queued.length).toBe(0);
+  saving!();
+  await write;
+  expect(mem.queued.length).toBe(1);
+});

@@ -123,6 +123,7 @@ interface TestState {
   jsonMessages: Record<string, unknown>[];
   binaries: Uint8Array[];
   connectedCount: number;
+  malformed: number;
   reconnectPulls: number;
 }
 
@@ -140,6 +141,7 @@ function makeHost(
     jsonMessages: [],
     binaries: [],
     connectedCount: 0,
+    malformed: 0,
     reconnectPulls: 0,
   };
   const host: TransportHost = {
@@ -151,6 +153,9 @@ function makeHost(
     onChangeEvent: (ev) => state.changes.push(ev),
     onJsonMessage: (msg) => state.jsonMessages.push(msg),
     onBinaryFrame: (bytes) => state.binaries.push(bytes),
+    onMalformedFrame: () => {
+      state.malformed += 1;
+    },
     onConnected: () => {
       state.connectedCount += 1;
     },
@@ -317,6 +322,19 @@ describe("WebSocketTransport", () => {
     expect(state.jsonMessages.length).toBe(1);
     expect(state.jsonMessages[0].type).toBe("session-changed");
     expect(state.changes.length).toBe(0);
+  });
+
+  test("unreadable text frames are reported, not dropped", () => {
+    const { host, state } = makeHost();
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+    fakeSockets[0].simulateMessage("{not json");
+    fakeSockets[0].simulateMessage(JSON.stringify({ seq: 7, entity: "Todo" }));
+    fakeSockets[0].simulateMessage(JSON.stringify([1, 2]));
+    expect(state.malformed).toBe(3);
+    expect(state.changes.length).toBe(0);
+    expect(state.jsonMessages.length).toBe(0);
   });
 
   test("binary frames route through onBinaryFrame", () => {

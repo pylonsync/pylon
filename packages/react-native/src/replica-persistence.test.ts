@@ -52,3 +52,12 @@ test("clearing the replica keeps queued writes", async () => {
   const fresh = new AsyncStorageReplicaPersistence("clear");
   expect((await fresh.mutationPersistence().loadAll()).map((m) => m.id)).toEqual(["a"]);
 });
+
+test("an unreadable stored queue is a failed read", async () => {
+  items.clear();
+  items.set("pylon:broken:mutations", "{cut off");
+  const queue = new AsyncStorageReplicaPersistence("broken").mutationPersistence();
+  await expect(queue.loadAll()).rejects.toThrow();
+  items.set("pylon:broken:mutations", '{"not":"a list"}');
+  await expect(queue.loadAll()).rejects.toThrow();
+});

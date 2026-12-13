@@ -105,15 +105,15 @@ export function installTransport(server: TestServer): TransportHandle {
       const protoToken = extractBearerFromProtocols(protocols);
       this.boundToken = protoToken ?? token;
       const auth = server.authContextFor(this.boundToken);
-      if (auth.userId) {
-        this.unsubscribe = server.subscribe(auth.userId, (msg) => {
-          const event = new MessageEvent("message", {
-            data: JSON.stringify(msg),
-          });
-          this.dispatchEvent(event);
-          this.onmessage?.(event);
-        });
-      }
+      // Like the real server: the socket opens, then the server
+      // registers it for fan-out and sends `sync-ready`.
+      const register = () => {
+        if (this.readyState !== 1) return;
+        if (auth.userId) {
+          this.unsubscribe = server.subscribe(auth.userId, (msg) => this.deliver(msg));
+        }
+        if (server.sendsSyncReady) this.deliver({ type: "sync-ready" });
+      };
       // Fire onopen on the next microtask so listeners attached
       // synchronously after construction still see it.
       queueMicrotask(() => {
@@ -121,7 +121,18 @@ export function installTransport(server: TestServer): TransportHandle {
         const ev = new Event("open");
         this.dispatchEvent(ev);
         this.onopen?.(ev);
+        const gate = server.registrationGate;
+        if (gate) void gate.then(register);
+        else register();
       });
+    }
+
+    private deliver(msg: Record<string, unknown> | string): void {
+      const event = new MessageEvent("message", {
+        data: typeof msg === "string" ? msg : JSON.stringify(msg),
+      });
+      this.dispatchEvent(event);
+      this.onmessage?.(event);
     }
 
     send(data: string): void {
@@ -299,6 +310,8 @@ async function handle(
       // terminating snapshot (no snapshot_after → client exits the loop).
     }
     const resp = await server.pull(token, since);
+    // The answer is fixed; changes made in this hook are not in it.
+    await server.afterPull?.();
     // Delta paging sim: slice to `deltaPageSize` events with a real
     // per-page cursor + has_more, like the production DELTA_BATCH_LIMIT.
     if (
@@ -361,6 +374,20 @@ async function handle(
       return {
         status: outcome.status,
         body: { error: { code: "PUSH_REJECTED" } },
+      };
+    }
+    if (outcome?.kind === "inFlight") {
+      // Another push with the same op ids is still running on the server.
+      const body = typeof _init?.body === "string" ? JSON.parse(_init.body) : null;
+      const ops: Array<{ op_id?: string }> = Array.isArray(body?.changes) ? body.changes : [];
+      return {
+        status: 200,
+        body: {
+          applied: 0,
+          errors: [],
+          results: ops.map((c) => ({ op_id: c.op_id, status: "pending" })),
+          cursor: { last_seq: server.currentSeq() },
+        },
       };
     }
     // Apply the ops like the real server: rows + change log + fan-out,

@@ -21,6 +21,7 @@
 // RFC 6455 §1.9. Native clients can still use Authorization: Bearer.
 
 import type { ChangeEvent } from "../types";
+import { parseLiveFrame } from "./frame";
 import { ReconnectBackoff } from "./reconnect";
 import type { Transport, TransportHost } from "./types";
 
@@ -170,28 +171,20 @@ export class WebSocketTransport implements Transport {
         this.host.onBinaryFrame(new Uint8Array(event.data));
         return;
       }
-      try {
-        const msg = JSON.parse(event.data as string) as Record<string, unknown>;
-        // Keepalive ack: already cleared pongTimer above.
-        if (msg.type === "pong") {
+      const frame = parseLiveFrame(event.data as string);
+      switch (frame.kind) {
+        case "change":
+          // Through the host's apply queue, in order with pull() output.
+          this.host.onChangeEvent(frame.change);
           return;
-        }
-        // Change event sniff: `seq + entity + kind` is the canonical
-        // wire shape. Route through onChangeEvent so the host applies
-        // through its shared apply queue (preserves seq order with
-        // pull() output).
-        if (
-          typeof msg.seq === "number" &&
-          msg.seq > 0 &&
-          typeof msg.entity === "string" &&
-          typeof msg.kind === "string"
-        ) {
-          this.host.onChangeEvent(msg as unknown as ChangeEvent);
+        case "message":
+          // Keepalive ack: already cleared pongTimer above.
+          if (frame.message.type === "pong") return;
+          this.host.onJsonMessage(frame.message);
           return;
-        }
-        this.host.onJsonMessage(msg);
-      } catch {
-        // Ignore malformed messages.
+        case "malformed":
+          this.host.onMalformedFrame();
+          return;
       }
     };
 
