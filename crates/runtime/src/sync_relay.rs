@@ -187,7 +187,7 @@ type Seal = dyn Fn(&mut ChangeEvent) -> Result<(), pylon_http::DataError> + Send
 pub struct SyncRelaySink {
     /// `None` after [`ChangeLogSink::close`]: later events are not taken,
     /// and the shipper sends the events already queued, then stops.
-    sender: std::sync::Mutex<Option<SyncSender<ChangeEvent>>>,
+    sender: std::sync::RwLock<Option<SyncSender<ChangeEvent>>>,
     /// Set by [`ChangeLogSink::close`]: the shipper sends no more
     /// manifests.
     closed: Arc<AtomicBool>,
@@ -222,9 +222,11 @@ impl ChangeLogSink for SyncRelaySink {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // A read lock: producers never wait on each other, only on the one
+        // write in `close`.
         let sender = self
             .sender
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sent = match sender.as_ref() {
             Some(sender) => sender.try_send(event).is_ok(),
@@ -239,7 +241,7 @@ impl ChangeLogSink for SyncRelaySink {
         self.closed.store(true, Ordering::SeqCst);
         // Dropping the sender ends the shipper once the queue is empty.
         self.sender
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
     }
@@ -283,7 +285,7 @@ impl SyncRelaySink {
             cfg_for_log.app
         );
         Arc::new(Self {
-            sender: std::sync::Mutex::new(Some(tx)),
+            sender: std::sync::RwLock::new(Some(tx)),
             closed,
             seal: Box::new(seal),
             dropped,
@@ -430,7 +432,9 @@ fn run_shipper(
         // not, since a replica on another release can replace it or disable
         // the relay. That refresh tries once, so it cannot hold up the
         // batches behind it.
-        if manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
+        // A closed sink keeps the last manifest result for the batches it
+        // still holds.
+        if !closed.load(Ordering::SeqCst) && manifest_sent_at.elapsed() >= REASSERT_INTERVAL {
             manifest_ok = push_manifest(1);
             manifest_sent_at = Instant::now();
         }
@@ -879,6 +883,41 @@ mod tests {
         );
         assert_eq!(sink.pushed.load(Ordering::Relaxed), 1);
         drop(sink);
+    }
+
+    /// Events still queued when the sink closes are sent under the manifest
+    /// the relay accepted, even when a refresh was due.
+    #[test]
+    fn a_closed_shipper_sends_its_queued_events_when_a_refresh_is_due() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        static PUSHES: AtomicU64 = AtomicU64::new(0);
+        let captured = capture_requests(listener, |line| {
+            // The first push is slow: a refresh is due when it returns.
+            if line.contains("/sync/push") && PUSHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                thread::sleep(REASSERT_INTERVAL + Duration::from_millis(100));
+            }
+            200
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "closed-refresh".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, "{}".into(), |_| Ok(()));
+        expect_requests(&captured, 1);
+        sink.push(&customer_event("123-45-6789"));
+        // While the first push is out, queue a second event and close.
+        let (line, _) = expect_requests(&captured, 1).remove(0);
+        assert!(line.contains("/sync/push"), "{line}");
+        sink.push(&customer_event("987-65-4321"));
+        sink.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.pushed.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "the queued batch was dropped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
     }
 
     /// A batch refused with 409 after the sink closed does not send the
