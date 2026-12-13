@@ -2014,7 +2014,9 @@ export class SyncEngine {
     // A later claim reads the queue itself; a demotion hands it over.
     if (read !== this.queueReads || !this.queueWriter) return;
     this.settleStoredOutcomes(settled);
-    this.reapplyPendingWrites();
+    // A failed read added nothing to show; the rows on screen stay as they
+    // are, with any server change since the copies were shown.
+    if (this.mutations.storageRead()) this.reapplyPendingWrites();
   }
 
   /** Resolves `true` once the stored queue holds these writes, `false`

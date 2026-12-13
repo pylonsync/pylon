@@ -214,6 +214,7 @@ test("an offline write resolves only after the queue is on disk", async () => {
 
 type Hooks = {
   onDemote(): void;
+  onLatePromote(): void;
   onMutationsQueued(opIds: string[]): void;
   onMutationsStored(opIds: string[]): void;
   onMutationsForwarded(ops: PendingMutation[]): void;
@@ -541,17 +542,62 @@ test("a follower that leads and cannot read the stored queue keeps showing its c
   engine = makeEngine(followerMem);
   try {
     await engine.start();
+    const tab = tabInternals(engine);
     ctl.failReads = true;
-    await tabInternals(engine).takeQueueStorage();
     const pushed: string[] = [];
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/api/sync/push")) pushed.push(String(init?.body ?? ""));
-      return Promise.reject(new TypeError("network down"));
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+      if (url.includes("/api/auth/me")) return json({ user_id: null, tenant_id: null, is_admin: false, roles: [] });
+      if (url.includes("/api/sync/pull")) return json({ changes: [], cursor: { last_seq: 0 }, has_more: false });
+      if (url.includes("/api/sync/push")) {
+        pushed.push(String(init?.body ?? ""));
+        return Promise.reject(new TypeError("network down"));
+      }
+      return json({});
     }) as typeof fetch;
-    await engine.push().catch(() => {});
+    tab.hooks.onLatePromote();
+    await until(() => ctl.reads > 1);
+    await new Promise((r) => setTimeout(r, 50));
+    await engine.insert("Workout", { title: "Mine" });
+    await until(() => pushed.some((body) => body.includes("Mine")));
+    expect(pushed.some((body) => body.includes("Mine"))).toBe(true);
     expect(pushed.some((body) => body.includes("op-offline"))).toBe(false);
     expect(engine.store.get("Workout", "w-off")).toMatchObject({ title: "Offline" });
-    expect(engine.outbox().pending.map((m) => m.id)).toEqual(["op-offline"]);
+    expect(engine.outbox().pending.map((m) => m.id)).toContain("op-offline");
+  } finally {
+    leader.stop();
+  }
+});
+
+test("a failed read keeps a server change that arrived after a copy was shown", async () => {
+  const { leader, followerMem, ctl, mem } = await followerOverStoredQueue();
+  mem.queued = [
+    {
+      id: "op-edit",
+      change: { entity: "Workout", row_id: "w-srv", kind: "update", data: { title: "Old local" }, op_id: "op-edit" },
+      status: "pending",
+      owner: null,
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ];
+  engine = makeEngine(followerMem);
+  try {
+    engine.store.applyChange({
+      seq: 1, entity: "Workout", row_id: "w-srv", kind: "insert",
+      data: { id: "w-srv", title: "Before" }, timestamp: "2026-01-01T00:00:00Z",
+    });
+    await engine.start();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Old local" });
+    engine.store.applyChange({
+      seq: 3, entity: "Workout", row_id: "w-srv", kind: "update",
+      data: { id: "w-srv", title: "Newer on server" }, timestamp: "2026-01-01T00:00:01Z",
+    });
+    ctl.failReads = true;
+    await tabInternals(engine).takeQueueStorage();
+    expect(engine.store.get("Workout", "w-srv")).toMatchObject({ title: "Newer on server" });
   } finally {
     leader.stop();
   }

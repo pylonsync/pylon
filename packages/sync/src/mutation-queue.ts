@@ -509,6 +509,8 @@ export class MutationQueue {
       }
       for (const [id, m] of live) {
         if (storedIds.has(id)) continue;
+        // A copy of a stored entry that is gone: it was sent or wiped.
+        if (this.mirrored.has(id)) continue;
         merged.push({ entry: m, at: queueTime(m) });
         // Added before storage attached, or during the read.
         this.dirty.set(id, ++this.changeCount);
@@ -727,6 +729,8 @@ export class MutationQueue {
     for (const m of this.queue.values()) {
       if (m.status !== "pending" || !m.autoBaseSeq) continue;
       if (skipOpIds && skipOpIds.has(m.id)) continue;
+      // A copy held from an unread stored queue keeps the base it was made on.
+      if (this.mirrored.has(m.id)) continue;
       if (m.change.entity !== entity || m.change.row_id !== rowId) continue;
       if (m.change.kind === "insert") continue;
       const curBase = m.change.base_seq;

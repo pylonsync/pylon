@@ -515,6 +515,32 @@ test("a wipe from an earlier run that finishes after a restart keeps the new run
   expect(disk.writes()).toBe(before);
 });
 
+test("a copy of a stored entry keeps its base when a newer edit of the row commits", () => {
+  const queue = new MutationQueue();
+  queue.mirror([
+    {
+      id: "held",
+      change: { op_id: "held", entity: "A", row_id: "r", kind: "update", data: { v: 1 }, base_seq: 10 },
+      status: "pending",
+      autoBaseSeq: true,
+      queuedAt: 1,
+    },
+  ]);
+  queue.advanceAutoBaseSeq("A", "r", 10, 11, false);
+  expect(queue.get("held")?.change.base_seq).toBe(10);
+});
+
+test("a read drops copies of stored entries that are no longer stored", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  queue.mirror([{ id: "gone", change: change("gone"), status: "pending", queuedAt: 1 }]);
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(queue.pending()).toEqual([]);
+  expect(disk.stored.size).toBe(0);
+});
+
 test("saves stay held for a new backend whose read failed", async () => {
   const disk = mapStore();
   const queue = new MutationQueue();
