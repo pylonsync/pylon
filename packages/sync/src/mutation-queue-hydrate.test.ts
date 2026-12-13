@@ -190,7 +190,7 @@ test("a failed read keeps no record of later writes", async () => {
     queue.markApplied(id);
   }
   queue.clear();
-  expect((queue as unknown as { unsaved: Set<string> }).unsaved.size).toBe(0);
+  expect((queue as unknown as { dirty: Map<string, number> }).dirty.size).toBe(0);
 });
 
 test("a failed delta write is written again by the next save", async () => {
@@ -348,7 +348,10 @@ test("a failed wipe is retried without deleting a write stored since", async () 
   queue.clearAll();
   await queue.saved();
   // Another tab stores a write before the retry.
-  disk.stored.set("other tab", { id: "other tab", change: change("other tab"), status: "pending" });
+  await new Promise((r) => setTimeout(r, 5));
+  disk.stored.set("other tab", {
+    id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
+  });
   await new Promise((r) => setTimeout(r, 1_100));
   await queue.saved();
   expect([...disk.stored.keys()]).toEqual(["other tab"]);
@@ -396,4 +399,121 @@ test("released saves stay blocked for a backend that was never read", async () =
   queue.add(change("new"));
   await queue.saved();
   expect([...disk.stored.keys()]).toEqual(["stored"]);
+});
+
+test("a stopped queue does not retry its failed save over another queue's", async () => {
+  let stored: PendingMutation[] = [];
+  let failNext = true;
+  const backend: MutationQueuePersistence = {
+    loadAll: async () => stored,
+    saveAll: async (rows) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("disk busy");
+      }
+      stored = rows;
+    },
+  };
+  const first = new MutationQueue(backend);
+  first.add(change("old"));
+  await first.saved();
+  first.stop();
+  const second = new MutationQueue(backend);
+  await second.hydrate();
+  second.add(change("new"));
+  await second.saved();
+  await new Promise((r) => setTimeout(r, 1_100));
+  expect(stored.map((m) => m.id)).toEqual(["new"]);
+});
+
+test("a read before a failed wipe's retry does not bring the wiped writes back", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  queue.add(change("old user"));
+  await queue.saved();
+  disk.fail(1);
+  queue.clearAll();
+  await queue.saved();
+  await queue.hydrate();
+  expect(queue.pending()).toEqual([]);
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual([]);
+});
+
+test("a wipe after a failed read keeps a write another tab stored since", async () => {
+  const disk = mapStore();
+  disk.stored.set("old", { id: "old", change: change("old"), status: "pending", createdAt: 1 });
+  const queue = new MutationQueue();
+  let readFails = true;
+  queue.attachPersistence({
+    ...disk.store,
+    loadAll: () => (readFails ? Promise.reject(new Error("read failed")) : disk.store.loadAll()),
+  });
+  await queue.hydrate();
+  readFails = false;
+  disk.fail(1);
+  queue.clearAll();
+  await queue.saved();
+  await new Promise((r) => setTimeout(r, 5));
+  disk.stored.set("other tab", {
+    id: "other tab", change: change("other tab"), status: "pending", createdAt: Date.now(),
+  });
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  expect([...disk.stored.keys()]).toEqual(["other tab"]);
+});
+
+test("a change made while storage could not be read is saved by the next read", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  let readFails = false;
+  const backend = {
+    ...disk.store,
+    loadAll: () => (readFails ? Promise.reject(new Error("read failed")) : disk.store.loadAll()),
+  };
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  const id = queue.add(change("a"));
+  await queue.saved();
+  readFails = true;
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  queue.markFailed(id, "denied");
+  readFails = false;
+  queue.attachPersistence(backend);
+  await queue.hydrate();
+  await queue.saved();
+  expect(disk.stored.get(id)?.status).toBe("failed");
+});
+
+test("saves stay held for a new backend whose read failed", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue();
+  queue.attachPersistence(disk.store);
+  await queue.hydrate();
+  disk.stored.set("unread", { id: "unread", change: change("unread"), status: "pending" });
+  queue.attachPersistence({ ...disk.store, loadAll: () => Promise.reject(new Error("read failed")) });
+  await queue.hydrate();
+  queue.holdSavesForStorage();
+  queue.releaseSaves();
+  const before = disk.writes();
+  queue.add(change("new"));
+  await queue.saved();
+  expect(disk.writes()).toBe(before);
+});
+
+test("overlapping saves keep queue order when the first fails", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  disk.fail(1);
+  const a = queue.add(change("insert"));
+  const b = queue.add(change("update"));
+  await queue.saved();
+  await new Promise((r) => setTimeout(r, 1_100));
+  await queue.saved();
+  const reloaded = new MutationQueue(disk.store);
+  await reloaded.hydrate();
+  expect(reloaded.pending().map((m) => m.id)).toEqual([a, b]);
 });

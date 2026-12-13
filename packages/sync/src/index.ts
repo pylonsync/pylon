@@ -2609,6 +2609,7 @@ export class SyncEngine {
     this.running = false;
     this.suspended = false;
     this.starting = null;
+    this.mutations.stop();
     this.closeConnection();
     this.cancelPendingReconcile();
     if (this.identityRetryTimer !== null) {
@@ -3202,10 +3203,12 @@ export class SyncEngine {
         // This pull started before the frame that set the fence, so it
         // may not hold that frame's change. The held events stay in the
         // log for the next pull, which lifts the fence. It starts after
-        // this one ends: a pull() call now would return this pull.
+        // this one ends (a pull() call now would return this pull), unless
+        // another pull has started by then.
         this.pullHold = null;
+        const started = this.pullStarts;
         this.later(0, () => {
-          if (this.running && !this.suspended) void this.pull();
+          if (this.pullStarts === started && !this.suspended) void this.pull();
         });
       }
       this.pullFailureCount = 0;

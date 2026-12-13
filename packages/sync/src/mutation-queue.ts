@@ -193,43 +193,43 @@ export class MutationQueue {
   private _version = 0;
 
   /**
-   * True from `attachPersistence()` or the start of `hydrate()` until the
-   * stored queue has been read: a save could replace stored entries this
-   * queue has not seen. `hydrate()` saves what changed in the meantime. After a failed read it stays true and the
-   * queue lives in memory only, leaving the stored entries for the next
-   * launch, until a wipe replaces them (`clearAll`).
+   * The backend's stored queue: "unread" until `hydrate()` has read it,
+   * "reading" during the read, "read" after. Saves run only once it is
+   * "read" (a save before could replace stored entries this queue has not
+   * seen), except a wipe's save, which reads the backend itself.
    */
-  private savesBlocked = false;
-  /** Ids added, changed or removed while a read was pending. */
-  private unsaved = new Set<string>();
-  /** Ids a failed save did not store (upserts or removals). The retry,
-   *  or the next save, writes them again. */
-  private retryIds = new Set<string>();
-  /** A full snapshot failed; the retry, or the next save, is a full
-   *  snapshot. */
-  private fullSaveNeeded = false;
-  private saveRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private saveFailures = 0;
-  /** The stored queue has been read at least once. */
-  private storageRead = false;
-  /** `clearAll` ran while saves were blocked: the stored entries go too. */
-  private wipePending = false;
-  /** Ids the pending wipe drops from memory. */
-  private wipedWhileBlocked = new Set<string>();
+  private storage: "unread" | "reading" | "read" = "unread";
+  /** Ids whose stored copy may differ from memory: an upsert while the id
+   *  is queued, a removal after. The value is the change count when the
+   *  id was last marked. Map order is the order ids were first marked,
+   *  which keeps new entries in queue order. */
+  private dirty = new Map<string, number>();
+  private changeCount = 0;
+  /** Ids the backend may hold: read from it, or written to it (from the
+   *  start of the write). Removing an id outside it needs no write. */
+  private stored = new Set<string>();
+  /** A wipe was asked for at this time: the next save deletes stored
+   *  entries made at or before it that are not queued. */
+  private wipeBefore: number | null = null;
   /** Settles when the stored queue has been read and merged (or the read
-   *  failed). `saved()` waits for it. */
+   *  failed, or no storage came). `saved()` waits for it. */
   private hydrated: Promise<void> = Promise.resolve();
   private finishHydration: (() => void) | null = null;
-  /** The newest save. See `saved()`. */
-  private lastSave: Promise<void> = Promise.resolve();
-  /** Saves started and not yet settled. */
-  private savesInFlight = 0;
+  /** The running save loop. Saves run one at a time; changes made during
+   *  one go in the next. */
+  private saving: Promise<void> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveFailures = 0;
+  /** Set by `stop()`: no saves or retries until the queue starts again. */
+  private stopped = false;
 
   /** Call `hydrate()` once at startup, before adding writes: with a
    *  backend that only takes full snapshots, a save before the read
    *  replaces what is stored. */
   constructor(persistence?: MutationQueuePersistence) {
     this.persistence = persistence;
+    // The caller owns the order: writes before `hydrate()` save at once.
+    if (persistence) this.storage = "read";
   }
 
   /** Set the one listener called after each queue change. */
@@ -255,98 +255,78 @@ export class MutationQueue {
    */
   attachPersistence(persistence: MutationQueuePersistence): void {
     this.persistence = persistence;
-    this.blockSavesUntilHydrated();
+    this.holdSavesForStorage();
   }
 
   /**
-   * Hold saves until storage is attached and read. The engine calls it
-   * at the start of `start()`: a write made while the replica opens is
-   * saved by `hydrate()`, and confirmed only then (`saved()`).
+   * Hold saves until the stored queue is read. The engine calls it at the
+   * start of `start()`: a write made while the replica opens is saved
+   * after `hydrate()`, and confirmed only then (`saved()`).
    */
   holdSavesForStorage(): void {
-    this.blockSavesUntilHydrated();
-  }
-
-  /** No storage came after `holdSavesForStorage()`: the queue lives in
-   *  memory, and writes waiting on `saved()` are released. Saves stay
-   *  blocked if a backend from an earlier start was never read. */
-  releaseSaves(): void {
-    if (!this.finishHydration) return;
-    this.unsaved.clear();
-    this.wipePending = false;
-    this.wipedWhileBlocked.clear();
-    this.savesBlocked = this.persistence !== undefined && !this.storageRead;
-    this.finishHydration();
-    this.finishHydration = null;
-  }
-
-  private blockSavesUntilHydrated(): void {
-    this.savesBlocked = true;
+    this.stopped = false;
+    if (this.storage !== "reading") this.storage = "unread";
     if (this.finishHydration) return;
     this.hydrated = new Promise((resolve) => {
       this.finishHydration = resolve;
     });
   }
 
+  /** No storage came after `holdSavesForStorage()`: writes waiting on
+   *  `saved()` are released. Saves stay held until a read succeeds. */
+  releaseSaves(): void {
+    this.finishHydration?.();
+    this.finishHydration = null;
+  }
+
+  /** Stop saving: the engine stopped. Cancels a pending retry. */
+  stop(): void {
+    this.stopped = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
   /** Load persisted queue state. Call once at startup. */
   async hydrate(): Promise<void> {
-    if (!this.persistence) return;
-    this.blockSavesUntilHydrated();
+    const persistence = this.persistence;
+    if (!persistence) return;
+    this.holdSavesForStorage();
+    this.storage = "reading";
     try {
       // A restart reads what this queue's earlier saves wrote.
-      if (this.savesInFlight > 0) await this.lastSave;
+      if (this.saving) await this.saving;
       let loaded: PendingMutation[];
       try {
-        loaded = await this.persistence.loadAll();
+        loaded = await persistence.loadAll();
       } catch (err) {
         console.warn("[sync] mutation-queue hydrate failed; queued writes stay in memory:", err);
-        this.unsaved.clear();
-        // A wipe asked for during the read still has to reach the disk.
-        // What is stored is unknown, so it replaces everything.
-        if (this.wipePending) this.saveWipe(null);
+        this.storage = "unread";
+        // A wipe's save reads the backend itself.
+        this.scheduleSave();
         return;
       }
-      this.storageRead = true;
-      if (this.wipePending) {
-        this.saveWipe([...loaded.map((m) => m.id), ...this.wipedWhileBlocked]);
-        return;
-      }
+      this.stored = new Set(loaded.map((m) => m.id));
       // Stored entries go first: they were queued before anything this
       // session added while the read was out, and the queue sends in
       // order. An entry in both keeps its live object.
       const live = this.queue;
-      const stored = new Set(loaded.map((m) => m.id));
-      // A live entry missing from disk was added before storage attached
-      // or during the read.
-      for (const id of live.keys()) {
-        if (!stored.has(id)) this.unsaved.add(id);
-      }
       this.queue = new Map();
       for (const m of loaded) {
         if (this.queue.has(m.id)) continue;
         const current = live.get(m.id);
-        // Removed while saves were held: the delta below deletes it.
-        if (!current && this.unsaved.has(m.id)) continue;
+        // Removed here while saves were held, or dropped by a wipe: the
+        // next save deletes it.
+        if (!current && (this.dirty.has(m.id) || this.wipes(m))) continue;
         this.queue.set(m.id, current ?? m);
       }
       for (const [id, m] of live) {
-        if (!this.queue.has(id)) this.queue.set(id, m);
+        if (this.queue.has(id)) continue;
+        this.queue.set(id, m);
+        // Added before storage attached, or during the read.
+        if (!this.stored.has(id)) this.dirty.set(id, ++this.changeCount);
       }
-      this.savesBlocked = false;
-      // Save what changed during the read. As a delta where the backend
-      // takes one, so entries another tab stored meanwhile stay.
-      const ids = [...this.unsaved];
-      this.unsaved.clear();
-      const upserts = ids.flatMap((id) => {
-        const m = this.queue.get(id);
-        return m ? [m] : [];
-      });
-      const removed = ids.filter((id) => !this.queue.has(id));
-      const retryDue = this.retryIds.size > 0 || this.fullSaveNeeded;
-      if (upserts.length > 0 || removed.length > 0 || retryDue) {
-        if (this.persistence.saveChanges) this.flush(upserts, removed);
-        else this.flush();
-      }
+      this.storage = "read";
+      this.scheduleSave();
       this.changed();
     } finally {
       this.finishHydration?.();
@@ -354,15 +334,9 @@ export class MutationQueue {
     }
   }
 
-  /** Replace the stored queue with this one (empty after a wipe). Needs
-   *  no read: nothing stored is kept. Saves are unblocked after it.
-   *  `wiped` names the stored entries the wipe removes (null: unknown). */
-  private saveWipe(wiped: string[] | null): void {
-    this.wipePending = false;
-    this.wipedWhileBlocked.clear();
-    this.unsaved.clear();
-    this.savesBlocked = false;
-    this.flush(undefined, [], wiped);
+  /** A pending wipe deletes this stored entry. */
+  private wipes(m: PendingMutation): boolean {
+    return this.wipeBefore !== null && (m.createdAt ?? 0) <= this.wipeBefore;
   }
 
   /** Add a pending mutation. Returns the op_id used for server
@@ -719,18 +693,12 @@ export class MutationQueue {
   clearAll(): void {
     const dropped = this.queue;
     this.queue = new Map();
-    if (this.savesBlocked) {
-      // Before or during the read, the wipe lands when the read settles.
-      // After a failed read, nothing is pending: write it now.
-      if (this.finishHydration) {
-        this.wipePending = true;
-        for (const id of dropped.keys()) this.wipedWhileBlocked.add(id);
-      } else {
-        this.saveWipe(null);
-      }
-    } else {
-      this.flush(undefined, [], [...dropped.keys()]);
-    }
+    // Stored entries made up to now go too, including ones this queue
+    // never read and ones another tab stored. A write made after the
+    // wipe (here or in another tab) stays.
+    this.wipeBefore = Date.now();
+    this.markDirty(dropped.keys());
+    this.scheduleSave();
     if (dropped.size > 0) this.changed();
     // Nobody will push these writes any more. Reject their waiters so a
     // caller awaiting the outcome does not hang.
@@ -753,118 +721,115 @@ export class MutationQueue {
   }
 
   /**
-   * Resolves once every save started so far has finished (a failed save
-   * is logged, and the write stays queued in memory). The engine awaits
-   * it before it confirms a write.
+   * Resolves once the changes made so far are saved, or a save of them
+   * failed (the writes stay queued in memory and the save is retried).
+   * Waits for the stored queue's read first. The engine awaits it before
+   * it confirms a write.
    */
   saved(): Promise<void> {
-    // A write queued during the read is saved when the read settles.
-    return this.hydrated.then(() => this.lastSave);
+    return this.hydrated.then(() => this.saving ?? undefined);
   }
 
-  /** Start a persistence write: a delta (`upserts`, `removedIds`), or a
-   *  full snapshot when `upserts` is undefined. A backend with
-   *  `saveChanges` applies writes in the order they start; for one
-   *  without it, each full snapshot starts after the previous one
-   *  settles, so an older snapshot cannot land last. See `saved()`.
-   *  `wiped` names the stored entries a wipe snapshot removes. */
-  private flush(
-    upserts?: PendingMutation[],
-    removedIds: string[] = [],
-    wiped: string[] | null = null,
-  ): void {
-    if (this.savesBlocked) {
-      // Only a pending read saves these later. After a failed read the
-      // queue is memory-only and nothing is recorded.
-      if (this.finishHydration) {
-        for (const m of upserts ?? []) this.unsaved.add(m.id);
-        for (const id of removedIds) this.unsaved.add(id);
+  /** Record changed and removed entries, and save them. */
+  private flush(upserts: PendingMutation[] = [], removedIds: string[] = []): void {
+    this.markDirty(upserts.map((m) => m.id));
+    this.markDirty(removedIds);
+    this.scheduleSave();
+  }
+
+  private markDirty(ids: Iterable<string>): void {
+    for (const id of ids) {
+      if (!this.queue.has(id) && !this.stored.has(id)) this.dirty.delete(id);
+      else this.dirty.set(id, ++this.changeCount);
+    }
+  }
+
+  private canSave(): boolean {
+    if (!this.persistence || this.stopped) return false;
+    if (this.storage === "read") return this.dirty.size > 0 || this.wipeBefore !== null;
+    return this.storage === "unread" && this.wipeBefore !== null;
+  }
+
+  private scheduleSave(): void {
+    if (this.saving || !this.canSave()) return;
+    this.saving = this.runSaves();
+  }
+
+  /** Save until nothing is left, the backend changes, or a save fails. */
+  private async runSaves(): Promise<void> {
+    const persistence = this.persistence!;
+    try {
+      while (this.persistence === persistence && this.canSave()) {
+        if (!(await this.saveOnce(persistence))) {
+          this.scheduleRetry();
+          return;
+        }
       }
-      return;
+    } finally {
+      this.saving = null;
     }
-    const persistence = this.persistence;
-    if (!persistence) return;
-    const { delta, removed } = this.withEarlierFailures(upserts, removedIds);
-    if (delta && delta.length === 0 && removed.length === 0) return;
-    const onFailure = (err: unknown) => {
-      console.warn("[sync] mutation-queue persist failed; retrying:", err);
-      this.noteFailedSave(delta, removed, wiped);
-    };
-    const onSuccess = () => {
-      this.saveFailures = 0;
-    };
-    this.savesInFlight += 1;
-    const settle = () => {
-      this.savesInFlight -= 1;
-    };
-    if (persistence.saveChanges) {
-      // Copy mutable status/owner fields before handing data to an async backend.
-      const write = delta
-        ? persistence.saveChanges(delta.map((m) => ({ ...m })), removed)
-        : persistence.saveAll(Array.from(this.queue.values(), (m) => ({ ...m })));
-      const settled = write.then(onSuccess, onFailure).finally(settle);
-      this.lastSave = Promise.all([this.lastSave, settled]).then(() => {});
-      return;
-    }
-    // Copy now: the write starts after later changes to the queue.
-    const snapshot = Array.from(this.queue.values(), (m) => ({ ...m }));
-    this.lastSave = this.lastSave
-      .then(() => persistence.saveAll(snapshot))
-      .then(onSuccess, onFailure)
-      .finally(settle);
   }
 
-  /** Record what a failed save did not store, and schedule its retry. The
-   *  entries stay queued in memory meanwhile. */
-  private noteFailedSave(
-    delta: PendingMutation[] | undefined,
-    removed: string[],
-    wiped: string[] | null,
-  ): void {
-    const incremental = this.persistence?.saveChanges !== undefined;
-    if (incremental && delta) {
-      for (const m of delta) this.retryIds.add(m.id);
-      for (const id of removed) this.retryIds.add(id);
-    } else if (incremental && wiped) {
-      // Retry the wipe as removals of what it dropped (and upserts of
-      // what is queued now), so a write another tab stored since stays.
-      for (const id of wiped) this.retryIds.add(id);
-      for (const id of this.queue.keys()) this.retryIds.add(id);
-    } else {
-      this.fullSaveNeeded = true;
+  /** One save of the dirty entries (and a pending wipe). */
+  private async saveOnce(persistence: MutationQueuePersistence): Promise<boolean> {
+    const wipe = this.wipeBefore;
+    const batch = new Map(this.dirty);
+    try {
+      if (persistence.saveChanges) {
+        const removed = new Set<string>();
+        if (wipe !== null) {
+          for (const m of await persistence.loadAll()) {
+            if (!this.queue.has(m.id) && (m.createdAt ?? 0) <= wipe) removed.add(m.id);
+          }
+        }
+        // Copy mutable status/owner fields before handing data to an async backend.
+        const upserts: PendingMutation[] = [];
+        for (const id of batch.keys()) {
+          const m = this.queue.get(id);
+          if (m) upserts.push({ ...m });
+          else removed.add(id);
+        }
+        for (const m of upserts) this.stored.add(m.id);
+        await persistence.saveChanges(upserts, [...removed]);
+        // Unless queued again meanwhile (then its next save writes it).
+        for (const id of removed) {
+          if (!this.queue.has(id)) this.stored.delete(id);
+        }
+      } else {
+        const snapshot = Array.from(this.queue.values(), (m) => ({ ...m }));
+        for (const m of snapshot) this.stored.add(m.id);
+        await persistence.saveAll(snapshot);
+        const written = new Set(snapshot.map((m) => m.id));
+        for (const id of this.stored) {
+          if (!written.has(id) && !this.queue.has(id)) this.stored.delete(id);
+        }
+      }
+    } catch (err) {
+      console.warn("[sync] mutation-queue persist failed; retrying:", err);
+      return false;
     }
-    if (this.saveRetryTimer) return;
+    if (this.wipeBefore === wipe) this.wipeBefore = null;
+    // A wipe's save read the backend: its contents are known now.
+    if (wipe !== null && this.storage === "unread") this.storage = "read";
+    for (const [id, count] of batch) {
+      if (this.dirty.get(id) === count) this.dirty.delete(id);
+    }
+    this.saveFailures = 0;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    return true;
+  }
+
+  /** Retry after 1 s, doubling to 30 s. The entries stay queued in memory
+   *  meanwhile, and a change before then saves them too. */
+  private scheduleRetry(): void {
+    if (this.retryTimer || this.stopped) return;
     const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.saveFailures, 5));
     this.saveFailures += 1;
-    this.saveRetryTimer = setTimeout(() => {
-      this.saveRetryTimer = null;
-      this.flush([], []);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.scheduleSave();
     }, delay);
-  }
-
-  /** Add what earlier failed saves did not store, in queue order. After
-   *  a failed full snapshot the next save is a full snapshot (`delta`
-   *  undefined). */
-  private withEarlierFailures(
-    upserts: PendingMutation[] | undefined,
-    removedIds: string[],
-  ): { delta: PendingMutation[] | undefined; removed: string[] } {
-    if (this.fullSaveNeeded) {
-      this.fullSaveNeeded = false;
-      this.retryIds.clear();
-      return { delta: undefined, removed: removedIds };
-    }
-    if (!upserts || this.retryIds.size === 0) return { delta: upserts, removed: removedIds };
-    const ids = new Set(this.retryIds);
-    this.retryIds.clear();
-    for (const m of upserts) ids.add(m.id);
-    for (const id of removedIds) ids.add(id);
-    const delta: PendingMutation[] = [];
-    for (const m of this.queue.values()) {
-      if (ids.has(m.id)) delta.push(m);
-    }
-    const removed = [...ids].filter((id) => !this.queue.has(id));
-    return { delta, removed };
   }
 }
 

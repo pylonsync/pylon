@@ -217,13 +217,18 @@ test("1000 queued writes and acknowledgements persist linear entry counts", asyn
   const ids = Array.from({ length: 1000 }, (_, i) => queue.add({
     entity: "A", row_id: String(i), kind: "insert", data: { id: String(i) },
   }, undefined, "user-1"));
+  await queue.saved();
   expect((await persistence.loadAll())).toHaveLength(1000);
   expect(puts).toBe(1000);
+  // Writes made while a save runs share the next one.
+  expect(batches).toBeLessThanOrEqual(2);
   queue.markAppliedMany(ids);
+  await queue.saved();
   expect((await persistence.loadAll()).every((m) => m.status === "applied")).toBe(true);
   expect(puts).toBe(2000);
-  expect(batches).toBe(1001);
+  expect(batches).toBeLessThanOrEqual(3);
   queue.clear();
+  await queue.saved();
   expect(await persistence.loadAll()).toEqual([]);
   expect(deletes).toBe(1000);
 });
@@ -235,14 +240,17 @@ test("incremental writes preserve failures and owners across hydration and reset
   const pending = queue.add({ entity: "A", row_id: "2", kind: "delete" }, null, undefined, true);
   queue.stampPendingOwner("owner-1");
   queue.markFailed(failed, "denied", "POLICY_DENIED");
+  await queue.saved();
   const reloaded = new MutationQueue(persistence);
   await reloaded.hydrate();
   expect(reloaded.get(failed)).toMatchObject({ status: "failed", owner: "owner-1", errorCode: "POLICY_DENIED", prevRow: { id: "1" } });
   expect(reloaded.get(pending)).toMatchObject({ status: "pending", owner: "owner-1" });
   expect(reloaded.get(pending)?.ownerPending).toBeUndefined();
   reloaded.remove(failed);
+  await reloaded.saved();
   expect((await persistence.loadAll()).map((m) => m.id)).toEqual([pending]);
   reloaded.clearAll();
+  await reloaded.saved();
   expect(await persistence.loadAll()).toEqual([]);
 });
 
@@ -255,9 +263,12 @@ test("custom mutation backends keep full snapshots and batch acknowledgements", 
   const b = queue.add({ entity: "A", row_id: "2", kind: "delete" });
   queue.markAppliedMany([a, b]);
   await queue.saved();
-  expect(snapshots).toHaveLength(3);
-  expect(snapshots[1]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "pending" })]));
-  expect(snapshots[2]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "applied" })]));
+  // Each save is a full snapshot; the acknowledgement shares one.
+  expect(snapshots.length).toBeLessThanOrEqual(3);
+  expect(snapshots.at(-1)).toEqual([
+    expect.objectContaining({ id: a, status: "applied" }),
+    expect.objectContaining({ id: b, status: "applied" }),
+  ]);
 });
 
 test("queue ID operations do not visit unrelated mutations", () => {
