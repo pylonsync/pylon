@@ -1131,8 +1131,10 @@ export class SyncEngine {
   /** Where a queued write comes from, after a read or mirror of the
    *  stored queue (`WriteSource`). */
   private writeSource(m: PendingMutation): WriteSource {
-    if (this.mutations.fromStoredQueue(m.id)) return "stored";
-    return this.forwardedOpIds.has(m.id) ? "forwarded" : "local";
+    // A write known to come from another tab keeps that origin and its
+    // queue time, also when it is read back from the stored queue.
+    if (this.forwardedOpIds.has(m.id)) return "forwarded";
+    return this.mutations.fromStoredQueue(m.id) ? "stored" : "local";
   }
 
   /**

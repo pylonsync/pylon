@@ -552,6 +552,59 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["flag"], .bool(true))
     }
 
+    /// Parity with "a batch of queued writes gives the row and order that
+    /// one write at a time gives".
+    func testABatchOfQueuedWritesMatchesOneAtATime() {
+        var seed: UInt64 = 99
+        func random() -> Double {
+            seed = (seed &* 1103515245 &+ 12345) % (1 << 31)
+            return Double(seed) / Double(1 << 31)
+        }
+        let sources: [LocalStore.WriteSource] = [.local, .stored, .forwarded]
+        for _ in 0..<200 {
+            let one = LocalStore()
+            let batch = LocalStore()
+            for store in [one, batch] {
+                store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "v": .int(0)]))
+                store.applyPendingWrite(opId: "op_pre", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["pre": .int(1)]), queuedAt: 50)
+                store.optimisticUpdate("Note", id: "n1", ["edit": .int(1)])
+            }
+            var writes: [(PendingMutation, LocalStore.WriteSource)] = []
+            let n = 2 + Int(random() * 8)
+            for k in 0..<n {
+                let source = sources[Int(random() * 3)]
+                let id = k > 0 && random() < 0.2 ? writes[Int(random() * Double(k))].0.id : "op_\(k)"
+                let untimed = source == .stored && random() < 0.3
+                var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: k % 3 == 0 ? "n2" : "n1", kind: .update, data: ["f\(k % 4)": .int(Int64(k))]))
+                m.queuedAt = untimed ? nil : Double(Int(random() * 100))
+                writes.append((m, source))
+            }
+            for (m, source) in writes { one.applyPendingWrites([m], source: source) }
+            var sourceOf: [Int: LocalStore.WriteSource] = [:]
+            for (i, w) in writes.enumerated() { sourceOf[i] = w.1 }
+            var next = 0
+            batch.applyPendingWrites(writes.map { $0.0 }, source: { _ in defer { next += 1 }; return sourceOf[next]! })
+            XCTAssertEqual(batch.get("Note", id: "n1"), one.get("Note", id: "n1"))
+        }
+    }
+
+    /// Parity with "replaying many stored writes on one row stays fast".
+    func testReplayingManyStoredWritesOnOneRowStaysFast() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1")]))
+        store.optimisticUpdate("Note", id: "n1", ["edit": .int(1)])
+        let writes = (0..<2000).map { i -> PendingMutation in
+            var m = PendingMutation(id: "op_\(i)", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["v": .int(Int64(i))]))
+            m.queuedAt = Double(i)
+            return m
+        }
+        let started = Date()
+        store.applyPendingWrites(writes, source: .stored)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        XCTAssertEqual(store.get("Note", id: "n1")?["v"], .int(1999))
+        XCTAssertEqual(store.get("Note", id: "n1")?["edit"], .int(1))
+    }
+
     /// Parity with "a forwarded write queued before an optimistic edit was
     /// made goes under it", "... after ... goes over it", and "a local
     /// write made after an optimistic edit stays over it when a forwarded

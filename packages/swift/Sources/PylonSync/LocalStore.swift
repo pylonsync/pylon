@@ -473,18 +473,31 @@ public final class LocalStore: @unchecked Sendable {
     /// write keeps the time and place it had. The engines give every queued
     /// write a time; this covers direct callers.
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, source: WriteSource) {
+        // The held write matters only to a write without a queue time.
+        let held = queuedAt?.isFinite == true ? nil : heldLocked(change.entity, change.row_id, opId: opId)
+        addWriteLocked(entity: change.entity, id: change.row_id, queuedWriteLocked(
+            opId: opId, change: change, queuedAt: queuedAt, source: source, held: held))
+    }
+
+    /// The write for a queued write; `held` is the row's write with the
+    /// same op id. Moves the store's clock to its time. Mirrors the TS
+    /// `queuedWrite`.
+    private func queuedWriteLocked(
+        opId: String, change: ClientChange, queuedAt: Double?, source: WriteSource, held: LocalWrite?
+    ) -> LocalWrite {
         // Any finite time orders writes here (the ±2^52 ms bound is for the
         // stored queue).
         let queuedAt = queuedAt.flatMap { $0.isFinite ? $0 : nil }
-        let held = queuedAt == nil ? heldLocked(change.entity, change.row_id, opId: opId) : nil
+        let before = queuedAt == nil ? held : nil
         let fallback = source == .stored
             ? MutationQueue.advance(lastAt)
             : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
-        addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
-            opId: opId,
-            at: queuedAt ?? held?.at ?? fallback,
-            source: source, untimed: queuedAt == nil && (held?.untimed ?? true), kind: change.kind,
-            data: change.data, queued: true, ackedSeq: nil))
+        let at = queuedAt ?? before?.at ?? fallback
+        lastAt = max(lastAt, at)
+        return LocalWrite(
+            opId: opId, at: at,
+            source: source, untimed: queuedAt == nil && (before?.untimed ?? true), kind: change.kind,
+            data: change.data, queued: true, ackedSeq: nil)
     }
 
     /// `applyPendingWrite` for each write under one lock, with one
@@ -511,8 +524,54 @@ public final class LocalStore: @unchecked Sendable {
         // Called before the lock: the closure may read the store.
         let sources = mutations.map(source)
         mutate {
+            func rowKey(_ m: PendingMutation) -> String { "\(m.change.entity)\u{0}\(m.change.row_id)" }
+            var perRow: [String: Int] = [:]
+            for m in mutations { perRow[rowKey(m), default: 0] += 1 }
+            // A row with more than one write gets them all, then is
+            // arranged and shown once.
+            struct Staged {
+                let entity: String
+                let id: String
+                var ws: [LocalWrite]
+                var at: [String: Int]
+            }
+            var staged: [Staged] = []
+            var stagedAt: [String: Int] = [:]
             for (i, m) in mutations.enumerated() {
-                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, source: sources[i])
+                let key = rowKey(m)
+                if perRow[key] == 1 {
+                    addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, source: sources[i])
+                    continue
+                }
+                let r: Int
+                if let existing = stagedAt[key] {
+                    r = existing
+                } else {
+                    let ws = writes[m.change.entity]?[m.change.row_id] ?? []
+                    var at: [String: Int] = [:]
+                    for (k, w) in ws.enumerated() where at[w.opId] == nil { at[w.opId] = k }
+                    staged.append(Staged(entity: m.change.entity, id: m.change.row_id, ws: ws, at: at))
+                    r = staged.count - 1
+                    stagedAt[key] = r
+                }
+                var write = queuedWriteLocked(
+                    opId: m.id, change: m.change, queuedAt: m.queuedAt, source: sources[i],
+                    held: staged[r].at[m.id].map { staged[r].ws[$0] })
+                if let same = staged[r].at[m.id] {
+                    // Applied again: it keeps its seq and source.
+                    write.seq = staged[r].ws[same].seq
+                    write.source = staged[r].ws[same].source
+                    staged[r].ws[same] = write
+                } else {
+                    writeSeq += 1
+                    write.seq = writeSeq
+                    staged[r].at[m.id] = staged[r].ws.count
+                    staged[r].ws.append(write)
+                }
+            }
+            for row in staged {
+                setWritesLocked(entity: row.entity, id: row.id, Self.arrange(row.ws))
+                refreshLocked(entity: row.entity, id: row.id)
             }
         }
     }

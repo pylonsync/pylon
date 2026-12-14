@@ -302,7 +302,6 @@ export class LocalStore {
       this.show(entity, id, applyWrite(this.tables.get(entity)?.get(id) ?? null, entry, id));
       return;
     }
-    this.lastAt = Math.max(this.lastAt, write.at);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
     const entry: LocalWrite =
@@ -356,16 +355,50 @@ export class LocalStore {
     // Everything is worked out before the first write changes the store.
     const flags = writes.map((m) => sourceOf(typeof source === "function" ? source(m) : source));
     const entities = new Set<string>();
+    const rowKey = (m: QueuedWrite) => `${m.change.entity}\u0000${m.change.row_id}`;
+    const perRow = new Map<string, number>();
+    for (const m of writes) perRow.set(rowKey(m), (perRow.get(rowKey(m)) ?? 0) + 1);
+    // A row with more than one write gets them all, then is arranged and
+    // shown once.
+    const staged = new Map<string, { entity: string; id: string; ws: LocalWrite[]; at: Map<string, number> }>();
     writes.forEach((m, i) => {
-      this.addQueued(m, flags[i]!);
-      entities.add(m.change.entity);
+      const { entity, row_id: id } = m.change;
+      entities.add(entity);
+      const key = rowKey(m);
+      if (perRow.get(key) === 1) {
+        this.addQueued(m, flags[i]!);
+        return;
+      }
+      let row = staged.get(key);
+      if (!row) {
+        const ws = [...(this.writesOn(entity, id) ?? [])];
+        row = { entity, id, ws, at: new Map(ws.map((w, k) => [w.opId, k])) };
+        staged.set(key, row);
+      }
+      const { ws, at } = row;
+      const write = this.queuedWrite(m, flags[i]!, (opId) => {
+        const k = at.get(opId);
+        return k === undefined ? undefined : ws[k];
+      });
+      const same = at.get(write.opId);
+      if (same === undefined) {
+        at.set(write.opId, ws.length);
+        ws.push({ ...write, seq: ++this.writeSeq, source: flags[i]! });
+      } else {
+        // Applied again: it keeps its seq and source.
+        ws[same] = { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
+      }
     });
+    for (const { entity, id, ws } of staged.values()) {
+      this.setWrites(entity, id, arrange(ws));
+      this.refresh(entity, id);
+    }
     this.notifyEntities(entities);
   }
 
   /** The write the store holds for `m`, if it applied `m` before. */
-  private held(m: QueuedWrite): LocalWrite | undefined {
-    return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === m.id);
+  private held(m: QueuedWrite, opId: string): LocalWrite | undefined {
+    return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === opId);
   }
 
   /**
@@ -376,29 +409,38 @@ export class LocalStore {
    * write a time; this covers direct callers.
    */
   private addQueued(m: QueuedWrite, source: WriteSource): void {
-    const { entity, row_id: id, kind, data } = m.change;
+    const { entity, row_id: id } = m.change;
+    this.addWrite(entity, id, this.queuedWrite(m, source, (opId) => this.held(m, opId)), source);
+  }
+
+  /** The write for queued write `m`; `held` finds a write the row holds
+   *  by op id. Moves the store's clock to its time. */
+  private queuedWrite(
+    m: QueuedWrite,
+    source: WriteSource,
+    held: (opId: string) => LocalWrite | undefined,
+  ): Omit<LocalWrite, "seq" | "source"> {
+    const { kind, data } = m.change;
     // Any finite time orders writes here (the ±2^52 ms bound is for the
     // stored queue).
     const queuedAt = m.queuedAt !== undefined && Number.isFinite(m.queuedAt) ? m.queuedAt : undefined;
-    const held = queuedAt === undefined ? this.held(m) : undefined;
-    const untimed = queuedAt === undefined && (held === undefined || held.untimed === true);
-    this.addWrite(
-      entity,
-      id,
-      {
-        opId: m.id,
-        at:
-          queuedAt ??
-          held?.at ??
-          (source === "stored" ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
-        kind,
-        ...(data ? { data } : {}),
-        queued: true,
-        ...(untimed ? { untimed: true } : {}),
-      },
-      source,
-    );
+    const before = queuedAt === undefined ? held(m.id) : undefined;
+    const untimed = queuedAt === undefined && (before === undefined || before.untimed === true);
+    const at =
+      queuedAt ??
+      before?.at ??
+      (source === "stored" ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt)));
+    this.lastAt = Math.max(this.lastAt, at);
+    return {
+      opId: m.id,
+      at,
+      kind,
+      ...(data ? { data } : {}),
+      queued: true,
+      ...(untimed ? { untimed: true } : {}),
+    };
   }
+
 
   /** Stop showing a write: the server rejected it, or it left the queue
    *  unsent. The row goes back to the server row with the other writes. */

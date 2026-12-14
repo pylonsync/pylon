@@ -1404,12 +1404,14 @@ class TieIndex {
     // The lowest time each entry can take: as below, without creation
     // times or bounds, from the lowest valid time, and the next double
     // instead of 1 µs.
+    const lowest: number[] = new Array(n);
     const bounds: Array<number | undefined> = new Array(n);
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < n; k++) {
       const t = this.next(previous, previousId, ids[k]!, undefined, floors[k], undefined, nextUp, LOWEST_TIME);
       if (t === null) return null;
+      lowest[k] = t;
       bounds[k] = boundOf(k, t);
       previous = t;
       previousId = ids[k];
@@ -1417,6 +1419,9 @@ class TieIndex {
     // The highest time each entry can take with the rest still below
     // their bounds: its own bound, or the time of the entry after it when
     // op id order allows, else the double below. Undefined for no limit.
+    // At that time the entry goes after the stored entries from `from` on
+    // with lower op ids; it takes the highest time below it where it goes
+    // before all of them, when one is not below its lowest time.
     const highest: Array<number | undefined> = new Array(n);
     let t: number | undefined;
     for (let k = n - 1; k >= 0; k--) {
@@ -1424,11 +1429,10 @@ class TieIndex {
       const own = bounds[k];
       if (own !== undefined && (t === undefined || own < t)) t = own;
       if (t === undefined) continue;
-      t = this.freeAtOrBelow(t, ids[k]!);
-      const floor = floors[k];
-      if (!Number.isFinite(t) || (latest !== undefined && t < latest) || (floor !== undefined && t <= floor)) {
-        return null;
-      }
+      // The lowest times meet every bound.
+      if (t < lowest[k]!) return null;
+      const free = this.freeAtOrBelow(t, ids[k]!);
+      if (free >= lowest[k]!) t = free;
       highest[k] = t;
     }
     const out: number[] = new Array(n);
@@ -1448,9 +1452,10 @@ class TieIndex {
    * The time for entry `id` after `previous` (held by `previousId`): its
    * `created` time when after `previous`, else `previous` when op id
    * order allows, else `step(previous)`; without `previous`, its
-   * `created` time or `start`, whichever is later. Then above `floor`, at a free
-   * time, and no more than `cap` (free, and it leaves room for the
-   * rest). Null when that is not after `previous`.
+   * `created` time or `start`, whichever is later. Then above `floor`
+   * and no more than `cap` (it leaves room for the rest). Null when that
+   * is not after `previous`. Stored entries after the run at the same
+   * time go before or after it by op id.
    */
   private next(
     previous: number | undefined,
@@ -1462,28 +1467,19 @@ class TieIndex {
     step: (x: number) => number,
     start: number,
   ): number | null {
-    const shares = previous !== undefined && (previousId === undefined || id > previousId) && this.free(previous, id);
+    const shares = previous !== undefined && (previousId === undefined || id > previousId);
     let t: number;
     if (previous === undefined) t = Math.max(start, created ?? start);
     else if (created !== undefined && created > previous) t = created;
     else t = shares ? previous : step(previous);
     if (floor !== undefined && t <= floor) t = nextUp(floor);
-    // Each entry starts at or after the one before, so the scans of a run
-    // do not overlap.
     if (cap !== undefined && t > cap) t = cap;
-    while ((cap === undefined || t < cap) && !this.free(t, id)) t = nextUp(t);
     if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
     return t;
   }
 
-  /** An entry with `id` can take time `t` when the stored entries from
-   *  index `from` on with that time sort after it. */
-  private free(t: number, id: string): boolean {
-    const below = this.lowestFrom(t, this.from);
-    return below === undefined || id < below;
-  }
-
-  /** The highest time at or below `t` that is free for `id`. A run of
+  /** The highest time at or below `t` where an entry with `id` goes
+   *  before the stored entries from `from` on with that time. A run of
    *  taken consecutive doubles is skipped with one search. */
   private freeAtOrBelow(t: number, id: string): number {
     let lo = 0;

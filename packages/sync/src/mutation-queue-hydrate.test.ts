@@ -1982,6 +1982,23 @@ test("a legacy entry stays after a stored entry queued before it was created whe
   expect(queue.pending().map((m) => m.id)).toEqual(["c", "p", "d", "a", "b"]);
 });
 
+test("a legacy entry takes a place inside a group of tied stored entries", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending" });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  // `b` sorts before `c` at 1000; `c` stays before `d`.
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["a", 1000],
+    ["b", 1000],
+    ["c", 1000],
+    ["d", 1000],
+  ]);
+});
+
 test("a legacy entry goes before a later stored entry at time zero or below", async () => {
   for (const at of [0, -5]) {
     const disk = mapStore();

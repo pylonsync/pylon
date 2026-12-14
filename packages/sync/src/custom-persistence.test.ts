@@ -1068,4 +1068,10 @@ test("a leader tells the store which writes are stored, forwarded, or its own", 
   expect(source("mut_stored")).toBe("stored");
   expect(source("mut_follower")).toBe("forwarded");
   expect(source(own)).toBe("local");
+  // Saved and read back: still a write from another tab, with its time.
+  (tab.mutations as unknown as { mirror(entries: PendingMutation[]): void }).mirror([
+    ...mem.queued,
+    tab.mutations.get("mut_follower")!,
+  ]);
+  expect(source("mut_follower")).toBe("forwarded");
 });
