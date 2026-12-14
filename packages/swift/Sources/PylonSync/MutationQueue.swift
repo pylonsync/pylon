@@ -171,9 +171,8 @@ public actor MutationQueue {
 
     /// Queue times are valid within ±2^52 ms (about 142,000 years from
     /// 1970). Larger ones come from a clock far off or from bad data: near
-    /// the largest double, later times cannot be told apart. The queue
-    /// gives out and saves no time above the bound. Mirrors the TS
-    /// `validTime`.
+    /// the largest double, later times cannot be told apart. A read saves
+    /// no time above the bound. Mirrors the TS `validTime`.
     static let validWithin: Double = 4_503_599_627_370_496 // 2^52
 
     static func validTime(_ at: Double?) -> Double? {
@@ -191,11 +190,12 @@ public actor MutationQueue {
     }
 
     /// Queue time for an entry added here: later than every queue time this
-    /// queue gave out or read, 1 µs apart, and no higher than the highest
-    /// valid time. Entries that reach it share it; a read keeps them in
-    /// stored (rowid) order and gives them distinct times below it.
+    /// queue gave out or read, 1 µs apart. The store orders writes by this
+    /// time, so it keeps rising past the highest valid time; a read gives
+    /// such entries valid, distinct times below it, in stored (rowid)
+    /// order, which is the order they were added in.
     private func nextQueuedAt() -> Double {
-        lastQueuedAt = min(max(Date().timeIntervalSince1970 * 1000, Self.advance(lastQueuedAt)), Self.validWithin)
+        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, Self.advance(lastQueuedAt))
         return lastQueuedAt
     }
 

@@ -267,6 +267,31 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertTrue(times.allSatisfy { MutationQueue.validTime($0) != nil })
     }
 
+    /// A write queued after a stored write at the bound goes over it in
+    /// the store, before and after a read.
+    func testAWriteQueuedAtTheBoundGoesOverTheStoredWriteBeforeAndAfterARead() async throws {
+        let store = OrderedStore()
+        var insert = PendingMutation(id: "zz", change: ClientChange(entity: "A", row_id: "r1", kind: .insert, data: ["id": .string("r1")], op_id: "zz"))
+        insert.queuedAt = 4_503_599_627_370_496
+        await store.put(insert)
+        func shown(_ queue: MutationQueue) async -> Row? {
+            let local = LocalStore()
+            local.applyPendingWrites(await queue.pending(), source: .stored)
+            return local.get("A", id: "r1")
+        }
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        _ = await queue.add(ClientChange(entity: "A", row_id: "r1", kind: .delete))
+        let before = await shown(queue)
+        XCTAssertNil(before)
+        let again = MutationQueue()
+        await again.attachPersistence(store)
+        await again.hydrate()
+        let after = await shown(again)
+        XCTAssertNil(after)
+    }
+
     /// Times made distinct on a read stay valid, so the next read keeps
     /// the order.
     func testDistinctTimesNearTheBoundStayValidAcrossReads() async throws {
