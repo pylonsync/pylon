@@ -234,6 +234,8 @@ export class MutationQueue {
   /** A wipe was asked for: the next save deletes every stored entry
    *  that is not queued. */
   private wipePending = false;
+  /** Queue times a read gave stored entries, until a save stores them. */
+  private retimed = new Map<string, number>();
   /** The change count of the last wipe. */
   private wipeCount = 0;
   /** Set by a save that found more to write: the highest change count
@@ -422,6 +424,7 @@ export class MutationQueue {
     // No storage: nothing will ever need these.
     if (!this.persistence) {
       this.dirty.clear();
+      this.retimed.clear();
       this.wipePending = false;
     }
     if (!this.saving) this.releaseWaiters(Infinity);
@@ -505,12 +508,17 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
-        // A time changed here and not saved yet is newer than the stored one.
-        if (current && this.dirty.has(m.id) && current.queuedAt !== undefined) {
-          merged.push({ entry, at: current.queuedAt });
+        // A time an earlier read gave it and not saved yet is newer than
+        // the stored one.
+        const retimed = current ? this.retimed.get(m.id) : undefined;
+        if (retimed !== undefined) {
+          merged.push({ entry, at: retimed });
           continue;
         }
-        if (m.queuedAt !== at) this.dirty.set(m.id, ++this.changeCount);
+        if (m.queuedAt !== at) {
+          this.dirty.set(m.id, ++this.changeCount);
+          this.retimed.set(m.id, at);
+        }
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -577,7 +585,7 @@ export class MutationQueue {
       status: "pending",
       prevRow,
       createdAt: createdAt ?? Date.now(),
-      queuedAt: queuedAt ?? this.nextQueuedAt(),
+      queuedAt: keptTime(queuedAt) ?? this.nextQueuedAt(),
     };
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
@@ -1165,7 +1173,9 @@ export class MutationQueue {
       }
     }
     for (const [id, count] of batch) {
-      if (this.dirty.get(id) === count) this.dirty.delete(id);
+      if (this.dirty.get(id) !== count) continue;
+      this.dirty.delete(id);
+      this.retimed.delete(id);
     }
     this.saveFailures = 0;
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -1207,22 +1217,20 @@ function newOpId(): string {
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
-  // Stored times go into range first, so an untimed entry before the
-  // lowest one has room below it.
+  // Far-out stored times move into range first. The moved times are
+  // `entries.length + 1` apart, so untimed entries between them fit.
   const stored = entries.map((m) => validTime(m.queuedAt));
   const distinct = [...new Set(stored.filter((t) => t !== undefined))].sort((a, b) => a - b);
-  const moved = new Map(intoRange(distinct).map((t, i) => [distinct[i]!, t]));
+  const moved = new Map(intoRange(distinct, entries.length + 1).map((t, i) => [distinct[i]!, t]));
   const times = legacyTimes(
     entries.map((m, i) => ({
       at: stored[i] === undefined ? undefined : moved.get(stored[i]!),
-      createdAt: validTime(m.createdAt),
+      createdAt: keptTime(m.createdAt),
     })),
   );
-  const sorted = entries
+  return entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
-  const inRange = intoRange(sorted.map(({ at }) => at));
-  return sorted.map(({ entry }, i) => ({ entry, at: inRange[i]! }));
 }
 
 /** A stored time the queue can order: a finite number. Any other value
@@ -1232,28 +1240,38 @@ function validTime(at: number | undefined): number | undefined {
 }
 
 /**
- * Queue times beyond ±2^51 ms come from a clock far off or from bad data.
- * Near the largest double, later times cannot be told apart.
+ * Queue times within ±2^52 ms keep their value. Larger ones come from a
+ * clock far off or from bad data: near the largest double, later times
+ * cannot be told apart.
  */
-const QUEUE_TIME_LIMIT = 2 ** 51;
+const KEEP_WITHIN = 2 ** 52;
+/** Moved times go past ±2^51 ms, so they stay after every normal time. */
+const MOVED_PAST = 2 ** 51;
+
+/** `at` when it is a finite time within ±2^52 ms. */
+function keptTime(at: number | undefined): number | undefined {
+  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= KEEP_WITHIN ? at : undefined;
+}
 
 /**
- * Times in queue order (ascending), with the entries below -2^51 ms moved
- * to the doubles right below -2^51 and the entries above 2^51 ms moved to
- * the doubles that follow 2^51, both in the same order. Times in range do
- * not change, so the queue order does not change, and moved entries stay
- * out of range and move to the same times on the next read.
+ * Distinct times in ascending order, with the times beyond ±2^52 ms moved
+ * in the same order: the low ones to integers below -2^51 and the first
+ * kept time, the high ones to integers above 2^51 and the last kept time,
+ * `gap` apart. Kept times do not change. Moved times land within ±2^52 ms
+ * (while `gap` × their count stays under 2^51), so the next read keeps them.
  */
-function intoRange(sorted: number[]): number[] {
+function intoRange(sorted: number[], gap: number): number[] {
   let low = 0;
-  while (low < sorted.length && sorted[low]! < -QUEUE_TIME_LIMIT) low += 1;
+  while (low < sorted.length && sorted[low]! < -KEEP_WITHIN) low += 1;
   let high = sorted.length;
-  while (high > low && sorted[high - 1]! > QUEUE_TIME_LIMIT) high -= 1;
+  while (high > low && sorted[high - 1]! > KEEP_WITHIN) high -= 1;
   if (low === 0 && high === sorted.length) return sorted;
+  const kept = high > low;
   const out = sorted.slice();
-  justBelow(low, -QUEUE_TIME_LIMIT)!.forEach((t, i) => (out[i] = t));
-  let t = QUEUE_TIME_LIMIT;
-  for (let i = high; i < out.length; i++) out[i] = t = advance(t);
+  const bottom = Math.floor(kept ? Math.min(-MOVED_PAST, sorted[low]!) : -MOVED_PAST);
+  for (let i = low - 1; i >= 0; i--) out[i] = bottom - (low - i) * gap;
+  const top = Math.ceil(kept ? Math.max(MOVED_PAST, sorted[high - 1]!) : MOVED_PAST);
+  for (let i = high; i < out.length; i++) out[i] = top + (i - high + 1) * gap;
   return out;
 }
 

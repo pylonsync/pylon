@@ -884,6 +884,36 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(next.map(\.queuedAt), pending.map(\.queuedAt))
     }
 
+    /// Parity with "an untimed entry between two far-out stored times keeps
+    /// its place" and "moved queue times stay when earlier entries leave".
+    func testMovedQueueTimesKeepOrderAndStay() async throws {
+        let keep = MutationQueue.keepWithin
+        let between = await readBack([keep + 10, nil, keep + 20])
+        XCTAssertEqual(between.map(\.id), ["mut_zzz", "mut_zz", "mut_z"])
+
+        var entries: [PendingMutation] = []
+        for (id, at) in [("p", keep + 1), ("q", keep + 2), ("r", keep + 3)] {
+            var e = stored(id)
+            e.queuedAt = at
+            entries.append(e)
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let first = MutationQueue()
+        await first.attachPersistence(disk)
+        await first.hydrate()
+        _ = await first.add(change("after"))
+        let saved = await disk.stored
+        let time = saved.first { $0.id == "r" }!.queuedAt
+        let rest = GatedSnapshotStore(saved.filter { $0.id != "p" && $0.id != "q" })
+        await rest.release()
+        let second = MutationQueue()
+        await second.attachPersistence(rest)
+        await second.hydrate()
+        let r = await second.pending().first { $0.id == "r" }
+        XCTAssertEqual(r?.queuedAt, time)
+    }
+
     /// Parity with "queue times advance after a very large stored time".
     func testQueueTimesAdvanceAfterAVeryLargeStoredTime() async throws {
         var big = stored("big")

@@ -171,31 +171,31 @@ public actor MutationQueue {
         return at
     }
 
-    /// Queue times beyond ±2^51 ms come from a clock far off or from bad
-    /// data. Near the largest double, later times cannot be told apart.
-    static let queueTimeLimit: Double = 2_251_799_813_685_248 // 2^51
+    /// Queue times within ±2^52 ms keep their value. Larger ones come from
+    /// a clock far off or from bad data: near the largest double, later
+    /// times cannot be told apart. Moved times go past ±2^51 ms, so they
+    /// stay after every normal time. Mirrors the TS constants.
+    static let keepWithin: Double = 4_503_599_627_370_496 // 2^52
+    static let movedPast: Double = 2_251_799_813_685_248 // 2^51
 
-    /// Times in queue order (ascending), with the entries below -2^51 ms
-    /// moved to the doubles right below -2^51 and the entries above 2^51 ms
-    /// moved to the doubles that follow 2^51, both in the same order. Times
-    /// in range do not change, and moved entries stay out of range and move
-    /// to the same times on the next read. Mirrors the TS `intoRange`.
-    static func intoRange(_ sorted: [Double]) -> [Double] {
+    /// Distinct times in ascending order, with the times beyond ±2^52 ms
+    /// moved in the same order: the low ones to integers below -2^51 and
+    /// the first kept time, the high ones to integers above 2^51 and the
+    /// last kept time, `gap` apart. Kept times do not change. Moved times
+    /// land within ±2^52 ms, so the next read keeps them. Mirrors the TS
+    /// `intoRange`.
+    static func intoRange(_ sorted: [Double], gap: Double) -> [Double] {
         var low = 0
-        while low < sorted.count, sorted[low] < -queueTimeLimit { low += 1 }
+        while low < sorted.count, sorted[low] < -keepWithin { low += 1 }
         var high = sorted.count
-        while high > low, sorted[high - 1] > queueTimeLimit { high -= 1 }
+        while high > low, sorted[high - 1] > keepWithin { high -= 1 }
+        if low == 0, high == sorted.count { return sorted }
+        let kept = high > low
         var out = sorted
-        var t = -queueTimeLimit
-        for i in stride(from: low - 1, through: 0, by: -1) {
-            t = t.nextDown
-            out[i] = t
-        }
-        t = queueTimeLimit
-        for i in high..<out.count {
-            t = advance(t)
-            out[i] = t
-        }
+        let bottom = (kept ? min(-movedPast, sorted[low]) : -movedPast).rounded(.down)
+        for i in 0..<low { out[i] = bottom - Double(low - i) * gap }
+        let top = (kept ? max(movedPast, sorted[high - 1]) : movedPast).rounded(.up)
+        for i in high..<out.count { out[i] = top + Double(i - high + 1) * gap }
         return out
     }
 
@@ -307,15 +307,18 @@ public actor MutationQueue {
         older = older.enumerated()
             .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
             .map(\.element)
+        // Far-out times move into range; equal times stay equal.
+        let distinct = Array(Set(older.map { $0.queuedAt! })).sorted()
+        let moved = Dictionary(uniqueKeysWithValues: zip(distinct, Self.intoRange(distinct, gap: 1)))
+        for i in older.indices where moved[older[i].queuedAt!] != older[i].queuedAt {
+            older[i].queuedAt = moved[older[i].queuedAt!]
+            mark(older[i].id, older[i])
+        }
         for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
             older[i].queuedAt = Self.advance(older[i - 1].queuedAt!)
             mark(older[i].id, older[i])
         }
-        let inRange = Self.intoRange(older.map { $0.queuedAt! })
-        for i in older.indices where older[i].queuedAt != inRange[i] {
-            older[i].queuedAt = inRange[i]
-            mark(older[i].id, older[i])
-        }
+
         let latest = older.last?.queuedAt ?? 0
         // Entries added this run before or during the read follow, in the
         // order they were added. Each gets a time after the one before it

@@ -1376,3 +1376,71 @@ test("a write after a stored time near 2^53 reads back in order", async () => {
   await reloaded.hydrate();
   expect(reloaded.pending().map((m) => m.id)).toEqual(["z", "a"]);
 });
+
+const KEEP = 2 ** 52;
+
+test("an untimed entry between two far-out stored times keeps its place", async () => {
+  const disk = mapStore();
+  disk.stored.set("before", { id: "before", change: change("before"), status: "pending", queuedAt: KEEP + 10 });
+  disk.stored.set("zlegacy", { id: "zlegacy", change: change("zlegacy"), status: "pending" });
+  disk.stored.set("after", { id: "after", change: change("after"), status: "pending", queuedAt: KEEP + 20 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["before", "zlegacy", "after"]);
+});
+
+test("moved queue times stay when earlier entries leave", async () => {
+  const disk = mapStore();
+  for (const [id, at] of [["p", KEEP + 1], ["q", KEEP + 2], ["r", KEEP + 3]] as const) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", queuedAt: at });
+  }
+  const leader = new MutationQueue(disk.store);
+  await leader.hydrate();
+  await leader.saved();
+  const saved = disk.stored.get("r")!.queuedAt;
+  disk.stored.delete("p");
+  disk.stored.delete("q");
+  const follower = new MutationQueue();
+  follower.mirror([...disk.stored.values()]);
+  expect(follower.pending().find((m) => m.id === "r")!.queuedAt).toBe(saved);
+});
+
+test("a stored time wins over a live entry's time changed by something else", async () => {
+  const disk = mapStore();
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("a"), op_id: "a" }, undefined, null, true);
+  queue.stampPendingOwner("user_1");
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 7 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: 8 });
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b"]);
+});
+
+test("stored and live writes at the same large time go in op id order", async () => {
+  const disk = mapStore();
+  const at = 2 ** 51 + 100;
+  const z: PendingMutation = { id: "z", change: change("z"), status: "pending", queuedAt: at };
+  // The stored queue holds only `z`; `a` is this run's write.
+  const queue = new MutationQueue({ ...disk.store, loadAll: async () => [{ ...z }] });
+  queue.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, at, undefined, at);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "z"]);
+});
+
+test("untimed entries with the largest creation time keep their stored order", async () => {
+  const disk = mapStore();
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: Number.MAX_VALUE });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: Number.MAX_VALUE });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "a"]);
+});
+
+test("a forwarded queue time out of range gets this queue's next time", () => {
+  const queue = new MutationQueue();
+  const first = queue.add({ ...change("first"), op_id: "z_first" });
+  queue.add({ ...change("huge"), op_id: "a_huge" }, undefined, undefined, undefined, 1, undefined, Number.MAX_VALUE);
+  const next = queue.add({ ...change("next"), op_id: "a_next" });
+  expect(queue.pending().map((m) => m.id)).toEqual([first, "a_huge", next]);
+  expect(queue.pending().every((m) => Math.abs(m.queuedAt!) <= KEEP)).toBe(true);
+});
