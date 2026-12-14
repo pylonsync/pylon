@@ -2951,7 +2951,11 @@ export class SyncEngine {
       // check below can skip it. A follower's pullInner is a no-op.
       void this.opQueue
         .enqueue("live-catch-up", async () => {
-          if (current()) await this.pullInner();
+          if (!current()) return;
+          await this.pullInner();
+          // Like `pull()`: a pull that rebuilt the replica (a 410) cleared
+          // the initial-sync signal.
+          if (this.isMultiTabLeader) this.markInitialSyncSettled();
         })
         .catch(() => {});
       this.scheduleLiveCatchUp(generation);
@@ -3991,30 +3995,29 @@ export class SyncEngine {
     // In the background the pending entities wait for `enterForeground`.
     if (!this.running || this.suspended || this.pendingReconcile.size === 0) return;
     const epoch = this.pendingReconcileEpoch;
-    const entities = [...this.pendingReconcile.keys()];
-    this.pendingReconcile.clear();
     this.lastPendingReconcileAt = Date.now();
+    // The entities stay pending until this runs, so a reconcile that runs
+    // first and clears one (a success, or a failure that would repeat)
+    // removes it from this one.
+    let taken: string[] = [];
     let skipped: string[];
     try {
       // Queued like any reconcile, and dropped if stop() or resetReplica()
       // ran while it waited.
       const result = await this.opQueue.enqueue(`reconcile-pending:${epoch}:${Date.now()}`, async () => {
         if (epoch !== this.pendingReconcileEpoch || !this.running) return null;
-        // The app went to the background while this waited.
-        if (this.suspended) return "suspended" as const;
-        return this.reconcileInner(entities);
+        // The app went to the background while this waited: the entities
+        // wait for `enterForeground`.
+        if (this.suspended) return null;
+        taken = [...this.pendingReconcile.keys()];
+        this.pendingReconcile.clear();
+        if (taken.length === 0) return null;
+        return this.reconcileInner(taken);
       });
       if (result === null) return;
-      if (result === "suspended") {
-        // `enterForeground` runs them.
-        for (const e of entities) {
-          if (!this.pendingReconcile.has(e)) this.pendingReconcile.set(e, ++this.pendingReconcileSeq);
-        }
-        return;
-      }
       skipped = result.skipped;
     } catch {
-      skipped = entities;
+      skipped = taken;
     }
     if (epoch !== this.pendingReconcileEpoch) return;
     for (const e of skipped) {

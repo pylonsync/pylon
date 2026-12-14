@@ -74,6 +74,17 @@ final class ConnectionFenceTests: XCTestCase {
             for w in waiters { w.resume() }
         }
         var listFailuresLeft: Int { listFailures.count }
+        /// While set, a read of Note waits for `openNote()`.
+        private var noteGated = false
+        private var noteWaiters: [CheckedContinuation<Void, Never>] = []
+        func gateNote() { noteGated = true }
+        func openNote() {
+            noteGated = false
+            let waiters = noteWaiters
+            noteWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+        var noteReads: Int { paths.filter { $0 == "/api/entities/Note/cursor" }.count }
         var listReads: Int { paths.filter { $0 == "/api/entities/Todo/cursor" }.count }
 
         func handle(_ req: URLRequest) async throws -> (Int, Data) {
@@ -113,6 +124,9 @@ final class ConnectionFenceTests: XCTestCase {
                     await hook()
                 }
                 return (200, data)
+            case "/api/entities/Note/cursor":
+                if noteGated { await withCheckedContinuation { noteWaiters.append($0) } }
+                return (200, Data(#"{"data":[],"next_cursor":null,"has_more":false}"#.utf8))
             case "/api/entities/Todo/cursor":
                 if listGated { await withCheckedContinuation { listWaiters.append($0) } }
                 if !listFailures.isEmpty {
@@ -507,6 +521,27 @@ final class ConnectionFenceTests: XCTestCase {
         try await settle(400)
         let after = await server.listReads
         XCTAssertEqual(after, before + 2)
+        await engine.stop()
+    }
+
+    /// A retry that came due during a sweep of another entity runs when
+    /// that sweep ends, at the same backoff: 250 ms again would be 500 ms.
+    func testARetryDueDuringASweepRunsWhenItEnds() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList()
+        await engine.reconcile(["Todo"])
+        await server.gateNote()
+        let sweep = Task { await engine.reconcile(["Note"]) }
+        try await waitUntil("the Note read") { await server.noteReads == 1 }
+        // The retry (250 ms) comes due while the Note read waits.
+        try await settle(400)
+        await server.share("shared")
+        let openedAt = Date()
+        await server.openNote()
+        await sweep.value
+        try await waitUntil("the shared row") { await self.row(engine, "shared") }
+        XCTAssertLessThan(Date().timeIntervalSince(openedAt), 0.35)
         await engine.stop()
     }
 

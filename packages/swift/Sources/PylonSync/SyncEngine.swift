@@ -292,6 +292,8 @@ public actor SyncEngine {
     private var failedReconcile: Set<String> = []
     private var reconcileRetryTask: Task<Void, Never>?
     private var reconcileRetries = 0
+    /// The retry timer fired during a sweep. The sweep's end runs it.
+    private var reconcileRetryDue = false
     private static let reconcileRetryBaseMs: UInt64 = 250
     private static let reconcileRetryMaxMs: UInt64 = 300_000
     /// Requests that arrived while a reconcile was running. Drained by the
@@ -982,10 +984,18 @@ public actor SyncEngine {
             reconcileRetryTask?.cancel()
             reconcileRetryTask = nil
             reconcileRetries = 0
+            reconcileRetryDue = false
             return
         }
         // In the background the failed entities wait for `enterForeground`.
         guard isLive, reconcileRetryTask == nil else { return }
+        // The retry came due during a sweep: run it now, at the same
+        // backoff. Only a failed fetch raises it.
+        if reconcileRetryDue {
+            reconcileRetryDue = false
+            reconcileRetryTask = Task { [weak self] in await self?.retryFailedReconcile() }
+            return
+        }
         reconcileRetries += 1
         let exponent = UInt64(min(reconcileRetries - 1, 20))
         let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
@@ -998,9 +1008,14 @@ public actor SyncEngine {
 
     private func retryFailedReconcile() async {
         reconcileRetryTask = nil
-        // A sweep in flight schedules the retry when it ends; joining it
-        // would fetch after it even if the app went to the background.
-        guard isLive, !failedReconcile.isEmpty, !reconcileInFlight else { return }
+        guard isLive, !failedReconcile.isEmpty else { return }
+        // A sweep in flight runs the retry when it ends (see
+        // `scheduleReconcileRetry`); joining it would fetch after it even
+        // if the app went to the background.
+        if reconcileInFlight {
+            reconcileRetryDue = true
+            return
+        }
         await reconcile(Array(failedReconcile))
     }
 
@@ -1023,6 +1038,7 @@ public actor SyncEngine {
         reconcileRetryTask = nil
         failedReconcile = []
         reconcileRetries = 0
+        reconcileRetryDue = false
     }
 
     /// One per reconcile fetch in flight: the ids of the entity's rows that

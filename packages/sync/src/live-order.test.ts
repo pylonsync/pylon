@@ -257,3 +257,36 @@ test("an interval of 0 turns the periodic pull off", async () => {
   await env.flush(150);
   expect(pulls()).toBe(0);
 });
+
+test("a retry queued behind a reconcile that fails with a 400 does not run", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Doc/cursor")) {
+      reads += 1;
+      if (reads === 1) return new Response('{"error":{"code":"DOWN","message":"no"}}', { status: 503 });
+      // The explicit reconcile's 400 lands after the retry came due.
+      await new Promise((r) => setTimeout(r, 400));
+      return new Response('{"error":{"code":"BAD","message":"no"}}', { status: 400 });
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  await env.engine.reconcile(["Doc"]);
+  await env.engine.reconcile(["Doc"]);
+  await env.flush(1_400);
+  expect(reads).toBe(2);
+});
+
+test("a periodic pull that rebuilt the replica settles the initial sync", async () => {
+  env = await connected({ ordered: true, liveCatchUpIntervalMs: 60 });
+  expect(env.engine.isInitialSyncSettled()).toBe(true);
+  env.server.primeNextPullStatus(410);
+  await env.flush(400);
+  expect(env.engine.isSynced()).toBe(true);
+  expect(env.engine.isInitialSyncSettled()).toBe(true);
+});
