@@ -954,7 +954,9 @@ function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[]
   // outside the queue applies before it, so `departed` is the latest of
   // the leaving writes with a lower seq.
   const left = ws.filter((w) => w.queued && gone(w));
-  if (left.length === 0) return ws.filter((w) => !gone(w));
+  // Without queued writes leaving, or without writes outside the queue,
+  // the rest stay in order.
+  if (left.length === 0 || ws.every((w) => w.queued)) return ws.filter((w) => !gone(w));
   const bySeq = left.map((w, rank) => ({ seq: w.seq, rank })).sort((a, b) => a.seq - b.seq);
   const latestUpTo: number[] = [];
   bySeq.forEach((q, k) => latestUpTo.push(Math.max(q.rank, k > 0 ? latestUpTo[k - 1]! : -1)));

@@ -295,7 +295,9 @@ public final class LocalStore: @unchecked Sendable {
         // before a write outside the queue applies before it, so `departed`
         // is the latest of the leaving writes with a lower seq.
         let left = ws.filter { $0.queued && gone($0) }
-        if left.isEmpty { return ws.filter { !gone($0) } }
+        // Without queued writes leaving, or without writes outside the
+        // queue, the rest stay in order.
+        if left.isEmpty || ws.allSatisfy(\.queued) { return ws.filter { !gone($0) } }
         let bySeq = left.enumerated().map { (seq: $0.element.seq, rank: $0.offset) }.sorted { $0.seq < $1.seq }
         var latestUpTo: [Int] = []
         latestUpTo.reserveCapacity(bySeq.count)
