@@ -554,3 +554,55 @@ test("time the device slept counts toward a retry's delay", async () => {
   await until(() => reads === 2, 2_000);
   expect(realNow() - wokeAt).toBeLessThan(300);
 });
+
+test("a device time set forward and back does not stop the retries", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Gamma/cursor")) {
+      reads += 1;
+      return Promise.resolve(new Response('{"data":[],"next_cursor":null,"has_more":false}', { status: 200 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  const realNow = Date.now;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+    Date.now = realNow;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  // The hint reads the clock while the device's time is an hour ahead.
+  Date.now = () => realNow() + 3_600_000;
+  engine.queuePendingReconcile(["Gamma"]);
+  Date.now = realNow;
+  await until(() => reads === 1, 2_000);
+});
+
+test("hints every 2 ms keep the fetches a second apart", async () => {
+  env = await connected({ ordered: true });
+  const fetchedAt: number[] = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Gamma/cursor")) {
+      fetchedAt.push(performance.now());
+      return Promise.resolve(new Response('{"data":[],"next_cursor":null,"has_more":false}', { status: 200 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  const started = performance.now();
+  while (performance.now() - started < 2_400) {
+    engine.queuePendingReconcile(["Gamma"]);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  expect(fetchedAt.length).toBeGreaterThanOrEqual(2);
+  for (let i = 1; i < fetchedAt.length; i++) {
+    expect(fetchedAt[i]! - fetchedAt[i - 1]!).toBeGreaterThanOrEqual(995);
+  }
+});

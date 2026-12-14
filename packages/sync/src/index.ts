@@ -407,20 +407,31 @@ function perfNow(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
-/** The `monotonicMs` clock's last reading of each source. */
-const retryClock = { value: 0, wall: Date.now(), perf: perfNow() };
+/** The `monotonicMs` clock: elapsed time is read from these reference
+ *  readings, so rounding does not add up across calls. */
+const retryClock = { base: 0, wall0: Date.now(), perf0: perfNow(), last: 0 };
 
-/** Milliseconds on a clock that only moves forward. Each call advances it
- *  by the larger step of `Date.now()` and `performance.now()`: the first
- *  counts time the device slept (some browsers pause the second), the
- *  second keeps going when the device's time is set back. */
+/** Milliseconds on a clock that only moves forward. It counts the larger
+ *  elapsed time of `Date.now()` and `performance.now()` since its
+ *  reference readings: the first counts time the device slept (some
+ *  browsers pause the second). When the device's time is set back by more
+ *  than a second (below the other clock, or below this clock's last
+ *  reading after a jump forward), it keeps its value and starts again
+ *  from new readings. */
 function monotonicMs(): number {
   const wall = Date.now();
   const perf = perfNow();
-  retryClock.value += Math.max(wall - retryClock.wall, perf - retryClock.perf, 0);
-  retryClock.wall = wall;
-  retryClock.perf = perf;
-  return retryClock.value;
+  const wallElapsed = wall - retryClock.wall0;
+  const perfElapsed = perf - retryClock.perf0;
+  const value = retryClock.base + Math.max(wallElapsed, perfElapsed);
+  if (wallElapsed < perfElapsed - 1_000 || value < retryClock.last - 1_000) {
+    retryClock.base = retryClock.last;
+    retryClock.wall0 = wall;
+    retryClock.perf0 = perf;
+    return retryClock.last;
+  }
+  retryClock.last = Math.max(retryClock.last, value);
+  return retryClock.last;
 }
 
 export class SyncEngine {
