@@ -436,6 +436,22 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "draft")
     }
 
+    /// Parity with "removing many queued writes from a row with many
+    /// optimistic writes stays fast".
+    func testRemovingManyQueuedWritesStaysFast() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["u": .int(-1)])
+        for i in 0..<500 { store.optimisticUpdate("Note", id: "n1", ["u": .int(Int64(i))]) }
+        for i in 0..<500 {
+            store.applyPendingWrite(
+                opId: "op_\(i)", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["q": .int(Int64(i))]),
+                queuedAt: Double(i), restored: true)
+        }
+        let started = Date()
+        for i in 0..<500 { store.dropWrite("Note", id: "n1", opId: "op_\(i)") }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
     /// Parity with "many optimistic updates to one row stay fast".
     func testManyOptimisticUpdatesToOneRowStayFast() {
         let store = LocalStore()

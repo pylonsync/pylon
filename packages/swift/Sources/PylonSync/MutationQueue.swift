@@ -203,15 +203,24 @@ public actor MutationQueue {
     /// `stepped` (strictly increasing, after `latest`) fitted below `next`:
     /// the longest prefix below it is kept, and the rest are spread evenly
     /// between that prefix and `next`. When that gap does not hold strictly
-    /// increasing values, the whole run is spread; when that does not fit
-    /// either, `stepped` is returned unchanged. Mirrors the TS `fitBelow`.
+    /// increasing values, the longest shorter prefix that leaves room for the
+    /// rest is kept; when no prefix does, `stepped` is returned unchanged.
+    /// Mirrors the TS `fitBelow`.
     static func fitBelow(_ stepped: [Double], latest: Double?, next: Double) -> [Double] {
         var keep = 0
         while keep < stepped.count, stepped[keep] < next { keep += 1 }
         if keep == stepped.count { return stepped }
-        return spread(stepped, keep: keep, latest: latest, next: next)
-            ?? spread(stepped, keep: 0, latest: latest, next: next)
-            ?? stepped
+        if let best = spread(stepped, keep: keep, latest: latest, next: next) { return best }
+        // The longest shorter prefix that leaves room for the rest. `lo`
+        // only moves to a prefix that fits.
+        guard spread(stepped, keep: 0, latest: latest, next: next) != nil else { return stepped }
+        var lo = 0
+        var hi = keep - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if spread(stepped, keep: mid, latest: latest, next: next) != nil { lo = mid } else { hi = mid - 1 }
+        }
+        return spread(stepped, keep: lo, latest: latest, next: next)!
     }
 
     /// The first `keep` of `stepped`, then the rest spread evenly below

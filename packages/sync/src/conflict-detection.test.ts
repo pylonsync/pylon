@@ -1106,6 +1106,21 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(shown).toEqual({ id: "n1", title: "draft" });
   });
 
+  test("removing many queued writes from a row with many optimistic writes stays fast", () => {
+    const store = new LocalStore();
+    store.optimisticInsertWithId("Note", "n1", { u: -1 });
+    for (let i = 0; i < 1000; i++) store.optimisticUpdate("Note", "n1", { u: i });
+    for (let i = 0; i < 1000; i++) {
+      store.applyPendingWrite(
+        { id: `op_${i}`, change: { entity: "Note", row_id: "n1", kind: "update", data: { q: i } }, queuedAt: i },
+        true,
+      );
+    }
+    const started = performance.now();
+    for (let i = 0; i < 1000; i++) store.dropWrite("Note", "n1", `op_${i}`);
+    expect(performance.now() - started).toBeLessThan(400);
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });

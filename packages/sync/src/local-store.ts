@@ -852,14 +852,34 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
   const queued = ws.filter((w) => w.queued).sort((a, b) => queueOrder(a.at, a.opId, b.at, b.opId));
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
   if (unqueued.length === 0) return queued;
-  // How many queued writes go before each write outside the queue.
+  // How many queued writes go before each write outside the queue: past
+  // every restored one and every one applied before it, but not past the
+  // first one applied after it.
+  let afterRestored = 0;
+  queued.forEach((q, i) => {
+    if (q.restored) afterRestored = i + 1;
+  });
+  const bySeq = queued
+    .map((q, i) => ({ seq: q.seq, i, restored: q.restored }))
+    .filter((q) => !q.restored)
+    .sort((a, b) => a.seq - b.seq);
+  // Largest position among the first k by seq; smallest among the rest.
+  const maxUpTo: number[] = [];
+  bySeq.forEach((q, k) => maxUpTo.push(Math.max(q.i, k > 0 ? maxUpTo[k - 1]! : -1)));
+  const minFrom: number[] = new Array(bySeq.length);
+  for (let k = bySeq.length - 1; k >= 0; k--) {
+    minFrom[k] = Math.min(bySeq[k]!.i, k + 1 < bySeq.length ? minFrom[k + 1]! : queued.length);
+  }
   const before = unqueued.map((u) => {
-    let after = 0;
-    let bound = queued.length;
-    queued.forEach((q, i) => {
-      if (q.restored || q.seq < u.seq) after = i + 1;
-      else if (bound === queued.length) bound = i;
-    });
+    let lo = 0;
+    let hi = bySeq.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (bySeq[mid]!.seq < u.seq) lo = mid + 1;
+      else hi = mid;
+    }
+    const after = Math.max(afterRestored, lo > 0 ? maxUpTo[lo - 1]! + 1 : 0);
+    const bound = lo < bySeq.length ? minFrom[lo]! : queued.length;
     return Math.min(after, bound);
   });
   const out: LocalWrite[] = [];

@@ -1245,14 +1245,26 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
  * `stepped` (strictly increasing, after `latest`) fitted below `next`: the
  * longest prefix below it is kept, and the rest are spread evenly between
  * that prefix and `next`. When that gap does not hold strictly increasing
- * values, the whole run is spread; when that does not fit either,
- * `stepped` is returned unchanged.
+ * values, the longest shorter prefix that leaves room for the rest is
+ * kept; when no prefix does, `stepped` is returned unchanged.
  */
 function fitBelow(stepped: number[], latest: number | undefined, next: number): number[] {
   let keep = 0;
   while (keep < stepped.length && stepped[keep]! < next) keep += 1;
   if (keep === stepped.length) return stepped;
-  return spread(stepped, keep, latest, next) ?? spread(stepped, 0, latest, next) ?? stepped;
+  const best = spread(stepped, keep, latest, next);
+  if (best) return best;
+  // The longest shorter prefix that leaves room for the rest. `lo` only
+  // moves to a prefix that fits.
+  if (!spread(stepped, 0, latest, next)) return stepped;
+  let lo = 0;
+  let hi = keep - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (spread(stepped, mid, latest, next)) lo = mid;
+    else hi = mid - 1;
+  }
+  return spread(stepped, lo, latest, next)!;
 }
 
 /** The first `keep` of `stepped`, then the rest spread evenly below

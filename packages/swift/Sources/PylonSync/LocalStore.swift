@@ -245,20 +245,34 @@ public final class LocalStore: @unchecked Sendable {
         let queued = ws.filter(\.queued).sorted { ($0.at, $0.opId) < ($1.at, $1.opId) }
         let unqueued = ws.filter { !$0.queued }.sorted { $0.seq < $1.seq }
         if unqueued.isEmpty { return queued }
+        // How many queued writes go before each write outside the queue:
+        // past every restored one and every one applied before it, but not
+        // past the first one applied after it.
+        let afterRestored = (queued.lastIndex { $0.restored } ?? -1) + 1
+        let bySeq = queued.enumerated().filter { !$0.element.restored }
+            .map { (seq: $0.element.seq, i: $0.offset) }
+            .sorted { $0.seq < $1.seq }
+        // Largest position among the first k by seq; smallest among the rest.
+        var maxUpTo: [Int] = []
+        maxUpTo.reserveCapacity(bySeq.count)
+        for (k, q) in bySeq.enumerated() { maxUpTo.append(max(q.i, k > 0 ? maxUpTo[k - 1] : -1)) }
+        var minFrom = [Int](repeating: queued.count, count: bySeq.count)
+        for k in stride(from: bySeq.count - 1, through: 0, by: -1) {
+            minFrom[k] = min(bySeq[k].i, k + 1 < bySeq.count ? minFrom[k + 1] : queued.count)
+        }
         var out: [LocalWrite] = []
         out.reserveCapacity(ws.count)
         var q = 0
         var floor = 0
         for u in unqueued {
-            var after = 0
-            var bound = queued.count
-            for (i, w) in queued.enumerated() {
-                if w.restored || w.seq < u.seq {
-                    after = i + 1
-                } else if bound == queued.count {
-                    bound = i
-                }
+            var lo = 0
+            var hi = bySeq.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if bySeq[mid].seq < u.seq { lo = mid + 1 } else { hi = mid }
             }
+            let after = max(afterRestored, lo > 0 ? maxUpTo[lo - 1] + 1 : 0)
+            let bound = lo < bySeq.count ? minFrom[lo] : queued.count
             floor = max(floor, min(after, bound))
             while q < floor { out.append(queued[q]); q += 1 }
             out.append(u)

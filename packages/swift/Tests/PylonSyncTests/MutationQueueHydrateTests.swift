@@ -788,6 +788,9 @@ final class MutationQueueHydrateTests: XCTestCase {
         let five = MutationQueue.legacyTimes([t, nil, nil, nil, nil, nil, t + 0.002])
         XCTAssertEqual(five, five.sorted())
         XCTAssertEqual(Set(five).count, 7)
+        // Parity with "legacy entries keep the creation times that leave room
+        // for the rest": a fitting prefix keeps its stepped times.
+        XCTAssertEqual(MutationQueue.fitBelow([100, t, t + 0.001], latest: nil, next: t + 0.002).first, 100)
     }
 
     /// Parity with "readers see the stored queue applied all at once".

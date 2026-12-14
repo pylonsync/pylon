@@ -1181,3 +1181,18 @@ test("legacy entries spread over the whole gap when the rest do not fit", async 
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["before", "l1", "l2", "l3", "l4", "l5", "after"]);
 });
+
+test("legacy entries keep the creation times that leave room for the rest", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("l0", { id: "l0", change: change("l0"), status: "pending", createdAt: t - 500 });
+  for (const id of ["l1", "l2", "l3", "l4", "l5"]) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: t });
+  }
+  disk.stored.set("after", { id: "after", change: change("after"), status: "pending", queuedAt: t + 0.001 });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, t - 600, undefined, t - 600);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["live", "l0", "l1", "l2", "l3", "l4", "l5", "after"]);
+  expect(queue.get("l0")!.queuedAt).toBe(t - 500);
+});
