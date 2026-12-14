@@ -1390,9 +1390,9 @@ class TieIndex {
    * Times for the run `ids` that keep its stored order: the longest prefix
    * that can take `latest`, the longest suffix that can take `next`, and
    * the entries between them in the fewest runs of increasing ids, each
-   * run on one of the doubles right below `next`. Null when those doubles
-   * are not all above `latest`, or a run does not sort before the stored
-   * entries after it with the same time.
+   * run on the highest double below the next run's time where it sorts
+   * before the later stored entries with that time. Null when those
+   * doubles are not all above `latest`.
    */
   share(ids: string[], from: number, latest: number | undefined, next: number): number[] | null {
     const k = this.suffixFrom(ids, 0, from, next);
@@ -1404,13 +1404,17 @@ class TieIndex {
     const middle: number[] = new Array(k - p);
     let t = next;
     for (let r = starts.length - 1; r >= 0; r--) {
-      t = nextDown(t);
       const end = r + 1 < starts.length ? starts[r + 1]! : k;
-      const below = this.lowestFrom(t, from);
-      if (below !== undefined && !(ids[end - 1]! < below)) return null;
+      // The highest free double below the last one used where the run
+      // sorts before the later stored entries with that time.
+      for (;;) {
+        t = nextDown(t);
+        if (!Number.isFinite(t) || (latest !== undefined && !(t > latest))) return null;
+        const below = this.lowestFrom(t, from);
+        if (below === undefined || ids[end - 1]! < below) break;
+      }
       for (let i = starts[r]!; i < end; i++) middle[i - p] = t;
     }
-    if (starts.length > 0 && latest !== undefined && !(t > latest)) return null;
     return [...ids.slice(0, p).map(() => latest!), ...middle, ...ids.slice(k).map(() => next)];
   }
 

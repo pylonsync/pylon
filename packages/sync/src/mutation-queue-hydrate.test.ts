@@ -1777,3 +1777,20 @@ test("untimed writes with increasing ids share a time between their neighbours",
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["z", "b", "c", "a"]);
 });
+
+test("a legacy run takes a lower free time when the highest one is taken", async () => {
+  const disk = mapStore();
+  const u = Number.EPSILON;
+  disk.stored.set("e", { id: "e", change: change("e"), status: "pending", queuedAt: 1 });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending" });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending" });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1 + 3 * u });
+  disk.stored.set("aa", { id: "aa", change: change("aa"), status: "pending", queuedAt: 1 + 2 * u });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("b"));
+  expect(ids.indexOf("b")).toBeLessThan(ids.indexOf("c"));
+  expect(ids.indexOf("c")).toBeLessThan(ids.indexOf("a"));
+});

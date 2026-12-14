@@ -266,30 +266,38 @@ public final class LocalStore: @unchecked Sendable {
         // past every one applied before it; past every restored one, but
         // not past the first one applied after it.
         let afterRestored = (queued.lastIndex { $0.restored } ?? -1) + 1
-        let bySeq = queued.enumerated().filter { !$0.element.restored }
-            .map { (seq: $0.element.seq, i: $0.offset) }
+        let bySeq = queued.enumerated()
+            .map { (seq: $0.element.seq, i: $0.offset, restored: $0.element.restored) }
             .sorted { $0.seq < $1.seq }
-        // Largest position among the first k by seq; smallest among the rest.
+        let notRestored = bySeq.filter { !$0.restored }
+        // Largest position among the first k queued writes by seq; smallest
+        // among the writes from k on that are not restored.
         var maxUpTo: [Int] = []
         maxUpTo.reserveCapacity(bySeq.count)
         for (k, q) in bySeq.enumerated() { maxUpTo.append(max(q.i, k > 0 ? maxUpTo[k - 1] : -1)) }
-        var minFrom = [Int](repeating: queued.count, count: bySeq.count)
-        for k in stride(from: bySeq.count - 1, through: 0, by: -1) {
-            minFrom[k] = min(bySeq[k].i, k + 1 < bySeq.count ? minFrom[k + 1] : queued.count)
+        var minFrom = [Int](repeating: queued.count, count: notRestored.count)
+        for k in stride(from: notRestored.count - 1, through: 0, by: -1) {
+            minFrom[k] = min(notRestored[k].i, k + 1 < notRestored.count ? minFrom[k + 1] : queued.count)
+        }
+        // How many entries of `sorted` (ascending by seq) have a seq below `seq`.
+        func countBelow(_ sorted: [(seq: Int, i: Int, restored: Bool)], _ seq: Int) -> Int {
+            var lo = 0
+            var hi = sorted.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if sorted[mid].seq < seq { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
         }
         var out: [LocalWrite] = []
         out.reserveCapacity(ws.count)
         var q = 0
         var floor = 0
         for u in unqueued {
-            var lo = 0
-            var hi = bySeq.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if bySeq[mid].seq < u.seq { lo = mid + 1 } else { hi = mid }
-            }
-            let appliedBefore = lo > 0 ? maxUpTo[lo - 1] + 1 : 0
-            let bound = lo < bySeq.count ? minFrom[lo] : queued.count
+            let applied = countBelow(bySeq, u.seq)
+            let later = countBelow(notRestored, u.seq)
+            let appliedBefore = applied > 0 ? maxUpTo[applied - 1] + 1 : 0
+            let bound = later < notRestored.count ? minFrom[later] : queued.count
             floor = max(floor, max(appliedBefore, min(afterRestored, bound)))
             while q < floor { out.append(queued[q]); q += 1 }
             out.append(u)

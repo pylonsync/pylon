@@ -873,6 +873,18 @@ function applyWrite(row: Row | null, w: LocalWrite, id: string): Row | null {
   return { ...(row ?? {}), ...(w.data ?? {}), id };
 }
 
+/** How many entries of `sorted` (ascending by seq) have a seq below `seq`. */
+function countBelow(sorted: Array<{ seq: number }>, seq: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]!.seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * Queue order for held writes: by `at`; at the same time, writes with a
  * queue time by `opId` (as the mutation queue orders them), then untimed
@@ -905,27 +917,21 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
   queued.forEach((q, i) => {
     if (q.restored) afterRestored = i + 1;
   });
-  const bySeq = queued
-    .map((q, i) => ({ seq: q.seq, i, restored: q.restored }))
-    .filter((q) => !q.restored)
-    .sort((a, b) => a.seq - b.seq);
-  // Largest position among the first k by seq; smallest among the rest.
+  const bySeq = queued.map((q, i) => ({ seq: q.seq, i, restored: q.restored })).sort((a, b) => a.seq - b.seq);
+  const notRestored = bySeq.filter((q) => !q.restored);
+  // Largest position among the first k queued writes by seq; smallest
+  // among the writes from k on that are not restored.
   const maxUpTo: number[] = [];
   bySeq.forEach((q, k) => maxUpTo.push(Math.max(q.i, k > 0 ? maxUpTo[k - 1]! : -1)));
-  const minFrom: number[] = new Array(bySeq.length);
-  for (let k = bySeq.length - 1; k >= 0; k--) {
-    minFrom[k] = Math.min(bySeq[k]!.i, k + 1 < bySeq.length ? minFrom[k + 1]! : queued.length);
+  const minFrom: number[] = new Array(notRestored.length);
+  for (let k = notRestored.length - 1; k >= 0; k--) {
+    minFrom[k] = Math.min(notRestored[k]!.i, k + 1 < notRestored.length ? minFrom[k + 1]! : queued.length);
   }
   const before = unqueued.map((u) => {
-    let lo = 0;
-    let hi = bySeq.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (bySeq[mid]!.seq < u.seq) lo = mid + 1;
-      else hi = mid;
-    }
-    const appliedBefore = lo > 0 ? maxUpTo[lo - 1]! + 1 : 0;
-    const bound = lo < bySeq.length ? minFrom[lo]! : queued.length;
+    const applied = countBelow(bySeq, u.seq);
+    const later = countBelow(notRestored, u.seq);
+    const appliedBefore = applied > 0 ? maxUpTo[applied - 1]! + 1 : 0;
+    const bound = later < notRestored.length ? minFrom[later]! : queued.length;
     return Math.max(appliedBefore, Math.min(afterRestored, bound));
   });
   const out: LocalWrite[] = [];
