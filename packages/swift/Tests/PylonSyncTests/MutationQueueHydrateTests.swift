@@ -812,6 +812,15 @@ final class MutationQueueHydrateTests: XCTestCase {
         let near = MutationQueue.legacyTimes(Array(repeating: nil, count: 9000) + [t])
         XCTAssertEqual(near, near.sorted())
         XCTAssertEqual(Set(near).count, 9001)
+        // Parity with "a legacy run below a power of two stays after an
+        // earlier live write": the run uses the doubles right below it.
+        let pow2 = 2.0 * 1_099_511_627_776
+        let run = MutationQueue.fitBelow(Array(repeating: pow2, count: 3000), latest: nil, next: pow2)
+        XCTAssertGreaterThan(run[0], pow2 - 1)
+        XCTAssertLessThan(run[2999], pow2)
+        // Parity with "legacy entries before the lowest stored time get
+        // finite times".
+        XCTAssertTrue(MutationQueue.legacyTimes([nil, -Double.greatestFiniteMagnitude]).allSatisfy(\.isFinite))
     }
 
     /// Stored entries with equal times (saved that way by a build of this

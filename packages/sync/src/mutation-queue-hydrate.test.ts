@@ -1258,3 +1258,28 @@ test("a stored time that is not a number counts as missing", async () => {
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "bad"]);
   expect(queue.pending().every((m) => Number.isFinite(m.queuedAt))).toBe(true);
 });
+
+test("a legacy run below a power of two stays after an earlier live write", async () => {
+  const disk = mapStore();
+  const next = 2 ** 41;
+  for (let i = 0; i < 3000; i++) {
+    const id = `l${String(i).padStart(5, "0")}`;
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: next });
+  }
+  disk.stored.set("timed", { id: "timed", change: change("timed"), status: "pending", queuedAt: next });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, next - 1, undefined, next - 1);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids[0]).toBe("live");
+  expect(ids.at(-1)).toBe("timed");
+});
+
+test("legacy entries before the lowest stored time get finite times", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending" });
+  disk.stored.set("low", { id: "low", change: change("low"), status: "pending", queuedAt: -Number.MAX_VALUE });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().every((m) => Number.isFinite(m.queuedAt))).toBe(true);
+});

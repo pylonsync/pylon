@@ -1287,28 +1287,30 @@ function spread(stepped: number[], keep: number, latest: number | undefined, nex
 }
 
 /**
- * `count` strictly increasing times just below `next`: `next - j * u` for
- * j = count..1, with `u` the spacing of doubles over that range, so every
- * value is exact and distinct. Null when `next` is not finite.
+ * `count` strictly increasing times just below `next`: the `count`
+ * doubles right below it, the smallest gap possible. Null when they are
+ * not all finite.
  */
 function justBelow(count: number, next: number): number[] | null {
   if (!Number.isFinite(next)) return null;
-  let u = spacing(next);
-  for (let i = 0; i < 3; i++) u = Math.max(u, spacing(next - (count + 1) * u));
-  const out: number[] = [];
-  for (let j = count; j >= 1; j--) out.push(next - j * u);
-  for (let k = 1; k < out.length; k++) if (!(out[k]! > out[k - 1]!)) return null;
-  return out.length > 0 && out.at(-1)! < next ? out : null;
+  const out: number[] = new Array(count);
+  let t = next;
+  for (let j = count - 1; j >= 0; j--) {
+    t = nextDown(t);
+    if (!Number.isFinite(t)) return null;
+    out[j] = t;
+  }
+  return out;
 }
 
-/** The gap between `x` and the next double away from zero. */
-function spacing(x: number): number {
-  const a = Math.abs(x);
-  if (a === 0) return Number.MIN_VALUE;
-  const f = new Float64Array([a]);
+/** The largest double below `x` (finite, not NaN). */
+function nextDown(x: number): number {
+  if (x === 0) return -Number.MIN_VALUE;
+  const f = new Float64Array([x]);
   const bits = new BigUint64Array(f.buffer);
-  bits[0]! += 1n;
-  return f[0]! - a;
+  // Positive: one step toward zero; negative: one step away from it.
+  bits[0] = x > 0 ? bits[0]! - 1n : bits[0]! + 1n;
+  return f[0]!;
 }
 
 function spreadFrom(

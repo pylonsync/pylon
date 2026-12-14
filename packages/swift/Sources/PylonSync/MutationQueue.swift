@@ -233,17 +233,18 @@ public actor MutationQueue {
         return spreadFrom(stepped, keep: keep, from: from, above: from, next: next)
     }
 
-    /// `count` strictly increasing times just below `next`: `next - j * u`
-    /// for j = count...1, with `u` the spacing of doubles over that range,
-    /// so every value is exact and distinct. `nil` when `next` is not
-    /// finite. Mirrors the TS `justBelow`.
+    /// `count` strictly increasing times just below `next`: the `count`
+    /// doubles right below it, the smallest gap possible. `nil` when they
+    /// are not all finite. Mirrors the TS `justBelow`.
     private static func justBelow(_ count: Int, next: Double) -> [Double]? {
         guard next.isFinite else { return nil }
-        var u = next.magnitude.ulp
-        for _ in 0..<3 { u = max(u, (next - Double(count + 1) * u).magnitude.ulp) }
-        let out = stride(from: count, through: 1, by: -1).map { next - Double($0) * u }
-        for k in out.indices.dropFirst() where !(out[k] > out[k - 1]) { return nil }
-        guard let last = out.last, last < next else { return nil }
+        var out = [Double](repeating: 0, count: count)
+        var t = next
+        for j in stride(from: count - 1, through: 0, by: -1) {
+            t = t.nextDown
+            guard t.isFinite else { return nil }
+            out[j] = t
+        }
         return out
     }
 
