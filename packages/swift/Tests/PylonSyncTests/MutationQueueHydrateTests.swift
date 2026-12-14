@@ -820,7 +820,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let pending = await queue.pending()
-        XCTAssertEqual(Array(pending.map(\.id).suffix(2)), [a, b])
+        XCTAssertEqual(pending.map(\.id), ["huge", a, b])
         XCTAssertTrue(pending.allSatisfy { $0.queuedAt!.isFinite })
     }
 
@@ -828,26 +828,49 @@ final class MutationQueueHydrateTests: XCTestCase {
     /// in the same order.
     func testTiesNearTwoToThe53ReadBackInTheSameOrder() async throws {
         let m = 9_007_199_254_740_991.0
-        var entries: [PendingMutation] = []
-        for (i, at) in [m, m - 1, m - 1].enumerated() {
-            var e = stored("mut_\(i)")
-            e.queuedAt = at
-            entries.append(e)
+        let top = Double.greatestFiniteMagnitude
+        for times in [[m, m - 1, m - 1], [top, top.nextDown, top.nextDown]] {
+            var entries: [PendingMutation] = []
+            for (i, at) in times.enumerated() {
+                var e = stored("mut_\(i)")
+                e.queuedAt = at
+                entries.append(e)
+            }
+            let disk = GatedSnapshotStore(entries)
+            await disk.release()
+            let first = MutationQueue()
+            await first.attachPersistence(disk)
+            await first.hydrate()
+            let order = await first.pending().map(\.id)
+            let saved = await disk.stored
+            let again = GatedSnapshotStore(entries.map { e in saved.first { $0.id == e.id } ?? e })
+            await again.release()
+            let second = MutationQueue()
+            await second.attachPersistence(again)
+            await second.hydrate()
+            let reread = await second.pending().map(\.id)
+            XCTAssertEqual(reread, order, "\(times)")
         }
-        let disk = GatedSnapshotStore(entries)
+    }
+
+    /// Parity with "a read numbers a queue with far-out times again, in
+    /// order"; a write queued before the read stays after the stored one.
+    func testAReadNumbersAQueueWithFarOutTimesAgain() async throws {
+        var z = stored("z")
+        z.queuedAt = 1e100
+        let disk = GatedSnapshotStore([z])
         await disk.release()
-        let first = MutationQueue()
-        await first.attachPersistence(disk)
-        await first.hydrate()
-        let order = await first.pending().map(\.id)
-        let saved = await disk.stored
-        let again = GatedSnapshotStore(entries.map { e in saved.first { $0.id == e.id } ?? e })
-        await again.release()
-        let second = MutationQueue()
-        await second.attachPersistence(again)
-        await second.hydrate()
-        let reread = await second.pending().map(\.id)
-        XCTAssertEqual(reread, order)
+        let queue = MutationQueue()
+        let early = await queue.add(change("a"))
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let later = await queue.add(change("b"))
+        let pending = await queue.pending()
+        XCTAssertEqual(pending.map(\.id), ["z", early, later])
+        let times = pending.map { $0.queuedAt! }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(times).count, times.count)
+        XCTAssertTrue(times.allSatisfy { $0.magnitude < MutationQueue.rebaseAbove })
     }
 
     /// Parity with "queue times advance after a very large stored time".

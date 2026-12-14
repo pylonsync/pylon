@@ -1282,6 +1282,20 @@ test("legacy entries before the lowest stored time get finite times", async () =
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
   expect(queue.pending().every((m) => Number.isFinite(m.queuedAt))).toBe(true);
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "low"]);
+});
+
+test("a read numbers a queue with far-out times again, in order", async () => {
+  const disk = mapStore();
+  const far = 2 ** 51 + 2 ** 49;
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: far });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", queuedAt: far + 1 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const added = queue.add({ ...change("a"), op_id: "a" });
+  await queue.saved();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "y", added]);
+  for (const m of disk.stored.values()) expect(Math.abs(m.queuedAt!)).toBeLessThan(2 ** 51);
 });
 
 test("a legacy write fitted between stored entries stays after a live write just before the next", async () => {
@@ -1310,11 +1324,11 @@ test("queue times stay finite after the largest stored time", async () => {
   disk.stored.set("huge", { id: "huge", change: change("huge"), status: "pending", queuedAt: Number.MAX_VALUE });
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
-  queue.add({ ...change("a"), op_id: "mut_a" });
-  queue.add({ ...change("b"), op_id: "mut_b" });
+  queue.add({ ...change("a"), op_id: "a" });
+  queue.add({ ...change("b"), op_id: "b" });
   const times = queue.pending().map((m) => m.queuedAt!);
   expect(times.every((t) => Number.isFinite(t))).toBe(true);
-  expect(queue.pending().map((m) => m.id).slice(-2)).toEqual(["mut_a", "mut_b"]);
+  expect(queue.pending().map((m) => m.id)).toEqual(["huge", "a", "b"]);
 });
 
 test("a write after a stored time near 2^53 reads back in order", async () => {

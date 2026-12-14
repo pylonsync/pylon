@@ -522,7 +522,20 @@ export class MutationQueue {
       }
       merged.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
-      this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
+      if (merged.some(({ at }) => Math.abs(at) > REBASE_ABOVE)) {
+        // Times this far out leave no room for later writes: number the
+        // queue again from 0, in its order, and save it.
+        let t = 0;
+        for (const item of merged) {
+          item.at = t;
+          item.entry.queuedAt = t;
+          this.dirty.set(item.entry.id, ++this.changeCount);
+          t = advance(t);
+        }
+        this.lastQueuedAt = merged.at(-1)!.at;
+      } else {
+        this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
+      }
       const last = merged.at(-1);
       this.tail = last ? { at: last.at, id: last.entry.id } : null;
       // Copies of stored entries are this queue's own entries now.
@@ -1210,10 +1223,17 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
 }
 
-/** A stored time the queue can order: a finite number. Any other value
- *  counts as missing. */
+/**
+ * Stored queue times are valid within ±2^52 ms; any other value counts as
+ * missing. A read that finds a time beyond ±2^51 ms numbers the queue
+ * again from 0, so the times the queue gives out stay far inside the
+ * valid range.
+ */
+const VALID_WITHIN = 2 ** 52;
+const REBASE_ABOVE = 2 ** 51;
+
 function validTime(at: number | undefined): number | undefined {
-  return at !== undefined && Number.isFinite(at) ? at : undefined;
+  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= VALID_WITHIN ? at : undefined;
 }
 
 /**

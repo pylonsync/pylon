@@ -164,10 +164,15 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
-    /// A stored time the queue can order: a finite number. Mirrors the TS
-    /// `validTime`.
+    /// Stored queue times are valid within ±2^52 ms; any other value counts
+    /// as missing. A read that finds a time beyond ±2^51 ms numbers the
+    /// queue again from 0, so the times the queue gives out stay far inside
+    /// the valid range. Mirrors the TS `validTime`.
+    static let validWithin: Double = 4_503_599_627_370_496 // 2^52
+    static let rebaseAbove: Double = 2_251_799_813_685_248 // 2^51
+
     static func validTime(_ at: Double?) -> Double? {
-        guard let at, at.isFinite else { return nil }
+        guard let at, at.isFinite, at.magnitude <= validWithin else { return nil }
         return at
     }
 
@@ -285,23 +290,41 @@ public actor MutationQueue {
         }
         let latest = older.last?.queuedAt ?? 0
         // Entries added this run before or during the read follow, in the
-        // order they were added. When the clock moved back since the
-        // stored entries were made, they all move later by the same amount,
-        // so the stored queue reads back in this order.
+        // order they were added. Each gets a time after the one before it
+        // when it has none or an earlier one (the clock moved back since the
+        // stored entries were made), so the stored queue reads back in this
+        // order.
         var fresh: [PendingMutation] = []
         for m in queue where seen.insert(m.id).inserted {
             fresh.append(m)
         }
-        if let earliest = fresh.compactMap(\.queuedAt).min(), earliest <= latest {
-            let by = latest - earliest + 0.001
-            for i in fresh.indices { fresh[i].queuedAt = (fresh[i].queuedAt ?? earliest) + by }
+        var previous = latest
+        for i in fresh.indices {
+            let at = fresh[i].queuedAt.flatMap(Self.validTime) ?? previous
+            if at <= previous {
+                fresh[i].queuedAt = Self.advance(previous)
+                mark(fresh[i].id, fresh[i])
+            }
+            previous = fresh[i].queuedAt!
         }
         for m in fresh {
             // Added before storage attached, during the read, or moved.
             if !stored.contains(m.id) { mark(m.id, m) }
         }
         queue = older + fresh
-        lastQueuedAt = max(lastQueuedAt, queue.compactMap(\.queuedAt).max() ?? 0)
+        if queue.contains(where: { $0.queuedAt!.magnitude > Self.rebaseAbove }) {
+            // Times this far out leave no room for later writes: number the
+            // queue again from 0, in its order, and save it.
+            var t: Double = 0
+            for i in queue.indices {
+                queue[i].queuedAt = t
+                mark(queue[i].id, queue[i])
+                t = Self.advance(t)
+            }
+            lastQueuedAt = queue.last!.queuedAt!
+        } else {
+            lastQueuedAt = max(lastQueuedAt, queue.last?.queuedAt ?? 0)
+        }
 
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
