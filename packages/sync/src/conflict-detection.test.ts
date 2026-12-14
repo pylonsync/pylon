@@ -1027,6 +1027,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("a timed write applied again without a time keeps its place", () => {
+    const store = new LocalStore();
+    const insert = { id: "a_insert", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } }, queuedAt: 7 };
+    store.applyPendingWrite(insert, true);
+    store.applyPendingWrite({ id: "b_delete", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: 7 }, true);
+    store.applyPendingWrite({ id: "a_insert", change: insert.change }, true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("untimed writes follow every earlier queued write at any finite time", () => {
     for (const top of [2 ** 52, 2 ** 52 + 1, Number.MAX_VALUE]) {
       const store = new LocalStore();

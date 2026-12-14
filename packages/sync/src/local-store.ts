@@ -317,24 +317,25 @@ export class LocalStore {
     this.notifyEntities(entities);
   }
 
-  /** The time the store gave `m` when it was applied before, if it was. */
-  private heldAt(m: QueuedWrite): number | undefined {
-    return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === m.id)?.at;
+  /** The write the store holds for `m`, if it applied `m` before. */
+  private held(m: QueuedWrite): LocalWrite | undefined {
+    return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === m.id);
   }
 
   /**
    * A write without a finite queue time is ordered by when the store first
-   * applied it: it gets a time from the store's clock, keeps it when
-   * applied again, and goes after the writes at that time (see
-   * `writeOrder`). The engines give every queued write a time; this covers
-   * direct callers.
+   * applied it: it gets a time from the store's clock and goes after the
+   * writes at that time (see `writeOrder`). Applied again without one, a
+   * write keeps the time and place it had. The engines give every queued
+   * write a time; this covers direct callers.
    */
   private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
     // Any finite time orders writes here (the ±2^52 ms bound is for the
     // stored queue).
     const queuedAt = m.queuedAt !== undefined && Number.isFinite(m.queuedAt) ? m.queuedAt : undefined;
-    const held = queuedAt === undefined ? this.heldAt(m) : undefined;
+    const held = queuedAt === undefined ? this.held(m) : undefined;
+    const untimed = queuedAt === undefined && (held === undefined || held.untimed === true);
     this.addWrite(
       entity,
       id,
@@ -342,12 +343,12 @@ export class LocalStore {
         opId: m.id,
         at:
           queuedAt ??
-          held ??
+          held?.at ??
           (restored ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
         kind,
         ...(data ? { data } : {}),
         queued: true,
-        ...(queuedAt === undefined ? { untimed: true } : {}),
+        ...(untimed ? { untimed: true } : {}),
       },
       restored,
     );

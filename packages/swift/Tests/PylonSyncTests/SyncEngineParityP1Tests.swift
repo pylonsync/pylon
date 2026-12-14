@@ -524,6 +524,17 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "a timed write applied again without a time keeps its
+    /// place".
+    func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {
+        let store = LocalStore()
+        let insert = ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:])
+        store.applyPendingWrite(opId: "a_insert", change: insert, queuedAt: 7, restored: true)
+        store.applyPendingWrite(opId: "b_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: 7, restored: true)
+        store.applyPendingWrite(opId: "a_insert", change: insert, restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "clearing the replica resets the store's queue clock" and
     /// "the store orders any finite queue time".
     func testClearResetsTheStoreClockAndAnyFiniteTimeOrders() {

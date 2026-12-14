@@ -310,22 +310,22 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     /// A write without a finite queue time is ordered by when the store first
-    /// applied it: it gets a time from the store's clock, keeps it when
-    /// applied again, and goes after the writes at that time (see
-    /// `writeOrder`). The engines give every queued write a time; this
-    /// covers direct callers.
+    /// applied it: it gets a time from the store's clock and goes after the
+    /// writes at that time (see `writeOrder`). Applied again without one, a
+    /// write keeps the time and place it had. The engines give every queued
+    /// write a time; this covers direct callers.
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
         // Any finite time orders writes here (the ±2^52 ms bound is for the
         // stored queue).
         let queuedAt = queuedAt.flatMap { $0.isFinite ? $0 : nil }
-        let held = queuedAt == nil ? heldAtLocked(change.entity, change.row_id, opId: opId) : nil
+        let held = queuedAt == nil ? heldLocked(change.entity, change.row_id, opId: opId) : nil
         let fallback = restored
             ? MutationQueue.advance(lastAt)
             : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
         addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
             opId: opId,
-            at: queuedAt ?? held ?? fallback,
-            restored: restored, untimed: queuedAt == nil, kind: change.kind,
+            at: queuedAt ?? held?.at ?? fallback,
+            restored: restored, untimed: queuedAt == nil && (held?.untimed ?? true), kind: change.kind,
             data: change.data, queued: true, ackedSeq: nil))
     }
 
@@ -348,10 +348,10 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    /// The time the store gave a write when it was applied before, if it
-    /// was. Caller holds the lock.
-    private func heldAtLocked(_ entity: String, _ id: String, opId: String) -> Double? {
-        writes[entity]?[id]?.first { $0.opId == opId }?.at
+    /// The write the store holds for `opId` on the row, if it applied it
+    /// before. Caller holds the lock.
+    private func heldLocked(_ entity: String, _ id: String, opId: String) -> LocalWrite? {
+        writes[entity]?[id]?.first { $0.opId == opId }
     }
 
     /// Stop showing a write: the server rejected it, or it left the queue
