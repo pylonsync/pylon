@@ -606,3 +606,29 @@ test("hints every 2 ms keep the fetches a second apart", async () => {
     expect(fetchedAt[i]! - fetchedAt[i - 1]!).toBeGreaterThanOrEqual(995);
   }
 });
+
+test("a device time set back during a retry delay does not lengthen it", async () => {
+  env = await connected({ ordered: true });
+  const readAt: number[] = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Alpha/cursor")) {
+      readAt.push(performance.now());
+      return Promise.resolve(new Response('{"error":{"code":"DOWN","message":"no"}}', { status: 503 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  const realNow = Date.now;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+    Date.now = realNow;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  engine.queuePendingReconcile(["Alpha"]);
+  await until(() => readAt.length === 1);
+  // The retry comes a second after the first read (the spacing).
+  Date.now = () => realNow() - 3_600_000;
+  await until(() => readAt.length === 2, 3_000);
+  expect(readAt[1]! - readAt[0]!).toBeLessThan(1_300);
+});

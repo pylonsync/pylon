@@ -416,8 +416,8 @@ const retryClock = { base: 0, wall0: Date.now(), perf0: perfNow(), last: 0 };
  *  reference readings: the first counts time the device slept (some
  *  browsers pause the second). When the device's time is set back by more
  *  than a second (below the other clock, or below this clock's last
- *  reading after a jump forward), it keeps its value and starts again
- *  from new readings. */
+ *  reading after a jump forward), it adds the time performance.now()
+ *  measured and starts again from new readings. */
 function monotonicMs(): number {
   const wall = Date.now();
   const perf = perfNow();
@@ -425,6 +425,8 @@ function monotonicMs(): number {
   const perfElapsed = perf - retryClock.perf0;
   const value = retryClock.base + Math.max(wallElapsed, perfElapsed);
   if (wallElapsed < perfElapsed - 1_000 || value < retryClock.last - 1_000) {
+    // performance.now() still measured the time since the references.
+    retryClock.last = Math.max(retryClock.last, retryClock.base + perfElapsed);
     retryClock.base = retryClock.last;
     retryClock.wall0 = wall;
     retryClock.perf0 = perf;
