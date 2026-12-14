@@ -28,6 +28,10 @@ import {
 	Table2,
 	Upload,
 	Workflow,
+	Boxes,
+	Unplug,
+	Code2,
+	Network,
 	type LucideIcon,
 } from "lucide-react";
 import { PylonMark } from "./brand";
@@ -84,6 +88,40 @@ const INCLUDED: { icon: LucideIcon; label: string }[] = [
 	{ icon: Search, label: "search" },
 	{ icon: Clock3, label: "background jobs" },
 	{ icon: Server, label: "react ssr" },
+];
+
+const WHY: Tile[] = [
+	{
+		icon: Boxes,
+		title: "one service, not six",
+		text: "The database, auth, functions, realtime, file storage, and jobs run in one process.",
+	},
+	{
+		icon: RefreshCw,
+		title: "no sync code",
+		text: "Writes show at once, wait offline, and roll back when a rule rejects them.",
+	},
+	{
+		icon: ShieldCheck,
+		title: "rules on every row",
+		text: "The server checks every read and write. A table with no rule is closed.",
+	},
+	{
+		icon: Unplug,
+		title: "no lock-in",
+		text: "The data is a SQLite file or a Postgres database. Run it where you want.",
+	},
+];
+
+// The services a team usually connects to get what Pylon includes.
+const WITHOUT: { icon: LucideIcon; label: string }[] = [
+	{ icon: Database, label: "database host" },
+	{ icon: KeyRound, label: "auth provider" },
+	{ icon: Network, label: "realtime service" },
+	{ icon: Braces, label: "function host" },
+	{ icon: Upload, label: "file bucket" },
+	{ icon: Clock3, label: "job queue" },
+	{ icon: Code2, label: "sync and cache code" },
 ];
 
 const FEATURES: Tile[] = [
@@ -269,6 +307,36 @@ export function MarketingPage({ initialSignedIn = false }: { initialSignedIn?: b
 				</div>
 				<SyncDemo />
 			</section>
+
+			<Section id="why" title="Why Pylon" caption="Fewer services to run. Less sync code to write.">
+				<div className="why-compare">
+					<div className="why-side">
+						<span className="why-label">without pylon</span>
+						<ul className="why-stack">
+							{WITHOUT.map(({ icon: Icon, label }) => (
+								<li key={label}>
+									<Icon size={14} strokeWidth={1.7} aria-hidden="true" />
+									{label}
+								</li>
+							))}
+						</ul>
+					</div>
+					<span className="why-arrow" aria-hidden="true">
+						→
+					</span>
+					<div className="why-side">
+						<span className="why-label">with pylon</span>
+						<div className="why-one">
+							<PylonMark size={30} aria-hidden="true" />
+							<div>
+								<strong>one binary</strong>
+								<code>$ pylon dev</code>
+							</div>
+						</div>
+					</div>
+				</div>
+				<Tiles items={WHY} cols={4} />
+			</Section>
 
 			<Section id="works-with" title="Works with" caption="Clients, runtimes, coding agents, and deploy targets.">
 				<div className="logo-groups">

@@ -99,64 +99,94 @@ export function SyncDemo() {
 			<figcaption className="sync-caption">
 				Add an order in one app. It appears in the other app.
 			</figcaption>
-			<div className="sync-clients">
-				<div className="sync-browser">
-					<div className="sync-browser-bar" aria-hidden="true">
-						<span className="sync-dots">
+			<div className="sync-stage">
+				<div className="mock-window">
+					<div className="mock-window-bar" aria-hidden="true">
+						<span className="mock-lights">
 							<i />
 							<i />
 							<i />
 						</span>
-						<span className="sync-url">my-app.com/orders</span>
+						<span className="mock-tab">Orders · My App</span>
 					</div>
-					<div className="sync-app-head">
-						<span>Orders</span>
-						<span className="sync-add" data-pressed={phase === 1 && from === "web"}>
-							+ add order
-						</span>
+					<div className="mock-address" aria-hidden="true">
+						<svg viewBox="0 0 16 16" width="9" height="9" fill="currentColor">
+							<path d="M4 7V5a4 4 0 1 1 8 0v2h1v8H3V7h1zm2 0h4V5a2 2 0 1 0-4 0v2z" />
+						</svg>
+						my-app.com/orders
 					</div>
-					<table>
-						<thead>
-							<tr>
-								<th>order</th>
-								<th>customer</th>
-								<th className="num">total</th>
-							</tr>
-						</thead>
-						<tbody>
-							{web.map((r) => (
-								<tr key={r.id} data-fresh={r.fresh}>
-									<td className="dim">#{r.id}</td>
-									<td>{r.customer}</td>
-									<td className="num">${r.total}</td>
+					<div className="mock-web">
+						<div className="mock-web-head">
+							<span>Orders</span>
+							<span className="mock-btn" data-pressed={phase === 1 && from === "web"}>
+								New order
+							</span>
+						</div>
+						<table>
+							<thead>
+								<tr>
+									<th>Order</th>
+									<th>Customer</th>
+									<th className="num">Total</th>
 								</tr>
-							))}
-						</tbody>
-					</table>
-					<div className="sync-device">React in a web browser</div>
+							</thead>
+							<tbody>
+								{web.map((r) => (
+									<tr key={r.id} data-fresh={r.fresh}>
+										<td className="muted">#{r.id}</td>
+										<td>{r.customer}</td>
+										<td className="num">${r.total}</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
 				</div>
 
-				<div className="sync-phone">
-					<div className="sync-phone-status" aria-hidden="true">
-						<span>9:41</span>
-						<span className="sync-notch" />
-						<span />
+				<div className="mock-phone">
+					<span className="mock-phone-btn a" aria-hidden="true" />
+					<span className="mock-phone-btn b" aria-hidden="true" />
+					<span className="mock-phone-btn c" aria-hidden="true" />
+					<div className="mock-screen">
+						<div className="mock-status" aria-hidden="true">
+							<span>9:41</span>
+							<span className="mock-island" />
+							<span className="mock-status-icons">
+								<svg viewBox="0 0 18 12" width="13" height="9" fill="currentColor">
+									<rect x="0" y="8" width="3" height="4" rx="1" />
+									<rect x="5" y="5" width="3" height="7" rx="1" />
+									<rect x="10" y="2.5" width="3" height="9.5" rx="1" />
+									<rect x="15" y="0" width="3" height="12" rx="1" />
+								</svg>
+								<svg viewBox="0 0 16 12" width="11" height="9" fill="currentColor">
+									<path d="M8 2.2c2.3 0 4.4.9 6 2.4l1.2-1.3A10.3 10.3 0 0 0 8 .4 10.3 10.3 0 0 0 .8 3.3L2 4.6a8.5 8.5 0 0 1 6-2.4zm0 3.6c1.3 0 2.5.5 3.4 1.3l1.2-1.3A6.8 6.8 0 0 0 8 4a6.8 6.8 0 0 0-4.6 1.8l1.2 1.3c.9-.8 2.1-1.3 3.4-1.3zM8 9.4 6 11.6h4z" />
+								</svg>
+								<svg viewBox="0 0 26 12" width="19" height="9" fill="none">
+									<rect x=".5" y=".5" width="22" height="11" rx="3" stroke="currentColor" opacity=".5" />
+									<rect x="2" y="2" width="17" height="8" rx="1.8" fill="currentColor" />
+									<rect x="24" y="4" width="1.5" height="4" rx=".7" fill="currentColor" opacity=".5" />
+								</svg>
+							</span>
+						</div>
+						<div className="mock-nav">
+							<span className="mock-plus" data-pressed={phase === 1 && from === "ios"}>
+								+
+							</span>
+						</div>
+						<div className="mock-large-title">Orders</div>
+						<ul className="mock-list">
+							{ios.map((r) => (
+								<li key={r.id} data-fresh={r.fresh}>
+									<span>
+										{r.customer}
+										<small>#{r.id}</small>
+									</span>
+									<span className="num">${r.total}</span>
+								</li>
+							))}
+						</ul>
+						<span className="mock-home" aria-hidden="true" />
 					</div>
-					<div className="sync-app-head">
-						<span>Orders</span>
-						<span className="sync-add" data-pressed={phase === 1 && from === "ios"}>
-							+
-						</span>
-					</div>
-					<ul>
-						{ios.map((r) => (
-							<li key={r.id} data-fresh={r.fresh}>
-								<span>{r.customer}</span>
-								<span className="num">${r.total}</span>
-							</li>
-						))}
-					</ul>
-					<div className="sync-device">Swift on an iPhone</div>
 				</div>
 			</div>
 

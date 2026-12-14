@@ -140,8 +140,10 @@
 
 /* Base ------------------------------------------------------------------- */
 
-* {
-  border-color: var(--color-rule);
+@layer base {
+  * {
+    border-color: var(--color-rule);
+  }
 }
 
 html {
@@ -1176,152 +1178,221 @@ pre {
     color: var(--color-ink-2);
     font-size: 13px;
   }
-  .sync-clients {
+  /* Device mockups: a macOS browser window and an iPhone. The app screens are
+     light, like real screenshots on the dark page. */
+  .sync-stage {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 168px;
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr) 32%;
+    gap: 16px;
     align-items: start;
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
   }
-  .sync-browser,
-  .sync-phone {
-    border: 1px solid var(--color-rule-strong);
-    background: var(--color-code);
-  }
-  .sync-browser {
-    border-radius: 6px;
+  .mock-window {
+    border-radius: 10px;
     overflow: hidden;
+    background: #ffffff;
+    border: 1px solid #3a3a3c;
+    box-shadow: 0 24px 60px -20px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.04);
   }
-  .sync-browser-bar {
+  .mock-window-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: 14px;
+    height: 30px;
+    padding: 0 10px;
+    background: #2b2b2e;
+  }
+  .mock-lights {
+    display: inline-flex;
+    gap: 6px;
+    align-self: center;
+  }
+  .mock-lights i {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #ff5f57;
+  }
+  .mock-lights i:nth-child(2) { background: #febc2e; }
+  .mock-lights i:nth-child(3) { background: #28c840; }
+  .mock-tab {
+    padding: 5px 14px;
+    border-radius: 7px 7px 0 0;
+    background: #3d3d41;
+    color: #e5e5ea;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  .mock-address {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 7px 10px;
-    border-bottom: 1px solid var(--color-rule);
-    background: var(--color-paper-2);
+    gap: 6px;
+    margin: 0;
+    padding: 6px 12px;
+    background: #3d3d41;
+    color: #c7c7cc;
+    font-size: 10.5px;
+    border-bottom: 1px solid #1c1c1e;
   }
-  .sync-dots {
-    display: inline-flex;
-    gap: 5px;
+  .mock-web {
+    min-height: 196px;
+    padding: 12px 14px 14px;
+    color: #1c1c1e;
   }
-  .sync-dots i {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--color-rule-strong);
+  .mock-web-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    font-size: 15px;
+    font-weight: 650;
   }
-  .sync-url {
-    flex: 1;
-    padding: 1px 8px;
-    border-radius: 3px;
-    background: var(--color-paper);
-    color: var(--color-ink-3);
+  .mock-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: #7c5cff;
+    color: #ffffff;
     font-size: 11px;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    font-weight: 500;
+    transition: transform 0.12s, box-shadow 0.2s;
   }
-  .sync-phone {
-    border-radius: 22px;
-    padding: 6px 4px 0;
-    overflow: hidden;
+  .mock-btn[data-pressed="true"] {
+    transform: scale(0.93);
+    box-shadow: 0 0 0 4px rgb(124 92 255 / 0.25);
   }
-  .sync-phone-status {
+  .mock-web table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+  }
+  .mock-web th {
+    padding: 5px 6px;
+    border-bottom: 1px solid #e5e5ea;
+    color: #8e8e93;
+    font-weight: 500;
+    font-size: 10.5px;
+    text-align: left;
+  }
+  .mock-web td {
+    padding: 5px 6px;
+    border-bottom: 1px solid #f2f2f7;
+  }
+  .mock-web .num { text-align: right; }
+  .mock-web .muted { color: #8e8e93; }
+
+  .mock-phone {
+    position: relative;
+    margin-top: 18px;
+    aspect-ratio: 71.5 / 147;
+    padding: 5px;
+    border-radius: 13% / 6.4%;
+    background: linear-gradient(145deg, #5a5a5e, #2a2a2d 40%, #48484c);
+    box-shadow: 0 30px 60px -20px rgb(0 0 0 / 0.8), inset 0 0 0 1px rgb(255 255 255 / 0.12);
+  }
+  .mock-phone-btn {
+    position: absolute;
+    width: 3px;
+    border-radius: 2px;
+    background: #4a4a4e;
+  }
+  .mock-phone-btn.a { left: -2px; top: 18%; height: 5%; }
+  .mock-phone-btn.b { left: -2px; top: 26%; height: 9%; }
+  .mock-phone-btn.c { right: -2px; top: 24%; height: 13%; }
+  .mock-screen {
+    position: relative;
+    height: 100%;
+    overflow: hidden;
+    border-radius: 11% / 5.3%;
+    background: #f2f2f7;
+    border: 3px solid #000;
+    color: #1c1c1e;
+  }
+  .mock-status {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    padding: 0 12px 4px;
-    color: var(--color-ink-3);
+    padding: 7px 12px 0;
     font-size: 10px;
+    font-weight: 600;
   }
-  .sync-notch {
+  .mock-island {
     width: 46px;
-    height: 12px;
+    height: 14px;
     border-radius: 8px;
-    background: var(--color-paper);
-    border: 1px solid var(--color-rule-strong);
+    background: #000;
   }
-  .sync-app-head {
+  .mock-status-icons {
+    display: inline-flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 3px;
+  }
+  .mock-nav {
+    display: flex;
+    justify-content: flex-end;
+    padding: 8px 12px 0;
+  }
+  .mock-plus {
+    color: #7c5cff;
+    font-size: 19px;
+    line-height: 1;
+    transition: transform 0.12s, opacity 0.12s;
+  }
+  .mock-plus[data-pressed="true"] {
+    transform: scale(0.8);
+    opacity: 0.5;
+  }
+  .mock-large-title {
+    padding: 2px 12px 6px;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .mock-list {
+    margin: 0 8px;
+    border-radius: 9px;
+    overflow: hidden;
+    background: #ffffff;
+  }
+  .mock-list li {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px 6px;
-    color: var(--color-ink);
-    font-weight: 600;
-    font-size: 12.5px;
+    padding: 6px 10px;
+    font-size: 11px;
+    border-bottom: 0.5px solid #e5e5ea;
   }
-  .sync-add {
-    border: 1px solid var(--color-rule-strong);
+  .mock-list li:last-child { border-bottom: 0; }
+  .mock-list small {
+    display: block;
+    color: #8e8e93;
+    font-size: 9px;
+  }
+  .mock-home {
+    position: absolute;
+    left: 50%;
+    bottom: 6px;
+    width: 36%;
+    height: 4px;
     border-radius: 3px;
-    padding: 0 7px;
-    color: var(--color-ink-2);
-    font-weight: 400;
-    font-size: 11px;
-    transition: background-color 0.2s, color 0.2s, border-color 0.2s, transform 0.12s;
+    background: #1c1c1e;
+    transform: translateX(-50%);
   }
-  .sync-add[data-pressed="true"] {
-    background: var(--color-signal);
-    border-color: var(--color-signal);
-    color: #0a0a0a;
-    transform: scale(0.94);
-  }
-  .sync-browser table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-  .sync-browser th {
-    padding: 3px 10px;
-    border-top: 1px solid var(--color-rule);
-    border-bottom: 1px solid var(--color-rule);
-    color: var(--color-ink-4);
-    font-weight: 400;
-    font-size: 11px;
-    text-align: left;
-  }
-  .sync-browser td {
-    padding: 3px 10px;
-    color: var(--color-ink-2);
-  }
-  .sync-browser .num {
-    text-align: right;
-  }
-  .sync-browser tbody {
-    height: 104px;
-  }
-  .sync-phone ul {
-    display: grid;
-    gap: 4px;
-    min-height: 132px;
-    padding: 2px 6px 8px;
-    align-content: start;
-  }
-  .sync-phone li {
-    display: flex;
-    justify-content: space-between;
-    padding: 3px 8px;
-    border-radius: 6px;
-    background: var(--color-paper-2);
-    color: var(--color-ink-2);
-  }
-  .sync-browser tr,
-  .sync-phone li {
+
+  .mock-web tr,
+  .mock-list li {
     animation: sync-in 0.45s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   }
-  .sync-browser tr[data-fresh="sending"] td,
-  .sync-phone li[data-fresh="sending"] {
-    color: var(--color-ink-4);
+  .mock-web tr[data-fresh="sending"] td,
+  .mock-list li[data-fresh="sending"] {
+    opacity: 0.45;
   }
-  .sync-browser tr[data-fresh="new"] td,
-  .sync-phone li[data-fresh="new"] {
-    background: rgb(155 125 255 / 0.16);
-    color: var(--color-ink);
+  .mock-web tr[data-fresh="new"] td,
+  .mock-list li[data-fresh="new"] {
+    background: #ece6ff;
   }
-  .sync-device {
-    padding: 6px 10px;
-    border-top: 1px solid var(--color-rule);
-    color: var(--color-ink-4);
-    font-size: 10.5px;
-    text-align: center;
-  }
+
   @keyframes sync-in {
     from { opacity: 0; transform: translateY(-4px); }
     to { opacity: 1; transform: none; }
@@ -1448,17 +1519,25 @@ pre {
     }
   }
   @media (max-width: 520px) {
-    .sync-clients {
-      grid-template-columns: minmax(0, 1fr) 140px;
-      gap: 10px;
+    .sync-stage {
+      grid-template-columns: minmax(0, 1fr) 36%;
+      gap: 12px;
+    }
+    .mock-status-icons svg + svg,
+    .mock-list small {
+      display: none;
+    }
+    .mock-list li {
+      padding: 5px 8px;
+      font-size: 10.5px;
     }
     .logo-groups > div {
       grid-template-columns: minmax(0, 1fr);
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .sync-browser tr,
-    .sync-phone li {
+    .mock-web tr,
+    .mock-list li {
       animation: none;
     }
   }
@@ -1482,5 +1561,76 @@ pre {
   }
   .included svg {
     color: var(--color-signal);
+  }
+}
+
+@layer components {
+  /* Why Pylon: the services a team connects, next to the one binary. */
+  .why-compare {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 24px;
+    align-items: center;
+    margin-bottom: 28px;
+  }
+  .why-side {
+    display: grid;
+    gap: 10px;
+  }
+  .why-label {
+    color: var(--color-ink-4);
+    font-size: 12px;
+  }
+  .why-stack {
+    display: grid;
+    gap: 6px;
+  }
+  .why-stack li {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 12px;
+    border: 1px dashed var(--color-rule-strong);
+    color: var(--color-ink-3);
+    font-size: 12.5px;
+  }
+  .why-stack svg {
+    color: var(--color-ink-4);
+  }
+  .why-arrow {
+    color: var(--color-signal);
+    font-size: 22px;
+  }
+  .why-one {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 26px 22px;
+    border: 1px solid var(--color-signal);
+    background: var(--color-paper-1);
+  }
+  .why-one svg {
+    flex: none;
+    color: var(--color-signal);
+  }
+  .why-one strong {
+    display: block;
+    font-weight: 500;
+    color: var(--color-ink);
+    font-size: 15px;
+  }
+  .why-one code {
+    color: var(--color-ink-3);
+    font-size: 12.5px;
+  }
+  @media (max-width: 720px) {
+    .why-compare {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .why-arrow {
+      transform: rotate(90deg);
+      justify-self: center;
+    }
   }
 }
