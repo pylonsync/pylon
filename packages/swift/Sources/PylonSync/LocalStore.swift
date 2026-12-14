@@ -525,83 +525,52 @@ public final class LocalStore: @unchecked Sendable {
         let sources = mutations.map(source)
         mutate {
             func rowKey(_ m: PendingMutation) -> String { "\(m.change.entity)\u{0}\(m.change.row_id)" }
-            // Per row: its writes with the batch's writes added (by op id,
-            // as `addWriteLocked` does) and the batch's writes in order.
-            // Times are worked out in batch order, as one write at a time
-            // would. Mirrors the TS `applyPendingWrites`.
-            struct Row {
+            var perRow: [String: Int] = [:]
+            for m in mutations { perRow[rowKey(m), default: 0] += 1 }
+            // A row with more than one write gets them all, then is
+            // arranged and shown once.
+            struct Staged {
                 let entity: String
                 let id: String
                 var ws: [LocalWrite]
                 var at: [String: Int]
-                var added: [LocalWrite] = []
-                var updatesOnly: Bool
             }
-            var rows: [Row] = []
-            var rowAt: [String: Int] = [:]
-            var order: [Int] = []
+            var staged: [Staged] = []
+            var stagedAt: [String: Int] = [:]
             for (i, m) in mutations.enumerated() {
                 let key = rowKey(m)
+                if perRow[key] == 1 {
+                    addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, source: sources[i])
+                    continue
+                }
                 let r: Int
-                if let existing = rowAt[key] {
+                if let existing = stagedAt[key] {
                     r = existing
                 } else {
                     let ws = writes[m.change.entity]?[m.change.row_id] ?? []
                     var at: [String: Int] = [:]
                     for (k, w) in ws.enumerated() where at[w.opId] == nil { at[w.opId] = k }
-                    rows.append(Row(
-                        entity: m.change.entity, id: m.change.row_id, ws: ws, at: at,
-                        updatesOnly: ws.allSatisfy { $0.kind == .update }))
-                    r = rows.count - 1
-                    rowAt[key] = r
+                    staged.append(Staged(entity: m.change.entity, id: m.change.row_id, ws: ws, at: at))
+                    r = staged.count - 1
+                    stagedAt[key] = r
                 }
-                order.append(r)
-                let write = queuedWriteLocked(
+                var write = queuedWriteLocked(
                     opId: m.id, change: m.change, queuedAt: m.queuedAt, source: sources[i],
-                    held: rows[r].at[m.id].map { rows[r].ws[$0] })
-                rows[r].added.append(write)
-                if write.kind != .update { rows[r].updatesOnly = false }
-                if let same = rows[r].at[m.id] {
-                    var replaced = write
-                    replaced.seq = rows[r].ws[same].seq
-                    replaced.source = rows[r].ws[same].source
-                    rows[r].ws[same] = replaced
+                    held: staged[r].at[m.id].map { staged[r].ws[$0] })
+                if let same = staged[r].at[m.id] {
+                    // Applied again: it keeps its seq and source.
+                    write.seq = staged[r].ws[same].seq
+                    write.source = staged[r].ws[same].source
+                    staged[r].ws[same] = write
                 } else {
-                    rows[r].at[m.id] = rows[r].ws.count
-                    rows[r].ws.append(write)
+                    writeSeq += 1
+                    write.seq = writeSeq
+                    staged[r].at[m.id] = staged[r].ws.count
+                    staged[r].ws.append(write)
                 }
             }
-            // A row whose writes, before and during the batch, are all
-            // updates is shown or not as its server row is, whatever the
-            // order of its writes: it gets its writes at once and is
-            // arranged and shown once. Other rows take their writes one at
-            // a time, in batch order, so rows appear in the order one write
-            // at a time gives.
-            let once = Set(rows.indices.filter { rows[$0].added.count > 1 && rows[$0].updatesOnly })
-            var nextOf = [Int](repeating: 0, count: rows.count)
-            for r in order where !once.contains(r) {
-                addWriteLocked(entity: rows[r].entity, id: rows[r].id, rows[r].added[nextOf[r]])
-                nextOf[r] += 1
-            }
-            for r in once.sorted() {
-                let row = rows[r]
-                var ws = writes[row.entity]?[row.id] ?? []
-                var index: [String: Int] = [:]
-                for (k, w) in ws.enumerated() where index[w.opId] == nil { index[w.opId] = k }
-                for var write in row.added {
-                    if let same = index[write.opId] {
-                        // Applied again: it keeps its seq and source.
-                        write.seq = ws[same].seq
-                        write.source = ws[same].source
-                        ws[same] = write
-                    } else {
-                        writeSeq += 1
-                        write.seq = writeSeq
-                        index[write.opId] = ws.count
-                        ws.append(write)
-                    }
-                }
-                setWritesLocked(entity: row.entity, id: row.id, Self.arrange(ws))
+            for row in staged {
+                setWritesLocked(entity: row.entity, id: row.id, Self.arrange(row.ws))
                 refreshLocked(entity: row.entity, id: row.id)
             }
         }

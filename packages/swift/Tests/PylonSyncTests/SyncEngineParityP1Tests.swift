@@ -605,9 +605,21 @@ final class SyncEngineParityP1Tests: XCTestCase {
         }
         let started = Date()
         store.applyPendingWrites(writes, source: .stored)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
         XCTAssertEqual(store.get("Note", id: "n1")?["v"], .int(1999))
         XCTAssertEqual(store.get("Note", id: "n1")?["edit"], .int(1))
+        // A row inserted offline, then updated many times.
+        var insert = PendingMutation(id: "op_ins", change: ClientChange(entity: "Note", row_id: "n2", kind: .insert, data: ["id": .string("n2")]))
+        insert.queuedAt = -1
+        let offline = [insert] + writes.map { m -> PendingMutation in
+            var copy = PendingMutation(id: m.id + "_2", change: ClientChange(entity: "Note", row_id: "n2", kind: .update, data: m.change.data))
+            copy.queuedAt = m.queuedAt
+            return copy
+        }
+        let again = Date()
+        store.applyPendingWrites(offline, source: .stored)
+        XCTAssertLessThan(Date().timeIntervalSince(again), 0.5)
+        XCTAssertEqual(store.get("Note", id: "n2")?["v"], .int(1999))
     }
 
     /// Parity with "a forwarded write queued before an optimistic edit was

@@ -1327,7 +1327,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("optimistic");
   });
 
-  test("a batch of queued writes gives the rows, row order, and write order that one write at a time gives", () => {
+  test("a batch of queued writes gives the rows and write order that one write at a time gives, and changes each row once", () => {
     let seed = 99;
     const random = () => {
       seed = (seed * 1103515245 + 12345) % 2 ** 31;
@@ -1372,14 +1372,25 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
           source,
         });
       }
+      const before = batch.list("Note").map((r) => r.id as string);
       for (const { m, source } of writes) one.applyPendingWrite(m, source);
       const sourceOf = new Map(writes.map(({ m, source }) => [m, source]));
       batch.applyPendingWrites(
         writes.map(({ m }) => m),
         (m) => sourceOf.get(m)!,
       );
-      expect(batch.list("Note")).toEqual(one.list("Note"));
-      for (const id of rowIds) expect(order(batch, id)).toEqual(order(one, id));
+      for (const id of rowIds) {
+        expect(batch.get("Note", id)).toEqual(one.get("Note", id));
+        expect(order(batch, id)).toEqual(order(one, id));
+      }
+      // Rows shown before and after keep their places; added rows follow
+      // in the order of their first write.
+      const shown = new Set(batch.list("Note").map((r) => r.id as string));
+      const firstWrite = [...new Set(writes.map(({ m }) => m.change.row_id))];
+      expect(batch.list("Note").map((r) => r.id)).toEqual([
+        ...before.filter((id) => shown.has(id)),
+        ...firstWrite.filter((id) => shown.has(id) && !before.includes(id)),
+      ]);
     }
   });
 
@@ -1391,12 +1402,21 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     const writes = Array.from({ length: 5000 }, (_, i) => ({
       id: `op_${i}`,
       change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { v: i } },
-      queuedAt: i,
+      queuedAt: i + 1,
     }));
     const started = performance.now();
     store.applyPendingWrites(writes, "stored");
     expect(performance.now() - started).toBeLessThan(200);
     expect(store.get("Note", "n1")).toEqual({ id: "n1", v: 4999, edit: 1 });
+    // A row inserted offline, then updated many times.
+    const offline = [
+      { id: "op_ins", change: { entity: "Note", row_id: "n2", kind: "insert" as const, data: { id: "n2" } }, queuedAt: 0 },
+      ...writes.map((m) => ({ ...m, id: `${m.id}_2`, change: { ...m.change, row_id: "n2" } })),
+    ];
+    const again = performance.now();
+    store.applyPendingWrites(offline, "stored");
+    expect(performance.now() - again).toBeLessThan(200);
+    expect(store.get("Note", "n2")).toEqual({ id: "n2", v: 4999 });
   });
 
   test("a forwarded write queued before an optimistic edit was made goes under it", () => {

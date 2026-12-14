@@ -346,7 +346,9 @@ export class LocalStore {
   /**
    * `applyPendingWrite` for each write, with one notification after all
    * of them: readers never see a row with part of the queue applied.
-   * `source` is for all of them, or says per write.
+   * Each row changes once: a row shown before and after keeps its place
+   * in `list`, and the rows the batch adds go last, in the order of their
+   * first write. `source` is for all of them, or says per write.
    */
   applyPendingWrites<W extends QueuedWrite>(
     writes: W[],
@@ -355,10 +357,9 @@ export class LocalStore {
     // Everything is worked out before the first write changes the store.
     const flags = writes.map((m) => sourceOf(typeof source === "function" ? source(m) : source));
     const entities = new Set<string>();
-    const rowKey = (m: QueuedWrite) => `${m.change.entity}\u0000${m.change.row_id}`;
-    // Per row: its writes with the batch's writes added (by op id, as
-    // `addWrite` does) and the batch's writes in order. Times are worked
-    // out in batch order, as one write at a time would.
+    // Per row, in the order of its first write: its writes with the
+    // batch's writes added (by op id, as `addWrite` does). Times are
+    // worked out in batch order, as one write at a time would.
     const rows = new Map<
       string,
       {
@@ -367,24 +368,16 @@ export class LocalStore {
         ws: LocalWrite[];
         at: Map<string, number>;
         added: Array<{ write: Omit<LocalWrite, "seq" | "source">; source: WriteSource }>;
-        updatesOnly: boolean;
       }
     >();
     writes.forEach((m, i) => {
       const { entity, row_id: id } = m.change;
       entities.add(entity);
-      const key = rowKey(m);
+      const key = `${entity}\u0000${id}`;
       let row = rows.get(key);
       if (!row) {
         const ws = [...(this.writesOn(entity, id) ?? [])];
-        row = {
-          entity,
-          id,
-          ws,
-          at: new Map(ws.map((w, k) => [w.opId, k])),
-          added: [],
-          updatesOnly: ws.every((w) => w.kind === "update"),
-        };
+        row = { entity, id, ws, at: new Map(ws.map((w, k) => [w.opId, k])), added: [] };
         rows.set(key, row);
       }
       const { ws, at, added } = row;
@@ -393,47 +386,25 @@ export class LocalStore {
         return k === undefined ? undefined : ws[k];
       });
       added.push({ write, source: flags[i]! });
-      if (write.kind !== "update") row.updatesOnly = false;
       const same = at.get(write.opId);
       if (same === undefined) {
         at.set(write.opId, ws.length);
-        ws.push({ ...write, seq: 0, source: flags[i]! });
+        ws.push({ ...write, seq: ++this.writeSeq, source: flags[i]! });
       } else {
+        // Applied again: it keeps its seq and source.
         ws[same] = { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
       }
     });
-    // A row whose writes, before and during the batch, are all updates
-    // is shown or not as its server row is, whatever the order of its
-    // writes: it gets its writes at once and is arranged and shown once. Other rows take their writes
-    // one at a time, in batch order, so rows appear in the order one
-    // write at a time gives.
-    const once = new Set<string>();
-    for (const [key, row] of rows) {
-      if (row.added.length > 1 && row.updatesOnly) once.add(key);
-    }
-    writes.forEach((m) => {
-      const key = rowKey(m);
-      const row = rows.get(key)!;
-      if (once.has(key)) return;
-      const next = row.added.shift()!;
-      this.addWrite(row.entity, row.id, next.write, next.source);
-    });
-    for (const key of once) {
-      const { entity, id, added } = rows.get(key)!;
-      const ws = [...(this.writesOn(entity, id) ?? [])];
-      const index = new Map(ws.map((w, k) => [w.opId, k]));
-      for (const { write, source } of added) {
-        const same = index.get(write.opId);
-        if (same === undefined) {
-          index.set(write.opId, ws.length);
-          ws.push({ ...write, seq: ++this.writeSeq, source });
-        } else {
-          // Applied again: it keeps its seq and source.
-          ws[same] = { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
-        }
+    // Each row changes once, in that order: a row shown before and after
+    // keeps its place, and the rows the batch adds come after the others
+    // in that order.
+    for (const { entity, id, ws, added } of rows.values()) {
+      if (added.length === 1) {
+        this.addWrite(entity, id, added[0]!.write, added[0]!.source);
+      } else {
+        this.setWrites(entity, id, arrange(ws));
+        this.refresh(entity, id);
       }
-      this.setWrites(entity, id, arrange(ws));
-      this.refresh(entity, id);
     }
     this.notifyEntities(entities);
   }
