@@ -356,40 +356,82 @@ export class LocalStore {
     const flags = writes.map((m) => sourceOf(typeof source === "function" ? source(m) : source));
     const entities = new Set<string>();
     const rowKey = (m: QueuedWrite) => `${m.change.entity}\u0000${m.change.row_id}`;
-    const perRow = new Map<string, number>();
-    for (const m of writes) perRow.set(rowKey(m), (perRow.get(rowKey(m)) ?? 0) + 1);
-    // A row with more than one write gets them all, then is arranged and
-    // shown once.
-    const staged = new Map<string, { entity: string; id: string; ws: LocalWrite[]; at: Map<string, number> }>();
+    // Per row: its writes with the batch's writes added (by op id, as
+    // `addWrite` does) and the batch's writes in order. Times are worked
+    // out in batch order, as one write at a time would.
+    const rows = new Map<
+      string,
+      {
+        entity: string;
+        id: string;
+        ws: LocalWrite[];
+        at: Map<string, number>;
+        added: Array<{ write: Omit<LocalWrite, "seq" | "source">; source: WriteSource }>;
+        updatesOnly: boolean;
+      }
+    >();
     writes.forEach((m, i) => {
       const { entity, row_id: id } = m.change;
       entities.add(entity);
       const key = rowKey(m);
-      if (perRow.get(key) === 1) {
-        this.addQueued(m, flags[i]!);
-        return;
-      }
-      let row = staged.get(key);
+      let row = rows.get(key);
       if (!row) {
         const ws = [...(this.writesOn(entity, id) ?? [])];
-        row = { entity, id, ws, at: new Map(ws.map((w, k) => [w.opId, k])) };
-        staged.set(key, row);
+        row = {
+          entity,
+          id,
+          ws,
+          at: new Map(ws.map((w, k) => [w.opId, k])),
+          added: [],
+          updatesOnly: ws.every((w) => w.kind === "update"),
+        };
+        rows.set(key, row);
       }
-      const { ws, at } = row;
+      const { ws, at, added } = row;
       const write = this.queuedWrite(m, flags[i]!, (opId) => {
         const k = at.get(opId);
         return k === undefined ? undefined : ws[k];
       });
+      added.push({ write, source: flags[i]! });
+      if (write.kind !== "update") row.updatesOnly = false;
       const same = at.get(write.opId);
       if (same === undefined) {
         at.set(write.opId, ws.length);
-        ws.push({ ...write, seq: ++this.writeSeq, source: flags[i]! });
+        ws.push({ ...write, seq: 0, source: flags[i]! });
       } else {
-        // Applied again: it keeps its seq and source.
         ws[same] = { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
       }
     });
-    for (const { entity, id, ws } of staged.values()) {
+    // A row whose writes, before and during the batch, are all updates
+    // is shown or not as its server row is, whatever the order of its
+    // writes: it gets its writes at once and is arranged and shown once. Other rows take their writes
+    // one at a time, in batch order, so rows appear in the order one
+    // write at a time gives.
+    const once = new Set<string>();
+    for (const [key, row] of rows) {
+      if (row.added.length > 1 && row.updatesOnly) once.add(key);
+    }
+    writes.forEach((m) => {
+      const key = rowKey(m);
+      const row = rows.get(key)!;
+      if (once.has(key)) return;
+      const next = row.added.shift()!;
+      this.addWrite(row.entity, row.id, next.write, next.source);
+    });
+    for (const key of once) {
+      const { entity, id, added } = rows.get(key)!;
+      const ws = [...(this.writesOn(entity, id) ?? [])];
+      const index = new Map(ws.map((w, k) => [w.opId, k]));
+      for (const { write, source } of added) {
+        const same = index.get(write.opId);
+        if (same === undefined) {
+          index.set(write.opId, ws.length);
+          ws.push({ ...write, seq: ++this.writeSeq, source });
+        } else {
+          // Applied again: it keeps its seq and source.
+          ws[same] = { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
+        }
+      }
       this.setWrites(entity, id, arrange(ws));
       this.refresh(entity, id);
     }

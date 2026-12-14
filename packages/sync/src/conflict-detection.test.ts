@@ -1327,44 +1327,62 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("optimistic");
   });
 
-  test("a batch of queued writes gives the row and order that one write at a time gives", () => {
+  test("a batch of queued writes gives the rows, row order, and write order that one write at a time gives", () => {
     let seed = 99;
     const random = () => {
       seed = (seed * 1103515245 + 12345) % 2 ** 31;
       return seed / 2 ** 31;
     };
     const sources = ["local", "stored", "forwarded"] as const;
-    const order = (store: LocalStore) =>
+    const kinds = ["update", "update", "update", "insert", "delete"] as const;
+    const rowIds = ["n1", "n2", "n3", "n4"];
+    const order = (store: LocalStore, id: string) =>
       (store as unknown as { writesOn(e: string, id: string): Array<{ opId: string; at: number }> | undefined })
-        .writesOn("Note", "n1")
+        .writesOn("Note", id)
         ?.map((w) => (w.opId.startsWith("local_") ? "edit" : `${w.opId}@${w.at}`));
-    for (let round = 0; round < 200; round++) {
+    for (let round = 0; round < 500; round++) {
       const one = new LocalStore();
       const batch = new LocalStore();
       for (const store of [one, batch]) {
         store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", v: 0 }, timestamp: "2026-01-01T00:00:00Z" });
+        store.applyChange({ seq: 2, entity: "Note", row_id: "n3", kind: "insert", data: { id: "n3", v: 0 }, timestamp: "2026-01-01T00:00:00Z" });
         store.applyPendingWrite({ id: "op_pre", change: { entity: "Note", row_id: "n1", kind: "update", data: { pre: 1 } }, queuedAt: 50 });
         store.optimisticUpdate("Note", "n1", { edit: 1 });
       }
-      const writes: Array<{ m: { id: string; change: { entity: string; row_id: string; kind: "update"; data: Record<string, unknown> }; queuedAt?: number }; source: (typeof sources)[number] }> = [];
-      const n = 2 + Math.floor(random() * 8);
+      const writes: Array<{
+        m: { id: string; change: { entity: string; row_id: string; kind: (typeof kinds)[number]; data?: Record<string, unknown> }; queuedAt?: number };
+        source: (typeof sources)[number];
+      }> = [];
+      const n = 2 + Math.floor(random() * 10);
       for (let k = 0; k < n; k++) {
         const source = sources[Math.floor(random() * 3)]!;
-        // An op id seen before in the batch, sometimes; an untimed write only from the stored queue.
-        const id = k > 0 && random() < 0.2 ? writes[Math.floor(random() * k)]!.m.id : `op_${k}`;
+        const kind = kinds[Math.floor(random() * kinds.length)]!;
+        const rowId = rowIds[Math.floor(random() * rowIds.length)]!;
+        // An op id seen before in the batch, sometimes (on the same row);
+        // an untimed write only from the stored queue.
+        const earlier = writes.filter((w) => w.m.change.row_id === rowId);
+        const id = earlier.length > 0 && random() < 0.2 ? earlier[Math.floor(random() * earlier.length)]!.m.id : `op_${k}`;
         const untimed = source === "stored" && random() < 0.3;
         writes.push({
-          m: { id, change: { entity: "Note", row_id: k % 3 === 0 ? "n2" : "n1", kind: "update", data: { [`f${k % 4}`]: k } }, ...(untimed ? {} : { queuedAt: Math.floor(random() * 100) }) },
+          m: {
+            id,
+            change: { entity: "Note", row_id: rowId, kind, ...(kind === "delete" ? {} : { data: { [`f${k % 4}`]: k } }) },
+            ...(untimed ? {} : { queuedAt: Math.floor(random() * 100) }),
+          },
           source,
         });
       }
       for (const { m, source } of writes) one.applyPendingWrite(m, source);
       const sourceOf = new Map(writes.map(({ m, source }) => [m, source]));
-      batch.applyPendingWrites(writes.map(({ m }) => m), (m) => sourceOf.get(m)!);
-      expect(batch.get("Note", "n1")).toEqual(one.get("Note", "n1"));
-      expect(order(batch)).toEqual(order(one));
+      batch.applyPendingWrites(
+        writes.map(({ m }) => m),
+        (m) => sourceOf.get(m)!,
+      );
+      expect(batch.list("Note")).toEqual(one.list("Note"));
+      for (const id of rowIds) expect(order(batch, id)).toEqual(order(one, id));
     }
   });
+
 
   test("replaying many stored writes on one row stays fast", () => {
     const store = new LocalStore();

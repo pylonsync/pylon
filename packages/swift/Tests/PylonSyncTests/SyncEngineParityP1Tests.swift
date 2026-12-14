@@ -552,8 +552,9 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["flag"], .bool(true))
     }
 
-    /// Parity with "a batch of queued writes gives the row and order that
-    /// one write at a time gives".
+    /// Parity with "a batch of queued writes gives the rows, row order,
+    /// and write order that one write at a time gives" (Swift tables have
+    /// no row order).
     func testABatchOfQueuedWritesMatchesOneAtATime() {
         var seed: UInt64 = 99
         func random() -> Double {
@@ -561,30 +562,34 @@ final class SyncEngineParityP1Tests: XCTestCase {
             return Double(seed) / Double(1 << 31)
         }
         let sources: [LocalStore.WriteSource] = [.local, .stored, .forwarded]
-        for _ in 0..<200 {
+        let kinds: [ChangeKind] = [.update, .update, .update, .insert, .delete]
+        let rowIds = ["n1", "n2", "n3", "n4"]
+        for _ in 0..<500 {
             let one = LocalStore()
             let batch = LocalStore()
             for store in [one, batch] {
                 store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "v": .int(0)]))
+                store.applyChange(ChangeEvent(seq: 2, entity: "Note", row_id: "n3", kind: .insert, data: ["id": .string("n3"), "v": .int(0)]))
                 store.applyPendingWrite(opId: "op_pre", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["pre": .int(1)]), queuedAt: 50)
                 store.optimisticUpdate("Note", id: "n1", ["edit": .int(1)])
             }
             var writes: [(PendingMutation, LocalStore.WriteSource)] = []
-            let n = 2 + Int(random() * 8)
+            let n = 2 + Int(random() * 10)
             for k in 0..<n {
                 let source = sources[Int(random() * 3)]
-                let id = k > 0 && random() < 0.2 ? writes[Int(random() * Double(k))].0.id : "op_\(k)"
+                let kind = kinds[Int(random() * Double(kinds.count))]
+                let rowId = rowIds[Int(random() * Double(rowIds.count))]
+                let earlier = writes.filter { $0.0.change.row_id == rowId }
+                let id = !earlier.isEmpty && random() < 0.2 ? earlier[Int(random() * Double(earlier.count))].0.id : "op_\(k)"
                 let untimed = source == .stored && random() < 0.3
-                var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: k % 3 == 0 ? "n2" : "n1", kind: .update, data: ["f\(k % 4)": .int(Int64(k))]))
+                var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: rowId, kind: kind, data: kind == .delete ? nil : ["f\(k % 4)": .int(Int64(k))]))
                 m.queuedAt = untimed ? nil : Double(Int(random() * 100))
                 writes.append((m, source))
             }
             for (m, source) in writes { one.applyPendingWrites([m], source: source) }
-            var sourceOf: [Int: LocalStore.WriteSource] = [:]
-            for (i, w) in writes.enumerated() { sourceOf[i] = w.1 }
             var next = 0
-            batch.applyPendingWrites(writes.map { $0.0 }, source: { _ in defer { next += 1 }; return sourceOf[next]! })
-            XCTAssertEqual(batch.get("Note", id: "n1"), one.get("Note", id: "n1"))
+            batch.applyPendingWrites(writes.map { $0.0 }, source: { _ in defer { next += 1 }; return writes[next].1 })
+            for id in rowIds { XCTAssertEqual(batch.get("Note", id: id), one.get("Note", id: id)) }
         }
     }
 
