@@ -363,6 +363,8 @@ A wipe on an identity change replaces the whole table with the queue, so it also
 
 A custom backend can conform to `MutationQueuePersistence` only (`saveAll` and `loadAll`). The queue then writes the whole queue each time, one save at a time, in order.
 
+Queue times are valid within ±2^52 ms (about 142,000 years from 1970). A read gives an entry stored with a time outside that range a valid time in the table's order. Near the bound there are no free times left, so write order is not kept in every case (for example, a write queued after an acknowledged write at the bound can go under it after a restart).
+
 ## Background and foreground
 
 iOS suspends an app a few seconds after it goes to the background, and its sockets close. The sync engine follows the app's lifecycle so that the user does not see stale data when they come back:
