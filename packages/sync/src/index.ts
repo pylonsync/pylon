@@ -409,7 +409,7 @@ function perfNow(): number {
 
 /** The `monotonicMs` clock: elapsed time is read from these reference
  *  readings, so rounding does not add up across calls. */
-const retryClock = { base: 0, wall0: Date.now(), perf0: perfNow(), last: 0 };
+const retryClock = { base: 0, wall0: Date.now(), perf0: perfNow(), last: 0, lastPerf: perfNow() };
 
 /** Milliseconds on a clock that only moves forward. It counts the larger
  *  elapsed time of `Date.now()` and `performance.now()` since its
@@ -417,7 +417,7 @@ const retryClock = { base: 0, wall0: Date.now(), perf0: perfNow(), last: 0 };
  *  browsers pause the second). When the device's time is set back by more
  *  than a second (below the other clock, or below this clock's last
  *  reading after a jump forward), it adds the time performance.now()
- *  measured and starts again from new readings. */
+ *  measured since its last reading and starts again from new readings. */
 function monotonicMs(): number {
   const wall = Date.now();
   const perf = perfNow();
@@ -425,14 +425,16 @@ function monotonicMs(): number {
   const perfElapsed = perf - retryClock.perf0;
   const value = retryClock.base + Math.max(wallElapsed, perfElapsed);
   if (wallElapsed < perfElapsed - 1_000 || value < retryClock.last - 1_000) {
-    // performance.now() still measured the time since the references.
-    retryClock.last = Math.max(retryClock.last, retryClock.base + perfElapsed);
+    // performance.now() still measured the time since the last reading.
+    retryClock.last += Math.max(perf - retryClock.lastPerf, 0);
+    retryClock.lastPerf = perf;
     retryClock.base = retryClock.last;
     retryClock.wall0 = wall;
     retryClock.perf0 = perf;
     return retryClock.last;
   }
   retryClock.last = Math.max(retryClock.last, value);
+  retryClock.lastPerf = perf;
   return retryClock.last;
 }
 
