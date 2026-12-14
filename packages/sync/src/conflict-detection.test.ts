@@ -1143,6 +1143,18 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("a restored batch applied twice keeps the times it gave untimed writes", () => {
+    const store = new LocalStore();
+    const batch = [
+      { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } },
+      { id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" as const }, queuedAt: 10 },
+    ];
+    store.applyPendingWrites(batch, true);
+    expect(store.get("Note", "n1")).toBeNull();
+    store.applyPendingWrites(batch, true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });

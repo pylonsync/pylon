@@ -164,107 +164,17 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
-    /// Queue times for stored entries, in stored order. An entry with a
-    /// time keeps it. A run of entries without one (stored by an older
-    /// client) gets strictly increasing times after every entry before it,
-    /// 1 µs apart (from 0 when none). Before a later entry with a time, the
-    /// ones that do not fit below it are fitted by `fitBelow`. Mirrors the
-    /// TS `legacyTimes` (Swift entries have no `createdAt`).
-    static func legacyTimes(_ entries: [Double?]) -> [Double] {
-        var out: [Double] = []
-        var latest: Double?
-        var i = 0
-        while i < entries.count {
-            if let at = entries[i] {
-                out.append(at)
-                latest = max(latest ?? at, at)
-                i += 1
-                continue
-            }
-            var end = i
-            while end < entries.count, entries[end] == nil { end += 1 }
-            let count = end - i
-            let next = end < entries.count ? entries[end] : nil
-            var stepped: [Double] = []
-            var previous = latest
-            for _ in 0..<count {
-                let t = previous.map { $0 + 0.001 } ?? 0
-                stepped.append(t)
-                previous = t
-            }
-            let times = next.map { fitBelow(stepped, latest: latest, next: $0) } ?? stepped
-            out.append(contentsOf: times)
-            latest = max(latest ?? times.last!, times.last!)
-            i = end
-        }
-        return out
-    }
-
-    /// `stepped` (strictly increasing, after `latest`) fitted below `next`:
-    /// the longest prefix below it is kept, and the rest are spread evenly
-    /// between that prefix and `next`. When that gap does not hold strictly
-    /// increasing values, the longest shorter prefix that leaves room for the
-    /// rest is kept; when no prefix does, `stepped` is returned unchanged.
-    /// Mirrors the TS `fitBelow`.
-    static func fitBelow(_ stepped: [Double], latest: Double?, next: Double) -> [Double] {
-        var keep = 0
-        while keep < stepped.count, stepped[keep] < next { keep += 1 }
-        if keep == stepped.count { return stepped }
-        if let best = spread(stepped, keep: keep, latest: latest, next: next) { return best }
-        // The longest shorter prefix that leaves room for the rest. `lo`
-        // only moves to a prefix that fits.
-        guard spread(stepped, keep: 0, latest: latest, next: next) != nil else { return stepped }
-        var lo = 0
-        var hi = keep - 1
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            if spread(stepped, keep: mid, latest: latest, next: next) != nil { lo = mid } else { hi = mid - 1 }
-        }
-        return spread(stepped, keep: lo, latest: latest, next: next)!
-    }
-
-    /// The first `keep` of `stepped`, then the rest spread evenly below
-    /// `next`; `nil` when the gap does not hold strictly increasing values.
-    /// With nothing before the run (no prefix, nothing stored before it),
-    /// the run goes just below `next` (`justBelow`). Mirrors the TS `spread`.
-    private static func spread(_ stepped: [Double], keep: Int, latest: Double?, next: Double) -> [Double]? {
-        if keep == 0, latest == nil { return justBelow(stepped.count, next: next) }
-        let from = keep > 0 ? stepped[keep - 1] : latest!
-        return spreadFrom(stepped, keep: keep, from: from, above: from, next: next)
-    }
-
-    /// `count` strictly increasing times just below `next`: the `count`
-    /// doubles right below it, the smallest gap possible. `nil` when they
-    /// are not all finite. Mirrors the TS `justBelow`.
-    private static func justBelow(_ count: Int, next: Double) -> [Double]? {
-        guard next.isFinite else { return nil }
-        var out = [Double](repeating: 0, count: count)
-        var t = next
-        for j in stride(from: count - 1, through: 0, by: -1) {
-            t = t.nextDown
-            guard t.isFinite else { return nil }
-            out[j] = t
-        }
-        return out
-    }
-
-    private static func spreadFrom(_ stepped: [Double], keep: Int, from: Double, above: Double, next: Double) -> [Double]? {
-        let rest = stepped.count - keep
-        var out = Array(stepped[..<keep])
-        var previous = above
-        for k in 1...rest {
-            let t = from + (next - from) * Double(k) / Double(rest + 1)
-            guard t > previous, t < next else { return nil }
-            out.append(t)
-            previous = t
-        }
-        return out
+    /// 1 µs after `x`, or the next double when that does not change it.
+    /// Mirrors the TS `advance`.
+    static func advance(_ x: Double) -> Double {
+        let t = x + 0.001
+        return t > x ? t : x.nextUp
     }
 
     /// Queue time for an entry added here: later than every queue time this
     /// queue gave out or read, 1 µs apart.
     private func nextQueuedAt() -> Double {
-        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, lastQueuedAt + 0.001)
+        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, Self.advance(lastQueuedAt))
         return lastQueuedAt
     }
 
@@ -333,8 +243,7 @@ public actor MutationQueue {
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
         // Stored entries come from earlier runs; they go first, in queue
-        // time order. One stored without a time (by an older client) gets
-        // one from `legacyTimes`. A time set or changed here is saved.
+        // time order. A time set or changed here is saved.
         var older: [PendingMutation] = []
         var seen = Set<String>()
         for m in loaded where seen.insert(m.id).inserted {
@@ -343,21 +252,25 @@ public actor MutationQueue {
             if current == nil, dirty[m.id] != nil { continue }
             older.append(current ?? m)
         }
-        // A stored time that is not finite counts as missing.
-        for i in older.indices where older[i].queuedAt?.isFinite == false { older[i].queuedAt = nil }
-        let times = Self.legacyTimes(older.map(\.queuedAt))
-        for i in older.indices where older[i].queuedAt == nil {
-            older[i].queuedAt = times[i]
-            mark(older[i].id, older[i])
+        // One writer stores this queue. An entry stored without a finite
+        // time (by an older client) takes the latest time before it, so it
+        // ties with that entry. Sorting keeps the stored order for equal
+        // times, and equal times are then made distinct in that order: the
+        // store orders writes by time, then id.
+        var before: Double = 0
+        for i in older.indices {
+            if let at = older[i].queuedAt, at.isFinite {
+                before = max(before, at)
+            } else {
+                older[i].queuedAt = before
+                mark(older[i].id, older[i])
+            }
         }
-        // One writer stores this queue, so equal times keep their stored
-        // order, and get distinct times in it (1 µs apart): the store orders
-        // writes by time, then id.
         older = older.enumerated()
             .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
             .map(\.element)
         for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
-            older[i].queuedAt = older[i - 1].queuedAt! + 0.001
+            older[i].queuedAt = Self.advance(older[i - 1].queuedAt!)
             mark(older[i].id, older[i])
         }
         let latest = older.last?.queuedAt ?? 0

@@ -475,6 +475,20 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "a restored batch applied twice keeps the times it gave
+    /// untimed writes".
+    func testARestoredBatchAppliedTwiceKeepsItsTimes() {
+        let store = LocalStore()
+        var insert = PendingMutation(id: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        insert.queuedAt = nil
+        var delete = PendingMutation(id: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        delete.queuedAt = 10
+        store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+        store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "many optimistic updates to one row stay fast".
     func testManyOptimisticUpdatesToOneRowStayFast() {
         let store = LocalStore()

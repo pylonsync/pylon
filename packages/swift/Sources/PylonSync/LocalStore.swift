@@ -295,9 +295,14 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
+        // Applied again without a time: it keeps the time it got.
+        let held = queuedAt == nil ? writes[change.entity]?[change.row_id]?.first { $0.opId == opId }?.at : nil
+        let fallback = restored
+            ? MutationQueue.advance(lastAt)
+            : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
         addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
             opId: opId,
-            at: queuedAt ?? (restored ? lastAt + 0.001 : max(Date().timeIntervalSince1970 * 1000, lastAt + 0.001)),
+            at: queuedAt ?? held ?? fallback,
             restored: restored, kind: change.kind,
             data: change.data, queued: true, ackedSeq: nil))
     }

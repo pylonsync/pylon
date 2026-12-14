@@ -552,7 +552,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     }
 
     /// Writes get increasing queue times; a stored entry without one gets
-    /// a time after the entry before it (see `legacyTimes`).
+    /// the latest time before it, made distinct after it.
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -775,52 +775,47 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(Set(times).count, times.count)
     }
 
-    /// Legacy entries that fit before a timed entry keep their times; the
-    /// rest are fitted between.
-    func testLegacyTimesKeepTheEntriesThatFit() {
-        XCTAssertEqual(MutationQueue.fitBelow([900, 1000], latest: nil, next: 1000), [900, 950])
-        XCTAssertEqual(MutationQueue.legacyTimes([nil, nil, 1000]), [0, 0.001, 1000])
-        let t = 1_800_000_000_000.0
-        let tight = Array(MutationQueue.legacyTimes([t, nil, nil, nil, nil, t + 0.001])[1...4])
-        XCTAssertEqual(tight, tight.sorted())
-        XCTAssertEqual(Set(tight).count, 4)
-        // Too few values after the first stepped time: the whole run spreads.
-        let five = MutationQueue.legacyTimes([t, nil, nil, nil, nil, nil, t + 0.002])
-        XCTAssertEqual(five, five.sorted())
-        XCTAssertEqual(Set(five).count, 7)
-        // Parity with "legacy entries keep the creation times that leave room
-        // for the rest": a fitting prefix keeps its stepped times.
-        // No value fits between `t` and `t.nextUp`, so only the first is kept.
-        let kept = MutationQueue.fitBelow([100, t, t + 0.001], latest: nil, next: t.nextUp)
-        XCTAssertEqual(kept.first, 100)
-        XCTAssertEqual(kept, kept.sorted())
-        XCTAssertLessThan(kept.last!, t.nextUp)
-        // Parity with "a long legacy run fitted below a timed entry keeps its
-        // place": 5,000 values do not fit in 1 ms at this magnitude.
-        let long = MutationQueue.fitBelow(
-            Array(repeating: t, count: 5000).enumerated().map { t + Double($0.offset) * 0.001 }, latest: nil, next: t)
-        XCTAssertLessThan(long.last!, t)
-        XCTAssertEqual(long, long.sorted())
-        XCTAssertEqual(Set(long).count, 5000)
-        // Parity with "legacy entries stay before a stored entry timed at
-        // zero" and "a long legacy run goes just below the next timed entry".
-        let zero = MutationQueue.legacyTimes([nil, nil, 0])
-        XCTAssertLessThan(zero[0], zero[1])
-        XCTAssertLessThan(zero[1], 0)
-        // Swift entries have no createdAt: a run with nothing before it
-        // steps from 0, and this run's writes go after stored ones anyway.
-        let near = MutationQueue.legacyTimes(Array(repeating: nil, count: 9000) + [t])
-        XCTAssertEqual(near, near.sorted())
-        XCTAssertEqual(Set(near).count, 9001)
-        // Parity with "a legacy run below a power of two stays after an
-        // earlier live write": the run uses the doubles right below it.
-        let pow2 = 2.0 * 1_099_511_627_776
-        let run = MutationQueue.fitBelow(Array(repeating: pow2, count: 3000), latest: nil, next: pow2)
-        XCTAssertGreaterThan(run[0], pow2 - 1)
-        XCTAssertLessThan(run[2999], pow2)
-        // Parity with "legacy entries before the lowest stored time get
-        // finite times".
-        XCTAssertTrue(MutationQueue.legacyTimes([nil, -Double.greatestFiniteMagnitude]).allSatisfy(\.isFinite))
+    private func readBack(_ times: [Double?]) async -> [PendingMutation] {
+        let entries = times.enumerated().map { i, at -> PendingMutation in
+            var m = stored("mut_\(String(repeating: "z", count: times.count - i))")
+            m.queuedAt = at
+            return m
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        return await queue.pending()
+    }
+
+    /// Stored entries keep their stored order through ties and missing
+    /// times, and get distinct, finite times in that order. Ids sort
+    /// against stored order.
+    func testStoredOrderSurvivesTiesAndMissingTimes() async throws {
+        for times: [Double?] in [[7, nil, 7], [nil, nil, 0], [nil, .nan, 5], [1_800_000_000_000, nil, nil, 1_800_000_000_000.001]] {
+            let read = await readBack(times)
+            let ids = read.map(\.id)
+            XCTAssertEqual(ids, ids.sorted(by: >), "stored order for \(times)")
+            let at = read.map { $0.queuedAt! }
+            XCTAssertTrue(at.allSatisfy(\.isFinite))
+            XCTAssertEqual(Set(at).count, at.count, "distinct for \(times)")
+        }
+    }
+
+    /// Parity with "queue times advance after a very large stored time".
+    func testQueueTimesAdvanceAfterAVeryLargeStoredTime() async throws {
+        var big = stored("big")
+        big.queuedAt = 35_184_372_088_832 // 2^45
+        let disk = GatedSnapshotStore([big])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let added = await queue.add(change("next"))
+        let pending = await queue.pending()
+        XCTAssertEqual(pending.map(\.id), ["big", added])
+        XCTAssertGreaterThan(pending[1].queuedAt!, big.queuedAt!)
     }
 
     /// Stored entries with equal times (saved that way by a build of this

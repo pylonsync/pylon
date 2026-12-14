@@ -13,7 +13,7 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
-import { queueOrder } from "./queue-order";
+import { advance, queueOrder } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
@@ -311,12 +311,14 @@ export class LocalStore {
 
   private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
+    // Applied again without a time: it keeps the time it got.
+    const held = m.queuedAt === undefined ? this.writesOn(entity, id)?.find((w) => w.opId === m.id) : undefined;
     this.addWrite(
       entity,
       id,
       {
         opId: m.id,
-        at: m.queuedAt ?? (restored ? this.lastAt + 0.001 : Math.max(Date.now(), this.lastAt + 0.001)),
+        at: m.queuedAt ?? held?.at ?? (restored ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
         kind,
         ...(data ? { data } : {}),
         queued: true,

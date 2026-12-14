@@ -9,3 +9,24 @@ export function queueOrder(aAt: number, aId: string, bAt: number, bId: string): 
   if (aId === bId) return 0;
   return aId < bId ? -1 : 1;
 }
+
+/** 1 µs after `x`, or the next double when that does not change it. */
+export function advance(x: number): number {
+  const t = x + 0.001;
+  return t > x ? t : nextUp(x);
+}
+
+/** The smallest double above `x` (finite, not NaN). */
+function nextUp(x: number): number {
+  return -nextDown(-x);
+}
+
+/** The largest double below `x` (finite, not NaN). */
+export function nextDown(x: number): number {
+  if (x === 0) return -Number.MIN_VALUE;
+  const f = new Float64Array([x]);
+  const bits = new BigUint64Array(f.buffer);
+  // Positive: one step toward zero; negative: one step away from it.
+  bits[0] = x > 0 ? bits[0]! - 1n : bits[0]! + 1n;
+  return f[0]!;
+}

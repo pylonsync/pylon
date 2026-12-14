@@ -10,7 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
-import { queueOrder } from "./queue-order";
+import { advance, nextDown, queueOrder } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -627,7 +627,7 @@ export class MutationQueue {
    *  this queue gave out or read, so the stored queue reads back in the
    *  order it was written, also when the clock moved back. 1 µs apart. */
   private nextQueuedAt(): number {
-    this.lastQueuedAt = Math.max(Date.now(), this.lastQueuedAt + 0.001);
+    this.lastQueuedAt = Math.max(Date.now(), advance(this.lastQueuedAt));
     return this.lastQueuedAt;
   }
 
@@ -1249,10 +1249,10 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
 
 /**
  * `stepped` (strictly increasing, after `latest`) fitted below `next`: the
- * longest prefix below it is kept, and the rest are spread evenly between
- * that prefix and `next`. When that gap does not hold strictly increasing
- * values, the longest shorter prefix that leaves room for the rest is
- * kept; when no prefix does, `stepped` is returned unchanged.
+ * longest prefix below it is kept, and the rest go on the doubles right
+ * below `next`. When they do not fit above the prefix, the longest
+ * shorter prefix that leaves room for the rest is kept; when no prefix
+ * does, `stepped` is returned unchanged.
  */
 function fitBelow(stepped: number[], latest: number | undefined, next: number): number[] {
   let keep = 0;
@@ -1274,16 +1274,16 @@ function fitBelow(stepped: number[], latest: number | undefined, next: number): 
 }
 
 /**
- * The first `keep` of `stepped`, then the rest spread evenly below `next`;
- * null when the gap does not hold strictly increasing values. With
- * nothing before the run (no prefix, nothing stored before it), the run
- * goes just below `next` (`justBelow`), so it stays after writes queued
- * before it.
+ * The first `keep` of `stepped`, then the rest on the doubles right below
+ * `next` (`justBelow`), so they stay after writes queued before `next`;
+ * null when they are not all above the prefix (or `latest`).
  */
 function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
-  if (keep === 0 && latest === undefined) return justBelow(stepped.length, next);
-  const from = keep > 0 ? stepped[keep - 1]! : latest!;
-  return spreadFrom(stepped, keep, from, from, next);
+  const rest = justBelow(stepped.length - keep, next);
+  if (!rest) return null;
+  const above = keep > 0 ? stepped[keep - 1]! : latest;
+  if (above !== undefined && !(rest[0]! > above)) return null;
+  return [...stepped.slice(0, keep), ...rest];
 }
 
 /**
@@ -1303,34 +1303,7 @@ function justBelow(count: number, next: number): number[] | null {
   return out;
 }
 
-/** The largest double below `x` (finite, not NaN). */
-function nextDown(x: number): number {
-  if (x === 0) return -Number.MIN_VALUE;
-  const f = new Float64Array([x]);
-  const bits = new BigUint64Array(f.buffer);
-  // Positive: one step toward zero; negative: one step away from it.
-  bits[0] = x > 0 ? bits[0]! - 1n : bits[0]! + 1n;
-  return f[0]!;
-}
 
-function spreadFrom(
-  stepped: number[],
-  keep: number,
-  from: number,
-  above: number,
-  next: number,
-): number[] | null {
-  const rest = stepped.length - keep;
-  const out = stepped.slice(0, keep);
-  let previous = above;
-  for (let k = 1; k <= rest; k++) {
-    const t = from + ((next - from) * k) / (rest + 1);
-    if (!(t > previous) || !(t < next)) return null;
-    out.push(t);
-    previous = t;
-  }
-  return out;
-}
 
 /** Times after `after` (none: from 0), each at least its `floor` and
  *  1 µs after the one before. */
@@ -1338,7 +1311,7 @@ function steps(after: number | undefined, floors: number[]): number[] {
   const out: number[] = [];
   let previous = after;
   for (const floor of floors) {
-    const t = Math.max(previous === undefined ? 0 : previous + 0.001, floor);
+    const t = Math.max(previous === undefined ? 0 : advance(previous), floor);
     out.push(t);
     previous = t;
   }
