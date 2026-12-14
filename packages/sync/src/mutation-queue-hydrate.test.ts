@@ -1986,6 +1986,37 @@ test("a legacy entry takes its lowest time when no time up to its bound is free"
   expect(queue.pending().map((m) => m.id)).toEqual(["p", "a", "c", "b"]);
 });
 
+test("mirroring a long stored queue stays fast when a held entry sorts last", () => {
+  const queue = new MutationQueue();
+  // Held, with the highest op id at the time every stored entry has.
+  queue.add({ ...change("zz"), op_id: "zz" }, undefined, undefined, undefined, 5, undefined, 5);
+  const stored: PendingMutation[] = Array.from({ length: 8000 }, (_, i) => ({
+    id: `m${String(i).padStart(5, "0")}`,
+    change: change(`m${i}`),
+    status: "pending",
+    queuedAt: 5,
+  }));
+  const started = performance.now();
+  queue.mirror(stored);
+  expect(performance.now() - started).toBeLessThan(200);
+  expect(queue.pending().at(-1)!.id).toBe("zz");
+  expect(queue.pending()[0]!.id).toBe("m00000");
+});
+
+test("a run of legacy entries leaves room for a later run under the same bound", async () => {
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "z", change: change("z"), status: "pending", createdAt: 1000 },
+      { id: "p", change: change("p"), status: "pending", queuedAt: 900 },
+      { id: "y", change: change("y"), status: "pending", createdAt: 1000 },
+      { id: "b", change: change("b"), status: "pending", queuedAt: 1000 },
+    ]),
+  );
+  await queue.hydrate();
+  // `z` and `y` go after `p` (queued before they were created) and before `b`.
+  expect(queue.pending().map((m) => m.id)).toEqual(["p", "z", "y", "b"]);
+});
+
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {
   const stored = (): PendingMutation[] => [
     { id: "a", change: change("a"), status: "pending", createdAt: 12 },
