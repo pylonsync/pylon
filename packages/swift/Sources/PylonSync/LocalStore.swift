@@ -250,10 +250,13 @@ public final class LocalStore: @unchecked Sendable {
         }
         let isNew = ws.count == (writes[entity]?[id]?.count ?? 0)
         // A new write goes last when it is outside the queue, or queued
-        // after every queued write and not stored (see `arrange`).
-        let last = isNew && (!entry.queued || (entry.source != .stored && !ws.contains {
-            $0.queued && Self.writeOrder(entry.key, $0.key)
-        }))
+        // after every queued write (held or departed) and not stored (see
+        // `arrange`).
+        let sortsAfter = { (w: LocalWrite) -> Bool in
+            if w.queued { return Self.writeOrder(entry.key, w.key) }
+            return w.departed.map { Self.writeOrder(entry.key, $0) } ?? false
+        }
+        let last = isNew && (!entry.queued || (entry.source != .stored && !ws.contains(where: sortsAfter)))
         ws.append(entry)
         let arranged = last ? ws : Self.arrange(ws)
         setWritesLocked(entity: entity, id: id, arranged)
@@ -276,20 +279,25 @@ public final class LocalStore: @unchecked Sendable {
         return a.opId < b.opId
     }
 
-    /// The row's writes without the ones `gone` picks, in order. A write
-    /// outside the queue records the last queued write applied before it
-    /// that leaves (`LocalWrite.departed`), so it keeps its place. Mirrors
-    /// the TS `leave`.
+    /// The row's writes (`ws`, in order) without the ones `gone` picks, in
+    /// order. A write outside the queue records the last leaving queued
+    /// write that applies before it (`LocalWrite.departed`), so it keeps its
+    /// place. Mirrors the TS `leave`.
     private static func leave(_ ws: [LocalWrite], _ gone: (LocalWrite) -> Bool) -> [LocalWrite] {
-        let leaving = ws.filter { $0.queued && gone($0) }
-        let kept = ws.filter { !gone($0) }.map { w -> LocalWrite in
-            if w.queued { return w }
-            var out = w
-            for q in leaving where q.seq < w.seq {
-                if let d = out.departed, !writeOrder(d, q.key) { continue }
-                out.departed = q.key
+        var lastLeft: LocalWrite?
+        var kept: [LocalWrite] = []
+        for w in ws {
+            if gone(w) {
+                if w.queued { lastLeft = w }
+                continue
             }
-            return out
+            guard !w.queued, let left = lastLeft else {
+                kept.append(w)
+                continue
+            }
+            var out = w
+            if out.departed.map({ writeOrder($0, left.key) }) ?? true { out.departed = left.key }
+            kept.append(out)
         }
         return arrange(kept)
     }

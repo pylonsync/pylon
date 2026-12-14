@@ -297,11 +297,10 @@ export class LocalStore {
         : { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
     if (same !== -1) ws.splice(same, 1);
     // A new write goes last when it is outside the queue, or queued after
-    // every queued write and not stored (see `arrange`).
-    const last =
-      same === -1 &&
-      (!entry.queued ||
-        (entry.source !== "stored" && !ws.some((w) => w.queued && writeOrder(w, entry) > 0)));
+    // every queued write (held or departed) and not stored (see `arrange`).
+    const sortsAfter = (w: LocalWrite) =>
+      w.queued ? writeOrder(w, entry) > 0 : w.departed !== undefined && writeOrder(w.departed, entry) > 0;
+    const last = same === -1 && (!entry.queued || (entry.source !== "stored" && !ws.some(sortsAfter)));
     ws.push(entry);
     this.setWrites(entity, id, last ? ws : arrange(ws));
     if (last) {
@@ -936,24 +935,25 @@ function writeOrder(a: OrderKey, b: OrderKey): number {
 }
 
 /**
- * The row's writes without the ones `gone` picks, in order. A write
- * outside the queue records the last queued write applied before it that
- * leaves (`LocalWrite.departed`), so it keeps its place.
+ * The row's writes (`ws`, in order) without the ones `gone` picks, in
+ * order. A write outside the queue records the last leaving queued write
+ * that applies before it (`LocalWrite.departed`), so it keeps its place.
  */
 function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[] {
-  const leaving = ws.filter((w) => w.queued && gone(w));
-  const kept = ws
-    .filter((w) => !gone(w))
-    .map((w) => {
-      if (w.queued) return w;
-      let departed = w.departed;
-      for (const q of leaving) {
-        if (q.seq < w.seq && (departed === undefined || writeOrder(q, departed) > 0)) departed = q;
-      }
-      if (departed === w.departed) return w;
-      const { at, opId, seq, untimed } = departed!;
-      return { ...w, departed: { at, opId, seq, untimed } };
-    });
+  let lastLeft: LocalWrite | undefined;
+  const kept: LocalWrite[] = [];
+  for (const w of ws) {
+    if (gone(w)) {
+      if (w.queued) lastLeft = w;
+      continue;
+    }
+    if (w.queued || lastLeft === undefined || (w.departed !== undefined && writeOrder(lastLeft, w.departed) < 0)) {
+      kept.push(w);
+      continue;
+    }
+    const { at, opId, seq, untimed } = lastLeft;
+    kept.push({ ...w, departed: { at, opId, seq, untimed } });
+  }
   return arrange(kept);
 }
 

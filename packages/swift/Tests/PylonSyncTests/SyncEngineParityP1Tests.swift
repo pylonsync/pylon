@@ -587,6 +587,36 @@ final class SyncEngineParityP1Tests: XCTestCase {
         }
     }
 
+    /// Parity with "a forwarded write that arrives after a write under an
+    /// optimistic edit left goes under the edit" and "an optimistic edit
+    /// keeps its place when a stored write applied after it leaves".
+    func testAnOptimisticEditKeepsItsPlaceAcrossLeavingWrites() {
+        func update(_ id: String, _ data: Row, _ at: Double) -> PendingMutation {
+            var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: data))
+            m.queuedAt = at
+            return m
+        }
+        let insert = ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")])
+
+        let late = LocalStore()
+        late.applyPendingWrite(opId: "op_i", change: insert, queuedAt: 1)
+        late.applyPendingWrites([update("op_u", ["flag": .bool(true)], 5)])
+        late.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        late.dropWrite("Note", id: "n1", opId: "op_u")
+        late.applyPendingWrites([update("op_f", ["title": .string("forwarded")], 3)], source: .forwarded)
+        XCTAssertEqual(late.get("Note", id: "n1")?["title"], .string("optimistic"))
+
+        let stored = LocalStore()
+        stored.applyPendingWrite(opId: "op_i", change: insert, queuedAt: 1)
+        stored.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        stored.applyPendingWrites(
+            [update("op_f", ["title": .string("forwarded")], 3), update("op_s", ["flag": .bool(true)], 5)],
+            source: { $0.id == "op_s" ? .stored : .forwarded })
+        XCTAssertEqual(stored.get("Note", id: "n1")?["title"], .string("optimistic"))
+        stored.dropWrite("Note", id: "n1", opId: "op_s")
+        XCTAssertEqual(stored.get("Note", id: "n1")?["title"], .string("optimistic"))
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {

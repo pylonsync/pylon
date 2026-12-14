@@ -1314,6 +1314,35 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     }
   });
 
+  test("a forwarded write that arrives after a write under an optimistic edit left goes under the edit", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { flag: true } }, queuedAt: 5 });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    store.dropWrite("Note", "n1", "op_u");
+    store.applyPendingWrites(
+      [{ id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "forwarded" } }, queuedAt: 3 }],
+      "forwarded",
+    );
+    expect(store.get("Note", "n1")?.title).toBe("optimistic");
+  });
+
+  test("an optimistic edit keeps its place when a stored write applied after it leaves", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    store.applyPendingWrites(
+      [
+        { id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "forwarded" } }, queuedAt: 3 },
+        { id: "op_s", change: { entity: "Note", row_id: "n1", kind: "update", data: { flag: true } }, queuedAt: 5 },
+      ],
+      (m) => (m.id === "op_s" ? "stored" : "forwarded"),
+    );
+    expect(store.get("Note", "n1")?.title).toBe("optimistic");
+    store.dropWrite("Note", "n1", "op_s");
+    expect(store.get("Note", "n1")?.title).toBe("optimistic");
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });
