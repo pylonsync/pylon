@@ -30,6 +30,10 @@ const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
+/** The server's close code for "resync required": it could not deliver a
+ *  change or a control frame to this connection. */
+export const RESYNC_REQUIRED_CLOSE = 4410;
+
 export class WebSocketTransport implements Transport {
   private readonly host: TransportHost;
   private ws: WebSocket | null = null;
@@ -188,8 +192,8 @@ export class WebSocketTransport implements Transport {
       }
     };
 
-    ws.onclose = () => {
-      this.handleDrop(ws);
+    ws.onclose = (event) => {
+      this.handleDrop(ws, (event as CloseEvent).code === RESYNC_REQUIRED_CLOSE);
     };
 
     ws.onerror = () => {
@@ -286,7 +290,7 @@ export class WebSocketTransport implements Transport {
     }
   }
 
-  private handleDrop(ws: WebSocket): void {
+  private handleDrop(ws: WebSocket, resyncRequired = false): void {
     if (this.ws !== ws) return;
     this.ws = null;
     // Detach handlers before calling close() so a half-open socket
@@ -307,7 +311,7 @@ export class WebSocketTransport implements Transport {
     if (this.host.isRunning()) {
       this.host.setStatus("reconnecting");
     }
-    this.host.onDisconnected();
+    this.host.onDisconnected({ resyncRequired });
     this.scheduleReconnect();
   }
 

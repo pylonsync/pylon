@@ -68,7 +68,9 @@ export class SseTransport implements Transport {
         if (this.es === es) this.es = null;
         if (!this.host.isRunning()) return;
         this.host.setStatus("reconnecting");
-        this.host.onDisconnected();
+        // The server ends a stream it cannot deliver to; the stream end
+        // carries no reason, so every end counts.
+        this.host.onDisconnected({ resyncRequired: true });
         this.scheduleReconnect();
       };
     } catch {

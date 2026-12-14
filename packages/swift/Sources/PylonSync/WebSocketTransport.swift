@@ -22,7 +22,18 @@ public protocol PylonWebSocket: Sendable {
     /// Async stream of incoming messages. Ends when the socket closes.
     func messages() -> AsyncThrowingStream<WSMessage, Error>
     func close()
+    /// True after the server closed the socket with code 4410: it could
+    /// not deliver a change or a control frame to this connection.
+    var closedForResync: Bool { get }
 }
+
+extension PylonWebSocket {
+    public var closedForResync: Bool { false }
+}
+
+/// The server's close for "resync required".
+let resyncRequiredCloseCode = 4410
+let resyncRequiredCloseReason = "resync required"
 
 /// `URLSessionWebSocketTask`-backed implementation.
 ///
@@ -41,6 +52,12 @@ public final class URLSessionWebSocket: PylonWebSocket, @unchecked Sendable {
     private let stream: AsyncThrowingStream<WSMessage, Error>
     private var continuation: AsyncThrowingStream<WSMessage, Error>.Continuation?
     private let lock = NSLock()
+    private var resyncClose = false
+
+    public var closedForResync: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return resyncClose
+    }
 
     public init(url: URL, token: String?, session: URLSession = .shared) {
         self.url = url
@@ -125,12 +142,24 @@ public final class URLSessionWebSocket: PylonWebSocket, @unchecked Sendable {
                         break
                     }
                 } catch {
+                    // The reason is checked too: a platform may report a
+                    // code outside its known set as `.invalid`.
+                    let reason = task.closeReason.map { String(decoding: $0, as: UTF8.self) }
+                    if task.closeCode.rawValue == resyncRequiredCloseCode
+                        || reason == resyncRequiredCloseReason {
+                        self.markResyncClose()
+                    }
                     let cont = self.takeContinuation()
                     cont?.finish(throwing: error)
                     return
                 }
             }
         }
+    }
+
+    private func markResyncClose() {
+        lock.lock(); defer { lock.unlock() }
+        resyncClose = true
     }
 
     private func snapshotContinuation() -> AsyncThrowingStream<WSMessage, Error>.Continuation? {

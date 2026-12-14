@@ -127,8 +127,12 @@ export interface TransportHost {
   onConnected(): void;
   /** Lifecycle: the transport just disconnected. Engine flips status
    *  to `reconnecting` while the transport's own backoff timer is
-   *  pending; or to `offline` when `isRunning()` is false. */
-  onDisconnected(): void;
+   *  pending; or to `offline` when `isRunning()` is false.
+   *  `resyncRequired`: the server ended the connection because it could
+   *  not deliver something to it (WebSocket close 4410, or any end of an
+   *  SSE stream, which has no close code). A pull does not bring back a
+   *  lost `sync-reconcile` or `session-changed` frame. */
+  onDisconnected(info?: { resyncRequired?: boolean }): void;
   /** Flip the engine's public `connectionStatus`. Transports drive
    *  this so the UI sees `connecting` / `connected` / `reconnecting`
    *  / `offline` at the right moments. */

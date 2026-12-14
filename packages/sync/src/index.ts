@@ -665,6 +665,10 @@ export class SyncEngine {
    * The next pull delivers the live events from the log.
    */
   private catchUpRequired = false;
+  /** The server ended the last connection because it could not deliver
+   *  to it (see `TransportHost.onDisconnected`). The next connection's
+   *  pull is followed by a session refresh and a full reconcile. */
+  private resyncAfterReconnect = false;
   /** Only a pull with a start number above this lifts `catchUpRequired`.
    *  A pull that started before an unreadable frame may not hold the
    *  change that frame carried. See `requireCatchUp`. */
@@ -2832,6 +2836,30 @@ export class SyncEngine {
     // included (see `autoReconcileIntervalMs`).
     if (!this.autoReconcileDue()) return;
     return this.reconcile();
+  }
+
+  /** The server ended the last connection with frames this replica did
+   *  not get, and a pull does not bring back a `session-changed` or a
+   *  `sync-reconcile` frame. Read the session again (a tenant flip resets
+   *  the replica), then reconcile every entity, even right after a
+   *  snapshot. A reconcile retries the entities it skips; after a failed
+   *  session read, the next connection does both again. Parity with the
+   *  Swift `sweepAfterConnect`. */
+  private async recoverLostFrames(): Promise<void> {
+    this.resyncAfterReconnect = false;
+    // As `refreshResolvedSession`, but a failed read is kept for later.
+    if (this.isMultiTabLeader) {
+      const next = await this.fetchSessionBootstrap();
+      if (next === null) {
+        this.resyncAfterReconnect = true;
+      } else {
+        await this.applySessionTransition(next.session, /* broadcast */ true, {
+          token: next.token,
+        });
+      }
+    }
+    this.lastPullStartedFromZero = false;
+    await this.reconcile();
   }
 
   /** The socket closed or the engine stopped: drop the fence. Held
@@ -6064,10 +6092,13 @@ export class SyncEngine {
         // reconnect-after-disconnect paths invoke reconcile() directly
         // (not gated by this flag) so the safety net still triggers.
         void this.openConnection().then((ok) => {
-          if (ok) return this.afterConnectionSynced();
+          if (!ok) return;
+          if (this.resyncAfterReconnect) return this.recoverLostFrames();
+          return this.afterConnectionSynced();
         });
       },
-      onDisconnected: () => {
+      onDisconnected: (info) => {
+        if (info?.resyncRequired) this.resyncAfterReconnect = true;
         // The transport's own reconnect loop drives the recovery; the
         // connection-status flip already happened inside the transport.
         // Record the gap: the next automatic sweep may be due.

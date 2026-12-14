@@ -20,6 +20,18 @@ final class LiveBatchPersistTests: XCTestCase {
         var batches: Int { lock.lock(); defer { lock.unlock() }; return _batches }
         var rowWrites: Int { lock.lock(); defer { lock.unlock() }; return _rowWrites }
         var failNextBatch = false
+        /// While set, a batch write waits for `releaseBatches()`.
+        private var holding = false
+        private var held: CheckedContinuation<Void, Never>?
+        func holdBatches() { locked { holding = true } }
+        func releaseBatches() {
+            let waiter: CheckedContinuation<Void, Never>? = locked {
+                holding = false
+                defer { held = nil }
+                return held
+            }
+            waiter?.resume()
+        }
 
         init(path: String) throws { inner = try SQLitePersistence(path: path) }
 
@@ -43,6 +55,13 @@ final class LiveBatchPersistTests: XCTestCase {
                 return f
             }
             if fail { throw PylonError.http(status: 507, code: "DISK_FULL", message: nil) }
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                let wait: Bool = locked {
+                    if holding { held = c }
+                    return holding
+                }
+                if !wait { c.resume() }
+            }
             try await inner.persistBatch(changes, cursor: cursor)
         }
         func saveAll(_ mutations: [PendingMutation]) async throws { try await inner.saveAll(mutations) }
@@ -88,9 +107,13 @@ final class LiveBatchPersistTests: XCTestCase {
         let engine = await makeEngine(persistence)
         let n = 2000
         let start = Date()
+        // The first write is in flight until every frame has applied, so
+        // the rest are queued behind it.
+        persistence.holdBatches()
         for i in 1...n {
             await engine.handleTextFrame(frame(i, "m\(i)", #","body":"hello \#(i)""#))
         }
+        persistence.releaseBatches()
         await engine.waitForPersistIdle()
         let batched = Date().timeIntervalSince(start)
 
@@ -99,7 +122,7 @@ final class LiveBatchPersistTests: XCTestCase {
         let cursor = try await persistence.inner.loadCursor()
         XCTAssertEqual(cursor?.last_seq, Int64(n))
         XCTAssertEqual(persistence.rowWrites, 0, "no per-row writes on the live path")
-        XCTAssertLessThan(persistence.batches, n / 4, "frames share transactions")
+        XCTAssertLessThanOrEqual(persistence.batches, 2, "frames queued behind a write share its successor")
 
         // The per-frame pattern this replaced: row write, then cursor write.
         let basePath = tempPath()

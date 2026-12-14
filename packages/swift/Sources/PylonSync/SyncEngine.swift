@@ -266,6 +266,10 @@ public actor SyncEngine {
     private var observedEntities: Set<String> = []
     private var hydrated = false
     private var lastReconcileAt: Date = .distantPast
+    /// The server ended the last connection because it could not deliver
+    /// to it (WebSocket close 4410, or any end of an SSE stream). The next
+    /// connection runs a full reconcile. Parity with TS `resyncAfterReconnect`.
+    private var resyncAfterReconnect = false
     private var reconcileInFlight = false
     /// Requests that arrived while a reconcile was running. Drained by the
     /// running call before it returns, so no requested entity is dropped.
@@ -894,8 +898,12 @@ public actor SyncEngine {
     /// behavior that clears recordings deleted on another surface / server-
     /// side, which the Swift engine previously never did.
     public func reconcile(_ entities: [String]? = nil) async {
+        await reconcile(entities, ignoringInterval: false)
+    }
+
+    private func reconcile(_ entities: [String]?, ignoringInterval: Bool) async {
         let minIntervalMs = 2000.0
-        if entities == nil,
+        if entities == nil, !ignoringInterval,
            Date().timeIntervalSince(lastReconcileAt) * 1000 < minIntervalMs {
             return
         }
@@ -1423,7 +1431,7 @@ public actor SyncEngine {
         // that happened while it was closed (sign-out→in, org switch) so we
         // open with fresh credentials + a reset replica instead of streaming
         // the old identity's rows.
-        await refreshResolvedSession()
+        let sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
         guard current() else { return }
         let url: URL
         let token: String?
@@ -1471,9 +1479,7 @@ public actor SyncEngine {
         // LIVE events, so a delete/update that landed during the outage is
         // otherwise missed. Skip right after a cold snapshot (already
         // authoritative). Debounced, so cheap on rapid reconnects.
-        if !lastPullStartedFromZero {
-            Task { [weak self] in await self?.reconcile() }
-        }
+        sweepAfterConnect(sessionRead: sessionRead)
         // Stable-window timer: only reset reconnectAttempts after the
         // socket has been alive for 5s. Mirrors the TS engine's logic to
         // prevent a 1008-then-disconnect loop from clearing the backoff.
@@ -1559,6 +1565,7 @@ public actor SyncEngine {
         // A cycled socket (identity flip) already has a successor; only
         // the current generation drives a reconnect.
         guard generation == transportGeneration else { return }
+        if socket.closedForResync { resyncAfterReconnect = true }
         wsConnected = false
         closeConnection()
         scheduleReconnect()
@@ -1584,7 +1591,7 @@ public actor SyncEngine {
         // The engine may stop or go to the background, or start another
         // attempt, during each await.
         func current() -> Bool { running && !suspended && generation == transportGeneration }
-        await refreshResolvedSession()
+        let sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
         guard current() else { return }
         let url = deriveSseURL()
         let token = await client.currentToken()
@@ -1595,9 +1602,7 @@ public actor SyncEngine {
         sseStream = stream
         openConnection(generation: generation)
         stream.connect()
-        if !lastPullStartedFromZero {
-            Task { [weak self] in await self?.reconcile() }
-        }
+        sweepAfterConnect(sessionRead: sessionRead)
         sseTask = Task { [weak self] in
             guard let self else { return }
             await self.consumeSse(stream: stream, generation: generation)
@@ -1615,6 +1620,9 @@ public actor SyncEngine {
             // Connection ended with an error — fall through to backoff.
         }
         guard generation == transportGeneration else { return }
+        // The server ends a stream it cannot deliver to; the stream end
+        // carries no reason, so every end counts.
+        resyncAfterReconnect = true
         sseStream = nil
         closeConnection()
         // Same exponential backoff as the WS path so SSE clients don't form
@@ -1623,6 +1631,23 @@ public actor SyncEngine {
     }
 
     // MARK: - Connection fence
+
+    /// The connection is open. Reconcile the rows that changed while it
+    /// was down, unless the last pull read a whole snapshot.
+    ///
+    /// After `resyncAfterReconnect`, the sweep is a full reconcile, even
+    /// right after a snapshot or another sweep: a pull does not bring back
+    /// a lost `sync-reconcile` frame. A lost `session-changed` frame is
+    /// covered by the session read before the connect; when that read
+    /// failed, the flag stays for the next connection.
+    private func sweepAfterConnect(sessionRead: Bool) {
+        if resyncAfterReconnect {
+            if sessionRead { resyncAfterReconnect = false }
+            Task { [weak self] in await self?.reconcile(nil, ignoringInterval: true) }
+        } else if !lastPullStartedFromZero {
+            Task { [weak self] in await self?.reconcile() }
+        }
+    }
 
     /// A connection opened: hold its frames, wait for `sync-ready`, then
     /// pull and release them.
@@ -1978,7 +2003,9 @@ public actor SyncEngine {
         await refreshResolvedSession(replicaAlreadyReset: false)
     }
 
-    private func refreshResolvedSession(replicaAlreadyReset: Bool) async {
+    /// Returns false when /api/auth/me could not be read.
+    @discardableResult
+    private func refreshResolvedSession(replicaAlreadyReset: Bool) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
             let next = try await client.me()
@@ -2028,7 +2055,7 @@ public actor SyncEngine {
                     store.notify()
                 }
                 if !(await mutations.pending().isEmpty) { Task { await self.push() } }
-                return
+                return true
             }
             replicaUserId = next.userId
             replicaUserKnown = true
@@ -2063,7 +2090,7 @@ public actor SyncEngine {
                     resolvedSession = next
                     store.notify()
                 }
-                return
+                return true
             }
             // Record the tenant before any await so a refresh that runs
             // during the reset sees no second flip.
@@ -2086,8 +2113,10 @@ public actor SyncEngine {
                     await reconcile()
                 }
             }
+            return true
         } catch {
             // /api/auth/me failures are transient — let the next pull retry.
+            return false
         }
     }
 

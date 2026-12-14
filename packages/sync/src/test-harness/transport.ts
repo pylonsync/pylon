@@ -22,7 +22,8 @@ export interface TransportHandle {
   /** Close the most-recently-opened mock WS so the engine sees a
    *  disconnect and schedules reconnect via its backoff. Returns
    *  true if a socket was actually closed, false otherwise. */
-  closeLatestWs: () => boolean;
+  /** Close the newest open socket, as the server would with `code`. */
+  closeLatestWs: (code?: number) => boolean;
   /** Tear down the global stubs. */
   restore: () => void;
 }
@@ -160,11 +161,11 @@ export function installTransport(server: TestServer): TransportHandle {
       }
     }
 
-    close(): void {
+    close(code = 1000): void {
       this.readyState = 3;
       this.unsubscribe?.();
       this.unsubscribe = null;
-      const ev = new Event("close");
+      const ev = Object.assign(new Event("close"), { code });
       this.dispatchEvent(ev);
       this.onclose?.(ev);
     }
@@ -178,13 +179,13 @@ export function installTransport(server: TestServer): TransportHandle {
     },
     fetchCount: () => fetchCount,
     wsConnectCount: () => wsConnectCount,
-    closeLatestWs: () => {
+    closeLatestWs: (code?: number) => {
       // Walk back from the most recent socket to find one that's
       // still open. Older closed sockets get skipped silently.
       for (let i = openSockets.length - 1; i >= 0; i--) {
         const s = openSockets[i];
         if (s.readyState !== 3) {
-          s.close();
+          s.close(code);
           return true;
         }
       }

@@ -73,6 +73,32 @@ test("a reconnect within the interval skips the sweep; after it, the sweep runs"
   expect(urls.some((u) => u.includes("/api/entities/Property/cursor"))).toBe(true);
 });
 
+test("a 4410 close reads the session and sweeps after the reconnect, even within the interval", async () => {
+  env = await createTestEnv({ transport: "websocket", autoReconcileIntervalMs: 60_000, reconnectDelay: 5 });
+  env.server.snapshotMode = true;
+  env.signIn({ userId: "u1" });
+  env.server.seed("Property", [{ id: "p1" }]);
+  await env.engine.start();
+  await env.flush();
+  const urls = recordUrls();
+
+  // The server closed it with frames this replica did not get: a lost
+  // `sync-reconcile` or `session-changed` is not in a pull.
+  env.transport.closeLatestWs(4410);
+  await env.flush();
+  await env.flush(100);
+  expect(urls.filter((u) => u.includes("/api/auth/me")).length).toBe(1);
+  expect(urls.some((u) => u.includes("/api/entities/Property/cursor"))).toBe(true);
+
+  // The next ordinary drop goes back to the interval.
+  urls.length = 0;
+  env.transport.closeLatestWs();
+  await env.flush();
+  await env.flush(100);
+  expect(urls.filter((u) => u.includes("/api/auth/me"))).toEqual([]);
+  expect(urls.filter((u) => u.includes("/cursor"))).toEqual([]);
+});
+
 /** A minimal `document` so the engine attaches its visibility listener. */
 function installDocument() {
   const target = new EventTarget() as EventTarget & { visibilityState: string };

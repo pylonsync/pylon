@@ -52,7 +52,11 @@ final class ConnectionFenceTests: XCTestCase {
             return String(decoding: data, as: UTF8.self)
         }
 
+        /// The path of every request, in order.
+        private(set) var paths: [String] = []
+
         func handle(_ req: URLRequest) async throws -> (Int, Data) {
+            paths.append(req.url?.path ?? "")
             let unavailable = Data(#"{"error":{"code":"SYNC_LOG_UNAVAILABLE","message":"retry"}}"#.utf8)
             switch req.url?.path ?? "" {
             case "/api/sync/pull":
@@ -106,6 +110,14 @@ final class ConnectionFenceTests: XCTestCase {
         func messages() -> AsyncThrowingStream<WSMessage, Error> { stream }
         func close() { continuation.finish() }
         func deliver(_ text: String) { continuation.yield(.text(text)) }
+        private let lock = NSLock()
+        private var resync = false
+        var closedForResync: Bool { lock.lock(); defer { lock.unlock() }; return resync }
+        /// The server closes the socket, with code 4410 when `resync`.
+        func serverClose(resync: Bool) {
+            lock.lock(); self.resync = resync; lock.unlock()
+            continuation.finish()
+        }
     }
 
     private func waitUntil(_ what: String, _ condition: () async -> Bool) async throws {
@@ -120,6 +132,7 @@ final class ConnectionFenceTests: XCTestCase {
         private let lock = NSLock()
         private var opened: [Socket] = []
         var last: Socket? { lock.lock(); defer { lock.unlock() }; return opened.last }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return opened.count }
         func add(_ s: Socket) { lock.lock(); opened.append(s); lock.unlock() }
     }
 
@@ -196,6 +209,40 @@ final class ConnectionFenceTests: XCTestCase {
         let cursor = await engine.currentCursor().last_seq
         let head = await server.head
         XCTAssertEqual(cursor, head)
+        await engine.stop()
+    }
+
+    /// A pull does not bring back a lost `sync-reconcile` frame. After a
+    /// 4410 close the next connection reconciles every entity, even
+    /// within the 2 s that skip the sweep after an ordinary drop.
+    func testA4410CloseReconcilesAfterTheReconnectEvenWithinTheInterval() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        _ = await server.insert("t1")
+        let engine = await makeEngine(server, sockets, retryBase: 0.01)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await settle(300)
+        // A sweep just ran: the next ordinary connect skips its own.
+        await engine.reconcile()
+        func sweeps() async -> Int {
+            await server.paths.filter { $0 == "/api/entities/Todo/cursor" }.count
+        }
+        let before = await sweeps()
+
+        sockets.last!.serverClose(resync: false)
+        try await waitUntil("the second socket") { sockets.count == 2 }
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await settle(300)
+        let afterDrop = await sweeps()
+        XCTAssertEqual(afterDrop, before)
+
+        sockets.last!.serverClose(resync: true)
+        try await waitUntil("the third socket") { sockets.count == 3 }
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await settle(300)
+        let afterResync = await sweeps()
+        XCTAssertEqual(afterResync, afterDrop + 1)
         await engine.stop()
     }
 
