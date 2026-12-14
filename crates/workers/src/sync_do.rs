@@ -23,7 +23,12 @@
 //!   with 4409, and refuses new ones until a manifest is accepted again.
 //!   Machine-to-machine cluster sockets stay open.
 //! - `POST /sync/push` (machine, HMAC) — `{"events":[ChangeEvent…]}`
-//!   with RAW `data`/`prev_data`. Ring-buffered + fanned out filtered.
+//!   with RAW `data`/`prev_data`. Delivered in number order, filtered per
+//!   subscriber, then kept in the ring ([`DeliveryOrder`]). An event above
+//!   the next number waits up to one second for it; after that every
+//!   client socket closes with 4410 and the clients pull from the server.
+//!   The first batch after a start or a manifest change starts the order
+//!   and closes the client sockets opened before it.
 //! - `GET /sync/ws?app=…[&since=<seq>]` (client) — WebSocket upgrade.
 //!   The signed auth blob (`pylon_auth::relay_blob`) rides the
 //!   `bearer.<blob>` subprotocol, NOT the URL (keeps the credential out
@@ -54,8 +59,9 @@ use worker::{
 };
 
 use crate::relay_core::{
-    cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, ClusterRing, EventRing,
-    RelayFilter, CLUSTER_RING_CAPACITY, RING_CAPACITY,
+    cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, parse_pending_key,
+    pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
+    CLUSTER_RING_CAPACITY, RING_CAPACITY,
 };
 use pylon_auth::relay_blob::RelayAuthClaims;
 use pylon_cluster::{Envelope, RelayFrame};
@@ -73,6 +79,8 @@ const MANIFEST_KEY: &str = "mf";
 const DISABLED_KEY: &str = "off";
 /// [`EventRing::floor`]: the newest seq a manifest change dropped.
 const RING_FLOOR_KEY: &str = "ring_floor";
+/// [`DeliveryOrder::through`]. Absent: events go out as they arrive.
+const THROUGH_KEY: &str = "through";
 
 #[durable_object]
 pub struct PylonSync {
@@ -83,6 +91,8 @@ pub struct PylonSync {
     /// [`Self::hydrate`] restores it from storage.
     filter: RefCell<Option<RelayFilter>>,
     ring: RefCell<EventRing>,
+    /// Live delivery order. Its held events are stored under `p:{seq}`.
+    order: RefCell<DeliveryOrder>,
     cluster_ring: RefCell<ClusterRing>,
     /// Per-connection verified claims, keyed by the connection id
     /// carried in the socket's hibernation tag (`c:<id>`). Mirrored in
@@ -105,6 +115,7 @@ impl DurableObject for PylonSync {
             env,
             filter: RefCell::new(None),
             ring: RefCell::new(EventRing::default()),
+            order: RefCell::new(DeliveryOrder::default()),
             cluster_ring: RefCell::new(ClusterRing::default()),
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
@@ -129,6 +140,14 @@ impl DurableObject for PylonSync {
             (Method::Get, "/sync/status") => self.handle_status(&mut req).await,
             _ => Response::error("not found", 404),
         }
+    }
+
+    /// A missing number's grace ended, or held events wait after a
+    /// restart: release what follows `through`, or end the connections.
+    async fn alarm(&mut self) -> Result<Response> {
+        self.hydrate().await?;
+        self.release_held().await?;
+        Response::ok("")
     }
 
     async fn websocket_message(
@@ -250,6 +269,8 @@ impl PylonSync {
         }
         let map = storage.list().await?;
         let ring_floor: RefCell<u64> = RefCell::new(0);
+        let through: RefCell<Option<u64>> = RefCell::new(None);
+        let held: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
         let conns: RefCell<Vec<(String, RelayAuthClaims)>> = RefCell::new(Vec::new());
@@ -260,6 +281,16 @@ impl PylonSync {
             if key_str == RING_FLOOR_KEY {
                 if let Ok(floor) = serde_wasm_bindgen::from_value::<u64>(value) {
                     *ring_floor.borrow_mut() = floor;
+                }
+            } else if key_str == THROUGH_KEY {
+                if let Ok(seq) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *through.borrow_mut() = Some(seq);
+                }
+            } else if parse_pending_key(&key_str).is_some() {
+                if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
+                    if let Ok(ev) = serde_json::from_str::<ChangeEvent>(&s) {
+                        held.borrow_mut().push(ev);
+                    }
                 }
             } else if parse_event_key(&key_str).is_some() {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
@@ -282,6 +313,7 @@ impl PylonSync {
             }
         });
         *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
+        *self.order.borrow_mut() = DeliveryOrder::hydrate(through.into_inner(), held.into_inner());
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
             let mut conn_map = self.conns.borrow_mut();
@@ -428,6 +460,8 @@ impl PylonSync {
                 // other rules is not allowed: drop them and raise the
                 // floor, so a client with an older cursor is sent to the
                 // server's pull.
+                // The connections got events under the old rules; held events
+                // were sent under them. End both.
                 let changed = self.manifest_digest.borrow().as_deref() != Some(digest.as_str());
                 if changed {
                     let (seqs, floor) = {
@@ -439,6 +473,8 @@ impl PylonSync {
                     for seq in seqs {
                         storage.delete(&event_key(seq)).await?;
                     }
+                    self.stop_order().await?;
+                    self.end_client_sockets("the app's read rules changed");
                 }
                 storage.put(MANIFEST_KEY, body).await?;
                 storage.delete(DISABLED_KEY).await?;
@@ -485,6 +521,7 @@ impl PylonSync {
             .put(DISABLED_KEY, disable.reasons.join("; "))
             .await?;
         storage.delete(MANIFEST_KEY).await?;
+        self.stop_order().await?;
         *self.disabled.borrow_mut() = true;
         *self.filter.borrow_mut() = None;
         *self.manifest_digest.borrow_mut() = None;
@@ -539,41 +576,144 @@ impl PylonSync {
             }
         }
 
-        let mut accepted: Vec<ChangeEvent> = Vec::with_capacity(push.events.len());
-        let mut evicted_seqs: Vec<u64> = Vec::new();
-        {
-            let mut ring = self.ring.borrow_mut();
-            for ev in push.events {
-                if let Some(evicted) = ring.push(ev.clone()) {
-                    accepted.push(ev);
-                    evicted_seqs.extend(evicted);
-                }
+        let events: Vec<ChangeEvent> = push.events.into_iter().filter(|e| e.seq > 0).collect();
+        // The first batch starts ordered delivery. The connections opened
+        // before it were told the order is not kept: end them.
+        if !self.order.borrow().is_ordered() {
+            if let Some(first) = events.iter().map(|e| e.seq).min() {
+                self.start_order(first).await?;
             }
         }
-        for ev in &accepted {
-            if let Ok(json) = serde_json::to_string(ev) {
-                let _ = self.state.storage().put(&event_key(ev.seq), json).await;
+        if !self.order.borrow().is_ordered() {
+            return Response::from_json(&serde_json::json!({ "accepted": 0, "delivered": 0 }));
+        }
+        let mut accepted = 0usize;
+        let mut storage = self.state.storage();
+        for ev in events {
+            let seq = ev.seq;
+            let json = serde_json::to_string(&ev).ok();
+            if self.order.borrow_mut().admit(ev) != Admitted::Held {
+                continue;
+            }
+            accepted += 1;
+            // Stored before it is delivered: a restart delivers it again
+            // (clients ignore a number they have), never not at all.
+            if let Some(json) = json {
+                storage.put(&pending_key(seq), json).await?;
             }
         }
-        for seq in evicted_seqs {
-            let _ = self.state.storage().delete(&event_key(seq)).await;
+        if accepted > 0 {
+            // Fires if this request ends before `release_held` sets it.
+            storage
+                .set_alarm(crate::relay_core::GAP_GRACE_MS as i64)
+                .await?;
         }
-
-        // Fan out — per-subscriber filtered, expired sockets closed. A
-        // disable or another manifest that landed during the storage writes
-        // above: deliver nothing.
+        // A disable or another manifest that landed during the storage
+        // writes above dropped the held events: deliver nothing.
         if let Some(sent) = push.manifest_digest.as_deref() {
             if self.manifest_digest.borrow().as_deref() != Some(sent) {
                 return Response::from_json(&serde_json::json!({
-                    "accepted": accepted.len(), "delivered": 0
+                    "accepted": accepted, "delivered": 0
                 }));
             }
         }
+        let delivered = self.release_held().await?;
+        Response::from_json(&serde_json::json!({
+            "accepted": accepted, "delivered": delivered
+        }))
+    }
+
+    /// Start ordered delivery below `first`: end every client connection,
+    /// and empty the ring, whose events may have gaps.
+    async fn start_order(&self, first: u64) -> Result<()> {
+        self.order.borrow_mut().start(first);
+        let Some(through) = self.order.borrow().through() else {
+            return Ok(());
+        };
+        self.end_client_sockets("the relay starts ordered delivery");
+        let dropped = self.ring.borrow_mut().reset(through);
+        let mut storage = self.state.storage();
+        storage.put(THROUGH_KEY, through).await?;
+        storage.put(RING_FLOOR_KEY, through).await?;
+        for seq in dropped {
+            storage.delete(&event_key(seq)).await?;
+        }
+        Ok(())
+    }
+
+    /// Drop the delivery order and its held events.
+    async fn stop_order(&self) -> Result<()> {
+        let dropped = self.order.borrow_mut().stop();
+        let mut storage = self.state.storage();
+        storage.delete(THROUGH_KEY).await?;
+        for seq in dropped {
+            storage.delete(&pending_key(seq)).await?;
+        }
+        storage.delete_alarm().await?;
+        Ok(())
+    }
+
+    /// Deliver the held events that follow `through`, in number order. A
+    /// missing number past its grace ends every client connection after
+    /// them. Returns the frames sent.
+    async fn release_held(&self) -> Result<usize> {
+        let now_ms = Date::now().as_millis();
+        let released = self.order.borrow_mut().release(now_ms);
+        // Delivered before `through` is stored: a restart in between
+        // sends them again, which clients ignore.
+        let delivered = self.fan_out(&released.events);
+        let mut storage = self.state.storage();
+        let mut evicted = Vec::new();
+        for ev in &released.events {
+            let pushed = self.ring.borrow_mut().push(ev.clone());
+            if let Some(out) = pushed {
+                evicted.extend(out);
+                if let Ok(json) = serde_json::to_string(ev) {
+                    storage.put(&event_key(ev.seq), json).await?;
+                }
+            }
+            storage.delete(&pending_key(ev.seq)).await?;
+        }
+        for seq in evicted {
+            storage.delete(&event_key(seq)).await?;
+        }
+        let through = self.order.borrow().through();
+        if let Some(dropped) = released.dropped {
+            self.end_client_sockets("a change did not reach the relay");
+            let through = through.unwrap_or_default();
+            let cleared = self.ring.borrow_mut().reset(through);
+            storage.put(RING_FLOOR_KEY, through).await?;
+            for seq in cleared {
+                storage.delete(&event_key(seq)).await?;
+            }
+            for seq in dropped {
+                storage.delete(&pending_key(seq)).await?;
+            }
+        }
+        if let Some(through) = through {
+            storage.put(THROUGH_KEY, through).await?;
+        }
+        let deadline = self.order.borrow().deadline();
+        match deadline {
+            Some(deadline) => {
+                let wait = deadline.saturating_sub(now_ms).max(1);
+                storage.set_alarm(wait as i64).await?;
+            }
+            None => storage.delete_alarm().await?,
+        }
+        Ok(delivered)
+    }
+
+    /// Send `events` to every client connection, filtered for it. Closes
+    /// an expired connection with 4401 and a connection a send failed on
+    /// with 4410: it would miss this event and get later ones.
+    fn fan_out(&self, events: &[ChangeEvent]) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
         let filter = self.filter.borrow();
         let Some(filter) = filter.as_ref() else {
-            return Response::from_json(&serde_json::json!({
-                "accepted": accepted.len(), "delivered": 0
-            }));
+            return 0;
         };
         let now = now_secs();
         let mut delivered = 0usize;
@@ -588,17 +728,27 @@ impl PylonSync {
                 continue;
             }
             let auth = claims.into_auth_context();
-            for ev in &accepted {
-                if let Some(frame) = filter.wire_json_for(&auth, ev) {
-                    if ws.send_with_str(&frame).is_ok() {
-                        delivered += 1;
-                    }
+            for ev in events {
+                let Some(frame) = filter.wire_json_for(&auth, ev) else {
+                    continue;
+                };
+                if ws.send_with_str(&frame).is_err() {
+                    let _ = ws.close(Some(CLOSE_RESYNC_REQUIRED), Some("resync required"));
+                    break;
                 }
+                delivered += 1;
             }
         }
-        Response::from_json(&serde_json::json!({
-            "accepted": accepted.len(), "delivered": delivered
-        }))
+        delivered
+    }
+
+    /// End every client connection with 4410; machine cluster sockets stay.
+    fn end_client_sockets(&self, reason: &str) {
+        for ws in self.state.get_websockets() {
+            if conn_id_of(&self.state, &ws).is_some() {
+                let _ = ws.close(Some(CLOSE_RESYNC_REQUIRED), Some(reason));
+            }
+        }
     }
 
     async fn handle_cluster_push(&self, req: &mut Request) -> Result<Response> {
@@ -790,7 +940,12 @@ impl PylonSync {
         self.conns.borrow_mut().insert(id, claims.clone());
         // Registered for fan-out, with no await before the replay below:
         // the ready frame comes first.
-        let _ = pair.server.send_with_str(pylon_sync::SYNC_READY_FRAME);
+        let ready = if self.order.borrow().is_ordered() {
+            pylon_sync::SYNC_READY_ORDERED_FRAME
+        } else {
+            pylon_sync::SYNC_READY_FRAME
+        };
+        let _ = pair.server.send_with_str(ready);
 
         // Cursor catch-up before live frames.
         if let Some(since) = since {
@@ -831,7 +986,10 @@ impl PylonSync {
             Some(events) => {
                 for ev in events {
                     if let Some(frame) = filter.wire_json_for(&auth, ev) {
-                        let _ = ws.send_with_str(&frame);
+                        if ws.send_with_str(&frame).is_err() {
+                            let _ = ws.close(Some(CLOSE_RESYNC_REQUIRED), Some("resync required"));
+                            return;
+                        }
                     }
                 }
             }
@@ -867,6 +1025,8 @@ impl PylonSync {
             "latest_seq": ring.latest_seq(),
             "ring_floor": ring.floor(),
             "ring_capacity": RING_CAPACITY,
+            "through": self.order.borrow().through(),
+            "pending": self.order.borrow().pending_len(),
             "sockets": sockets.len(),
             "cluster": {
                 "ring_len": cluster_ring.len(),

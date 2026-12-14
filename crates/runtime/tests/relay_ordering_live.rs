@@ -1,0 +1,276 @@
+//! Live delivery order through a running sync relay worker.
+//!
+//! Skipped unless `PYLON_TEST_RELAY_URL` and `PYLON_TEST_RELAY_SECRET` are
+//! set. Run it against a local worker:
+//!
+//! ```sh
+//! cd crates/workers && worker-build --release -- --features workers
+//! printf 'PYLON_RELAY_SECRET=relay-test-secret\nPYLON_RELAY_DERIVE_APP_SECRETS=false\n' > .dev.vars
+//! npx wrangler dev --config wrangler.relay.toml --local --port 8799
+//! PYLON_TEST_RELAY_URL=http://127.0.0.1:8799 PYLON_TEST_RELAY_SECRET=relay-test-secret \
+//!   cargo test -p pylon-runtime --test relay_ordering_live -- --nocapture
+//! ```
+//!
+//! Each run uses a new app id, so it starts with a new Durable Object.
+
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use pylon_auth::AuthContext;
+use pylon_kernel::{AppManifest, ManifestEntity, ManifestField, ManifestPolicy};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+struct Relay {
+    url: String,
+    secret: String,
+    app: String,
+}
+
+fn relay() -> Option<Relay> {
+    let url = std::env::var("PYLON_TEST_RELAY_URL").ok()?;
+    let secret = std::env::var("PYLON_TEST_RELAY_SECRET").ok()?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    Some(Relay {
+        url: url.trim_end_matches('/').to_string(),
+        secret,
+        app: format!("order-test-{nanos:x}"),
+    })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn field(name: &str) -> ManifestField {
+    ManifestField {
+        name: name.into(),
+        field_type: "string".into(),
+        ..Default::default()
+    }
+}
+
+/// A manifest the relay can filter. `version` changes its digest.
+fn manifest(app: &str, version: &str) -> String {
+    let manifest = AppManifest {
+        manifest_version: 1,
+        name: "ordertest".into(),
+        version: version.into(),
+        entities: vec![ManifestEntity {
+            name: "Note".into(),
+            fields: vec![field("title"), field("ownerId")],
+            ..Default::default()
+        }],
+        policies: vec![ManifestPolicy {
+            name: "own-notes".into(),
+            entity: Some("Note".into()),
+            allow_read: Some("auth.userId != null && data.ownerId == auth.userId".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    serde_json::json!({ "app": app, "manifest": manifest }).to_string()
+}
+
+impl Relay {
+    fn post(&self, path: &str, body: &str) -> u16 {
+        let ts = now_secs();
+        let sig = pylon_auth::trusted_mint::sign(&self.secret, ts, body.as_bytes());
+        let result = ureq::post(&format!("{}/sync/{path}?app={}", self.url, self.app))
+            .set("Content-Type", "application/json")
+            .set("X-Pylon-Relay-Timestamp", &ts.to_string())
+            .set("X-Pylon-Relay-Signature", &sig)
+            .send_string(body);
+        match result {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("relay {path}: {e}"),
+        }
+    }
+
+    fn send_manifest(&self, version: &str) -> String {
+        let body = manifest(&self.app, version);
+        assert_eq!(self.post("manifest", &body), 200);
+        pylon_auth::relay_blob::manifest_digest(&body)
+    }
+
+    fn push(&self, digest: &str, seqs: &[u64]) -> u16 {
+        let events: Vec<_> = seqs
+            .iter()
+            .map(|seq| {
+                serde_json::json!({
+                    "seq": seq, "entity": "Note", "row_id": format!("n{seq}"),
+                    "kind": "insert",
+                    "data": { "id": format!("n{seq}"), "title": "t", "ownerId": "u1" },
+                    "timestamp": "2026-01-01T00:00:00Z",
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "app": self.app, "manifest_digest": digest, "events": events,
+        })
+        .to_string();
+        self.post("push", &body)
+    }
+
+    fn connect(&self) -> Client {
+        let blob = pylon_auth::relay_blob::mint(
+            &self.secret,
+            &self.app,
+            &AuthContext::authenticated("u1".into()),
+            now_secs() + 600,
+        )
+        .unwrap();
+        let ws_url = format!(
+            "{}/sync/ws?app={}",
+            self.url.replacen("http", "ws", 1),
+            self.app
+        );
+        let mut request = ws_url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("bearer.{blob}").parse().unwrap(),
+        );
+        let (ws, _) = tungstenite::connect(request).expect("relay socket");
+        if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+        }
+        Client { ws }
+    }
+}
+
+struct Client {
+    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+}
+
+/// What a client read in a window.
+#[derive(Debug, Default)]
+struct Read {
+    ready: Vec<serde_json::Value>,
+    seqs: Vec<u64>,
+    close: Option<u16>,
+}
+
+impl Client {
+    /// Read frames for `window`, or until the socket closes.
+    fn read_for(&mut self, window: Duration) -> Read {
+        let mut read = Read::default();
+        let end = Instant::now() + window;
+        while Instant::now() < end {
+            match self.ws.read() {
+                Ok(Message::Text(text)) => {
+                    let v: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    if v.get("type").and_then(|t| t.as_str()) == Some("sync-ready") {
+                        read.ready.push(v);
+                    } else if let Some(seq) = v.get("seq").and_then(|s| s.as_u64()) {
+                        read.seqs.push(seq);
+                    }
+                }
+                Ok(Message::Close(frame)) => {
+                    read.close = Some(frame.map(|f| u16::from(f.code)).unwrap_or(0));
+                    return read;
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    read.close.get_or_insert(0);
+                    return read;
+                }
+                Err(e) => panic!("relay socket: {e}"),
+            }
+        }
+        read
+    }
+}
+
+fn ordered(read: &Read) -> bool {
+    read.ready
+        .first()
+        .and_then(|r| r.get("ordered"))
+        .and_then(|o| o.as_u64())
+        == Some(1)
+}
+
+const SHORT: Duration = Duration::from_millis(400);
+/// Past the relay's one-second grace.
+const PAST_GRACE: Duration = Duration::from_millis(2_500);
+const RESYNC: u16 = 4410;
+
+#[test]
+fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+
+    // A new relay keeps no order yet; the first batch starts it and ends
+    // the connections opened before it.
+    let mut early = relay.connect();
+    let r = early.read_for(SHORT);
+    assert!(!ordered(&r), "{r:?}");
+    assert_eq!(relay.push(&digest, &[1]), 200);
+    let r = early.read_for(SHORT);
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+
+    // Two servers interleaved: 3 before 2.
+    let mut client = relay.connect();
+    let r = client.read_for(SHORT);
+    assert!(ordered(&r), "{r:?}");
+    assert_eq!(relay.push(&digest, &[3]), 200);
+    assert_eq!(
+        client.read_for(SHORT).seqs,
+        Vec::<u64>::new(),
+        "3 waits for 2"
+    );
+    assert_eq!(relay.push(&digest, &[2]), 200);
+    assert_eq!(relay.push(&digest, &[4]), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![2, 3, 4]);
+
+    // 5 never arrives: 6 is not delivered, and the connection ends once
+    // the grace is over, with no further push.
+    assert_eq!(relay.push(&digest, &[6]), 200);
+    let r = client.read_for(PAST_GRACE);
+    assert!(r.seqs.is_empty(), "{r:?}");
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+
+    // The next connection gets what comes after the dropped numbers; the
+    // late 5 is not delivered.
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+    assert_eq!(relay.push(&digest, &[5]), 200);
+    assert_eq!(relay.push(&digest, &[7]), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![7]);
+
+    // New read rules with 9 held behind a missing 8: the connection ends,
+    // and 9, sent under the old rules, never reaches a client.
+    assert_eq!(relay.push(&digest, &[9]), 200);
+    let new_digest = relay.send_manifest("2");
+    let r = client.read_for(SHORT);
+    assert!(r.seqs.is_empty(), "{r:?}");
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+    assert_eq!(relay.push(&digest, &[8]), 409, "the old rules are refused");
+    let mut client = relay.connect();
+    let r = client.read_for(SHORT);
+    assert!(!ordered(&r), "the order restarts with the next batch");
+    assert_eq!(relay.push(&new_digest, &[10]), 200);
+    let r = client.read_for(SHORT);
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+    assert_eq!(relay.push(&new_digest, &[11]), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![11]);
+}

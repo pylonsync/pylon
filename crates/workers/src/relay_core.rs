@@ -42,6 +42,16 @@ use pylon_sync::{ChangeEvent, ChangeKind};
 /// machine's `/api/sync/pull` (deep history stays on the machine).
 pub const RING_CAPACITY: usize = 1024;
 
+/// How long a missing number holds back the events above it before the
+/// relay ends every client connection (milliseconds). The server ships a
+/// batch at least every 250 ms; one second covers ordinary reordering
+/// between servers.
+pub const GAP_GRACE_MS: u64 = 1_000;
+
+/// The most events held behind a missing number. One more ends every
+/// client connection, as an expired gap does.
+pub const PENDING_CAPACITY: usize = 2_048;
+
 /// Origin-to-origin cluster envelopes are small and short-lived. Keep enough
 /// history to cover a normal relay reconnect without turning the DO into the
 /// source of truth.
@@ -242,6 +252,14 @@ impl EventRing {
         Some(evicted)
     }
 
+    /// Drop every event and set the floor to `floor`: the ring serves a
+    /// cursor at or above it from the events pushed after this. Returns the
+    /// dropped seqs for the caller to delete from storage.
+    pub fn reset(&mut self, floor: u64) -> Vec<u64> {
+        self.floor = floor;
+        self.events.drain(..).map(|e| e.seq).collect()
+    }
+
     /// Drop every event and raise the floor to the newest one, so a cursor
     /// before it is sent to the server's pull. Returns the dropped seqs for
     /// the caller to delete from storage.
@@ -274,6 +292,162 @@ impl EventRing {
         }
         Some(self.events.iter().filter(|e| e.seq > since).collect())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery order
+// ---------------------------------------------------------------------------
+
+/// Puts the relay's live delivery in number order. Servers push their own
+/// events, so one server's 12 can arrive before another's 11; an event
+/// above the next number waits here until the number before it arrives.
+///
+/// The server numbers changes in commit order (the head row stays locked
+/// until COMMIT), so when an event arrives, every lower number is
+/// committed. That makes it safe to start from the first batch: the relay
+/// ends every client connection, and a client that connects after it
+/// reads everything up to then from the server's pull.
+#[derive(Default)]
+pub struct DeliveryOrder {
+    /// Every number up to this one is delivered or was dropped with the
+    /// connections that needed it. `None`: no batch has arrived since the
+    /// relay started or its read rules changed; events go out as they
+    /// arrive.
+    through: Option<u64>,
+    pending: std::collections::BTreeMap<u64, ChangeEvent>,
+    /// When the missing number below the lowest pending event stops
+    /// holding the events (milliseconds since the epoch).
+    deadline: Option<u64>,
+}
+
+/// What [`DeliveryOrder::admit`] did with an event.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// No order yet: deliver the event now.
+    Unordered,
+    /// Held until [`DeliveryOrder::release`]. Store it.
+    Held,
+    /// Already delivered, already held, or at or below a number dropped
+    /// with the connections that needed it.
+    Ignored,
+}
+
+/// The output of [`DeliveryOrder::release`].
+#[derive(Debug, Default)]
+pub struct Released {
+    /// The next events in number order. Deliver them, then store
+    /// [`DeliveryOrder::through`].
+    pub events: Vec<ChangeEvent>,
+    /// The missing number did not arrive within [`GAP_GRACE_MS`], or more
+    /// than [`PENDING_CAPACITY`] events waited: these held numbers were
+    /// dropped, and every client connection must end, after `events`.
+    pub dropped: Option<Vec<u64>>,
+}
+
+impl DeliveryOrder {
+    pub fn hydrate(through: Option<u64>, pending: Vec<ChangeEvent>) -> Self {
+        let pending = match through {
+            Some(through) => pending
+                .into_iter()
+                .filter(|e| e.seq > through)
+                .map(|e| (e.seq, e))
+                .collect(),
+            None => Default::default(),
+        };
+        Self {
+            through,
+            pending,
+            deadline: None,
+        }
+    }
+
+    pub fn through(&self) -> Option<u64> {
+        self.through
+    }
+
+    pub fn is_ordered(&self) -> bool {
+        self.through.is_some()
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Start ordered delivery just before `first`, the lowest number of
+    /// the first batch. The caller ends every client connection.
+    pub fn start(&mut self, first: u64) {
+        if self.through.is_none() {
+            self.through = Some(first.saturating_sub(1));
+        }
+    }
+
+    /// Back to unordered delivery (the read rules changed or the relay was
+    /// disabled). Returns the held numbers, now dropped.
+    pub fn stop(&mut self) -> Vec<u64> {
+        self.through = None;
+        self.deadline = None;
+        std::mem::take(&mut self.pending).into_keys().collect()
+    }
+
+    pub fn admit(&mut self, event: ChangeEvent) -> Admitted {
+        let Some(through) = self.through else {
+            return Admitted::Unordered;
+        };
+        if event.seq <= through || self.pending.contains_key(&event.seq) {
+            return Admitted::Ignored;
+        }
+        self.pending.insert(event.seq, event);
+        Admitted::Held
+    }
+
+    /// Take the held events that follow `through` without a gap. A gap
+    /// gets [`GAP_GRACE_MS`] from when it became the first one; after
+    /// that, or past [`PENDING_CAPACITY`], the held events are dropped
+    /// and `through` moves past them.
+    pub fn release(&mut self, now_ms: u64) -> Released {
+        let Some(mut through) = self.through else {
+            return Released::default();
+        };
+        let mut events = Vec::new();
+        while let Some(entry) = self.pending.first_entry() {
+            if *entry.key() != through + 1 {
+                break;
+            }
+            events.push(entry.remove());
+            through += 1;
+        }
+        let mut dropped = None;
+        if self.pending.is_empty() {
+            self.deadline = None;
+        } else {
+            // A gap that just became the first one gets a full grace.
+            if !events.is_empty() || self.deadline.is_none() {
+                self.deadline = Some(now_ms + GAP_GRACE_MS);
+            }
+            let expired = self.deadline.is_some_and(|d| now_ms >= d);
+            if expired || self.pending.len() > PENDING_CAPACITY {
+                let held = std::mem::take(&mut self.pending);
+                through = *held.keys().next_back().expect("pending is not empty");
+                dropped = Some(held.into_keys().collect());
+                self.deadline = None;
+            }
+        }
+        self.through = Some(through);
+        Released { events, dropped }
+    }
+}
+
+/// Storage key for an event held behind a missing number.
+pub fn pending_key(seq: u64) -> String {
+    format!("p:{seq:020}")
+}
+
+pub fn parse_pending_key(key: &str) -> Option<u64> {
+    key.strip_prefix("p:")?.parse().ok()
 }
 
 /// Storage key for a ring event — zero-padded so lexicographic order
@@ -688,6 +862,162 @@ mod tests {
         assert_eq!(ring.len(), RING_CAPACITY);
         assert_eq!(evicted_total, 10);
         assert_eq!(ring.oldest_seq(), 11);
+    }
+
+    fn numbered(seq: u64) -> ChangeEvent {
+        let mut ev = note_event(ChangeKind::Insert, serde_json::json!({}), None);
+        ev.seq = seq;
+        ev
+    }
+
+    fn seqs(events: &[ChangeEvent]) -> Vec<u64> {
+        events.iter().map(|e| e.seq).collect()
+    }
+
+    /// Admit `events`, then release at `now`.
+    fn push(order: &mut DeliveryOrder, events: &[u64], now: u64) -> Released {
+        for &seq in events {
+            order.admit(numbered(seq));
+        }
+        order.release(now)
+    }
+
+    #[test]
+    fn two_servers_interleaved_are_delivered_in_number_order() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        assert_eq!(seqs(&push(&mut order, &[1], 0).events), vec![1]);
+        let held = push(&mut order, &[3], 0);
+        assert!(held.events.is_empty() && held.dropped.is_none());
+        assert_eq!(seqs(&push(&mut order, &[2], 10).events), vec![2, 3]);
+        assert_eq!(seqs(&push(&mut order, &[4], 20).events), vec![4]);
+        assert_eq!(order.through(), Some(4));
+        assert_eq!(order.deadline(), None);
+    }
+
+    #[test]
+    fn without_a_start_events_go_out_as_they_arrive() {
+        let mut order = DeliveryOrder::default();
+        assert_eq!(order.admit(numbered(3)), Admitted::Unordered);
+        assert!(order.release(0).events.is_empty());
+        assert!(!order.is_ordered());
+    }
+
+    #[test]
+    fn the_first_batch_starts_the_order_below_its_lowest_number() {
+        let mut order = DeliveryOrder::default();
+        order.start(12);
+        assert_eq!(order.through(), Some(11));
+        // A later start does not move it.
+        order.start(40);
+        assert_eq!(order.through(), Some(11));
+        // An event below the start committed before it: not delivered.
+        assert_eq!(order.admit(numbered(11)), Admitted::Ignored);
+        assert_eq!(seqs(&push(&mut order, &[12], 0).events), vec![12]);
+    }
+
+    #[test]
+    fn duplicates_and_delivered_numbers_are_ignored() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[1, 2], 0);
+        assert_eq!(order.admit(numbered(2)), Admitted::Ignored);
+        assert_eq!(order.admit(numbered(5)), Admitted::Held);
+        assert_eq!(order.admit(numbered(5)), Admitted::Ignored);
+    }
+
+    #[test]
+    fn a_missing_number_holds_later_events_until_the_grace_ends() {
+        let mut order = DeliveryOrder::default();
+        order.start(10);
+        push(&mut order, &[10], 0);
+        let held = push(&mut order, &[12], 100);
+        assert!(held.events.is_empty());
+        assert_eq!(order.deadline(), Some(100 + GAP_GRACE_MS));
+        // Still inside the grace: nothing goes out, the deadline stays.
+        let r = push(&mut order, &[13], 100 + GAP_GRACE_MS - 1);
+        assert!(r.events.is_empty() && r.dropped.is_none());
+        assert_eq!(order.deadline(), Some(100 + GAP_GRACE_MS));
+        // Expired: 12 and 13 are never delivered; the connections end.
+        let r = order.release(100 + GAP_GRACE_MS);
+        assert!(r.events.is_empty());
+        assert_eq!(r.dropped, Some(vec![12, 13]));
+        assert_eq!(order.through(), Some(13));
+        assert_eq!(order.deadline(), None);
+        // The missing 11 arriving late is not delivered.
+        assert_eq!(order.admit(numbered(11)), Admitted::Ignored);
+        assert_eq!(seqs(&push(&mut order, &[14], 2_000).events), vec![14]);
+    }
+
+    #[test]
+    fn each_new_gap_gets_a_full_grace() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[1, 3, 5], 0);
+        assert_eq!(order.deadline(), Some(GAP_GRACE_MS));
+        // 2 arrives just before the deadline: 3 goes out, and the gap at
+        // 4 starts its own grace.
+        let r = push(&mut order, &[2], GAP_GRACE_MS - 1);
+        assert_eq!(seqs(&r.events), vec![2, 3]);
+        assert!(r.dropped.is_none());
+        assert_eq!(order.deadline(), Some(2 * GAP_GRACE_MS - 1));
+    }
+
+    #[test]
+    fn too_many_held_events_end_the_connections_at_once() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        let held: Vec<u64> = (3..=PENDING_CAPACITY as u64 + 2).collect();
+        assert!(push(&mut order, &held, 0).dropped.is_none());
+        let r = push(&mut order, &[PENDING_CAPACITY as u64 + 3], 0);
+        assert_eq!(r.dropped.map(|d| d.len()), Some(PENDING_CAPACITY + 1));
+        assert_eq!(order.through(), Some(PENDING_CAPACITY as u64 + 3));
+    }
+
+    #[test]
+    fn stopping_drops_the_held_events_and_the_order() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[3, 4], 0);
+        assert_eq!(order.stop(), vec![3, 4]);
+        assert!(!order.is_ordered());
+        assert_eq!(order.deadline(), None);
+        assert_eq!(order.admit(numbered(2)), Admitted::Unordered);
+    }
+
+    /// Held events survive a restart; the restored order delivers them
+    /// once the missing number arrives.
+    #[test]
+    fn held_events_survive_a_restart() {
+        let mut order = DeliveryOrder::hydrate(Some(10), vec![numbered(12), numbered(9)]);
+        assert_eq!(order.pending_len(), 1, "9 is at or below through");
+        assert_eq!(seqs(&push(&mut order, &[11], 0).events), vec![11, 12]);
+        let unordered = DeliveryOrder::hydrate(None, vec![numbered(12)]);
+        assert_eq!(unordered.pending_len(), 0);
+    }
+
+    #[test]
+    fn pending_key_round_trips() {
+        assert!(pending_key(2) < pending_key(10));
+        assert_eq!(parse_pending_key(&pending_key(42)), Some(42));
+        assert_eq!(parse_pending_key(&event_key(42)), None);
+    }
+
+    /// After a reset the ring serves cursors from its new floor, even one
+    /// below the old floor.
+    #[test]
+    fn a_reset_ring_serves_cursors_from_the_new_floor() {
+        let mut ring = EventRing::default();
+        for seq in [3, 4, 5] {
+            ring.push(numbered(seq));
+        }
+        ring.clear();
+        assert_eq!(ring.reset(2), Vec::<u64>::new());
+        assert_eq!(ring.floor(), 2);
+        ring.push(numbered(3));
+        let replayed: Vec<u64> = ring.since(2).unwrap().iter().map(|e| e.seq).collect();
+        assert_eq!(replayed, vec![3]);
+        assert!(ring.since(1).is_none());
     }
 
     #[test]
