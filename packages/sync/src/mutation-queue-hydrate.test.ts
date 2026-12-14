@@ -1222,3 +1222,39 @@ test("a long legacy run fitted below a timed entry keeps its place", async () =>
   expect(ids.at(-1)).toBe("timed");
   expect(ids.slice(0, -1)).toEqual([...ids.slice(0, -1)].sort());
 });
+
+test("a long legacy run goes just below the next timed entry, after earlier live writes", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  for (let i = 0; i < 9000; i++) {
+    const id = `l${String(i).padStart(5, "0")}`;
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: t });
+  }
+  disk.stored.set("timed", { id: "timed", change: change("timed"), status: "pending", queuedAt: t });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, t - 3, undefined, t - 3);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids[0]).toBe("live");
+  expect(ids.at(-1)).toBe("timed");
+});
+
+test("legacy entries stay before a stored entry timed at zero", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending" });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("zero", { id: "zero", change: change("zero"), status: "pending", queuedAt: 0 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "zero"]);
+});
+
+test("a stored time that is not a number counts as missing", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending" });
+  disk.stored.set("bad", { id: "bad", change: change("bad"), status: "pending", queuedAt: Number.NaN });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "bad"]);
+  expect(queue.pending().every((m) => Number.isFinite(m.queuedAt))).toBe(true);
+});

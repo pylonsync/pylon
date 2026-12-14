@@ -226,20 +226,25 @@ public actor MutationQueue {
     /// The first `keep` of `stepped`, then the rest spread evenly below
     /// `next`; `nil` when the gap does not hold strictly increasing values.
     /// With nothing before the run (no prefix, nothing stored before it),
-    /// the gap starts 1 ms below `next` and doubles until the run fits.
-    /// Mirrors the TS `spread`.
+    /// the run goes just below `next` (`justBelow`). Mirrors the TS `spread`.
     private static func spread(_ stepped: [Double], keep: Int, latest: Double?, next: Double) -> [Double]? {
-        if keep == 0, latest == nil {
-            var width = 1.0
-            while true {
-                let from = max(0, next - width)
-                let out = spreadFrom(stepped, keep: 0, from: from, above: -.infinity, next: next)
-                if out != nil || from == 0 { return out }
-                width *= 2
-            }
-        }
+        if keep == 0, latest == nil { return justBelow(stepped.count, next: next) }
         let from = keep > 0 ? stepped[keep - 1] : latest!
         return spreadFrom(stepped, keep: keep, from: from, above: from, next: next)
+    }
+
+    /// `count` strictly increasing times just below `next`: `next - j * u`
+    /// for j = count...1, with `u` the spacing of doubles over that range,
+    /// so every value is exact and distinct. `nil` when `next` is not
+    /// finite. Mirrors the TS `justBelow`.
+    private static func justBelow(_ count: Int, next: Double) -> [Double]? {
+        guard next.isFinite else { return nil }
+        var u = next.magnitude.ulp
+        for _ in 0..<3 { u = max(u, (next - Double(count + 1) * u).magnitude.ulp) }
+        let out = stride(from: count, through: 1, by: -1).map { next - Double($0) * u }
+        for k in out.indices.dropFirst() where !(out[k] > out[k - 1]) { return nil }
+        guard let last = out.last, last < next else { return nil }
+        return out
     }
 
     private static func spreadFrom(_ stepped: [Double], keep: Int, from: Double, above: Double, next: Double) -> [Double]? {
@@ -337,6 +342,8 @@ public actor MutationQueue {
             if current == nil, dirty[m.id] != nil { continue }
             older.append(current ?? m)
         }
+        // A stored time that is not finite counts as missing.
+        for i in older.indices where older[i].queuedAt?.isFinite == false { older[i].queuedAt = nil }
         let times = Self.legacyTimes(older.map(\.queuedAt))
         for i in older.indices where older[i].queuedAt == nil {
             older[i].queuedAt = times[i]

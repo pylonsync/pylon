@@ -802,6 +802,16 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertLessThan(long.last!, t)
         XCTAssertEqual(long, long.sorted())
         XCTAssertEqual(Set(long).count, 5000)
+        // Parity with "legacy entries stay before a stored entry timed at
+        // zero" and "a long legacy run goes just below the next timed entry".
+        let zero = MutationQueue.legacyTimes([nil, nil, 0])
+        XCTAssertLessThan(zero[0], zero[1])
+        XCTAssertLessThan(zero[1], 0)
+        // Swift entries have no createdAt: a run with nothing before it
+        // steps from 0, and this run's writes go after stored ones anyway.
+        let near = MutationQueue.legacyTimes(Array(repeating: nil, count: 9000) + [t])
+        XCTAssertEqual(near, near.sorted())
+        XCTAssertEqual(Set(near).count, 9001)
     }
 
     /// Stored entries with equal times (saved that way by a build of this

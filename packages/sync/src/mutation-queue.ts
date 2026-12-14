@@ -1202,7 +1202,13 @@ function newOpId(): string {
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
-  const times = legacyTimes(entries.map((m) => ({ at: m.queuedAt, createdAt: m.createdAt })));
+  // A stored time that is not a finite number counts as missing.
+  const times = legacyTimes(
+    entries.map((m) => ({
+      at: Number.isFinite(m.queuedAt) ? m.queuedAt : undefined,
+      createdAt: Number.isFinite(m.createdAt) ? m.createdAt : undefined,
+    })),
+  );
   return entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
@@ -1270,20 +1276,39 @@ function fitBelow(stepped: number[], latest: number | undefined, next: number): 
 /**
  * The first `keep` of `stepped`, then the rest spread evenly below `next`;
  * null when the gap does not hold strictly increasing values. With
- * nothing before the run (no prefix, nothing stored before it), the gap
- * starts 1 ms below `next` and doubles until the run fits, so the run
- * stays after writes queued just before it.
+ * nothing before the run (no prefix, nothing stored before it), the run
+ * goes just below `next` (`justBelow`), so it stays after writes queued
+ * before it.
  */
 function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
-  if (keep === 0 && latest === undefined) {
-    for (let width = 1; ; width *= 2) {
-      const from = Math.max(0, next - width);
-      const out = spreadFrom(stepped, 0, from, -Infinity, next);
-      if (out || from === 0) return out;
-    }
-  }
+  if (keep === 0 && latest === undefined) return justBelow(stepped.length, next);
   const from = keep > 0 ? stepped[keep - 1]! : latest!;
   return spreadFrom(stepped, keep, from, from, next);
+}
+
+/**
+ * `count` strictly increasing times just below `next`: `next - j * u` for
+ * j = count..1, with `u` the spacing of doubles over that range, so every
+ * value is exact and distinct. Null when `next` is not finite.
+ */
+function justBelow(count: number, next: number): number[] | null {
+  if (!Number.isFinite(next)) return null;
+  let u = spacing(next);
+  for (let i = 0; i < 3; i++) u = Math.max(u, spacing(next - (count + 1) * u));
+  const out: number[] = [];
+  for (let j = count; j >= 1; j--) out.push(next - j * u);
+  for (let k = 1; k < out.length; k++) if (!(out[k]! > out[k - 1]!)) return null;
+  return out.length > 0 && out.at(-1)! < next ? out : null;
+}
+
+/** The gap between `x` and the next double away from zero. */
+function spacing(x: number): number {
+  const a = Math.abs(x);
+  if (a === 0) return Number.MIN_VALUE;
+  const f = new Float64Array([a]);
+  const bits = new BigUint64Array(f.buffer);
+  bits[0]! += 1n;
+  return f[0]! - a;
 }
 
 function spreadFrom(
