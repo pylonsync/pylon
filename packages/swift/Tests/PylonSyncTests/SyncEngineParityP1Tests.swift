@@ -547,12 +547,19 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(low.get("Note", id: "n1"))
 
         // Parity with "untimed writes keep first-apply order after the
-        // largest finite time".
-        let top = LocalStore()
-        top.applyPendingWrite(opId: "op_max", change: ClientChange(entity: "Note", row_id: "o", kind: .insert, data: [:]), queuedAt: .greatestFiniteMagnitude, restored: true)
-        top.applyPendingWrite(opId: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]), restored: true)
-        top.applyPendingWrite(opId: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), restored: true)
-        XCTAssertNil(top.get("Note", id: "n1"))
+        // largest finite time" and "untimed writes follow every earlier
+        // queued write at any finite time".
+        for topAt in [4_503_599_627_370_496, 4_503_599_627_370_497, Double.greatestFiniteMagnitude] {
+            let top = LocalStore()
+            top.applyPendingWrite(opId: "op_top", change: ClientChange(entity: "Note", row_id: "o", kind: .insert, data: [:]), queuedAt: topAt, restored: true)
+            top.applyPendingWrite(opId: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]), restored: true)
+            top.applyPendingWrite(opId: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), restored: true)
+            XCTAssertNil(top.get("Note", id: "n1"), "\(topAt)")
+            let row = LocalStore()
+            row.applyPendingWrite(opId: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]), queuedAt: topAt, restored: true)
+            row.applyPendingWrite(opId: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), restored: true)
+            XCTAssertNil(row.get("Note", id: "n1"), "\(topAt)")
+        }
     }
 
     /// Parity with "a restored batch applied twice keeps the times it gave

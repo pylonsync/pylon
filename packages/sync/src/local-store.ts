@@ -13,12 +13,12 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
-import { advance, queueOrder, validTime } from "./queue-order";
+import { advance, queueOrder } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
  * A local write applied over a row. A row's writes apply in this order:
- * - queued writes in queue order (`queueOrder` of `at` and `opId`);
+ * - queued writes in queue order (`writeOrder`);
  * - a write outside the queue after every queued write that was applied
  *   before it or restored from storage, and before queued writes this
  *   store applied later for the first time.
@@ -33,6 +33,9 @@ interface LocalWrite {
   /** A queued write first applied from the stored queue: it was made
    *  before the writes this store holds. */
   restored: boolean;
+  /** A queued write applied without a finite queue time: the store's
+   *  clock gave `at`, and `seq` orders it among writes at the same time. */
+  untimed?: boolean;
   kind: ClientChange["kind"];
   data?: Row;
   /** In the mutation queue. Other writes (a `useMutation` optimistic row)
@@ -260,9 +263,7 @@ export class LocalStore {
     write: Omit<LocalWrite, "seq" | "restored">,
     restored = false,
   ): void {
-    // The fallback clock follows times within ±2^52 ms, where it can
-    // always advance.
-    if (write.queued && validTime(write.at) !== undefined) this.lastAt = Math.max(this.lastAt, write.at);
+    if (write.queued) this.lastAt = Math.max(this.lastAt, write.at);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
     const entry: LocalWrite =
@@ -275,7 +276,7 @@ export class LocalStore {
     const last =
       same === -1 &&
       (!entry.queued ||
-        (!entry.restored && !ws.some((w) => w.queued && queueOrder(w.at, w.opId, entry.at, entry.opId) > 0)));
+        (!entry.restored && !ws.some((w) => w.queued && writeOrder(w, entry) > 0)));
     ws.push(entry);
     this.setWrites(entity, id, last ? ws : arrange(ws));
     if (last) {
@@ -323,13 +324,15 @@ export class LocalStore {
 
   /**
    * A write without a finite queue time is ordered by when the store first
-   * applied it, and keeps that time when applied again. The engines give
-   * every queued write a time; this covers direct callers.
+   * applied it: it gets a time from the store's clock, keeps it when
+   * applied again, and goes after the writes at that time (see
+   * `writeOrder`). The engines give every queued write a time; this covers
+   * direct callers.
    */
   private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
     // Any finite time orders writes here (the ±2^52 ms bound is for the
-    // stored queue). Applied again without one: it keeps the time it got.
+    // stored queue).
     const queuedAt = m.queuedAt !== undefined && Number.isFinite(m.queuedAt) ? m.queuedAt : undefined;
     const held = queuedAt === undefined ? this.heldAt(m) : undefined;
     this.addWrite(
@@ -344,6 +347,7 @@ export class LocalStore {
         kind,
         ...(data ? { data } : {}),
         queued: true,
+        ...(queuedAt === undefined ? { untimed: true } : {}),
       },
       restored,
     );
@@ -868,6 +872,19 @@ function applyWrite(row: Row | null, w: LocalWrite, id: string): Row | null {
 }
 
 /**
+ * Queue order for held writes: by `at`; at the same time, writes with a
+ * queue time by `opId` (as the mutation queue orders them), then untimed
+ * writes in the order the store first applied them.
+ */
+function writeOrder(a: LocalWrite, b: LocalWrite): number {
+  if (a.at !== b.at) return a.at - b.at;
+  if (a.untimed && b.untimed) return a.seq - b.seq;
+  if (a.untimed) return 1;
+  if (b.untimed) return -1;
+  return queueOrder(a.at, a.opId, b.at, b.opId);
+}
+
+/**
  * The order a row's writes apply in (see `LocalWrite`): queued writes in
  * queue order, and each write outside the queue after the earlier writes
  * outside the queue and after every queued write applied before it or
@@ -875,7 +892,7 @@ function applyWrite(row: Row | null, w: LocalWrite, id: string): Row | null {
  * for the first time (that write was made after it).
  */
 function arrange(ws: LocalWrite[]): LocalWrite[] {
-  const queued = ws.filter((w) => w.queued).sort((a, b) => queueOrder(a.at, a.opId, b.at, b.opId));
+  const queued = ws.filter((w) => w.queued).sort(writeOrder);
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
   if (unqueued.length === 0) return queued;
   // How many queued writes go before each write outside the queue: past
