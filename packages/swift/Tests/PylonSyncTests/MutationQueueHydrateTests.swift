@@ -615,9 +615,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     }
 
     private func showRead(_ queue: MutationQueue, _ store: LocalStore) async {
-        for m in await queue.pending() {
-            await store.applyPendingWrite(opId: m.id, change: m.change, rank: queue.rank(of: m.id), restored: true)
-        }
+        store.applyPendingWrites(await queue.pendingWithRanks(), restored: true)
     }
 
     /// Reading the queue keeps a newer optimistic write over an older
@@ -718,6 +716,28 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         await showRead(queue, store)
         XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "readers see the stored queue applied all at once".
+    func testReadersSeeTheStoredQueueAppliedAllAtOnce() async throws {
+        let store = LocalStore()
+        let queue = MutationQueue()
+        let del = await queue.add(ClientChange(entity: "Note", row_id: "n1", kind: .delete), onQueued: show(store))
+        var insert = PendingMutation(
+            id: "mut_0_insert",
+            change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "stored"], op_id: "mut_0_insert"))
+        insert.queuedAt = 7
+        let live = await queue.pending().first { $0.id == del }!
+        let disk = GatedSnapshotStore([insert, live])
+        await disk.release()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        final class Seen: @unchecked Sendable { var rows: [Row?] = [] }
+        let seen = Seen()
+        _ = store.subscribe { seen.rows.append(store.get("Note", id: "n1")) }
+        await showRead(queue, store)
+        XCTAssertFalse(seen.rows.isEmpty)
+        XCTAssertTrue(seen.rows.allSatisfy { $0 == nil })
     }
 
     /// Parity with "a store and a queue built separately keep the order

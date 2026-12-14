@@ -907,8 +907,18 @@ test("entries an older client stored are saved with the queue time they get", as
   expect([...disk.stored.values()].map((m) => [m.id, m.queuedAt])).toEqual([
     ["a", 1],
     ["b", 5],
-    ["retry", 5],
+    ["retry", 5.001],
   ]);
+});
+
+test("entries an older client stored keep their stored order", async () => {
+  const disk = mapStore();
+  for (const [id, createdAt] of [["z", 5], ["a", 1]] as const) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt });
+  }
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "a"]);
 });
 
 test("a forwarded write made during a wipe after a failed read is saved", async () => {

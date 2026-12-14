@@ -176,6 +176,11 @@ public actor MutationQueue {
         ranks[id]
     }
 
+    /// The pending entries with their ranks, read together.
+    public func pendingWithRanks() -> [(mutation: PendingMutation, rank: Double?)] {
+        pending().map { ($0, ranks[$0.id]) }
+    }
+
     /// Queue time for an entry added here: later than every queue time this
     /// queue gave out or read, 1 µs apart.
     private func nextQueuedAt() -> Double {

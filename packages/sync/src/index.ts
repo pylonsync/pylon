@@ -1117,14 +1117,27 @@ export class SyncEngine {
    *  `restored`: it comes from the stored queue (see
    *  `LocalStore.applyPendingWrite`). */
   private showQueued(m: PendingMutation, restored = false): void {
-    this.store.applyPendingWrite(m, this.mutations.rankOf(m.id), restored);
+    this.reapplyPendingWrites([m], restored);
   }
 
+  /** The `MutationQueue.rankEpoch` of the ranks the store holds. */
+  private shownRankEpoch = 0;
+
+  /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`).
+   *  When the queue ranked every entry again, the store's queued writes
+   *  take their new ranks in the same batch. */
   private reapplyPendingWrites(
     pending: PendingMutation[] = this.mutations.pending(),
     restored = false,
   ): void {
-    for (const m of pending) this.showQueued(m, restored);
+    const epoch = this.mutations.rankEpoch();
+    const reranked = epoch !== this.shownRankEpoch;
+    this.shownRankEpoch = epoch;
+    this.store.applyPendingWrites(
+      pending.map((m) => ({ write: m, rank: this.mutations.rankOf(m.id) })),
+      restored,
+      reranked ? (opId) => this.mutations.rankOf(opId) : undefined,
+    );
   }
 
   /**

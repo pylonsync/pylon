@@ -1032,6 +1032,55 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     }
   });
 
+  test("readers see the stored queue applied all at once", async () => {
+    const stored = new Map<string, PendingMutation>();
+    const persistence: MutationQueuePersistence = {
+      loadAll: async () => [...stored.values()],
+      saveAll: async (all) => {
+        stored.clear();
+        for (const m of all) stored.set(m.id, m);
+      },
+    };
+    engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const store = engine.store;
+    const queue = new MutationQueue(persistence);
+    const del = queue.add({ entity: "Note", row_id: "n1", kind: "delete" });
+    store.applyPendingWrite(queue.get(del)!, queue.rankOf(del));
+    stored.set("mut_0_insert", {
+      ...queue.get(del)!,
+      id: "mut_0_insert",
+      change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "stored" } },
+      queuedAt: 7,
+    });
+    await queue.hydrate();
+    const seen: unknown[] = [];
+    store.subscribe(() => seen.push(store.get("Note", "n1")));
+    store.applyPendingWrites(
+      queue.pending().map((m) => ({ write: m, rank: queue.rankOf(m.id) })),
+      true,
+      (opId) => queue.rankOf(opId),
+    );
+    expect(seen.every((row) => row === null)).toBe(true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("a write that goes before queued writes keeps the queue's order over many inserts", () => {
+    const store = new LocalStore();
+    const queue = new MutationQueue();
+    const del = queue.add({ entity: "Note", row_id: "n1", kind: "delete" });
+    store.applyPendingWrite(queue.get(del)!, queue.rankOf(del));
+    const at = queue.get(del)!.queuedAt!;
+    for (let i = 0; i < 60; i++) {
+      const id = queue.add(
+        { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: `t${i}` }, op_id: `mut_old_${i}` },
+        undefined, undefined, undefined, undefined, undefined, at - 60 + i,
+      );
+      store.applyPendingWrites([{ write: queue.get(id)! , rank: queue.rankOf(id) }], false, (opId) => queue.rankOf(opId));
+    }
+    expect(queue.pending().at(-1)!.id).toBe(del);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("a store and a queue built separately keep the order writes were made in", () => {
     const store = new LocalStore();
     const queue = new MutationQueue();

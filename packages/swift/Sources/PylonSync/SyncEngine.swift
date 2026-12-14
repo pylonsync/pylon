@@ -420,10 +420,7 @@ public actor SyncEngine {
                 // Disk holds server rows only: show the queued writes over
                 // them, in queue order. The stored ones were made before
                 // this run's writes.
-                for m in await mutations.pending() {
-                    await store.applyPendingWrite(
-                        opId: m.id, change: m.change, rank: mutations.rank(of: m.id), restored: true)
-                }
+                store.applyPendingWrites(await mutations.pendingWithRanks(), restored: true)
                 queueStored = true
                 persistenceLoaded = true
             } catch {

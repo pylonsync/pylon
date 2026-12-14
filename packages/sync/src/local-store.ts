@@ -275,7 +275,6 @@ export class LocalStore {
     ws.push(entry);
     this.setWrites(entity, id, arrange(ws));
     this.refresh(entity, id);
-    this.notify(entity);
   }
 
   /**
@@ -287,6 +286,49 @@ export class LocalStore {
    * already applied.
    */
   applyPendingWrite(m: QueuedWrite, rank?: number, restored = false): void {
+    this.addQueued(m, rank, restored);
+    this.notify(m.change.entity);
+  }
+
+  /**
+   * `applyPendingWrite` for each write, with one notification after all
+   * of them: readers never see a row with part of the queue applied.
+   * `ranks`: the queue ranked its entries again; each queued write the
+   * store holds takes its new rank first (a write the queue no longer
+   * holds keeps its rank, below every new one).
+   */
+  applyPendingWrites(
+    writes: Array<{ write: QueuedWrite; rank?: number }>,
+    restored = false,
+    ranks?: (opId: string) => number | undefined,
+  ): void {
+    const entities = new Set<string>();
+    if (ranks) {
+      for (const [entity, rows] of this.writes) {
+        for (const [id, ws] of rows) {
+          let changed = false;
+          const next = ws.map((w) => {
+            const rank = w.queued ? ranks(w.opId) : undefined;
+            if (rank === undefined || rank === w.rank) return w;
+            changed = true;
+            this.lastRank = Math.max(this.lastRank, rank);
+            return { ...w, rank };
+          });
+          if (!changed) continue;
+          this.setWrites(entity, id, arrange(next));
+          this.refresh(entity, id);
+          entities.add(entity);
+        }
+      }
+    }
+    for (const { write, rank } of writes) {
+      this.addQueued(write, rank, restored);
+      entities.add(write.change.entity);
+    }
+    this.notifyEntities(entities);
+  }
+
+  private addQueued(m: QueuedWrite, rank: number | undefined, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
     this.addWrite(
       entity,
@@ -371,6 +413,7 @@ export class LocalStore {
       ...(data ? { data } : {}),
       queued: false,
     });
+    this.notify(entity);
   }
 
   /** Apply an optimistic insert. Returns a temporary id. */

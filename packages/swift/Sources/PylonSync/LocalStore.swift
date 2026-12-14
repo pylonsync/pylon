@@ -245,6 +245,19 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
+    /// `applyPendingWrite` for each write under one lock, with one
+    /// notification after all of them: readers never see a row with part
+    /// of the queue applied. Mirrors the TS `applyPendingWrites`.
+    public func applyPendingWrites(_ entries: [(mutation: PendingMutation, rank: Double?)], restored: Bool = false) {
+        mutate {
+            for (m, rank) in entries {
+                addWriteLocked(entity: m.change.entity, id: m.change.row_id, LocalWrite(
+                    opId: m.id, rank: rank ?? lastRank + 1, restored: restored, kind: m.change.kind,
+                    data: m.change.data, queued: true, ackedSeq: nil))
+            }
+        }
+    }
+
     /// Stop showing a write: the server rejected it, or it left the queue
     /// unsent. The row goes back to the server row with the other writes.
     public func dropWrite(_ entity: String, id: String, opId: String) {

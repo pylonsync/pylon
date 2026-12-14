@@ -264,6 +264,7 @@ export class MutationQueue {
   /** Queue position of each entry (see `rankOf`). */
   private ranks = new Map<string, number>();
   private lastRank = 0;
+  private rankEpochs = 0;
   /** The last entry's place in queue order (`queueOrder`), or null: an
    *  entry after it is appended without a search. */
   private tail: QueuePlace | null = null;
@@ -623,12 +624,9 @@ export class MutationQueue {
       return;
     }
     const entries = [...this.queue.values()];
-    // Between its neighbours: their ranks keep their order.
-    const next = this.ranks.get(entries[index]!.id)!;
-    const before = index > 0 ? this.ranks.get(entries[index - 1]!.id)! : next - 1;
-    this.ranks.set(entry.id, (before + next) / 2);
     entries.splice(index, 0, entry);
     this.queue = new Map(entries.map((m) => [m.id, m]));
+    this.rankAll();
   }
 
   /** Queue time for an entry added here: later than every queue time
@@ -642,16 +640,25 @@ export class MutationQueue {
   /**
    * The entry's position in the queue, or undefined when it is not
    * queued. Ranks follow queue order. The store applies queued writes in
-   * rank order (`LocalStore.applyPendingWrite`). A read of the stored
-   * queue ranks every entry again, after all earlier ranks.
+   * rank order (`LocalStore.applyPendingWrite`). An entry added at the
+   * end gets the next rank. A read of the stored queue, or an entry that
+   * goes before others, ranks every entry again after all earlier ranks
+   * and changes `rankEpoch`.
    */
   rankOf(id: string): number | undefined {
     return this.ranks.get(id);
   }
 
+  /** Changes when every entry is ranked again: the store needs the whole
+   *  queue applied again to see the new ranks. */
+  rankEpoch(): number {
+    return this.rankEpochs;
+  }
+
   private rankAll(): void {
     this.ranks.clear();
     for (const id of this.queue.keys()) this.ranks.set(id, ++this.lastRank);
+    this.rankEpochs += 1;
   }
 
 
@@ -1224,8 +1231,8 @@ function newOpId(): string {
 
 /**
  * Stored entries in queue order, each with its queue time. An entry
- * stored without one (by an older client) keeps its place after the
- * stored entries before it. Duplicate ids keep the first copy.
+ * stored without one (by an older client) gets a time after the stored
+ * entries before it. Duplicate ids keep the first copy.
  */
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const out: Array<{ entry: PendingMutation; at: number }> = [];
@@ -1234,7 +1241,10 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
   for (const m of loaded) {
     if (seen.has(m.id)) continue;
     seen.add(m.id);
-    const at = m.queuedAt ?? Math.max(previous, m.createdAt ?? 0);
+    // Distinct from the entries before it, so the id tie-break in
+    // `queueOrder` does not move it.
+    const after = out.length > 0 ? previous + 0.001 : 0;
+    const at = m.queuedAt ?? Math.max(after, m.createdAt ?? 0);
     previous = Math.max(previous, at);
     out.push({ entry: m, at });
   }
