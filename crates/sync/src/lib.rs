@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 /// nothing.
 pub const SYNC_READY_FRAME: &str = r#"{"type":"sync-ready"}"#;
 
+/// [`SYNC_READY_FRAME`] for a connection whose changes arrive in number
+/// order, each before any higher number, with none skipped: a change the
+/// server cannot deliver ends the connection (WebSocket close 4410, or
+/// the end of an SSE stream). The server's WebSocket and SSE connections
+/// send this one.
+pub const SYNC_READY_ORDERED_FRAME: &str = r#"{"type":"sync-ready","ordered":1}"#;
+
 // ---------------------------------------------------------------------------
 // Change events — the append-only log entries
 // ---------------------------------------------------------------------------

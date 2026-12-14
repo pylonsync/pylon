@@ -340,7 +340,7 @@ fn ws_accepts_anonymous_with_sync_ready_first() {
         s.set_read_timeout(Some(Duration::from_secs(2))).ok();
     }
     match ws.read().expect("first frame") {
-        Message::Text(text) => assert_eq!(text.as_str(), pylon_sync::SYNC_READY_FRAME),
+        Message::Text(text) => assert_eq!(text.as_str(), pylon_sync::SYNC_READY_ORDERED_FRAME),
         other => panic!("expected sync-ready, got {other:?}"),
     }
 }

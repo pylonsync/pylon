@@ -112,7 +112,7 @@ export function installTransport(server: TestServer): TransportHandle {
         if (auth.userId) {
           this.unsubscribe = server.subscribe(auth.userId, (msg) => this.deliver(msg));
         }
-        if (server.sendsSyncReady) this.deliver({ type: "sync-ready" });
+        if (server.sendsSyncReady) this.deliver({ type: "sync-ready", ordered: 1 });
       };
       // Fire onopen on the next microtask so listeners attached
       // synchronously after construction still see it.

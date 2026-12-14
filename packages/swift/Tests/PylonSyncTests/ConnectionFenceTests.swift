@@ -176,6 +176,29 @@ final class ConnectionFenceTests: XCTestCase {
         await engine.stop()
     }
 
+    /// The server's WebSocket and SSE connections send the ready frame
+    /// with `ordered: 1`; it opens the fence the same way.
+    func testTheOrderedReadyFrameOpensTheFence() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        try await settle()
+        _ = await server.insert("t10")
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        let live = await server.insert("t11")
+        sockets.last!.deliver(live)
+        try await settle(200)
+        let t10 = await row(engine, "t10")
+        let t11 = await row(engine, "t11")
+        XCTAssertTrue(t10)
+        XCTAssertTrue(t11)
+        let cursor = await engine.currentCursor().last_seq
+        let head = await server.head
+        XCTAssertEqual(cursor, head)
+        await engine.stop()
+    }
+
     func testAServerWithoutSyncReadyStillSyncsAfterTheWait() async throws {
         let server = LogServer()
         let sockets = Sockets()

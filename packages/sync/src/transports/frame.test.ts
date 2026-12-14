@@ -11,6 +11,7 @@ test("a whole change parses as a change", () => {
 test("a typed message parses as a message", () => {
   expect(parseLiveFrame(JSON.stringify({ type: "presence", entity: "Todo" })).kind).toBe("message");
   expect(parseLiveFrame(JSON.stringify({ type: "sync-ready" })).kind).toBe("message");
+  expect(parseLiveFrame(JSON.stringify({ type: "sync-ready", ordered: 1 })).kind).toBe("message");
 });
 
 test("a change with a kind the replica cannot apply is malformed", () => {
