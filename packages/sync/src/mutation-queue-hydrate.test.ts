@@ -1984,3 +1984,18 @@ test("legacy placement stays fast next to long runs of taken times", async () =>
     expect(performance.now() - started).toBeLessThan(200);
   }
 });
+
+test("a legacy entry whose creation time is taken takes the next free time", async () => {
+  const disk = mapStore();
+  disk.stored.set("p", { id: "p", change: change("p"), status: "pending", queuedAt: 10 });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: 20 });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 30 });
+  disk.stored.set("q", { id: "q", change: change("q"), status: "pending", queuedAt: 100 });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 20 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: 5 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 40 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["b", "p", "a", "y", "z", "c", "q"]);
+  expect(queue.get("z")!.queuedAt).toBe(30);
+});

@@ -1420,12 +1420,11 @@ class TieIndex {
       if (previous === undefined) t = Math.max(0, created);
       else if (created > previous) t = created;
       else t = shares ? previous : advance(previous);
-      if (bound !== undefined) {
-        // `highest[k]` is free and leaves room for the rest.
-        if (t > highest[k]! || !free(t, id)) t = highest[k]!;
-      } else {
-        while (!free(t, id)) t = nextUp(t);
-      }
+      // The next free time, up to `highest[k]` (free, and it leaves room
+      // for the rest). Each entry starts at or after the one before, so
+      // the scans of a run do not overlap.
+      if (bound !== undefined && t > highest[k]!) t = highest[k]!;
+      while ((bound === undefined || t < highest[k]!) && !free(t, id)) t = nextUp(t);
       if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
       out[k] = t;
       previous = t;

@@ -967,11 +967,16 @@ function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[]
   // queue applies before it, so `departed` is the latest of the leaving
   // writes with a lower seq.
   const bySeq = left.map((w, rank) => ({ seq: w.seq, rank })).sort((a, b) => a.seq - b.seq);
+  // Keys without the writes' data, so a write that left is not kept.
+  const keys = left.map(({ at, opId, seq, untimed }): OrderKey => ({ at, opId, seq, untimed }));
   const latestUpTo: number[] = [];
   bySeq.forEach((q, k) => latestUpTo.push(Math.max(q.rank, k > 0 ? latestUpTo[k - 1]! : -1)));
   // Stored writes hold for every write outside the queue (see `arrange`),
   // also where a later local write kept it under them.
-  const lastStored = lastOf(left, (q) => q.source === "stored");
+  let lastStored: OrderKey | undefined;
+  for (let k = left.length - 1; k >= 0 && lastStored === undefined; k--) {
+    if (left[k]!.source === "stored") lastStored = keys[k];
+  }
   // Writes outside the queue mostly share anchors: reuse the last result.
   const departed = laterOnce();
   const departedStored = laterOnce();
@@ -979,21 +984,17 @@ function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[]
     if (w.queued) continue;
     // The store's writes are its own: the anchors change in place.
     const c = countBelow(bySeq, w.seq);
-    w.departed = departed(w.departed, c > 0 ? left[latestUpTo[c - 1]!] : undefined);
+    w.departed = departed(w.departed, c > 0 ? keys[latestUpTo[c - 1]!] : undefined);
     w.departedStored = departedStored(w.departedStored, lastStored);
   }
   return arrange(kept);
 }
 
-function lastOf(ws: LocalWrite[], match: (w: LocalWrite) => boolean): LocalWrite | undefined {
-  for (let i = ws.length - 1; i >= 0; i--) if (match(ws[i]!)) return ws[i];
-  return undefined;
-}
 
 /** `later`, remembering its last answer. */
-function laterOnce(): (held: OrderKey | undefined, left: LocalWrite | undefined) => OrderKey | undefined {
+function laterOnce(): (held: OrderKey | undefined, left: OrderKey | undefined) => OrderKey | undefined {
   let lastHeld: OrderKey | undefined;
-  let lastLeft: LocalWrite | undefined;
+  let lastLeft: OrderKey | undefined;
   let answer: OrderKey | undefined;
   let primed = false;
   return (held, left) => {
@@ -1008,9 +1009,8 @@ function laterOnce(): (held: OrderKey | undefined, left: LocalWrite | undefined)
 }
 
 /** The later of `held` and `left` in queue order. */
-function later(held: OrderKey | undefined, left: LocalWrite | undefined): OrderKey | undefined {
+function later(held: OrderKey | undefined, left: OrderKey | undefined): OrderKey | undefined {
   if (left === undefined || (held !== undefined && writeOrder(left, held) < 0)) return held;
-  // A write that left is not changed again: it serves as the key.
   return left;
 }
 

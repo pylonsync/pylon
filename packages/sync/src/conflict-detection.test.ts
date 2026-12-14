@@ -1383,6 +1383,17 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("optimistic");
   });
 
+  test("an anchor left by a dropped write does not keep its data", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", big: "x".repeat(1000) } }, queuedAt: 1 });
+    store.optimisticDelete("Note", "n1");
+    store.dropWrite("Note", "n1", "op_i");
+    const held = (store as unknown as { writesOn(e: string, id: string): Array<{ departed?: object }> }).writesOn("Note", "n1");
+    expect(held.length).toBe(1);
+    expect(held[0]!.departed).toBeDefined();
+    expect("data" in held[0]!.departed!).toBe(false);
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });
