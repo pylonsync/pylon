@@ -593,6 +593,16 @@ final class SyncEngineParityP1Tests: XCTestCase {
         }
     }
 
+    /// Parity with the TS store: an empty batch notifies no listener.
+    func testAnEmptyBatchOfQueuedWritesNotifiesNoListener() {
+        let store = LocalStore()
+        let calls = LockedCounter()
+        let unsubscribe = store.subscribe { calls.add() }
+        defer { unsubscribe() }
+        store.applyPendingWrites([], source: .stored)
+        XCTAssertEqual(calls.value, 0)
+    }
+
     /// Parity with "replaying many stored writes on one row stays fast".
     func testReplayingManyStoredWritesOnOneRowStaysFast() {
         let store = LocalStore()
@@ -1102,4 +1112,12 @@ private func anyJSON(_ v: JSONValue) -> Any {
     case .array(let a): return a.map(anyJSON)
     case .object(let o): return o.mapValues(anyJSON)
     }
+}
+
+/// A call count a `@Sendable` listener can add to.
+final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func add() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
 }

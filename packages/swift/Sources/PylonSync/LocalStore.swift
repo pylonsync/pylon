@@ -521,6 +521,8 @@ public final class LocalStore: @unchecked Sendable {
     /// `applyPendingWrites` with `source` said per write.
     /// Mirrors the TS `applyPendingWrites`.
     public func applyPendingWrites(_ mutations: [PendingMutation], source: (PendingMutation) -> WriteSource) {
+        // An empty batch changes nothing and tells no listener.
+        if mutations.isEmpty { return }
         // Called before the lock: the closure may read the store.
         let sources = mutations.map(source)
         mutate {

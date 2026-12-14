@@ -1334,8 +1334,8 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
 class TieIndex {
   private highest = new Map<number, string>();
   /** Per time: the indexes of the entries with it, ascending, and the
-   *  lowest id from each of them to the end. */
-  private later = new Map<number, { index: number[]; lowest: string[] }>();
+   *  lowest and highest id from each of them to the end. */
+  private later = new Map<number, { index: number[]; lowest: string[]; highest: string[] }>();
   /** The stored times, ascending and distinct, and where each one's
    *  run of consecutive doubles starts. */
   private readonly times: number[];
@@ -1351,14 +1351,16 @@ class TieIndex {
     this.at = entries.map((m) => m.at);
     entries.forEach((m, i) => {
       if (m.at === undefined) return;
-      const list = this.later.get(m.at) ?? { index: [], lowest: [] };
+      const list = this.later.get(m.at) ?? { index: [], lowest: [], highest: [] };
       list.index.push(i);
       list.lowest.push(m.id);
+      list.highest.push(m.id);
       this.later.set(m.at, list);
     });
-    for (const { lowest } of this.later.values()) {
+    for (const { lowest, highest } of this.later.values()) {
       for (let k = lowest.length - 2; k >= 0; k--) {
         if (lowest[k + 1]! < lowest[k]!) lowest[k] = lowest[k + 1]!;
+        if (highest[k + 1]! > highest[k]!) highest[k] = highest[k + 1]!;
       }
     }
     this.times = [...this.later.keys()].sort((x, y) => x - y);
@@ -1421,7 +1423,9 @@ class TieIndex {
     // op id order allows, else the double below. Undefined for no limit.
     // At that time the entry goes after the stored entries from `from` on
     // with lower op ids; it takes the highest time below it where it goes
-    // before all of them, when one is not below its lowest time.
+    // before all of them, when one is not below its lowest time. Below
+    // its creation time, the stored entries were queued before it existed
+    // and it goes after them (its floor), so any time there will do.
     const highest: Array<number | undefined> = new Array(n);
     let t: number | undefined;
     for (let k = n - 1; k >= 0; k--) {
@@ -1431,8 +1435,12 @@ class TieIndex {
       if (t === undefined) continue;
       // The lowest times meet every bound.
       if (t < lowest[k]!) return null;
-      const free = this.freeAtOrBelow(t, ids[k]!);
-      if (free >= lowest[k]!) t = free;
+      const created = run[k]!.createdAt;
+      if (created === undefined || t >= created) {
+        let free = this.freeAtOrBelow(t, ids[k]!);
+        if (created !== undefined && free < created) free = Math.max(free, nextDown(created));
+        if (free >= lowest[k]!) t = free;
+      }
       highest[k] = t;
     }
     const out: number[] = new Array(n);
@@ -1472,7 +1480,12 @@ class TieIndex {
     if (previous === undefined) t = Math.max(start, created ?? start);
     else if (created !== undefined && created > previous) t = created;
     else t = shares ? previous : step(previous);
-    if (floor !== undefined && t <= floor) t = nextUp(floor);
+    // At the floor's time it goes after the stored entries from `from` on
+    // with that time, by op id.
+    if (floor !== undefined && t <= floor) {
+      const above = this.highestFrom(floor, this.from);
+      t = above === undefined || id > above ? floor : nextUp(floor);
+    }
     if (cap !== undefined && t > cap) t = cap;
     if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
     return t;
@@ -1533,6 +1546,16 @@ class TieIndex {
   /** The lowest id among the stored entries with time `at` from index
    *  `from` on. */
   private lowestFrom(at: number, from: number): string | undefined {
+    return this.idFrom(at, from, "lowest");
+  }
+
+  /** The highest id among the stored entries with time `at` from index
+   *  `from` on. */
+  private highestFrom(at: number, from: number): string | undefined {
+    return this.idFrom(at, from, "highest");
+  }
+
+  private idFrom(at: number, from: number, which: "lowest" | "highest"): string | undefined {
     const list = this.later.get(at);
     if (!list) return undefined;
     let lo = 0;
@@ -1542,7 +1565,7 @@ class TieIndex {
       if (list.index[mid]! < from) lo = mid + 1;
       else hi = mid;
     }
-    return lo === list.index.length ? undefined : list.lowest[lo];
+    return lo === list.index.length ? undefined : list[which][lo];
   }
 }
 

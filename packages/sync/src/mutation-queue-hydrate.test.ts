@@ -1982,6 +1982,18 @@ test("a legacy entry stays after a stored entry queued before it was created whe
   expect(queue.pending().map((m) => m.id)).toEqual(["c", "p", "d", "a", "b"]);
 });
 
+test("a legacy entry shares its floor's time when op id order puts it after the entries there", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: t });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: t });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: nextDownOf(t) });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  // `a` was queued before `z` was created; `z` stays before `b`.
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "z", "b"]);
+});
+
 test("a legacy entry takes a place inside a group of tied stored entries", async () => {
   const disk = mapStore();
   disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
