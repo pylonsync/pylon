@@ -1327,6 +1327,43 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("optimistic");
   });
 
+  test("a forwarded write queued before an optimistic edit was made goes under it", () => {
+    const store = new LocalStore();
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "server" }, timestamp: "2026-01-01T00:00:00Z" });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    store.applyPendingWrites(
+      [{ id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "older", flag: true } }, queuedAt: Date.now() - 10_000 }],
+      "forwarded",
+    );
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "optimistic", flag: true });
+  });
+
+  test("a forwarded write queued after an optimistic edit was made goes over it", () => {
+    const store = new LocalStore();
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "server" }, timestamp: "2026-01-01T00:00:00Z" });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    store.applyPendingWrites(
+      [{ id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "newer" } }, queuedAt: Date.now() + 10_000 }],
+      "forwarded",
+    );
+    expect(store.get("Note", "n1")?.title).toBe("newer");
+  });
+
+  test("a local write made after an optimistic edit stays over it when a forwarded write is queued earlier", () => {
+    const store = new LocalStore();
+    store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "server" }, timestamp: "2026-01-01T00:00:00Z" });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    const now = Date.now();
+    store.applyPendingWrite({ id: "op_l", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "local" } }, queuedAt: now - 20_000 });
+    store.applyPendingWrites(
+      [{ id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "older" } }, queuedAt: now - 10_000 }],
+      "forwarded",
+    );
+    // The local write was made after the edit and sorts before the
+    // forwarded one, so both go over the edit.
+    expect(store.get("Note", "n1")?.title).toBe("older");
+  });
+
   test("an optimistic edit keeps its place when a stored write applied after it leaves", () => {
     const store = new LocalStore();
     store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });

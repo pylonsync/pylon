@@ -1270,7 +1270,6 @@ function storedOrder(
       id: m.id,
       at: validTime(m.queuedAt) ?? validTime(liveTime(m.id)),
       createdAt: validTime(m.createdAt),
-      held: liveTime(m.id) !== undefined,
     })),
   );
   return entries
@@ -1281,24 +1280,31 @@ function storedOrder(
 /**
  * Queue times for stored entries, in stored order. An entry with a time
  * keeps it. A run of entries without one (stored by an older client)
- * goes after every entry before it, in its stored order (`placeRun`),
- * and before the entries after it, when the times allow: before the next
- * entry with a time and every later stored entry this queue does not hold
- * (an entry it holds is ordered by its own time); else before the next
- * entry with a time; else only after the entries before it.
+ * goes after every entry before it, in its stored order (`placeRun`).
+ * Each entry also goes before the later entries not queued before it was
+ * created (all later entries when it has no creation time), when the
+ * times allow; else before the next entry, if it is one of them; else
+ * only after the entries before it. A later entry queued before an
+ * entry's creation time was queued before that entry existed. The times
+ * depend only on the stored entries, so every tab that reads the same
+ * stored queue gives the same ones.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
-function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number; held?: boolean }>): number[] {
+function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number }>): number[] {
   if (entries.every((m) => m.at !== undefined)) return entries.map((m) => m.at!);
   const out: number[] = [];
   const ties = new TieIndex(entries);
-  // The earliest time among the timed entries this queue does not hold,
-  // from each index on.
-  const earliestStored: Array<number | undefined> = new Array(entries.length + 1);
+  // Per untimed entry: the earliest time, among the timed entries after
+  // its run, that is not before its creation time. Runs are taken from the
+  // end, adding the timed entries after each one to the set.
+  const boundOf: Array<number | undefined> = new Array(entries.length);
+  const after = new TimeSet(entries.flatMap((m) => (m.at === undefined ? [] : [m.at])));
   for (let k = entries.length - 1; k >= 0; k--) {
-    const { at, held } = entries[k]!;
-    const after = earliestStored[k + 1];
-    earliestStored[k] = at === undefined || held ? after : after === undefined ? at : Math.min(at, after);
+    const { at, createdAt } = entries[k]!;
+    if (at !== undefined) after.add(at);
+    // The set holds only the timed entries after the run until the
+    // run's first entry is passed.
+    else boundOf[k] = after.atLeast(createdAt ?? -Infinity);
   }
   let latest: number | undefined;
   for (let i = 0; i < entries.length; ) {
@@ -1313,16 +1319,13 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     let end = i;
     while (end < entries.length && entries[end]!.at === undefined) end += 1;
     const run = entries.slice(i, end);
+    const tight = boundOf.slice(i, end);
     const first = entries[end]?.at;
-    const later = earliestStored[end + 1];
-    const bounds = [
-      first !== undefined && later !== undefined && later < first ? later : undefined,
-      first,
-      undefined,
-    ].filter((b, k) => b !== undefined || k === 2);
+    // The next entry, for the entries not created after it.
+    const next = run.map((m) => (first !== undefined && (m.createdAt ?? -Infinity) <= first ? first : undefined));
     let times: number[] | null = null;
-    for (const bound of bounds) {
-      times = ties.placeRun(run, latest, bound, end, entries[end]);
+    for (const bounds of [tight, next, run.map(() => undefined)]) {
+      times = ties.placeRun(run, latest, bounds, end);
       if (times) break;
     }
     run.forEach((m, k) => {
@@ -1337,8 +1340,8 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
 
 /**
  * For `legacyTimes`: the highest op id given each time so far, and the
- * lowest op id among the stored entries this queue does not hold with
- * each time from any index on. Equal times order by op id (`queueOrder`).
+ * lowest op id among the stored entries with each time from any index
+ * on. Equal times order by op id (`queueOrder`).
  */
 class TieIndex {
   private highest = new Map<number, string>();
@@ -1346,9 +1349,9 @@ class TieIndex {
    *  lowest id from each of them to the end. */
   private later = new Map<number, { index: number[]; lowest: string[] }>();
 
-  constructor(entries: Array<{ id: string; at?: number; held?: boolean }>) {
+  constructor(entries: Array<{ id: string; at?: number }>) {
     entries.forEach((m, i) => {
-      if (m.at === undefined || m.held) return;
+      if (m.at === undefined) return;
       const list = this.later.get(m.at) ?? { index: [], lowest: [] };
       list.index.push(i);
       list.lowest.push(m.id);
@@ -1368,46 +1371,45 @@ class TieIndex {
 
   /**
    * Times for a run of entries without one, in stored order: after the
-   * entries given times so far (the latest at `latest`) and, when `bound`
-   * is set, before `bound`, the entry `next` after the run, and the
-   * stored entries this queue does not hold from index `from` on. Each
-   * entry takes its `createdAt` when that is after the entry before it,
-   * else the time before it when op id order allows, else 1 µs after it,
-   * and no more than the highest time that leaves room for the rest.
-   * Null when the run does not fit.
+   * entries given times so far (the latest at `latest`), each entry
+   * before its bound in `bounds` (if any) and the entries after it, and
+   * the stored entries from index `from` on at equal times. Each entry
+   * takes its `createdAt` when that is after the entry before it, else
+   * the time before it when op id order allows, else 1 µs after it, and
+   * no more than the highest time that leaves room for the rest. Null
+   * when the run does not fit.
    */
   placeRun(
     run: Array<{ id: string; createdAt?: number }>,
     latest: number | undefined,
-    bound: number | undefined,
+    bounds: Array<number | undefined>,
     from: number,
-    next: { id: string; at?: number } | undefined,
   ): number[] | null {
     const ids = run.map((m) => m.id);
     const n = ids.length;
-    if (bound !== undefined && latest !== undefined && bound < latest) return null;
     // An entry can take time `t` when the entries after the run with that
     // time sort after it.
     const free = (t: number, id: string) => {
-      if (next?.at === t && !(id < next.id)) return false;
       const below = this.lowestFrom(t, from);
       return below === undefined || id < below;
     };
     // The highest time each entry can take with the rest still below
-    // `bound`: the time of the entry after it when op id order allows,
-    // else the double below. None below `latest` can be used.
-    const highest: number[] = new Array(n);
-    if (bound !== undefined) {
-      let t = bound;
-      for (let k = n - 1; k >= 0; k--) {
-        if (k < n - 1 && !(ids[k]! < ids[k + 1]!)) t = nextDown(t);
-        while (!free(t, ids[k]!)) {
-          t = nextDown(t);
-          if (!Number.isFinite(t) || (latest !== undefined && t < latest)) return null;
-        }
-        if (latest !== undefined && t < latest) return null;
-        highest[k] = t;
+    // their bounds: its own bound, or the time of the entry after it when
+    // op id order allows, else the double below. Undefined for no limit.
+    // None below `latest` can be used.
+    const highest: Array<number | undefined> = new Array(n);
+    let t: number | undefined;
+    for (let k = n - 1; k >= 0; k--) {
+      if (t !== undefined && k < n - 1 && !(ids[k]! < ids[k + 1]!)) t = nextDown(t);
+      const own = bounds[k];
+      if (own !== undefined && (t === undefined || own < t)) t = own;
+      if (t === undefined) continue;
+      if (latest !== undefined && t < latest) return null;
+      while (!free(t, ids[k]!)) {
+        t = nextDown(t);
+        if (!Number.isFinite(t) || (latest !== undefined && t < latest)) return null;
       }
+      highest[k] = t;
     }
     const out: number[] = new Array(n);
     let previous = latest;
@@ -1423,8 +1425,9 @@ class TieIndex {
       // The next free time, up to `highest[k]` (free, and it leaves room
       // for the rest). Each entry starts at or after the one before, so
       // the scans of a run do not overlap.
-      if (bound !== undefined && t > highest[k]!) t = highest[k]!;
-      while ((bound === undefined || t < highest[k]!) && !free(t, id)) t = nextUp(t);
+      const cap = highest[k];
+      if (cap !== undefined && t > cap) t = cap;
+      while ((cap === undefined || t < cap) && !free(t, id)) t = nextUp(t);
       if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
       out[k] = t;
       previous = t;
@@ -1446,6 +1449,54 @@ class TieIndex {
       else hi = mid;
     }
     return lo === list.index.length ? undefined : list.lowest[lo];
+  }
+}
+
+/** For `legacyTimes`: a set of times, added one at a time, that finds
+ *  the lowest one not below a time. A Fenwick tree over the sorted
+ *  times. */
+class TimeSet {
+  private readonly sorted: number[];
+  private readonly counts: number[];
+
+  constructor(times: number[]) {
+    this.sorted = [...new Set(times)].sort((a, b) => a - b);
+    this.counts = new Array(this.sorted.length + 1).fill(0);
+  }
+
+  add(at: number): void {
+    // Its 1-based position in the sorted times.
+    for (let i = this.rank(at, true); i < this.counts.length; i += i & -i) this.counts[i]! += 1;
+  }
+
+  /** The lowest time in the set not below `at`. */
+  atLeast(at: number): number | undefined {
+    // How many added times are below `at`, then the position of the next
+    // one.
+    let below = 0;
+    for (let i = this.rank(at, false); i > 0; i -= i & -i) below += this.counts[i]!;
+    let pos = 0;
+    let left = below + 1;
+    for (let step = 1 << Math.floor(Math.log2(this.counts.length || 1)); step > 0; step >>= 1) {
+      if (pos + step < this.counts.length && this.counts[pos + step]! < left) {
+        pos += step;
+        left -= this.counts[pos]!;
+      }
+    }
+    return pos < this.sorted.length ? this.sorted[pos] : undefined;
+  }
+
+  /** How many of the sorted times are below `at`, or not above it when
+   *  `inclusive`. */
+  private rank(at: number, inclusive: boolean): number {
+    let lo = 0;
+    let hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.sorted[mid]! < at || (inclusive && this.sorted[mid] === at)) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 }
 

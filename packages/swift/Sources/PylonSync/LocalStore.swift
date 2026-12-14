@@ -50,7 +50,8 @@ public final class LocalStore: @unchecked Sendable {
     ///   made here after it (see `arrange`).
     private struct LocalWrite {
         var opId: String
-        /// Queue time of a queued write (`PendingMutation.queuedAt`).
+        /// Queue time of a queued write (`PendingMutation.queuedAt`). For a
+        /// write outside the queue, the store's clock when it was made.
         var at: Double
         /// Set when the write is first applied, and kept when it is applied
         /// again.
@@ -240,7 +241,17 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
-        if write.queued { lastAt = max(lastAt, write.at) }
+        if !write.queued {
+            // A write outside the queue has a new op id, no acked seq, and
+            // goes last: append it in place.
+            var entry = write
+            writeSeq += 1
+            entry.seq = writeSeq
+            writes[entity, default: [:]][id, default: []].append(entry)
+            showLocked(entity: entity, id: id, Self.apply(entry, to: tables[entity]?[id], id: id))
+            return
+        }
+        lastAt = max(lastAt, write.at)
         var ws = writes[entity]?[id] ?? []
         var entry = write
         if let same = ws.firstIndex(where: { $0.opId == write.opId }) {
@@ -252,16 +263,17 @@ public final class LocalStore: @unchecked Sendable {
             entry.seq = writeSeq
         }
         let isNew = ws.count == (writes[entity]?[id]?.count ?? 0)
-        // A new write goes last when it is outside the queue, or queued
-        // after every queued write (held or departed) and not stored (see
-        // `arrange`).
+        // A new write goes last when it is queued after every queued write
+        // (held or departed) and not stored (see `arrange`).
         let sortsAfter = { (w: LocalWrite) -> Bool in
             if w.queued { return Self.writeOrder(entry.key, w.key) }
+            // A forwarded write queued before a write outside the queue was made.
+            if entry.source == .forwarded && entry.at < w.at { return true }
             if w.departed.map({ Self.writeOrder(entry.key, $0) }) ?? false { return true }
             // A write made here later stays over the write outside the queue.
             return entry.source != .local && (w.departedStored.map { Self.writeOrder(entry.key, $0) } ?? false)
         }
-        let last = isNew && (!entry.queued || (entry.source != .stored && !ws.contains(where: sortsAfter)))
+        let last = isNew && entry.source != .stored && !ws.contains(where: sortsAfter)
         ws.append(entry)
         let arranged = last ? ws : Self.arrange(ws)
         setWritesLocked(entity: entity, id: id, arranged)
@@ -349,9 +361,28 @@ public final class LocalStore: @unchecked Sendable {
         let unqueued = ws.filter { !$0.queued }.sorted { $0.seq < $1.seq }
         if unqueued.isEmpty { return queued }
         // How many queued writes go before each write outside the queue:
-        // past every one applied before it; past every stored one, but
-        // not past the first one applied after it.
+        // past every one applied before it; past every stored one and
+        // every forwarded one queued before it was made, but not past the
+        // first one made here after it.
         let afterRestored = (queued.lastIndex { $0.source == .stored } ?? -1) + 1
+        // Per k: the place after the last forwarded write among the first k
+        // (empty without forwarded writes).
+        var afterForwarded: [Int] = []
+        if queued.contains(where: { $0.source == .forwarded }) {
+            afterForwarded.reserveCapacity(queued.count + 1)
+            afterForwarded.append(0)
+            for (i, w) in queued.enumerated() { afterForwarded.append(w.source == .forwarded ? i + 1 : afterForwarded[i]) }
+        }
+        // How many of `queued` have a queue time before `at`.
+        func queuedBefore(_ at: Double) -> Int {
+            var lo = 0
+            var hi = queued.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if queued[mid].at < at { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
         let bySeq = queued.enumerated()
             .map { (seq: $0.element.seq, i: $0.offset, local: $0.element.source == .local) }
             .sorted { $0.seq < $1.seq }
@@ -406,7 +437,10 @@ public final class LocalStore: @unchecked Sendable {
                 applied > 0 ? maxUpTo[applied - 1] + 1 : 0,
                 u.departed.map { d in sortBefore(d) } ?? 0)
             let bound = later < localLater.count ? minFrom[later] : queued.count
-            let afterStored = max(afterRestored, u.departedStored.map { d in sortBefore(d) } ?? 0)
+            let afterStored = max(
+                afterRestored,
+                u.departedStored.map { d in sortBefore(d) } ?? 0,
+                afterForwarded.isEmpty ? 0 : afterForwarded[queuedBefore(u.at)])
             floor = max(floor, max(appliedBefore, min(afterStored, bound)))
             while q < floor { out.append(queued[q]); q += 1 }
             out.append(u)
@@ -560,7 +594,8 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addUnqueuedLocked(entity: String, id: String, kind: ChangeKind, data: Row?) {
         addWriteLocked(entity: entity, id: id, LocalWrite(
-            opId: "local_\(UUID().uuidString)", at: 0, kind: kind, data: data,
+            opId: "local_\(UUID().uuidString)", at: max(Date().timeIntervalSince1970 * 1000, lastAt),
+            kind: kind, data: data,
             queued: false, ackedSeq: nil))
     }
 

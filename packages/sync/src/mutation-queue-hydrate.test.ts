@@ -1844,7 +1844,7 @@ test("a legacy entry goes before a later stored entry with an earlier time", asy
 test("a legacy run that cannot go before a later stored time goes before the next entry", async () => {
   const disk = mapStore();
   disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
-  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 2000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
   disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1500 });
   disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 500 });
   const queue = new MutationQueue(disk.store);
@@ -1855,18 +1855,15 @@ test("a legacy run that cannot go before a later stored time goes before the nex
 test("legacy entries share times in a small gap instead of moving the run", async () => {
   const disk = mapStore();
   const e = Number.EPSILON;
-  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1 });
-  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", createdAt: 1 });
-  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: 2 });
-  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 2 });
-  disk.stored.set("e", { id: "e", change: change("e"), status: "pending", queuedAt: 3 });
+  disk.stored.set("p", { id: "p", change: change("p"), status: "pending", queuedAt: 1 });
+  for (const id of ["b", "c", "y", "z"]) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: 1 });
+  }
   disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 1 + 2 * e });
+  disk.stored.set("e", { id: "e", change: change("e"), status: "pending", queuedAt: 3 });
   const queue = new MutationQueue(disk.store);
-  queue.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, 1, undefined, 1);
   await queue.hydrate();
-  const ids = queue.pending().map((m) => m.id);
-  expect(ids.slice(0, 5)).toEqual(["a", "b", "c", "y", "z"]);
-  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("d"));
+  expect(queue.pending().map((m) => m.id)).toEqual(["p", "b", "c", "y", "z", "d", "e"]);
 });
 
 test("legacy placement keeps its rules on random stored queues", async () => {
@@ -1892,9 +1889,19 @@ test("legacy placement keeps its rules on random stored queues", async () => {
       stored.push(m);
       disk.stored.set(id, m);
     }
+    // A tab that already holds some of the timed entries places the rest
+    // as a new tab does.
+    const holding = new MutationQueue(fixedStore(stored.map((m) => ({ ...m }))));
+    for (const m of stored) {
+      if (m.queuedAt !== undefined && random() < 0.5) {
+        holding.add({ ...m.change, op_id: m.id }, undefined, undefined, undefined, m.queuedAt, undefined, m.queuedAt);
+      }
+    }
+    await holding.hydrate();
     const queue = new MutationQueue(disk.store);
     await queue.hydrate();
     await queue.saved();
+    expect(holding.pending().map((m) => [m.id, m.queuedAt])).toEqual(queue.pending().map((m) => [m.id, m.queuedAt]));
     const placed = new Map(queue.pending().map((m) => [m.id, m.queuedAt!]));
     const position = new Map(queue.pending().map((m, i) => [m.id, i]));
     for (const [k, m] of stored.entries()) {
@@ -1941,19 +1948,36 @@ test("a legacy entry keeps a creation time just after the entry before it", asyn
   expect(queue.pending().map((m) => m.id)).toEqual(["z", "a", "x"]);
 });
 
-test("entries the queue holds do not push a legacy entry past the next stored entry", async () => {
+test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {
+  const stored = (): PendingMutation[] => [
+    { id: "a", change: change("a"), status: "pending", createdAt: 12 },
+    { id: "b", change: change("b"), status: "pending", queuedAt: 10 },
+    { id: "c", change: change("c"), status: "pending", queuedAt: 5 },
+  ];
+  const fresh = new MutationQueue(fixedStore(stored()));
+  await fresh.hydrate();
+  const holding = new MutationQueue(fixedStore(stored()));
+  holding.add({ ...change("c"), op_id: "c" }, undefined, undefined, undefined, 5, undefined, 5);
+  await holding.hydrate();
+  expect(holding.pending().map((m) => [m.id, m.queuedAt])).toEqual(fresh.pending().map((m) => [m.id, m.queuedAt]));
+  // `a` was created after `b` and `c` were queued.
+  expect(fresh.pending().map((m) => m.id)).toEqual(["c", "b", "a"]);
+});
+
+test("a legacy entry goes after later stored entries queued before it was created", async () => {
   const disk = mapStore();
-  const t = 1_800_000_000_000;
-  const u = 2 ** -12;
-  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: t - u });
-  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: t + 1 });
-  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: t + u });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 2000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1500 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 2500 });
   const queue = new MutationQueue(disk.store);
-  queue.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, t, undefined, t);
   await queue.hydrate();
-  const ids = queue.pending().map((m) => m.id);
-  expect(ids.indexOf("y")).toBeLessThan(ids.indexOf("b"));
-  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("y"));
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["a", 1000],
+    ["c", 1500],
+    ["b", 2000],
+    ["d", 2500],
+  ]);
 });
 
 test("legacy placement stays fast next to long runs of taken times", async () => {
@@ -1985,17 +2009,17 @@ test("legacy placement stays fast next to long runs of taken times", async () =>
   }
 });
 
-test("a legacy entry whose creation time is taken takes the next free time", async () => {
+test("a legacy entry whose preferred time is taken takes the next free time", async () => {
   const disk = mapStore();
-  disk.stored.set("p", { id: "p", change: change("p"), status: "pending", queuedAt: 10 });
-  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: 20 });
-  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 30 });
+  // `g` cannot go before `a` (queued at its creation time) after `p`, so
+  // it goes before the next entry: after `p`, at the first free time.
+  disk.stored.set("p", { id: "p", change: change("p"), status: "pending", queuedAt: 25 });
+  disk.stored.set("g", { id: "g", change: change("g"), status: "pending", createdAt: 20 });
   disk.stored.set("q", { id: "q", change: change("q"), status: "pending", queuedAt: 100 });
   disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 20 });
-  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: 5 });
-  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 40 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 25 + 0.001 });
+  disk.stored.set("k", { id: "k", change: change("k"), status: "pending", queuedAt: 40 });
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
-  expect(queue.pending().map((m) => m.id)).toEqual(["b", "p", "a", "y", "z", "c", "q"]);
-  expect(queue.get("z")!.queuedAt).toBe(30);
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "p", "c", "g", "k", "q"]);
 });

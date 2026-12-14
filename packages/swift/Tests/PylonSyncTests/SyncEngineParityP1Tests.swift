@@ -552,6 +552,38 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["flag"], .bool(true))
     }
 
+    /// Parity with "a forwarded write queued before an optimistic edit was
+    /// made goes under it", "... after ... goes over it", and "a local
+    /// write made after an optimistic edit stays over it when a forwarded
+    /// write is queued earlier".
+    func testAForwardedWriteGoesUnderAnEditMadeAfterItWasQueued() {
+        let now = Date().timeIntervalSince1970 * 1000
+        func storeWithEdit() -> LocalStore {
+            let store = LocalStore()
+            store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("server")]))
+            store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+            return store
+        }
+        func forwarded(_ title: String, at: Double) -> PendingMutation {
+            var m = PendingMutation(id: "op_f", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string(title), "flag": .bool(true)]))
+            m.queuedAt = at
+            return m
+        }
+        let older = storeWithEdit()
+        older.applyPendingWrites([forwarded("older", at: now - 10_000)], source: .forwarded)
+        XCTAssertEqual(older.get("Note", id: "n1")?["title"], .string("optimistic"))
+        XCTAssertEqual(older.get("Note", id: "n1")?["flag"], .bool(true))
+
+        let newer = storeWithEdit()
+        newer.applyPendingWrites([forwarded("newer", at: now + 10_000)], source: .forwarded)
+        XCTAssertEqual(newer.get("Note", id: "n1")?["title"], .string("newer"))
+
+        let capped = storeWithEdit()
+        capped.applyPendingWrite(opId: "op_l", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("local")]), queuedAt: now - 20_000)
+        capped.applyPendingWrites([forwarded("older", at: now - 10_000)], source: .forwarded)
+        XCTAssertEqual(capped.get("Note", id: "n1")?["title"], .string("older"))
+    }
+
     /// Parity with "a forwarded write does not move an optimistic edit
     /// under stored writes".
     func testAForwardedWriteDoesNotMoveTheEditUnderStoredWrites() {
