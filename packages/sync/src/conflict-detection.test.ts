@@ -992,7 +992,7 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "forwarded" });
   });
 
-  test("a batch uses the times the store gave writes before", () => {
+  test("untimed writes in a batch take their place in the batch", () => {
     const store = new LocalStore();
     const other1 = { id: "op_o1", change: { entity: "Note", row_id: "o1", kind: "insert" as const, data: { id: "o1" } }, queuedAt: 1 };
     const other2 = { id: "op_o2", change: { entity: "Note", row_id: "o2", kind: "insert" as const, data: { id: "o2" } }, queuedAt: 10 };
@@ -1004,6 +1004,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       true,
     );
     expect(store.get("Note", "n1")).toBeNull();
+    // A write applied before without a time and then batched with a new
+    // one before a timed delete stays before the delete.
+    const other = new LocalStore();
+    const a = { id: "op_a", change: { entity: "Note", row_id: "o", kind: "insert" as const, data: { id: "o" } } };
+    const c = { id: "op_c", change: { entity: "Note", row_id: "n1", kind: "delete" as const }, queuedAt: 10 };
+    const b = { id: "op_b", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } };
+    other.applyPendingWrites([a, c], true);
+    other.applyPendingWrites([a, b, c], true);
+    expect(other.get("Note", "n1")).toBeNull();
   });
 
   test("a batch works out restored flags before it changes the store", () => {

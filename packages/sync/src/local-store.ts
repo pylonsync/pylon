@@ -302,12 +302,13 @@ export class LocalStore {
    * `applyPendingWrite` for each write, with one notification after all
    * of them: readers never see a row with part of the queue applied.
    * `restored` is for all of them, or says per write. A write without a
-   * valid time takes one from the writes around it in `writes`.
+   * valid time takes one from the writes around it in `writes`, also when
+   * the store applied it before: its place in the batch decides.
    */
   applyPendingWrites<W extends QueuedWrite>(writes: W[], restored: boolean | ((m: W) => boolean) = false): void {
     // Everything is worked out before the first write changes the store.
     const flags = writes.map((m) => (typeof restored === "function" ? restored(m) : restored));
-    const times = batchTimes(writes.map((m) => validTime(m.queuedAt) ?? this.heldAt(m)));
+    const times = batchTimes(writes.map((m) => validTime(m.queuedAt)));
     const entities = new Set<string>();
     writes.forEach((m, i) => {
       this.addQueued(m, flags[i]!, times[i]);
@@ -323,7 +324,8 @@ export class LocalStore {
 
   private addQueued(m: QueuedWrite, restored: boolean, near?: number): void {
     const { entity, row_id: id, kind, data } = m.change;
-    // Applied again without a valid time: it keeps the time it got.
+    // Applied again on its own without a valid time: it keeps the time it
+    // got.
     const queuedAt = validTime(m.queuedAt);
     const held = queuedAt === undefined ? this.heldAt(m) : undefined;
     this.addWrite(
@@ -333,8 +335,8 @@ export class LocalStore {
         opId: m.id,
         at:
           queuedAt ??
-          held ??
           near ??
+          held ??
           (restored ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
         kind,
         ...(data ? { data } : {}),
@@ -915,12 +917,11 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
 }
 
 /**
- * Times for the writes of one batch, from the times known for them (a
- * valid `queuedAt`, or the time the store gave the write before): a write
- * without one takes one from its neighbours. A run of writes without one
- * goes on the doubles right below the next known time when they are after
- * the known time before it, else 1 µs apart after that one. A batch with
- * no known time gives none.
+ * Times for the writes of one batch, from their valid queue times: a
+ * write without one takes one from its neighbours. A run of writes
+ * without one goes on the doubles right below the next timed write when
+ * they are after the timed write before it, else 1 µs apart after that
+ * one. A batch with no timed write gives none.
  */
 function batchTimes(known: Array<number | undefined>): Array<number | undefined> {
   const out = known.slice();

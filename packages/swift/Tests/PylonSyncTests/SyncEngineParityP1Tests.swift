@@ -504,10 +504,10 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("forwarded"))
     }
 
-    /// Parity with "a batch uses the times the store gave writes before" and
+    /// Parity with "untimed writes in a batch take their place in the batch" and
     /// "a batch works out restored flags before it changes the store": the
     /// check runs outside the store lock, so it may read the store.
-    func testABatchUsesHeldTimesAndChecksRestoredOutsideTheLock() {
+    func testABatchPlacesUntimedWritesAndChecksRestoredOutsideTheLock() {
         let store = LocalStore()
         func write(_ id: String, _ row: String, _ kind: ChangeKind, _ at: Double?) -> PendingMutation {
             var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: row, kind: kind, data: kind == .delete ? nil : [:]))
@@ -523,6 +523,13 @@ final class SyncEngineParityP1Tests: XCTestCase {
             return true
         })
         XCTAssertNil(store.get("Note", id: "n1"))
+
+        let other = LocalStore()
+        let a = write("op_a", "o", .insert, nil)
+        let c = write("op_c", "n1", .delete, 10)
+        other.applyPendingWrites([a, c], restored: true)
+        other.applyPendingWrites([a, write("op_b", "n1", .insert, nil), c], restored: true)
+        XCTAssertNil(other.get("Note", id: "n1"))
     }
 
     /// Parity with "untimed restored writes take their times from the
