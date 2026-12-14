@@ -13,7 +13,7 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
-import { advance, queueOrder, validTime } from "./queue-order";
+import { advance, queueOrder } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
@@ -320,14 +320,15 @@ export class LocalStore {
   }
 
   /**
-   * A write without a valid queue time is ordered by when the store first
+   * A write without a finite queue time is ordered by when the store first
    * applied it, and keeps that time when applied again. The engines give
    * every queued write a time; this covers direct callers.
    */
   private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
-    // Applied again without a valid time: it keeps the time it got.
-    const queuedAt = validTime(m.queuedAt);
+    // Any finite time orders writes here (the ±2^52 ms bound is for the
+    // stored queue). Applied again without one: it keeps the time it got.
+    const queuedAt = m.queuedAt !== undefined && Number.isFinite(m.queuedAt) ? m.queuedAt : undefined;
     const held = queuedAt === undefined ? this.heldAt(m) : undefined;
     this.addWrite(
       entity,
@@ -850,6 +851,7 @@ export class LocalStore {
     this.server.clear();
     this.tables.clear();
     this.writes.clear();
+    this.lastAt = 0;
     this.ackedRows.clear();
     this.tombstones.clear();
     this.notify();

@@ -294,12 +294,13 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    /// A write without a valid queue time is ordered by when the store first
+    /// A write without a finite queue time is ordered by when the store first
     /// applied it, and keeps that time when applied again. The engines give
     /// every queued write a time; this covers direct callers.
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
-        // Applied again without a valid time: it keeps the time it got.
-        let queuedAt = MutationQueue.validTime(queuedAt)
+        // Any finite time orders writes here (the ±2^52 ms bound is for the
+        // stored queue). Applied again without one: it keeps the time it got.
+        let queuedAt = queuedAt.flatMap { $0.isFinite ? $0 : nil }
         let held = queuedAt == nil ? heldAtLocked(change.entity, change.row_id, opId: opId) : nil
         let fallback = restored
             ? MutationQueue.advance(lastAt)
@@ -607,6 +608,7 @@ public final class LocalStore: @unchecked Sendable {
             server.removeAll()
             tables.removeAll()
             writes.removeAll()
+            lastAt = 0
             ackedRows.removeAll()
             tombstones.removeAll()
             rowSeqs.removeAll()

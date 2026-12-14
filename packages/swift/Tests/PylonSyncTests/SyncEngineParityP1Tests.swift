@@ -515,11 +515,36 @@ final class SyncEngineParityP1Tests: XCTestCase {
         delete.queuedAt = nil
         store.applyPendingWrites([insert, delete], restored: true)
         XCTAssertNil(store.get("Note", id: "n1"))
-        store.applyPendingWrites([delete, insert], restored: { _ in
+        var timed = PendingMutation(id: "op_t", change: ClientChange(entity: "Note", row_id: "o", kind: .insert, data: [:]))
+        timed.queuedAt = 1
+        store.applyPendingWrites([timed, delete, insert], restored: { _ in
             _ = store.get("Note", id: "n1")
             return true
         })
         XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "clearing the replica resets the store's queue clock" and
+    /// "the store orders any finite queue time".
+    func testClearResetsTheStoreClockAndAnyFiniteTimeOrders() {
+        let store = LocalStore()
+        var insert = PendingMutation(id: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        insert.queuedAt = nil
+        var delete = PendingMutation(id: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        delete.queuedAt = 10
+        store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+        store.clearAll()
+        store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+
+        let low = LocalStore()
+        var lowInsert = PendingMutation(id: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        lowInsert.queuedAt = -4_503_599_627_370_497
+        var lowDelete = PendingMutation(id: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        lowDelete.queuedAt = -4_503_599_627_370_496
+        low.applyPendingWrites([lowInsert, lowDelete], restored: true)
+        XCTAssertNil(low.get("Note", id: "n1"))
     }
 
     /// Parity with "a restored batch applied twice keeps the times it gave

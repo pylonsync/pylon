@@ -998,9 +998,36 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     const del = { id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" as const } };
     store.applyPendingWrites([insert, del], true);
     expect(store.get("Note", "n1")).toBeNull();
-    // Applied again, in any batch, they keep their times.
-    store.applyPendingWrites([del, insert], true);
+    // Applied again, in any batch and next to a timed write, they keep
+    // their times.
+    const timed = { id: "op_t", change: { entity: "Note", row_id: "o", kind: "insert" as const, data: { id: "o" } }, queuedAt: 1 };
+    store.applyPendingWrites([timed, del, insert], true);
     store.applyPendingWrite(insert, true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("clearing the replica resets the store's queue clock", () => {
+    const store = new LocalStore();
+    const batch = [
+      { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } },
+      { id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" as const }, queuedAt: 10 },
+    ];
+    store.applyPendingWrites(batch, true);
+    expect(store.get("Note", "n1")).toBeNull();
+    store.clearAll();
+    store.applyPendingWrites(batch, true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("the store orders any finite queue time", () => {
+    const store = new LocalStore();
+    store.applyPendingWrites(
+      [
+        { id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } }, queuedAt: -(2 ** 52) - 1 },
+        { id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" as const }, queuedAt: -(2 ** 52) },
+      ],
+      true,
+    );
     expect(store.get("Note", "n1")).toBeNull();
   });
 
