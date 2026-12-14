@@ -1095,6 +1095,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       true,
     );
     expect(store.get("Note", "n1")).toBeNull();
+    // The delete fails: the optimistic row goes after the restored update.
+    store.dropWrite("Note", "n1", "op_d");
+    const shown = store.get("Note", "n1");
+    store.applyPendingWrite(
+      { id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "other tab" } }, queuedAt: 9 },
+      true,
+    );
+    expect(store.get("Note", "n1")).toEqual(shown);
+    expect(shown).toEqual({ id: "n1", title: "draft" });
   });
 
   test("many optimistic updates to one row stay fast", () => {

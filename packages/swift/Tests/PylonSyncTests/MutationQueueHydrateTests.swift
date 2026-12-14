@@ -784,6 +784,10 @@ final class MutationQueueHydrateTests: XCTestCase {
         let tight = Array(MutationQueue.legacyTimes([t, nil, nil, nil, nil, t + 0.001])[1...4])
         XCTAssertEqual(tight, tight.sorted())
         XCTAssertEqual(Set(tight).count, 4)
+        // Too few values after the first stepped time: the whole run spreads.
+        let five = MutationQueue.legacyTimes([t, nil, nil, nil, nil, nil, t + 0.002])
+        XCTAssertEqual(five, five.sorted())
+        XCTAssertEqual(Set(five).count, 7)
     }
 
     /// Parity with "readers see the stored queue applied all at once".

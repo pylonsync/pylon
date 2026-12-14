@@ -329,7 +329,8 @@ export class LocalStore {
   dropWrite(entity: string, id: string, opId: string): void {
     const ws = this.writesOn(entity, id);
     if (!ws?.some((w) => w.opId === opId)) return;
-    this.setWrites(entity, id, ws.filter((w) => w.opId !== opId));
+    // Without it, a write outside the queue that it bounded can move.
+    this.setWrites(entity, id, arrange(ws.filter((w) => w.opId !== opId)));
     this.refresh(entity, id);
     this.notify(entity);
   }
@@ -371,7 +372,7 @@ export class LocalStore {
     if (!ws) return false;
     const kept = ws.filter((w) => w.ackedSeq === undefined || w.ackedSeq > seq);
     if (kept.length === ws.length) return false;
-    this.setWrites(entity, id, kept);
+    this.setWrites(entity, id, arrange(kept));
     this.refresh(entity, id);
     return true;
   }

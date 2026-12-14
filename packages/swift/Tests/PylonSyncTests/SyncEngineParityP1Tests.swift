@@ -427,6 +427,13 @@ final class SyncEngineParityP1Tests: XCTestCase {
             opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "stored"]),
             queuedAt: 9, restored: true)
         XCTAssertNil(store.get("Note", id: "n1"))
+        // The delete fails: the optimistic row goes after the restored update.
+        store.dropWrite("Note", id: "n1", opId: "op_d")
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "draft")
+        store.applyPendingWrite(
+            opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "stored"]),
+            queuedAt: 9, restored: true)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "draft")
     }
 
     /// Parity with "many optimistic updates to one row stay fast".

@@ -308,7 +308,8 @@ public final class LocalStore: @unchecked Sendable {
     /// Returns whether the write was there.
     private func dropWriteLocked(entity: String, id: String, opId: String) -> Bool {
         guard let ws = writes[entity]?[id], ws.contains(where: { $0.opId == opId }) else { return false }
-        setWritesLocked(entity: entity, id: id, ws.filter { $0.opId != opId })
+        // Without it, a write outside the queue that it bounded can move.
+        setWritesLocked(entity: entity, id: id, Self.arrange(ws.filter { $0.opId != opId }))
         refreshLocked(entity: entity, id: id)
         return true
     }
@@ -353,7 +354,7 @@ public final class LocalStore: @unchecked Sendable {
         guard let ws = writes[entity]?[id] else { return false }
         let kept = ws.filter { $0.ackedSeq == nil || $0.ackedSeq! > seq }
         if kept.count == ws.count { return false }
-        setWritesLocked(entity: entity, id: id, kept)
+        setWritesLocked(entity: entity, id: id, Self.arrange(kept))
         refreshLocked(entity: entity, id: id)
         return true
     }

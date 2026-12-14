@@ -1244,20 +1244,27 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
 /**
  * `stepped` (strictly increasing, after `latest`) fitted below `next`: the
  * longest prefix below it is kept, and the rest are spread evenly between
- * that prefix and `next` when the gap holds strictly increasing values.
- * When it does not, `stepped` is returned unchanged.
+ * that prefix and `next`. When that gap does not hold strictly increasing
+ * values, the whole run is spread; when that does not fit either,
+ * `stepped` is returned unchanged.
  */
 function fitBelow(stepped: number[], latest: number | undefined, next: number): number[] {
   let keep = 0;
   while (keep < stepped.length && stepped[keep]! < next) keep += 1;
   if (keep === stepped.length) return stepped;
+  return spread(stepped, keep, latest, next) ?? spread(stepped, 0, latest, next) ?? stepped;
+}
+
+/** The first `keep` of `stepped`, then the rest spread evenly below
+ *  `next`; null when the gap does not hold strictly increasing values. */
+function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
   const from = keep > 0 ? stepped[keep - 1]! : (latest ?? 0);
   const rest = stepped.length - keep;
   const out = stepped.slice(0, keep);
   let previous = keep > 0 ? from : (latest ?? -Infinity);
   for (let k = 1; k <= rest; k++) {
     const t = from + ((next - from) * k) / (rest + 1);
-    if (!(t > previous) || !(t < next)) return stepped;
+    if (!(t > previous) || !(t < next)) return null;
     out.push(t);
     previous = t;
   }
