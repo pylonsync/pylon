@@ -23,7 +23,7 @@ export function advance(x: number): number {
 }
 
 /** The smallest double above `x` (finite, not NaN). */
-function nextUp(x: number): number {
+export function nextUp(x: number): number {
   return -nextDown(-x);
 }
 

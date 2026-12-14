@@ -10,7 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
-import { advance, nextDown, queueOrder, validTime } from "./queue-order";
+import { advance, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -1281,12 +1281,11 @@ function storedOrder(
 /**
  * Queue times for stored entries, in stored order. An entry with a time
  * keeps it. A run of entries without one (stored by an older client)
- * gets increasing times after every entry before it: each at its
- * `createdAt`, or the time before it when op id order allows, else 1 µs
- * after it (from 0 when none). The run goes before the next entry with a
- * time and before every later stored entry this queue does not hold (an
- * entry it holds is ordered by its own time); the ones that do not fit
- * are fitted by `fitBelow`.
+ * goes after every entry before it, in its stored order (`placeRun`),
+ * and before the entries after it, when the times allow: before the next
+ * entry with a time and every later stored entry this queue does not hold
+ * (an entry it holds is ordered by its own time); else before the next
+ * entry with a time; else only after the entries before it.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
 function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number; held?: boolean }>): number[] {
@@ -1314,43 +1313,23 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     let end = i;
     while (end < entries.length && entries[end]!.at === undefined) end += 1;
     const run = entries.slice(i, end);
-    const later = earliestStored[end + 1];
     const first = entries[end]?.at;
-    const next = first === undefined ? later : later === undefined ? first : Math.min(first, later);
-    const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
-    // Entries that can share the time before them (see `ties.steps`) do,
-    // so a later stored entry at that time keeps its place by op id.
-    const tied = ties.steps(latest, run, end);
-    let times = next === undefined || tied.at(-1)! < next ? tied : stepped;
-    const kept = next === undefined ? null : ties.keepTied(run, tied, end, latest, next);
-    if (kept) times = kept;
-    else if (next !== undefined && tied.at(-1)! >= next) {
-      // No room below `next` at the creation times. The entries whose
-      // creation times fit keep them; the rest share `next` (after live
-      // writes queued before it) when op id order keeps the stored order
-      // (equal times order by op id), or go right below `next`. Else the
-      // run splits between the time before it and `next`.
-      const forward = latest === undefined || next >= latest;
-      const ids = run.map((m) => m.id);
-      let keep = 0;
-      while (stepped[keep]! < next) keep += 1;
-      // The longest suffix after the fitting entries that can share `next`;
-      // the entries before it go right below `next`.
-      const shareFrom = forward ? ties.suffixFrom(ids, keep, end, next) : run.length;
-      const below = fitBelow(stepped.slice(0, shareFrom), latest, next);
-      if (shareFrom === 0 || below.at(-1)! < next) {
-        times = [...below, ...ids.slice(shareFrom).map(() => next)];
-      } else {
-        // A longer run fits no better: split between the earlier time and
-        // `next`, else keep the stepped times.
-        times = (forward ? ties.share(ids, end, latest, next) : null) ?? stepped;
-      }
+    const later = earliestStored[end + 1];
+    const bounds = [
+      first !== undefined && later !== undefined && later < first ? later : undefined,
+      first,
+      undefined,
+    ].filter((b, k) => b !== undefined || k === 2);
+    let times: number[] | null = null;
+    for (const bound of bounds) {
+      times = ties.placeRun(run, latest, bound, end);
+      if (times) break;
     }
     run.forEach((m, k) => {
-      out.push(times[k]!);
-      ties.place(times[k]!, m.id);
+      out.push(times![k]!);
+      ties.place(times![k]!, m.id);
     });
-    latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
+    latest = Math.max(latest ?? times!.at(-1)!, times!.at(-1)!);
     i = end;
   }
   return out;
@@ -1359,6 +1338,7 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
 /**
  * For `legacyTimes`: the highest op id given each time so far, and the
  * lowest op id among the stored entries with each time from any index on.
+ * Equal times order by op id (`queueOrder`).
  */
 class TieIndex {
   private highest = new Map<number, string>();
@@ -1387,125 +1367,58 @@ class TieIndex {
   }
 
   /**
-   * Times for a legacy run whose `tied` times (from `steps`) reach `next`:
-   * the entries below `next` keep their tied times, the longest suffix
-   * after them that can share `next` takes it, and the entries between go
-   * after the kept ones, fitted below `next` (`fitBelow`). Null when
-   * `tied` is all below `next` or the entries between do not fit.
+   * Times for a run of entries without one, in stored order: after the
+   * entries given times so far (the latest at `latest`) and, when `bound`
+   * is set, before `bound` and the stored entries from index `from` on.
+   * Each entry takes its `createdAt`, else the time before it when op id
+   * order allows, else 1 µs after it, and no more than the highest time
+   * that leaves room for the rest. Null when the run does not fit.
    */
-  keepTied(
+  placeRun(
     run: Array<{ id: string; createdAt?: number }>,
-    tied: number[],
-    from: number,
     latest: number | undefined,
-    next: number,
+    bound: number | undefined,
+    from: number,
   ): number[] | null {
-    if (tied.at(-1)! < next || (latest !== undefined && next < latest)) return null;
-    let keep = 0;
-    while (tied[keep]! < next) keep += 1;
     const ids = run.map((m) => m.id);
-    const shareFrom = this.suffixFrom(ids, keep, from, next);
-    const after = keep > 0 ? tied[keep - 1] : latest;
-    const rest = fitBelow(
-      steps(after, run.slice(keep, shareFrom).map((m) => m.createdAt ?? 0)),
-      after,
-      next,
-    );
-    if (rest.length > 0 && !(rest.at(-1)! < next)) return null;
-    return [...tied.slice(0, keep), ...rest, ...ids.slice(shareFrom).map(() => next)];
-  }
-
-  /**
-   * `steps` for a legacy run, where an entry takes the time before it
-   * instead of 1 µs after it when it can share that time: its id sorts
-   * after every entry given that time so far and before every stored
-   * entry with that time from index `from` on.
-   */
-  steps(after: number | undefined, run: Array<{ id: string; createdAt?: number }>, from: number): number[] {
-    const out: number[] = [];
-    let previous = after;
-    let previousId = previous === undefined ? undefined : this.highest.get(previous);
-    for (const m of run) {
-      const floor = m.createdAt ?? 0;
-      let t: number;
-      if (previous === undefined) t = Math.max(0, floor);
-      else if (floor > previous) t = floor;
-      else {
-        const below = this.lowestFrom(previous, from);
-        const shares = (previousId === undefined || m.id > previousId) && (below === undefined || m.id < below);
-        t = shares ? previous : advance(previous);
+    const n = ids.length;
+    // An entry can take time `t` when the stored entries from `from` on
+    // with that time sort after it.
+    const free = (t: number, id: string) => {
+      const below = this.lowestFrom(t, from);
+      return below === undefined || id < below;
+    };
+    // The highest time each entry can take with the rest still below
+    // `bound`: the time of the entry after it when op id order allows,
+    // else the double below.
+    const highest: number[] = new Array(n);
+    if (bound !== undefined) {
+      let t = bound;
+      for (let k = n - 1; k >= 0; k--) {
+        if (k < n - 1 && !(ids[k]! < ids[k + 1]!)) t = nextDown(t);
+        while (Number.isFinite(t) && !free(t, ids[k]!)) t = nextDown(t);
+        if (!Number.isFinite(t)) return null;
+        highest[k] = t;
       }
-      previousId = t === previous && previousId !== undefined && previousId > m.id ? previousId : m.id;
-      out.push(t);
+    }
+    const out: number[] = new Array(n);
+    let previous = latest;
+    let previousId = latest === undefined ? undefined : this.highest.get(latest);
+    for (let k = 0; k < n; k++) {
+      const id = ids[k]!;
+      const shares = previous !== undefined && (previousId === undefined || id > previousId) && free(previous, id);
+      let t: number;
+      if (previous === undefined) t = Math.max(0, run[k]!.createdAt ?? 0);
+      else t = Math.max(run[k]!.createdAt ?? 0, shares ? previous : advance(previous));
+      while (!free(t, id)) t = nextUp(t);
+      // `highest[k]` is free and leaves room for the rest.
+      if (bound !== undefined && t > highest[k]!) t = highest[k]!;
+      if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
+      out[k] = t;
       previous = t;
+      previousId = id;
     }
     return out;
-  }
-
-  /**
-   * The smallest index `k >= start` where `ids[k..)` can all take the time
-   * `at`: each sorts after every entry given `at` so far and before every
-   * stored entry with `at` from index `from` on. `ids.length` when none
-   * can.
-   */
-  suffixFrom(ids: string[], start: number, from: number, at: number): number {
-    const n = ids.length;
-    const below = this.lowestFrom(at, from);
-    if (n === 0 || (below !== undefined && !(ids[n - 1]! < below))) return n;
-    const above = this.highest.get(at);
-    let k = n;
-    while (k > start && (k === n || ids[k - 1]! < ids[k]!) && (above === undefined || ids[k - 1]! > above)) {
-      k -= 1;
-    }
-    return k;
-  }
-
-  /**
-   * Times for the run `ids` that keep its stored order: the longest prefix
-   * that can take `latest`, the longest suffix that can take `next`, and
-   * the entries between them in the fewest runs of increasing ids, each
-   * run on the highest double below the next run's time where it sorts
-   * before the later stored entries with that time. Null when those
-   * doubles are not all above `latest`.
-   */
-  share(ids: string[], from: number, latest: number | undefined, next: number): number[] | null {
-    const k = this.suffixFrom(ids, 0, from, next);
-    if (k === 0) return ids.map(() => next);
-    const p = latest === undefined || latest === next ? 0 : this.prefixTo(ids, k, from, latest);
-    // Where each run of increasing ids in ids[p..k) starts.
-    const starts: number[] = [];
-    for (let i = p; i < k; i++) if (i === p || !(ids[i - 1]! < ids[i]!)) starts.push(i);
-    const middle: number[] = new Array(k - p);
-    let t = next;
-    for (let r = starts.length - 1; r >= 0; r--) {
-      const end = r + 1 < starts.length ? starts[r + 1]! : k;
-      // The highest free double below the last one used where the run
-      // sorts before the later stored entries with that time.
-      for (;;) {
-        t = nextDown(t);
-        if (!Number.isFinite(t) || (latest !== undefined && !(t > latest))) return null;
-        const below = this.lowestFrom(t, from);
-        if (below === undefined || ids[end - 1]! < below) break;
-      }
-      for (let i = starts[r]!; i < end; i++) middle[i - p] = t;
-    }
-    return [...ids.slice(0, p).map(() => latest!), ...middle, ...ids.slice(k).map(() => next)];
-  }
-
-  /** The largest `p <= limit` where `ids[0..p)` can all take the time `at`
-   *  (see `suffixFrom`). */
-  private prefixTo(ids: string[], limit: number, from: number, at: number): number {
-    const above = this.highest.get(at);
-    const below = this.lowestFrom(at, from);
-    let p = 0;
-    while (
-      p < limit &&
-      (p === 0 ? above === undefined || ids[0]! > above : ids[p - 1]! < ids[p]!) &&
-      (below === undefined || ids[p]! < below)
-    ) {
-      p += 1;
-    }
-    return p;
   }
 
   /** The lowest id among the stored entries with time `at` from index
@@ -1522,77 +1435,6 @@ class TieIndex {
     }
     return lo === list.index.length ? undefined : list.lowest[lo];
   }
-}
-
-/**
- * `stepped` (strictly increasing, after `latest`) fitted below `next`: the
- * longest prefix below it is kept, and the rest go on the doubles right
- * below `next`. When they do not fit above the prefix, the longest
- * shorter prefix that leaves room for the rest is kept; when no prefix
- * does, `stepped` is returned unchanged.
- */
-function fitBelow(stepped: number[], latest: number | undefined, next: number): number[] {
-  let keep = 0;
-  while (keep < stepped.length && stepped[keep]! < next) keep += 1;
-  if (keep === stepped.length) return stepped;
-  const best = spread(stepped, keep, latest, next);
-  if (best) return best;
-  // The longest shorter prefix that leaves room for the rest. `lo` only
-  // moves to a prefix that fits.
-  if (!spread(stepped, 0, latest, next)) return stepped;
-  let lo = 0;
-  let hi = keep - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (spread(stepped, mid, latest, next)) lo = mid;
-    else hi = mid - 1;
-  }
-  return spread(stepped, lo, latest, next)!;
-}
-
-/**
- * The first `keep` of `stepped`, then the rest on the doubles right below
- * `next` (`justBelow`), so they stay after writes queued before `next`;
- * null when they are not all above the prefix (or `latest`).
- */
-function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
-  const rest = justBelow(stepped.length - keep, next);
-  if (!rest) return null;
-  const above = keep > 0 ? stepped[keep - 1]! : latest;
-  if (above !== undefined && !(rest[0]! > above)) return null;
-  return [...stepped.slice(0, keep), ...rest];
-}
-
-/**
- * `count` strictly increasing times just below `next`: the `count`
- * doubles right below it, the smallest gap possible. Null when they are
- * not all finite.
- */
-function justBelow(count: number, next: number): number[] | null {
-  if (!Number.isFinite(next)) return null;
-  const out: number[] = new Array(count);
-  let t = next;
-  for (let j = count - 1; j >= 0; j--) {
-    t = nextDown(t);
-    if (!Number.isFinite(t)) return null;
-    out[j] = t;
-  }
-  return out;
-}
-
-
-
-/** Times after `after` (none: from 0), each at least its `floor` and
- *  1 µs after the one before. */
-function steps(after: number | undefined, floors: number[]): number[] {
-  const out: number[] = [];
-  let previous = after;
-  for (const floor of floors) {
-    const t = Math.max(previous === undefined ? 0 : advance(previous), floor);
-    out.push(t);
-    previous = t;
-  }
-  return out;
 }
 
 /** An entry's place in queue order. */

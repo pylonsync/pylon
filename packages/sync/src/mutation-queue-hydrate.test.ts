@@ -1839,3 +1839,78 @@ test("a legacy entry goes before a later stored entry with an earlier time", asy
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["z", "a", "x"]);
 });
+
+test("a legacy run that cannot go before a later stored time goes before the next entry", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 2000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1500 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 500 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["d", "a", "b", "c"]);
+});
+
+test("legacy entries share times in a small gap instead of moving the run", async () => {
+  const disk = mapStore();
+  const e = Number.EPSILON;
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", createdAt: 1 });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: 2 });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 2 });
+  disk.stored.set("e", { id: "e", change: change("e"), status: "pending", queuedAt: 3 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 1 + 2 * e });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, 1, undefined, 1);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.slice(0, 5)).toEqual(["a", "b", "c", "y", "z"]);
+  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("d"));
+});
+
+test("legacy placement keeps its rules on random stored queues", async () => {
+  // A small seeded generator, so a failure reproduces.
+  let seed = 12345;
+  const random = () => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return seed / 2 ** 31;
+  };
+  const e = Number.EPSILON;
+  const times = [1, 1 + e, 1 + 2 * e, 2, 3, 3.001, 1000];
+  for (let round = 0; round < 300; round++) {
+    const disk = mapStore();
+    const n = 2 + Math.floor(random() * 7);
+    const stored: PendingMutation[] = [];
+    for (let k = 0; k < n; k++) {
+      const id = String.fromCharCode(97 + Math.floor(random() * 26)) + k;
+      const timed = random() < 0.5;
+      const at = times[Math.floor(random() * times.length)]!;
+      const m: PendingMutation = timed
+        ? { id, change: change(id), status: "pending", queuedAt: at }
+        : { id, change: change(id), status: "pending", createdAt: at };
+      stored.push(m);
+      disk.stored.set(id, m);
+    }
+    const queue = new MutationQueue(disk.store);
+    await queue.hydrate();
+    await queue.saved();
+    const placed = new Map(queue.pending().map((m) => [m.id, m.queuedAt!]));
+    const position = new Map(queue.pending().map((m, i) => [m.id, i]));
+    for (const [k, m] of stored.entries()) {
+      const at = placed.get(m.id)!;
+      expect(Number.isFinite(at)).toBe(true);
+      if (m.queuedAt !== undefined) {
+        expect(at).toBe(m.queuedAt);
+        continue;
+      }
+      // An untimed entry goes after every entry stored before it.
+      for (const before of stored.slice(0, k)) {
+        expect(position.get(before.id)!).toBeLessThan(position.get(m.id)!);
+      }
+    }
+    // Read again: the saved times give the same queue.
+    const again = new MutationQueue(disk.store);
+    await again.hydrate();
+    expect(again.pending().map((m) => [m.id, m.queuedAt])).toEqual(queue.pending().map((m) => [m.id, m.queuedAt]));
+  }
+});

@@ -827,6 +827,23 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(ids, ["z", "a", "x"])
     }
 
+    /// Parity with "a legacy run that cannot go before a later stored time
+    /// goes before the next entry".
+    func testAnUntimedEntryStaysBeforeTheNextEntryWhenALaterOneIsEarlier() async throws {
+        func entry(_ id: String, _ at: Double?) -> PendingMutation {
+            var m = stored(id)
+            m.queuedAt = at
+            return m
+        }
+        let disk = GatedSnapshotStore([entry("a", 1000), entry("b", nil), entry("c", 1500), entry("d", 500)])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let ids = await queue.pending().map(\.id)
+        XCTAssertEqual(ids, ["d", "a", "b", "c"])
+    }
+
     /// Stored entries keep their stored order through ties and missing
     /// times, and get distinct, finite times in that order. Ids sort
     /// against stored order.
