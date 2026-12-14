@@ -495,3 +495,62 @@ test("a retry runs on time after the device clock moves back", async () => {
     Date.now = realNow;
   }
 });
+
+test("a timer that fires early does not hold the fetch back a second", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Gamma/cursor")) {
+      reads += 1;
+      return Promise.resolve(new Response('{"data":[],"next_cursor":null,"has_more":false}', { status: 200 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  // Every timer fires 2 ms before its delay.
+  globalThis.setTimeout = ((fn: () => void, ms?: number) =>
+    realSetTimeout(fn, Math.max(0, (ms ?? 0) - 2))) as unknown as typeof setTimeout;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+    globalThis.setTimeout = realSetTimeout;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  const hintedAt = Date.now();
+  engine.queuePendingReconcile(["Gamma"]);
+  await until(() => reads === 1, 2_000);
+  expect(Date.now() - hintedAt).toBeLessThan(500);
+});
+
+test("time the device slept counts toward a retry's delay", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Alpha/cursor")) {
+      reads += 1;
+      return Promise.resolve(new Response('{"error":{"code":"DOWN","message":"no"}}', { status: 503 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  const realNow = Date.now;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+    Date.now = realNow;
+  };
+  const engine = env.engine as unknown as {
+    queuePendingReconcile(entities: string[]): void;
+    schedulePendingReconcile(): void;
+  };
+  engine.queuePendingReconcile(["Alpha"]);
+  await until(() => reads === 1);
+  // An hour of sleep in which performance.now() did not advance; the app
+  // comes back and schedules its retries.
+  Date.now = () => realNow() + 3_600_000;
+  engine.schedulePendingReconcile();
+  const wokeAt = realNow();
+  await until(() => reads === 2, 2_000);
+  expect(realNow() - wokeAt).toBeLessThan(300);
+});

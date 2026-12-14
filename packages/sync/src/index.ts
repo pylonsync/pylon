@@ -403,10 +403,24 @@ interface PendingReconcile {
   dueAt: number;
 }
 
-/** Milliseconds on a clock that a change of the device's time does not
- *  move. */
-function monotonicMs(): number {
+function perfNow(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+/** The `monotonicMs` clock's last reading of each source. */
+const retryClock = { value: 0, wall: Date.now(), perf: perfNow() };
+
+/** Milliseconds on a clock that only moves forward. Each call advances it
+ *  by the larger step of `Date.now()` and `performance.now()`: the first
+ *  counts time the device slept (some browsers pause the second), the
+ *  second keeps going when the device's time is set back. */
+function monotonicMs(): number {
+  const wall = Date.now();
+  const perf = perfNow();
+  retryClock.value += Math.max(wall - retryClock.wall, perf - retryClock.perf, 0);
+  retryClock.wall = wall;
+  retryClock.perf = perf;
+  return retryClock.value;
 }
 
 export class SyncEngine {
@@ -4025,7 +4039,10 @@ export class SyncEngine {
     if (this.pendingReconcile.size === 0) return;
     const earliest = Math.min(...[...this.pendingReconcile.values()].map((p) => p.dueAt));
     const now = monotonicMs();
-    const wait = Math.max(earliest - now, this.lastPendingReconcileAt + SyncEngine.PENDING_RECONCILE_MIN_INTERVAL_MS - now, 0);
+    // Rounded up: a timer that fires before the due time finds nothing due.
+    const wait = Math.ceil(
+      Math.max(earliest - now, this.lastPendingReconcileAt + SyncEngine.PENDING_RECONCILE_MIN_INTERVAL_MS - now, 0),
+    );
     this.pendingReconcileTimer = setTimeout(() => {
       this.pendingReconcileTimer = null;
       void this.flushPendingReconcile();
@@ -4048,7 +4065,6 @@ export class SyncEngine {
     // when it starts; the others wait for their own due time.
     if (this.pendingReconcileQueued) return;
     const epoch = this.pendingReconcileEpoch;
-    this.lastPendingReconcileAt = monotonicMs();
     this.pendingReconcileQueued = true;
     // The entities stay pending until this runs, so a reconcile that runs
     // first and clears one (a success, or a failure that would repeat)
@@ -4069,6 +4085,8 @@ export class SyncEngine {
         }
         for (const e of taken.keys()) this.pendingReconcile.delete(e);
         if (taken.size === 0) return null;
+        // Only a flush that fetches counts toward the once-a-second spacing.
+        this.lastPendingReconcileAt = now;
         return this.reconcileInner([...taken.keys()]);
       });
       skipped = result === null ? [] : result.skipped;

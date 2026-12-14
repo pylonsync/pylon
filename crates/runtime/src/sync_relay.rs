@@ -1556,7 +1556,8 @@ mod tests {
         let captured = capture_requests(listener, |line| {
             if line.contains("/sync/manifest") {
                 // The server takes a write and stops while the manifest is out.
-                let sink = SINK.get().expect("sink");
+                // The shipper can send the manifest before `start` returns.
+                let sink = SINK.wait();
                 sink.attach_log(Some("boot-a"), 0);
                 sink.push(&numbered_event(1));
                 sink.close();
