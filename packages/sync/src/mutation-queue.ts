@@ -1243,7 +1243,7 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
       const spread = run.map((_, k) => from + ((next - from) * (k + 1)) / (run.length + 1));
       if (fits(spread)) times = spread;
     }
-    out.push(...times);
+    for (const t of times) out.push(t);
     latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
     i = end;
   }

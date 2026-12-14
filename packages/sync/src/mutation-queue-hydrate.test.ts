@@ -1142,3 +1142,17 @@ test("entries an older client stored keep their order in a gap too small to spli
   const times = queue.pending().filter((m) => /^[w-z]\d$/.test(m.id)).map((m) => m.queuedAt!);
   expect(times.every((at, i) => i === 0 || at > times[i - 1]!)).toBe(true);
 });
+
+test("a large queue an older client stored loads", async () => {
+  // Past the argument limit of a spread call in JavaScriptCore and V8.
+  const n = 1_000_000;
+  const loaded: PendingMutation[] = Array.from({ length: n }, (_, i) => ({
+    id: `m${i}`,
+    change: change(`m${i}`),
+    status: "pending" as const,
+    createdAt: 1,
+  }));
+  const queue = new MutationQueue({ loadAll: async () => loaded, saveAll: async () => {} });
+  await queue.hydrate();
+  expect(queue.pending().length).toBe(n);
+});
