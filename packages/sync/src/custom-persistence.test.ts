@@ -12,6 +12,7 @@
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
+  OUTBOX_CHANNEL,
   SyncEngine,
   type MutationQueuePersistence,
   type PendingMutation,
@@ -1035,6 +1036,62 @@ test("a tab that takes over the stored queue settles writes the earlier leader s
   await expect(update).rejects.toThrow("denied");
   const failure = tab.sent.find((m) => m.type === "mutations-failed") as { ops: unknown[] } | undefined;
   expect(failure?.ops).toContainEqual(expect.objectContaining({ code: "CONFLICT", serverSeq: 7 }));
+});
+
+test("a write forwarded during a failed queue read keeps its origin", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let reading!: () => void;
+  const started = new Promise<void>((resolve) => (reading = resolve));
+  mem.mutationPersistence = () => ({
+    saveAll: async () => {},
+    loadAll: async () => {
+      reading();
+      await gate;
+      throw new Error("disk busy");
+    },
+  });
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  const start = engine.start();
+  await started;
+  const tab = tabInternals(engine);
+  engine.store.applyChange({ seq: 1, entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1", title: "server" }, timestamp: "2026-01-01T00:00:00Z" });
+  engine.store.optimisticUpdate("Workout", "w1", { title: "optimistic" });
+  const older = Date.now() - 10_000;
+  tab.hooks.onMutationsForwarded([
+    {
+      id: "mut_f",
+      change: { entity: "Workout", row_id: "w1", kind: "update", data: { title: "older", flag: true }, op_id: "mut_f" },
+      status: "pending",
+      createdAt: older,
+      queuedAt: older,
+    },
+  ]);
+  release();
+  await start;
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(engine.store.get("Workout", "w1")).toEqual({ id: "w1", title: "optimistic", flag: true });
+});
+
+test("an outbox listener's optimistic edit goes over the write it hears of", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  globalThis.fetch = offlineFetch();
+  const e = makeEngine(mem);
+  engine = e;
+  await e.start();
+  e.store.applyChange({ seq: 1, entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1", title: "server" }, timestamp: "2026-01-01T00:00:00Z" });
+  let edited = false;
+  e.store.subscribe(() => {
+    if (edited) return;
+    edited = true;
+    e.store.optimisticUpdate("Workout", "w1", { title: "listener" });
+  }, OUTBOX_CHANNEL);
+  void e.update("Workout", "w1", { title: "queued" }).catch(() => {});
+  expect(e.store.get("Workout", "w1")?.title).toBe("listener");
 });
 
 test("a leader tells the store which writes are stored, forwarded, or its own", async () => {

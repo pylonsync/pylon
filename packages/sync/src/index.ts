@@ -388,6 +388,10 @@ export class SyncEngine {
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
   private forwardedOpIds = new Set<string>();
+  /** Outbox notifications wait while a write is queued and shown
+   *  (`queueAndShow`). */
+  private outboxHeld = 0;
+  private outboxPending = false;
   private running = false;
   /** Real-time transport — owns its own socket / timers / backoff.
    *  The engine just calls start/stop/send and consumes inbound events
@@ -1031,16 +1035,17 @@ export class SyncEngine {
         isAutoBase = Boolean(this.config.conflictDetection);
       }
     }
-    const newId = this.mutations.retry(
-      id,
-      data,
-      kind === "insert" ? undefined : prev,
-      refreshedBaseSeq,
-      refreshedBaseEpoch,
-      isAutoBase,
-      current,
+    const newId = this.queueAndShow(() =>
+      this.mutations.retry(
+        id,
+        data,
+        kind === "insert" ? undefined : prev,
+        refreshedBaseSeq,
+        refreshedBaseEpoch,
+        isAutoBase,
+        current,
+      ),
     );
-    this.showQueued(this.mutations.get(newId)!);
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
     await this.sendAndAwait(newId);
     return newId;
@@ -1119,13 +1124,28 @@ export class SyncEngine {
     this.store.applyPendingWrite(m, "local");
   }
 
-  /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`).
-   *  `source`: where they come from (for all, or per write). */
-  private reapplyPendingWrites(
-    pending: PendingMutation[] = this.mutations.pending(),
-    source: WriteSource | ((m: PendingMutation) => WriteSource) = "local",
-  ): void {
-    this.store.applyPendingWrites(pending, source);
+  /** Queue a write made in this tab (`add` returns its op id) and show
+   *  it. Outbox listeners hear of it after it is shown, so an optimistic
+   *  edit they make goes over it. */
+  private queueAndShow(add: () => string): string {
+    this.outboxHeld += 1;
+    try {
+      const opId = add();
+      this.showQueued(this.mutations.get(opId)!);
+      return opId;
+    } finally {
+      this.outboxHeld -= 1;
+      if (this.outboxHeld === 0 && this.outboxPending) {
+        this.outboxPending = false;
+        this.store.notify(OUTBOX_CHANNEL);
+      }
+    }
+  }
+
+  /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`),
+   *  each from where it comes from (`writeSource`). */
+  private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
+    this.store.applyPendingWrites(pending, (m) => this.writeSource(m));
   }
 
   /** Where a queued write comes from, after a read or mirror of the
@@ -1157,7 +1177,10 @@ export class SyncEngine {
     this.config = config;
     this.store = new LocalStore();
     this.mutations = new MutationQueue();
-    this.mutations.setChangeListener(() => this.store.notify(OUTBOX_CHANNEL));
+    this.mutations.setChangeListener(() => {
+      if (this.outboxHeld > 0) this.outboxPending = true;
+      else this.store.notify(OUTBOX_CHANNEL);
+    });
     this.mutations.setStorageLostListener(() => this.onQueueStorageLost());
     this.uploads = new UploadManager(
       {
@@ -1441,7 +1464,7 @@ export class SyncEngine {
       if (this.queueStorage) {
         try {
           this.mutations.mirror(await this.queueStorage.loadAll());
-          this.reapplyPendingWrites(this.mutations.pending(), (m) => this.writeSource(m));
+          this.reapplyPendingWrites(this.mutations.pending());
           shown = true;
         } catch {
           // The stored writes show once the leader's pushes apply.
@@ -2034,7 +2057,7 @@ export class SyncEngine {
     if (this.mutations.storageRead()) {
       this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
       // Writes forwarded or made during the read are not stored ones.
-      this.reapplyPendingWrites(this.mutations.pending(), (m) => this.writeSource(m));
+      this.reapplyPendingWrites(this.mutations.pending());
     } else if (replicaLoaded) {
       // A failed read added nothing. This tab's own writes go back over
       // the rows just loaded from the replica; the held copies are not
@@ -5502,18 +5525,19 @@ export class SyncEngine {
   async insert(entity: string, data: Row): Promise<string> {
     const id = generateId();
     const dataWithId = { ...data, id };
-    const opId = this.mutations.add(
-      {
-        entity,
-        row_id: id,
-        kind: "insert",
-        data: dataWithId,
-      },
-      undefined,
-      this.currentOwner(),
-      this.currentOwner() === undefined,
+    const opId = this.queueAndShow(() =>
+      this.mutations.add(
+        {
+          entity,
+          row_id: id,
+          kind: "insert",
+          data: dataWithId,
+        },
+        undefined,
+        this.currentOwner(),
+        this.currentOwner() === undefined,
+      ),
     );
-    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
     return id;
   }
@@ -5566,22 +5590,23 @@ export class SyncEngine {
       opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
     const baseSeq =
       opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
-    const opId = this.mutations.add(
-      {
-        entity,
-        row_id: id,
-        kind: "update",
-        data: data as Row,
-        ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
-        ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
-      },
-      prev,
-      this.currentOwner(),
-      this.currentOwner() === undefined,
-      undefined,
-      autoStamped,
+    const opId = this.queueAndShow(() =>
+      this.mutations.add(
+        {
+          entity,
+          row_id: id,
+          kind: "update",
+          data: data as Row,
+          ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
+          ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
+        },
+        prev,
+        this.currentOwner(),
+        this.currentOwner() === undefined,
+        undefined,
+        autoStamped,
+      ),
     );
-    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
   }
 
@@ -5600,21 +5625,22 @@ export class SyncEngine {
       opts?.baseSeq === undefined && Boolean(this.config.conflictDetection);
     const baseSeq =
       opts?.baseSeq ?? (autoStamped ? this.cursor.last_seq : undefined);
-    const opId = this.mutations.add(
-      {
-        entity,
-        row_id: id,
-        kind: "delete",
-        ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
-        ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
-      },
-      prev,
-      this.currentOwner(),
-      this.currentOwner() === undefined,
-      undefined,
-      autoStamped,
+    const opId = this.queueAndShow(() =>
+      this.mutations.add(
+        {
+          entity,
+          row_id: id,
+          kind: "delete",
+          ...(baseSeq !== undefined ? { base_seq: baseSeq } : {}),
+          ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
+        },
+        prev,
+        this.currentOwner(),
+        this.currentOwner() === undefined,
+        undefined,
+        autoStamped,
+      ),
     );
-    this.showQueued(this.mutations.get(opId)!);
     await this.sendAndAwait(opId);
   }
 
