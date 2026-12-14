@@ -263,6 +263,31 @@ final class MutationQueueHydrateTests: XCTestCase {
         await again.hydrate()
         let reread = await again.pending().map(\.id)
         XCTAssertEqual(reread, ids)
+        let times = await store.stored.compactMap(\.queuedAt)
+        XCTAssertTrue(times.allSatisfy { MutationQueue.validTime($0) != nil })
+    }
+
+    /// Times made distinct on a read stay valid, so the next read keeps
+    /// the order.
+    func testDistinctTimesNearTheBoundStayValidAcrossReads() async throws {
+        let store = OrderedStore()
+        for (id, at) in [("A", 4_503_599_627_370_496.0), ("B", 4_503_599_627_370_495.5), ("C", 4_503_599_627_370_495.5)] {
+            var m = stored(id)
+            m.queuedAt = at
+            await store.put(m)
+        }
+        var orders: [[String]] = []
+        for _ in 0..<3 {
+            let queue = MutationQueue()
+            await queue.attachPersistence(store)
+            await queue.hydrate()
+            orders.append(await queue.pending().map(\.id))
+        }
+        XCTAssertEqual(orders[0], ["B", "C", "A"])
+        XCTAssertEqual(orders[1], orders[0])
+        XCTAssertEqual(orders[2], orders[0])
+        let times = await store.stored.compactMap(\.queuedAt)
+        XCTAssertTrue(times.allSatisfy { MutationQueue.validTime($0) != nil })
     }
 
     func testAFailedDeltaWriteIsWrittenAgainByTheNextSaveInQueueOrder() async throws {

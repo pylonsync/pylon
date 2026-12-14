@@ -560,7 +560,9 @@ export class LocalStore {
   rollbackOptimisticInsert(entity: string, id: string): void {
     const ws = this.writesOn(entity, id);
     if (!ws?.some((w) => !w.queued && w.kind === "insert")) return;
-    this.setWrites(entity, id, ws.filter((w) => w.queued || w.kind !== "insert"));
+    // The other writes take the places they get without the insert, as a
+    // later arrange gives them.
+    this.setWrites(entity, id, arrange(ws.filter((w) => w.queued || w.kind !== "insert")));
     this.refresh(entity, id);
     this.notify(entity);
   }

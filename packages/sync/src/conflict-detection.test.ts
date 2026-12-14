@@ -1428,6 +1428,27 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     }
   });
 
+  test("rolling back an optimistic insert leaves the order a later replay gives", () => {
+    const clock = spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const store = new LocalStore();
+      store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", v: 0 }, timestamp: "2026-01-01T00:00:00Z" });
+      store.applyPendingWrite({ id: "z", change: { entity: "Note", row_id: "n1", kind: "update", data: { v: "z" } }, queuedAt: 1_000 }, "stored");
+      store.optimisticInsertWithId("Note", "n1", { v: "insert" });
+      store.dropWrite("Note", "n1", "z");
+      store.optimisticUpdate("Note", "n1", { v: "edit" });
+      const a = { id: "a", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { v: "a" } }, queuedAt: 1_000 };
+      store.applyPendingWrite(a, "forwarded");
+      store.rollbackOptimisticInsert("Note", "n1");
+      const shown = store.get("Note", "n1");
+      // Applying `a` again arranges the row's writes again.
+      store.applyPendingWrite(a, "forwarded");
+      expect(store.get("Note", "n1")).toEqual(shown);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("replaying many stored writes on one row stays fast", () => {
     const store = new LocalStore();
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "2026-01-01T00:00:00Z" });

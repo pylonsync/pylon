@@ -607,6 +607,26 @@ final class SyncEngineParityP1Tests: XCTestCase {
         }
     }
 
+    /// Parity with "rolling back an optimistic insert leaves the order a
+    /// later replay gives". A queue time far ahead of the clock gives the
+    /// optimistic writes that time.
+    func testRollingBackAnOptimisticInsertLeavesTheOrderALaterReplayGives() {
+        let far = 20_000_000_000_000.0
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "v": .int(0)]))
+        store.applyPendingWrite(opId: "z", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["v": .string("z")]), queuedAt: far, source: .stored)
+        store.optimisticInsertWithId("Note", id: "n1", ["v": .string("insert")])
+        store.dropWrite("Note", id: "n1", opId: "z")
+        store.optimisticUpdate("Note", id: "n1", ["v": .string("edit")])
+        let a = ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["v": .string("a")])
+        store.applyPendingWrite(opId: "a", change: a, queuedAt: far, source: .forwarded)
+        store.rollbackOptimisticInsert("Note", id: "n1")
+        let shown = store.get("Note", id: "n1")
+        // Applying `a` again arranges the row's writes again.
+        store.applyPendingWrite(opId: "a", change: a, queuedAt: far, source: .forwarded)
+        XCTAssertEqual(store.get("Note", id: "n1"), shown)
+    }
+
     /// Parity with the TS store: an empty batch notifies no listener.
     func testAnEmptyBatchOfQueuedWritesNotifiesNoListener() {
         let store = LocalStore()

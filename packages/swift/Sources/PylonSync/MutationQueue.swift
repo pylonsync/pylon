@@ -171,9 +171,8 @@ public actor MutationQueue {
 
     /// Queue times are valid within ±2^52 ms (about 142,000 years from
     /// 1970). Larger ones come from a clock far off or from bad data: near
-    /// the largest double, later times cannot be told apart. A read gives
-    /// an entry past the bound the time before it and keeps the stored
-    /// order, so the queue reads back in its order. Mirrors the TS
+    /// the largest double, later times cannot be told apart. The queue
+    /// gives out and saves no time above the bound. Mirrors the TS
     /// `validTime`.
     static let validWithin: Double = 4_503_599_627_370_496 // 2^52
 
@@ -192,9 +191,11 @@ public actor MutationQueue {
     }
 
     /// Queue time for an entry added here: later than every queue time this
-    /// queue gave out or read, 1 µs apart.
+    /// queue gave out or read, 1 µs apart, and no higher than the highest
+    /// valid time. Entries that reach it share it; a read keeps them in
+    /// stored (rowid) order and gives them distinct times below it.
     private func nextQueuedAt() -> Double {
-        lastQueuedAt = max(Date().timeIntervalSince1970 * 1000, Self.advance(lastQueuedAt))
+        lastQueuedAt = min(max(Date().timeIntervalSince1970 * 1000, Self.advance(lastQueuedAt)), Self.validWithin)
         return lastQueuedAt
     }
 
@@ -320,6 +321,18 @@ public actor MutationQueue {
             if !stored.contains(m.id) { mark(m.id, m) }
         }
         queue = older + fresh
+        // A time past the highest valid one, which a read would not keep,
+        // moves down to just below the next entry's time (or to the
+        // highest valid time for the last entry). The order and distinct
+        // times stay.
+        var above: Double? = nil
+        for i in queue.indices.reversed() {
+            let limit = above.map { $0.nextDown } ?? Self.validWithin
+            guard queue[i].queuedAt! > limit else { break }
+            queue[i].queuedAt = limit
+            mark(queue[i].id, queue[i])
+            above = limit
+        }
         lastQueuedAt = max(lastQueuedAt, queue.last?.queuedAt ?? 0)
 
         // Removals first, then upserts in queue order, so the table's

@@ -714,7 +714,9 @@ public final class LocalStore: @unchecked Sendable {
             guard let ws = writes[entity]?[id], ws.contains(where: { !$0.queued && $0.kind == .insert }) else {
                 return []
             }
-            setWritesLocked(entity: entity, id: id, ws.filter { $0.queued || $0.kind != .insert })
+            // The other writes take the places they get without the insert,
+            // as a later arrange gives them.
+            setWritesLocked(entity: entity, id: id, Self.arrange(ws.filter { $0.queued || $0.kind != .insert }))
             refreshLocked(entity: entity, id: id)
             return Array(self.listeners.values)
         }
