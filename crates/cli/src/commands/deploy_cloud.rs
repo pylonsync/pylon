@@ -1067,15 +1067,14 @@ fn ensure_deploy_project(
 ) -> Result<String, String> {
     use std::io::{BufRead, IsTerminal, Write};
 
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let dirname = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("app");
-    let default_slug = sanitize_slug(dirname);
+    let default_slug = crate::commands::cloud_projects::current_dir_slug();
 
     // Non-interactive (CI / --json / piped): don't guess a slug — tell them how.
     if json_mode || !std::io::stdin().is_terminal() {
-        return Err(format!(
-            "No project is linked here. Create one first:\n  pylon projects create {default_slug}\nthen re-run `pylon deploy` (or pass --project <slug>)."
-        ));
+        return Err(
+            "No project is linked here. Create one first:\n  pylon projects create\nthen re-run `pylon deploy` (or pass --project <slug>)."
+                .to_string(),
+        );
     }
 
     #[derive(serde::Deserialize)]
@@ -1139,27 +1138,14 @@ fn ensure_deploy_project(
     create_project_for_deploy(creds, &default_slug)
 }
 
-/// Create a project for the current directory via createProject, then link it
-/// (`.pylon/project`) so this and future deploys target it.
+/// Create a project named after the current directory (with a suffix when
+/// that slug is taken), then link it (`.pylon/project`) so this and future
+/// deploys target it.
 fn create_project_for_deploy(
     creds: &crate::cloud_client::Credentials,
     slug: &str,
 ) -> Result<String, String> {
-    let bytes = slug.as_bytes();
-    let valid_slug = bytes.len() >= 2
-        && bytes.len() <= 40
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
-    if !valid_slug {
-        return Err(
-            "Couldn't derive a valid project name from this directory — run \
-             `pylon projects create <slug>` with an explicit slug (lowercase \
-             letters, digits, hyphens), then `pylon deploy`."
-                .into(),
-        );
-    }
+    use crate::commands::cloud_projects::{create_failure_text, create_project, NewProject};
 
     #[derive(serde::Deserialize)]
     struct OrgRow {
@@ -1178,72 +1164,30 @@ fn create_project_for_deploy(
         &orgs[0]
     } else {
         return Err(
-            "You belong to multiple orgs — run `pylon projects create <slug> --org <org>`, \
+            "You belong to multiple orgs — run `pylon projects create --org <org>`, \
              then `pylon deploy`."
                 .into(),
         );
     };
 
-    #[derive(serde::Serialize)]
-    struct CreateArgs<'a> {
-        #[serde(rename = "orgId")]
-        org_id: &'a str,
-        name: &'a str,
-        slug: &'a str,
-    }
-    #[derive(serde::Deserialize)]
-    struct Created {
-        slug: String,
-    }
-    let created: Created = crate::cloud_client::post_json(
+    let created = create_project(
         creds,
-        "/api/fn/createProject",
-        &CreateArgs {
+        &NewProject {
             org_id: &org.id,
             name: slug,
             slug,
+            slug_from_folder: true,
+            region: None,
+            database: None,
         },
     )
-    .map_err(|e| format!("Create failed: {e}"))?;
+    .map_err(|e| create_failure_text(&e, &org.slug, true))?;
     let _ = crate::project_context::write_context_file(&created.slug);
     println!(
         "✓ Created project {} in org {} — deploying...",
         created.slug, org.slug
     );
     Ok(created.slug)
-}
-
-/// Turn a directory name into a valid project slug (lowercase alnum + hyphens,
-/// 2–40 chars, starts alnum). Best-effort; the user can always pass an explicit
-/// slug via `pylon projects create`.
-fn sanitize_slug(name: &str) -> String {
-    let lowered: String = name
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let mut collapsed = lowered;
-    while collapsed.contains("--") {
-        collapsed = collapsed.replace("--", "-");
-    }
-    let trimmed = collapsed.trim_matches('-');
-    let based = if trimmed
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric())
-        .unwrap_or(false)
-    {
-        trimmed.to_string()
-    } else {
-        format!("app-{trimmed}")
-    };
-    let capped: String = based.chars().take(40).collect();
-    let capped = capped.trim_matches('-').to_string();
-    if capped.len() < 2 {
-        "app".to_string()
-    } else {
-        capped
-    }
 }
 
 /// The deployed app boots on the runtime matching the `@pylonsync/*`

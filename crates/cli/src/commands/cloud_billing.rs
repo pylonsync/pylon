@@ -1,6 +1,6 @@
 //! `pylon billing` — show the caller's org plan, this month's usage charge +
 //! projected month-end, and recent invoices.
-//! `pylon billing upgrade` — open the Stripe checkout to move the org to Pro.
+//! `pylon billing upgrade` — open the Stripe checkout for the Stack0 Platform plan.
 //!
 //! Both resolve the org via `--org <slug>` or the single-org default (same rule
 //! as `pylon projects`), so single-org users never think about orgs.
@@ -88,14 +88,22 @@ struct Invoice {
     status: String,
 }
 
+/// The plan Cloud sells from the CLI. Cloud's createCheckoutSession rejects
+/// any other id.
+const SELF_SERVE_PLAN: &str = "platform";
+
 fn plan_label(plan: &str) -> &str {
     match plan {
-        "pro" => "Pro",
-        "hobby" => "Hobby",
-        "team" => "Team",
+        "unpaid" | "hobby" => "No plan",
+        "platform" | "starter" | "pro" | "team" => "Stack0 Platform",
         "enterprise" => "Enterprise",
         other => other,
     }
+}
+
+/// An org on this plan cannot deploy until it subscribes.
+fn needs_plan(plan: &str) -> bool {
+    matches!(plan, "unpaid" | "hobby")
 }
 
 fn dollars(cents: i64) -> String {
@@ -190,8 +198,8 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
         }
     }
     println!();
-    if cost.plan == "hobby" {
-        println!("  Upgrade to Pro:  pylon billing upgrade");
+    if needs_plan(&cost.plan) {
+        println!("  Subscribe to deploy:  pylon billing upgrade");
     }
     ExitCode::Ok
 }
@@ -233,7 +241,7 @@ pub fn run_upgrade(args: &[String], json_mode: bool) -> ExitCode {
         "/api/fn/createCheckoutSession",
         &CheckoutArgs {
             org_id: &org.id,
-            plan: "pro",
+            plan: SELF_SERVE_PLAN,
             success_url: format!("{return_url}?status=success"),
             cancel_url: return_url.clone(),
         },
@@ -250,7 +258,10 @@ pub fn run_upgrade(args: &[String], json_mode: bool) -> ExitCode {
         return ExitCode::Ok;
     }
     println!();
-    println!("  Opening Stripe checkout for {} → Pro...", org.slug);
+    println!(
+        "  Opening Stripe checkout for {} → Stack0 Platform...",
+        org.slug
+    );
     println!("  {}", resp.url);
     let _ = open_browser(&resp.url);
     println!();

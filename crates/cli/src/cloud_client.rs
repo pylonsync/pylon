@@ -326,6 +326,43 @@ where
     I: Serialize,
     O: for<'de> Deserialize<'de>,
 {
+    post_json_detailed(creds, path, body).map_err(|e| e.message)
+}
+
+/// A failed Cloud call: the API's error code when the response carried one
+/// (`SLUG_TAKEN`, `QUOTA_EXCEEDED`, ...), and the message `post_json` shows.
+#[derive(Debug)]
+pub struct CloudError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl CloudError {
+    fn plain(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+
+    pub fn is(&self, code: &str) -> bool {
+        self.code.as_deref() == Some(code)
+    }
+}
+
+/// The `error.code` of a Cloud API error body, if it has one.
+fn api_error_code(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    v.pointer("/error/code")?.as_str().map(str::to_string)
+}
+
+/// Same request as `post_json`, keeping the API's error code for callers
+/// that act on it.
+pub fn post_json_detailed<I, O>(creds: &Credentials, path: &str, body: &I) -> Result<O, CloudError>
+where
+    I: Serialize,
+    O: for<'de> Deserialize<'de>,
+{
     let url = format!("{}{}", creds.cloud_url.trim_end_matches('/'), path);
     // Coerce a `null` body to `{}`. Several no-arg endpoints
     // (`listMyProjectsForCli`, etc.) are invoked with the unit type
@@ -334,7 +371,7 @@ where
     // `INVALID_ARGS: args must be an object` — every call from the
     // CLI dies with that error. Callers shouldn't have to remember to
     // pass `&json!({})` for the empty case; normalize here.
-    let mut payload = serde_json::to_value(body).map_err(|e| e.to_string())?;
+    let mut payload = serde_json::to_value(body).map_err(|e| CloudError::plain(e.to_string()))?;
     if payload.is_null() {
         payload = serde_json::Value::Object(Default::default());
     }
@@ -344,14 +381,19 @@ where
         .set("Content-Type", "application/json")
         .send_json(payload);
     match res {
-        Ok(resp) => resp
-            .into_json::<O>()
-            .map_err(|e| format!("Cloud returned 200 but the body wasn't the expected shape: {e}")),
+        Ok(resp) => resp.into_json::<O>().map_err(|e| {
+            CloudError::plain(format!(
+                "Cloud returned 200 but the body wasn't the expected shape: {e}"
+            ))
+        }),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            Err(describe_http_error(code, &body))
+            Err(CloudError {
+                code: api_error_code(&body),
+                message: describe_http_error(code, &body),
+            })
         }
-        Err(e) => Err(format!("Cloud request failed: {e}")),
+        Err(e) => Err(CloudError::plain(format!("Cloud request failed: {e}"))),
     }
 }
 
@@ -422,6 +464,14 @@ pub fn validate_token(cloud_url: &str, token: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_error_code_reads_the_cloud_error_body() {
+        let body = r#"{"error":{"code":"SLUG_TAKEN","message":"slug \"my-app\" already taken"}}"#;
+        assert_eq!(api_error_code(body).as_deref(), Some("SLUG_TAKEN"));
+        assert_eq!(api_error_code(r#"{"message":"nope"}"#), None);
+        assert_eq!(api_error_code("<html><title>502</title></html>"), None);
+    }
 
     #[test]
     fn default_cloud_url_is_the_smallware_host() {
