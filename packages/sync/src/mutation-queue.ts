@@ -505,7 +505,10 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
-        if (m.queuedAt !== at || dropInvalidCreatedAt(m)) this.dirty.set(m.id, ++this.changeCount);
+        // A stored copy with no live entry is the one kept, so its
+        // creation time is checked; a live entry's was checked when added.
+        const cleaned = !current && dropInvalidCreatedAt(m);
+        if (m.queuedAt !== at || cleaned) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -1251,11 +1254,13 @@ function storedOrder(
  */
 function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number }>): number[] {
   const out: number[] = [];
+  const ties = new TieIndex(entries);
   let latest: number | undefined;
   for (let i = 0; i < entries.length; ) {
     const at = entries[i]!.at;
     if (at !== undefined) {
       out.push(at);
+      ties.place(at, entries[i]!.id);
       latest = Math.max(latest ?? at, at);
       i += 1;
       continue;
@@ -1266,10 +1271,20 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
     let times = next === undefined ? stepped : fitBelow(stepped, latest, next);
-    if (next !== undefined && times.at(-1)! >= next && tiesKeepOrder(entries, out, i, end, next)) {
+    // No room below `next`: the run shares its time when op id order keeps
+    // the stored order (equal times order by op id).
+    if (
+      next !== undefined &&
+      times.at(-1)! >= next &&
+      (latest === undefined || next >= latest) &&
+      ties.keepsOrder(run, end, next)
+    ) {
       times = run.map(() => next);
     }
-    for (const t of times) out.push(t);
+    run.forEach((m, k) => {
+      out.push(times[k]!);
+      ties.place(times[k]!, m.id);
+    });
     latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
     i = end;
   }
@@ -1277,31 +1292,54 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
 }
 
 /**
- * Whether the untimed run `entries[start..end)` can share the time `next`
- * of the entry after it and keep its stored place: equal times order by
- * op id, so every entry with that time before the run must have a lower
- * id, the run's ids must increase, and every later entry with that time
- * must have a higher id. `placed` holds the times given so far.
+ * For `legacyTimes`: the highest op id given each time so far, and the
+ * lowest op id among the stored entries with each time from any index on.
  */
-function tiesKeepOrder(
-  entries: Array<{ id: string; at?: number }>,
-  placed: number[],
-  start: number,
-  end: number,
-  next: number,
-): boolean {
-  let previous = "";
-  for (let i = 0; i < start; i++) {
-    if (placed[i] === next && entries[i]!.id > previous) previous = entries[i]!.id;
+class TieIndex {
+  private highest = new Map<number, string>();
+  /** Per time: the indexes of the entries with it, ascending, and the
+   *  lowest id from each of them to the end. */
+  private later = new Map<number, { index: number[]; lowest: string[] }>();
+
+  constructor(entries: Array<{ id: string; at?: number }>) {
+    entries.forEach((m, i) => {
+      if (m.at === undefined) return;
+      const list = this.later.get(m.at) ?? { index: [], lowest: [] };
+      list.index.push(i);
+      list.lowest.push(m.id);
+      this.later.set(m.at, list);
+    });
+    for (const { lowest } of this.later.values()) {
+      for (let k = lowest.length - 2; k >= 0; k--) {
+        if (lowest[k + 1]! < lowest[k]!) lowest[k] = lowest[k + 1]!;
+      }
+    }
   }
-  for (let i = start; i < end; i++) {
-    if (entries[i]!.id <= previous) return false;
-    previous = entries[i]!.id;
+
+  place(at: number, id: string): void {
+    const high = this.highest.get(at);
+    if (high === undefined || id > high) this.highest.set(at, id);
   }
-  for (let i = end; i < entries.length; i++) {
-    if (entries[i]!.at === next && entries[i]!.id <= previous) return false;
+
+  /** Whether `run`, given the time `at`, sorts after every entry given
+   *  `at` so far and before every stored entry with `at` from `from` on. */
+  keepsOrder(run: Array<{ id: string }>, from: number, at: number): boolean {
+    let previous = this.highest.get(at);
+    for (const { id } of run) {
+      if (previous !== undefined && id <= previous) return false;
+      previous = id;
+    }
+    const list = this.later.get(at);
+    if (!list) return true;
+    let lo = 0;
+    let hi = list.index.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list.index[mid]! < from) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === list.index.length || list.lowest[lo]! > previous!;
   }
-  return true;
 }
 
 /**

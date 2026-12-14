@@ -1514,3 +1514,48 @@ test("an invalid creation time counts as missing", async () => {
   follower.mirror([{ id: "m", change: change("m"), status: "pending", queuedAt: 1, createdAt: Number.NaN }]);
   expect(follower.get("m")!.createdAt).toBeUndefined();
 });
+
+test("an untimed write stays after an earlier write when the next time is lower", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 2000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.indexOf("b")).toBeGreaterThan(ids.indexOf("a"));
+});
+
+test("an invalid creation time is removed from an untimed stored entry", async () => {
+  const disk = mapStore();
+  disk.stored.set("s", { id: "s", change: change("s"), status: "pending", createdAt: Number.NaN });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(queue.get("s")!.createdAt).toBeUndefined();
+  expect("createdAt" in disk.stored.get("s")!).toBe(false);
+});
+
+test("a stored outcome is not saved over by a repair of the stored copy", async () => {
+  const disk = mapStore();
+  disk.stored.set("s", { id: "s", change: change("s"), status: "failed", queuedAt: 5, createdAt: Number.NaN });
+  const queue = new MutationQueue(disk.store);
+  queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 5, createdAt: 1 }]);
+  await queue.hydrate();
+  await queue.saved();
+  expect(disk.stored.get("s")!.status).toBe("failed");
+});
+
+test("placing untimed writes between many equal times stays fast", async () => {
+  const disk = mapStore();
+  const pad = (i: number) => String(i).padStart(6, "0");
+  for (let i = 0; i < 20_000; i++) {
+    disk.stored.set(`t${pad(i)}`, { id: `t${pad(i)}`, change: change(`t${i}`), status: "pending", queuedAt: 1000 });
+    disk.stored.set(`u${pad(i)}`, { id: `u${pad(i)}`, change: change(`u${i}`), status: "pending" });
+  }
+  const queue = new MutationQueue(disk.store);
+  const started = performance.now();
+  await queue.hydrate();
+  expect(performance.now() - started).toBeLessThan(400);
+  expect(queue.pending().length).toBe(40_000);
+});
