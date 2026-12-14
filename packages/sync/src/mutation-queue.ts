@@ -1302,13 +1302,19 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
       // (equal times order by op id), or go right below `next`. Else the
       // run splits between the time before it and `next`.
       const forward = latest === undefined || next >= latest;
+      const ids = run.map((m) => m.id);
       let keep = 0;
       while (stepped[keep]! < next) keep += 1;
-      if (forward && ties.takes(run.slice(keep), end, next)) {
-        times = [...stepped.slice(0, keep), ...run.slice(keep).map(() => next)];
+      // The longest suffix after the fitting entries that can share `next`;
+      // the entries before it go right below `next`.
+      const shareFrom = forward ? ties.suffixFrom(ids, keep, end, next) : run.length;
+      const below = fitBelow(stepped.slice(0, shareFrom), latest, next);
+      if (shareFrom === 0 || below.at(-1)! < next) {
+        times = [...below, ...ids.slice(shareFrom).map(() => next)];
       } else {
-        times = fitBelow(stepped, latest, next);
-        if (times.at(-1)! >= next && forward) times = ties.share(run, end, latest, next) ?? times;
+        // A longer run fits no better: split between the earlier time and
+        // `next`, else keep the stepped times.
+        times = (forward ? ties.share(ids, end, latest, next) : null) ?? stepped;
       }
     }
     run.forEach((m, k) => {
@@ -1351,44 +1357,35 @@ class TieIndex {
     if (high === undefined || id > high) this.highest.set(at, id);
   }
 
-  /** Whether every entry of `run` can take the time `at` (see `share`). */
-  takes(run: Array<{ id: string }>, from: number, at: number): boolean {
-    let previous = this.highest.get(at);
-    for (const { id } of run) {
-      if (previous !== undefined && id <= previous) return false;
-      previous = id;
-    }
+  /**
+   * The smallest index `k >= start` where `ids[k..)` can all take the time
+   * `at`: each sorts after every entry given `at` so far and before every
+   * stored entry with `at` from index `from` on. `ids.length` when none
+   * can.
+   */
+  suffixFrom(ids: string[], start: number, from: number, at: number): number {
+    const n = ids.length;
     const below = this.lowestFrom(at, from);
-    return below === undefined || previous === undefined || previous < below;
+    if (n === 0 || (below !== undefined && !(ids[n - 1]! < below))) return n;
+    const above = this.highest.get(at);
+    let k = n;
+    while (k > start && (k === n || ids[k - 1]! < ids[k]!) && (above === undefined || ids[k - 1]! > above)) {
+      k -= 1;
+    }
+    return k;
   }
 
   /**
-   * Times for `run` that keep its stored order: all `next`, or a prefix
-   * `latest` and the rest `next`. An entry given a time must sort after
-   * every entry given that time so far and before every stored entry with
-   * it from `from` on. Null when no split does.
+   * Times for the run `ids` that keep its stored order: a prefix takes
+   * `latest` and the rest `next`. Null when no split does.
    */
-  share(run: Array<{ id: string }>, from: number, latest: number | undefined, next: number): number[] | null {
-    const ids = run.map((m) => m.id);
-    const n = ids.length;
-    // The shortest k where ids[k..n) can take `next`.
-    const aboveNext = this.highest.get(next);
-    const belowNext = this.lowestFrom(next, from);
-    let k = n;
-    if (belowNext === undefined || ids[n - 1]! < belowNext) {
-      while (k > 0 && (k === n || ids[k - 1]! < ids[k]!) && (aboveNext === undefined || ids[k - 1]! > aboveNext)) {
-        k -= 1;
-      }
-    }
+  share(ids: string[], from: number, latest: number | undefined, next: number): number[] | null {
+    const k = this.suffixFrom(ids, 0, from, next);
     if (k === 0) return ids.map(() => next);
     if (latest === undefined || latest === next) return null;
     // ids[0..k) take `latest`: they must sort after the entries given it
     // and before the stored ones from `from` on.
-    const aboveLatest = this.highest.get(latest);
-    const belowLatest = this.lowestFrom(latest, from);
-    if (aboveLatest !== undefined && !(ids[0]! > aboveLatest)) return null;
-    for (let i = 1; i < k; i++) if (!(ids[i - 1]! < ids[i]!)) return null;
-    if (belowLatest !== undefined && !(ids[k - 1]! < belowLatest)) return null;
+    if (this.suffixFrom(ids.slice(0, k), 0, from, latest) !== 0) return null;
     return ids.map((_, i) => (i < k ? latest : next));
   }
 

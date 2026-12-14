@@ -1709,3 +1709,17 @@ test("a stored outcome from an earlier backend is not saved after a newer read",
   await queue.saved();
   expect(stored.find((m) => m.id === "s")!.status).toBe("pending");
 });
+
+test("the untimed writes that can share the next time stay after live writes", async () => {
+  const t = 1_800_000_000_000;
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "a", change: change("a"), status: "pending", queuedAt: t - 10 },
+      ...["z", "b", "c", "d", "e", "f"].map((id) => ({ id, change: change(id), status: "pending" as const, createdAt: t })),
+      { id: "g", change: change("g"), status: "pending", queuedAt: t },
+    ]),
+  );
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, t, undefined, t - 0.001);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "z", "b", "c", "d", "e", "f", "g"]);
+});
