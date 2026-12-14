@@ -166,35 +166,46 @@ public actor MutationQueue {
 
     /// Queue times for stored entries, in stored order. An entry with a
     /// time keeps it. A run of entries without one (stored by an older
-    /// client) gets distinct times after every entry before it: spread
-    /// evenly before a later entry with a greater time, so the run keeps its
-    /// place; otherwise 1 µs apart. Mirrors the TS `legacyTimes` (Swift
+    /// client) gets strictly increasing times after every entry before it,
+    /// 1 µs apart (from 0 when none). When those do not fit below a later
+    /// entry with a greater time, times spread evenly between are used if
+    /// the gap holds distinct values. Mirrors the TS `legacyTimes` (Swift
     /// entries have no `createdAt`).
     static func legacyTimes(_ entries: [Double?]) -> [Double] {
         var out: [Double] = []
-        var latest: Double = 0
+        var latest: Double?
         var i = 0
         while i < entries.count {
             if let at = entries[i] {
                 out.append(at)
-                latest = max(latest, at)
+                latest = max(latest ?? at, at)
                 i += 1
                 continue
             }
             var end = i
             while end < entries.count, entries[end] == nil { end += 1 }
             let count = end - i
-            if end < entries.count, let next = entries[end], next > latest {
-                for k in 1...count { out.append(latest + (next - latest) * Double(k) / Double(count + 1)) }
-            } else {
-                var previous: Double? = out.isEmpty ? nil : latest
-                for _ in i..<end {
-                    let t = previous.map { $0 + 0.001 } ?? 0
-                    out.append(t)
-                    previous = t
+            let next = end < entries.count ? entries[end] : nil
+            func fits(_ times: [Double]) -> Bool {
+                for k in times.indices where times[k] <= (k == 0 ? (latest ?? -.infinity) : times[k - 1]) {
+                    return false
                 }
+                return next.map { times.last! < $0 } ?? true
             }
-            latest = max(latest, out.last!)
+            var times: [Double] = []
+            var previous = latest
+            for _ in 0..<count {
+                let t = previous.map { $0 + 0.001 } ?? 0
+                times.append(t)
+                previous = t
+            }
+            if let next, !fits(times) {
+                let from = latest ?? 0
+                let spread = (1...count).map { from + (next - from) * Double($0) / Double(count + 1) }
+                if fits(spread) { times = spread }
+            }
+            out.append(contentsOf: times)
+            latest = max(latest ?? times.last!, times.last!)
             i = end
         }
         return out

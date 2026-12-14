@@ -552,7 +552,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     }
 
     /// Writes get increasing queue times; a stored entry without one gets
-    /// a time between its neighbours, or just after the entry before it.
+    /// a time after the entry before it (see `legacyTimes`).
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -564,7 +564,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
-        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=50.0", "timed=100.0", "legacy=100.001"])
+        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.001"])
         let all = await queue.pending()
         let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
         XCTAssertGreaterThan(ta, 100)
@@ -755,6 +755,24 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         await showRead(queue, store)
         XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "entries an older client stored keep their order in a
+    /// gap too small to split".
+    func testLegacyEntriesKeepTheirOrderInAGapTooSmallToSplit() async throws {
+        let t = 1_800_000_000_000.0
+        var before = stored("before"); before.queuedAt = t
+        var after = stored("after"); after.queuedAt = t + 0.001
+        let disk = GatedSnapshotStore([before, stored("z4"), stored("y3"), stored("x2"), stored("w1"), after])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let legacy = await queue.pending().filter { ["z4", "y3", "x2", "w1"].contains($0.id) }
+        XCTAssertEqual(legacy.map(\.id), ["z4", "y3", "x2", "w1"])
+        let times = legacy.map { $0.queuedAt! }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(times).count, times.count)
     }
 
     /// Parity with "readers see the stored queue applied all at once".

@@ -1112,3 +1112,33 @@ test("a read keeps stored times and orders equal times by id", async () => {
     ["mut_c", 1000],
   ]);
 });
+
+test("an entry an older client stored keeps its creation time when it fits", async () => {
+  const disk = mapStore();
+  disk.stored.set("legacy", { id: "legacy", change: change("legacy"), status: "pending", createdAt: 900 });
+  disk.stored.set("later", { id: "later", change: change("later"), status: "pending", createdAt: 1000, queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, 800, undefined, 800);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["live", 800],
+    ["legacy", 900],
+    ["later", 1000],
+  ]);
+});
+
+test("entries an older client stored keep their order in a gap too small to split", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("before", { id: "before", change: change("before"), status: "pending", queuedAt: t });
+  for (const id of ["z4", "y3", "x2", "w1"]) {
+    disk.stored.set(id, { id, change: change(id), status: "pending" });
+  }
+  disk.stored.set("after", { id: "after", change: change("after"), status: "pending", queuedAt: t + 0.001 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.filter((id) => /^[w-z]\d$/.test(id))).toEqual(["z4", "y3", "x2", "w1"]);
+  const times = queue.pending().filter((m) => /^[w-z]\d$/.test(m.id)).map((m) => m.queuedAt!);
+  expect(times.every((at, i) => i === 0 || at > times[i - 1]!)).toBe(true);
+});

@@ -1211,39 +1211,54 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
 /**
  * Queue times for stored entries, in stored order. An entry with a time
  * keeps it. A run of entries without one (stored by an older client)
- * gets distinct times after every entry before it:
- * - before a later entry with a greater time: spread evenly between, so
- *   the run keeps its place;
- * - otherwise 1 µs apart, or the entry's `createdAt` when that is later.
+ * gets strictly increasing times after every entry before it: each at
+ * its `createdAt`, or 1 µs after the one before when that is later (from
+ * 0 when none). When those do not fit below a later entry with a greater
+ * time, times spread evenly between are used if the gap holds distinct
+ * values.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
 function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): number[] {
   const out: number[] = [];
-  let latest = 0;
+  let latest: number | undefined;
   for (let i = 0; i < entries.length; ) {
     const at = entries[i]!.at;
     if (at !== undefined) {
       out.push(at);
-      latest = Math.max(latest, at);
+      latest = Math.max(latest ?? at, at);
       i += 1;
       continue;
     }
     let end = i;
     while (end < entries.length && entries[end]!.at === undefined) end += 1;
+    const run = entries.slice(i, end);
     const next = entries[end]?.at;
-    const count = end - i;
-    if (next !== undefined && next > latest) {
-      for (let k = 1; k <= count; k++) out.push(latest + ((next - latest) * k) / (count + 1));
-    } else {
-      let previous = out.length > 0 ? latest : undefined;
-      for (let k = i; k < end; k++) {
-        const t = Math.max(previous === undefined ? 0 : previous + 0.001, entries[k]!.createdAt ?? 0);
-        out.push(t);
-        previous = t;
-      }
+    const fits = (times: number[]): boolean =>
+      times.every((t, k) => t > (k === 0 ? (latest ?? -Infinity) : times[k - 1]!)) &&
+      (next === undefined || times.at(-1)! < next);
+    const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
+    let times = stepped;
+    if (next !== undefined && !fits(stepped)) {
+      const from = latest ?? 0;
+      const spread = run.map((_, k) => from + ((next - from) * (k + 1)) / (run.length + 1));
+      if (fits(spread)) times = spread;
     }
-    latest = Math.max(latest, out[out.length - 1]!);
+    out.push(...times);
+    latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
     i = end;
+  }
+  return out;
+}
+
+/** Times after `after` (none: from 0), each at least its `floor` and
+ *  1 µs after the one before. */
+function steps(after: number | undefined, floors: number[]): number[] {
+  const out: number[] = [];
+  let previous = after;
+  for (const floor of floors) {
+    const t = Math.max(previous === undefined ? 0 : previous + 0.001, floor);
+    out.push(t);
+    previous = t;
   }
   return out;
 }
