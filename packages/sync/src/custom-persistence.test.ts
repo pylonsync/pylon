@@ -1036,3 +1036,36 @@ test("a tab that takes over the stored queue settles writes the earlier leader s
   const failure = tab.sent.find((m) => m.type === "mutations-failed") as { ops: unknown[] } | undefined;
   expect(failure?.ops).toContainEqual(expect.objectContaining({ code: "CONFLICT", serverSeq: 7 }));
 });
+
+test("a leader tells the store which writes are stored, forwarded, or its own", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = null;
+  mem.queued = [
+    {
+      id: "mut_stored",
+      change: { entity: "Workout", row_id: "w0", kind: "insert", data: { id: "w0" }, op_id: "mut_stored" },
+      status: "pending",
+      createdAt: 1,
+      queuedAt: 1,
+    },
+  ];
+  globalThis.fetch = offlineFetch();
+  engine = makeEngine(mem);
+  await engine.start();
+  const tab = tabInternals(engine);
+  tab.hooks.onMutationsForwarded([
+    {
+      id: "mut_follower",
+      change: { entity: "Workout", row_id: "w1", kind: "insert", data: { id: "w1" }, op_id: "mut_follower" },
+      status: "pending",
+      createdAt: 2,
+      queuedAt: 2,
+    },
+  ]);
+  const own = tab.mutations.add({ entity: "Workout", row_id: "w2", kind: "insert", data: { id: "w2" } });
+  const source = (id: string) =>
+    (engine as unknown as { writeSource(m: PendingMutation): string }).writeSource(tab.mutations.get(id)!);
+  expect(source("mut_stored")).toBe("stored");
+  expect(source("mut_follower")).toBe("forwarded");
+  expect(source(own)).toBe("local");
+});

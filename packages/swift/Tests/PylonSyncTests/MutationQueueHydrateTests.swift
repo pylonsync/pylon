@@ -791,6 +791,25 @@ final class MutationQueueHydrateTests: XCTestCase {
         return await queue.pending()
     }
 
+    /// Parity with "legacy entries share a time when op id order keeps
+    /// them before a later stored entry": untimed entries go at the latest
+    /// valid time before them, in stored order, ahead of a later stored
+    /// entry with that time.
+    func testUntimedEntriesGoBeforeALaterStoredEntryWithTheSameTime() async throws {
+        func entry(_ id: String, _ at: Double?) -> PendingMutation {
+            var m = stored(id)
+            m.queuedAt = at
+            return m
+        }
+        let disk = GatedSnapshotStore([entry("a", nil), entry("b", nil), entry("c", 1001), entry("d", 1000)])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let ids = await queue.pending().map(\.id)
+        XCTAssertEqual(ids, ["a", "b", "d", "c"])
+    }
+
     /// Stored entries keep their stored order through ties and missing
     /// times, and get distinct, finite times in that order. Ids sort
     /// against stored order.

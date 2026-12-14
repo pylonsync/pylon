@@ -907,7 +907,8 @@ test("entries an older client stored are saved with the queue time they get", as
   expect([...disk.stored.values()].map((m) => [m.id, m.queuedAt])).toEqual([
     ["a", 1],
     ["b", 5],
-    ["retry", 5.001],
+    // Shares b's time: op id order keeps it after b.
+    ["retry", 5],
   ]);
 });
 
@@ -1793,4 +1794,26 @@ test("a legacy run takes a lower free time when the highest one is taken", async
   expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("b"));
   expect(ids.indexOf("b")).toBeLessThan(ids.indexOf("c"));
   expect(ids.indexOf("c")).toBeLessThan(ids.indexOf("a"));
+});
+
+test("a legacy run goes before the earliest later stored time", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1001 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "d", "c"]);
+});
+
+test("legacy entries share a time when op id order keeps them before a later stored entry", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1001 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "d", "c"]);
 });

@@ -422,7 +422,7 @@ public actor SyncEngine {
                 // this run's writes; writes made during the read are not
                 // restored ones.
                 let storedIds = await mutations.storedIds()
-                store.applyPendingWrites(await mutations.pending(), restored: { storedIds.contains($0.id) })
+                store.applyPendingWrites(await mutations.pending(), source: { storedIds.contains($0.id) ? .stored : .local })
                 queueStored = true
                 persistenceLoaded = true
             } catch {

@@ -1287,6 +1287,33 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "optimistic", flag: true });
   });
 
+  test("a forwarded write does not move an optimistic edit under stored writes", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    const forwarded = { id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { title: "forwarded" } }, queuedAt: 3 };
+    const stored = { id: "op_s", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { title: "stored" } }, queuedAt: 5 };
+    store.applyPendingWrites([forwarded, stored], (m) => (m.id === "op_s" ? "stored" : "forwarded"));
+    expect(store.get("Note", "n1")?.title).toBe("optimistic");
+  });
+
+  test("an optimistic edit keeps its place when a queued write under it leaves", () => {
+    for (const leave of ["drop", "ack"] as const) {
+      const store = new LocalStore();
+      store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+      store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { flag: true } }, queuedAt: 5 });
+      store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+      store.applyPendingWrites(
+        [{ id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "forwarded" } }, queuedAt: 3 }],
+        "forwarded",
+      );
+      expect(store.get("Note", "n1")?.title).toBe("optimistic");
+      if (leave === "drop") store.dropWrite("Note", "n1", "op_u");
+      else store.ackWrite("Note", "n1", "op_u");
+      expect(store.get("Note", "n1")?.title).toBe("optimistic");
+    }
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });

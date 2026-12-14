@@ -1305,8 +1305,11 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const run = entries.slice(i, end);
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
-    let times = stepped;
-    if (next !== undefined && stepped.at(-1)! >= next) {
+    // Entries that can share the time before them (see `ties.steps`) do,
+    // so a later stored entry at that time keeps its place by op id.
+    const tied = ties.steps(latest, run, end);
+    let times = next === undefined || tied.at(-1)! < next ? tied : stepped;
+    if (next !== undefined && tied.at(-1)! >= next) {
       // No room below `next` at the creation times. The entries whose
       // creation times fit keep them; the rest share `next` (after live
       // writes queued before it) when op id order keeps the stored order
@@ -1366,6 +1369,33 @@ class TieIndex {
   place(at: number, id: string): void {
     const high = this.highest.get(at);
     if (high === undefined || id > high) this.highest.set(at, id);
+  }
+
+  /**
+   * `steps` for a legacy run, where an entry takes the time before it
+   * instead of 1 µs after it when it can share that time: its id sorts
+   * after every entry given that time so far and before every stored
+   * entry with that time from index `from` on.
+   */
+  steps(after: number | undefined, run: Array<{ id: string; createdAt?: number }>, from: number): number[] {
+    const out: number[] = [];
+    let previous = after;
+    let previousId = previous === undefined ? undefined : this.highest.get(previous);
+    for (const m of run) {
+      const floor = m.createdAt ?? 0;
+      let t: number;
+      if (previous === undefined) t = Math.max(0, floor);
+      else if (floor > previous) t = floor;
+      else {
+        const below = this.lowestFrom(previous, from);
+        const shares = (previousId === undefined || m.id > previousId) && (below === undefined || m.id < below);
+        t = shares ? previous : advance(previous);
+      }
+      previousId = t === previous && previousId !== undefined && previousId > m.id ? previousId : m.id;
+      out.push(t);
+      previous = t;
+    }
+    return out;
   }
 
   /**

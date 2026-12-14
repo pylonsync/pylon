@@ -552,6 +552,41 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["flag"], .bool(true))
     }
 
+    /// Parity with "a forwarded write does not move an optimistic edit
+    /// under stored writes".
+    func testAForwardedWriteDoesNotMoveTheEditUnderStoredWrites() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")]), queuedAt: 1)
+        store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        var forwarded = PendingMutation(id: "op_f", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("forwarded")]))
+        forwarded.queuedAt = 3
+        var stored = PendingMutation(id: "op_s", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("stored")]))
+        stored.queuedAt = 5
+        store.applyPendingWrites([forwarded, stored], source: { $0.id == "op_s" ? .stored : .forwarded })
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"))
+    }
+
+    /// Parity with "an optimistic edit keeps its place when a queued write
+    /// under it leaves".
+    func testAnOptimisticEditKeepsItsPlaceWhenAQueuedWriteLeaves() {
+        for drop in [true, false] {
+            let store = LocalStore()
+            store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")]), queuedAt: 1)
+            store.applyPendingWrite(opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["flag": .bool(true)]), queuedAt: 5)
+            store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+            var forwarded = PendingMutation(id: "op_f", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("forwarded")]))
+            forwarded.queuedAt = 3
+            store.applyPendingWrites([forwarded], source: .forwarded)
+            XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"))
+            if drop {
+                store.dropWrite("Note", id: "n1", opId: "op_u")
+            } else {
+                store.ackWrite("Note", id: "n1", opId: "op_u", seq: nil)
+            }
+            XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"), "drop: \(drop)")
+        }
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {

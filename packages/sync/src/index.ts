@@ -15,7 +15,7 @@ import {
   PylonHttpError,
   type TransportConfig,
 } from "./transport";
-import { LocalStore } from "./local-store";
+import { LocalStore, type WriteSource } from "./local-store";
 import {
   byCreatedAt,
   MutationQueue,
@@ -82,7 +82,7 @@ export {
   resolveBaseUrl,
 } from "./transport";
 export type { PylonRequestInit, TransportConfig } from "./transport";
-export { LocalStore } from "./local-store";
+export { LocalStore, type WriteSource } from "./local-store";
 export {
   MutationQueue,
   MutationRejectedError,
@@ -1113,20 +1113,26 @@ export class SyncEngine {
     }
   }
 
-  /** Show a queued write over its row, at its place in the queue.
-   *  `restored`: it comes from the stored queue (see
-   *  `LocalStore.applyPendingWrite`). */
-  private showQueued(m: PendingMutation, restored = false): void {
-    this.store.applyPendingWrite(m, restored);
+  /** Show a write made in this tab over its row, at its place in the
+   *  queue. */
+  private showQueued(m: PendingMutation): void {
+    this.store.applyPendingWrite(m, "local");
   }
 
   /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`).
-   *  `restored`: they come from the stored queue (for all, or per write). */
+   *  `source`: where they come from (for all, or per write). */
   private reapplyPendingWrites(
     pending: PendingMutation[] = this.mutations.pending(),
-    restored: boolean | ((m: PendingMutation) => boolean) = false,
+    source: WriteSource | ((m: PendingMutation) => WriteSource) = "local",
   ): void {
-    this.store.applyPendingWrites(pending, restored);
+    this.store.applyPendingWrites(pending, source);
+  }
+
+  /** Where a queued write comes from, after a read or mirror of the
+   *  stored queue (`WriteSource`). */
+  private writeSource(m: PendingMutation): WriteSource {
+    if (this.mutations.fromStoredQueue(m.id)) return "stored";
+    return this.forwardedOpIds.has(m.id) ? "forwarded" : "local";
   }
 
   /**
@@ -1433,7 +1439,7 @@ export class SyncEngine {
       if (this.queueStorage) {
         try {
           this.mutations.mirror(await this.queueStorage.loadAll());
-          this.reapplyPendingWrites(this.mutations.pending(), (m) => this.mutations.fromStoredQueue(m.id));
+          this.reapplyPendingWrites(this.mutations.pending(), (m) => this.writeSource(m));
           shown = true;
         } catch {
           // The stored writes show once the leader's pushes apply.
@@ -2025,8 +2031,8 @@ export class SyncEngine {
     this.settleStoredOutcomes(settled);
     if (this.mutations.storageRead()) {
       this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
-      // Writes forwarded or made during the read are not restored ones.
-      this.reapplyPendingWrites(this.mutations.pending(), (m) => this.mutations.fromStoredQueue(m.id));
+      // Writes forwarded or made during the read are not stored ones.
+      this.reapplyPendingWrites(this.mutations.pending(), (m) => this.writeSource(m));
     } else if (replicaLoaded) {
       // A failed read added nothing. This tab's own writes go back over
       // the rows just loaded from the replica; the held copies are not

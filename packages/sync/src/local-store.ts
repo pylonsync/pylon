@@ -20,9 +20,9 @@ import type { ChangeEvent, ClientChange, Row } from "./types";
  * A local write applied over a row. A row's writes apply in this order:
  * - queued writes in queue order (`writeOrder`);
  * - a write outside the queue after every queued write that was applied
- *   before it, and after every one restored from storage unless that
- *   puts it after a queued write this store applied later for the first
- *   time (see `arrange`).
+ *   before it (including ones that have left), and after every one
+ *   restored from storage unless that puts it after a queued write made
+ *   in this tab after it (see `arrange`).
  */
 interface LocalWrite {
   opId: string;
@@ -31,9 +31,9 @@ interface LocalWrite {
   /** Set when the write is first applied, and kept when it is applied
    *  again. */
   seq: number;
-  /** A queued write first applied from the stored queue: it was made
-   *  before the writes this store holds. */
-  restored: boolean;
+  /** Where a queued write came from when first applied (see
+   *  `WriteSource`). */
+  source: WriteSource;
   /** A queued write applied without a finite queue time: the store's
    *  clock gave `at`, and `seq` orders it among writes at the same time. */
   untimed?: boolean;
@@ -45,6 +45,30 @@ interface LocalWrite {
   /** The server applied the write at this seq. The write stays applied
    *  until the server row reaches the seq (its change event arrived). */
   ackedSeq?: number;
+  /** A write outside the queue: the last, in queue order, of the queued
+   *  writes applied before it that have left the row. It stays after the
+   *  queued writes that sort before that one. */
+  departed?: OrderKey;
+}
+
+/** What `writeOrder` compares. */
+type OrderKey = Pick<LocalWrite, "at" | "opId" | "seq" | "untimed">;
+
+/**
+ * Where a queued write comes from:
+ * - `local`: made in this tab, applied when it was made;
+ * - `stored`: read from the stored queue, so made before the writes this
+ *   store holds;
+ * - `forwarded`: made in another tab and applied when this tab read or
+ *   mirrored the queue; it can be older or newer than the writes here.
+ * `true` means `stored` and `false` means `local`.
+ */
+export type WriteSource = "local" | "stored" | "forwarded";
+
+function sourceOf(source: boolean | WriteSource): WriteSource {
+  if (source === true) return "stored";
+  if (source === false) return "local";
+  return source;
 }
 
 /** A queued write, as `applyPendingWrite` takes it. */
@@ -261,23 +285,23 @@ export class LocalStore {
   private addWrite(
     entity: string,
     id: string,
-    write: Omit<LocalWrite, "seq" | "restored">,
-    restored = false,
+    write: Omit<LocalWrite, "seq" | "source">,
+    source: WriteSource = "local",
   ): void {
     if (write.queued) this.lastAt = Math.max(this.lastAt, write.at);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
     const entry: LocalWrite =
       same === -1
-        ? { ...write, seq: ++this.writeSeq, restored }
-        : { ...write, seq: ws[same]!.seq, restored: ws[same]!.restored };
+        ? { ...write, seq: ++this.writeSeq, source }
+        : { ...write, seq: ws[same]!.seq, source: ws[same]!.source };
     if (same !== -1) ws.splice(same, 1);
     // A new write goes last when it is outside the queue, or queued after
-    // every queued write and not restored (see `arrange`).
+    // every queued write and not stored (see `arrange`).
     const last =
       same === -1 &&
       (!entry.queued ||
-        (!entry.restored && !ws.some((w) => w.queued && writeOrder(w, entry) > 0)));
+        (entry.source !== "stored" && !ws.some((w) => w.queued && writeOrder(w, entry) > 0)));
     ws.push(entry);
     this.setWrites(entity, id, last ? ws : arrange(ws));
     if (last) {
@@ -291,25 +315,27 @@ export class LocalStore {
   /**
    * Show a queued write over its row, in queue order (`queuedAt`, then
    * the op id). Without a queue time it goes after every queued write so
-   * far, and a write that is not restored no earlier than now.
+   * far, and a write that is not stored no earlier than now.
    * Applying the same op id again replaces the earlier copy.
-   * `restored`: the write comes from the stored queue, so it was made
-   * before the writes this store holds; it has no effect on a write
-   * already applied.
+   * `source`: where the write comes from (`WriteSource`); it has no
+   * effect on a write already applied.
    */
-  applyPendingWrite(m: QueuedWrite, restored = false): void {
-    this.addQueued(m, restored);
+  applyPendingWrite(m: QueuedWrite, source: boolean | WriteSource = "local"): void {
+    this.addQueued(m, sourceOf(source));
     this.notify(m.change.entity);
   }
 
   /**
    * `applyPendingWrite` for each write, with one notification after all
    * of them: readers never see a row with part of the queue applied.
-   * `restored` is for all of them, or says per write.
+   * `source` is for all of them, or says per write.
    */
-  applyPendingWrites<W extends QueuedWrite>(writes: W[], restored: boolean | ((m: W) => boolean) = false): void {
+  applyPendingWrites<W extends QueuedWrite>(
+    writes: W[],
+    source: boolean | WriteSource | ((m: W) => boolean | WriteSource) = "local",
+  ): void {
     // Everything is worked out before the first write changes the store.
-    const flags = writes.map((m) => (typeof restored === "function" ? restored(m) : restored));
+    const flags = writes.map((m) => sourceOf(typeof source === "function" ? source(m) : source));
     const entities = new Set<string>();
     writes.forEach((m, i) => {
       this.addQueued(m, flags[i]!);
@@ -330,7 +356,7 @@ export class LocalStore {
    * write keeps the time and place it had. The engines give every queued
    * write a time; this covers direct callers.
    */
-  private addQueued(m: QueuedWrite, restored: boolean): void {
+  private addQueued(m: QueuedWrite, source: WriteSource): void {
     const { entity, row_id: id, kind, data } = m.change;
     // Any finite time orders writes here (the ±2^52 ms bound is for the
     // stored queue).
@@ -345,13 +371,13 @@ export class LocalStore {
         at:
           queuedAt ??
           held?.at ??
-          (restored ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
+          (source === "stored" ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
         kind,
         ...(data ? { data } : {}),
         queued: true,
         ...(untimed ? { untimed: true } : {}),
       },
-      restored,
+      source,
     );
   }
 
@@ -360,8 +386,7 @@ export class LocalStore {
   dropWrite(entity: string, id: string, opId: string): void {
     const ws = this.writesOn(entity, id);
     if (!ws?.some((w) => w.opId === opId)) return;
-    // Without it, a write outside the queue that it bounded can move.
-    this.setWrites(entity, id, arrange(ws.filter((w) => w.opId !== opId)));
+    this.setWrites(entity, id, leave(ws, (w) => w.opId === opId));
     this.refresh(entity, id);
     this.notify(entity);
   }
@@ -401,9 +426,9 @@ export class LocalStore {
   private releaseRowAcked(entity: string, id: string, seq: number): boolean {
     const ws = this.writesOn(entity, id);
     if (!ws) return false;
-    const kept = ws.filter((w) => w.ackedSeq === undefined || w.ackedSeq > seq);
-    if (kept.length === ws.length) return false;
-    this.setWrites(entity, id, arrange(kept));
+    const gone = (w: LocalWrite) => w.ackedSeq !== undefined && w.ackedSeq <= seq;
+    if (!ws.some(gone)) return false;
+    this.setWrites(entity, id, leave(ws, gone));
     this.refresh(entity, id);
     return true;
   }
@@ -873,6 +898,18 @@ function applyWrite(row: Row | null, w: LocalWrite, id: string): Row | null {
   return { ...(row ?? {}), ...(w.data ?? {}), id };
 }
 
+/** How many of `queued` (in `writeOrder`) sort before `key`. */
+function sortBefore(queued: LocalWrite[], key: OrderKey): number {
+  let lo = 0;
+  let hi = queued.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (writeOrder(queued[mid]!, key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** How many entries of `sorted` (ascending by seq) have a seq below `seq`. */
 function countBelow(sorted: Array<{ seq: number }>, seq: number): number {
   let lo = 0;
@@ -890,7 +927,7 @@ function countBelow(sorted: Array<{ seq: number }>, seq: number): number {
  * queue time by `opId` (as the mutation queue orders them), then untimed
  * writes in the order the store first applied them.
  */
-function writeOrder(a: LocalWrite, b: LocalWrite): number {
+function writeOrder(a: OrderKey, b: OrderKey): number {
   if (a.at !== b.at) return a.at - b.at;
   if (a.untimed && b.untimed) return a.seq - b.seq;
   if (a.untimed) return 1;
@@ -899,39 +936,61 @@ function writeOrder(a: LocalWrite, b: LocalWrite): number {
 }
 
 /**
+ * The row's writes without the ones `gone` picks, in order. A write
+ * outside the queue records the last queued write applied before it that
+ * leaves (`LocalWrite.departed`), so it keeps its place.
+ */
+function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[] {
+  const leaving = ws.filter((w) => w.queued && gone(w));
+  const kept = ws
+    .filter((w) => !gone(w))
+    .map((w) => {
+      if (w.queued) return w;
+      let departed = w.departed;
+      for (const q of leaving) {
+        if (q.seq < w.seq && (departed === undefined || writeOrder(q, departed) > 0)) departed = q;
+      }
+      if (departed === w.departed) return w;
+      const { at, opId, seq, untimed } = departed!;
+      return { ...w, departed: { at, opId, seq, untimed } };
+    });
+  return arrange(kept);
+}
+
+/**
  * The order a row's writes apply in (see `LocalWrite`): queued writes in
  * queue order, and each write outside the queue after the earlier writes
  * outside the queue and after every queued write applied before it (those
- * existed when it was made). It also goes after every restored queued
- * write, but not past the first queued write this store applied later for
- * the first time (that write was made after it).
+ * existed when it was made), or sorting before one that did and has left.
+ * It also goes after every stored queued write, but not past the first
+ * queued write made in this tab after it (`local` and applied later).
  */
 function arrange(ws: LocalWrite[]): LocalWrite[] {
   const queued = ws.filter((w) => w.queued).sort(writeOrder);
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
   if (unqueued.length === 0) return queued;
   // How many queued writes go before each write outside the queue: past
-  // every one applied before it; past every restored one, but not past
-  // the first one applied after it.
+  // every one applied before it; past every stored one, but not past the
+  // first one made in this tab after it.
   let afterRestored = 0;
   queued.forEach((q, i) => {
-    if (q.restored) afterRestored = i + 1;
+    if (q.source === "stored") afterRestored = i + 1;
   });
-  const bySeq = queued.map((q, i) => ({ seq: q.seq, i, restored: q.restored })).sort((a, b) => a.seq - b.seq);
-  const notRestored = bySeq.filter((q) => !q.restored);
+  const bySeq = queued.map((q, i) => ({ seq: q.seq, i, source: q.source })).sort((a, b) => a.seq - b.seq);
+  const localLater = bySeq.filter((q) => q.source === "local");
   // Largest position among the first k queued writes by seq; smallest
-  // among the writes from k on that are not restored.
+  // among the local writes from k on.
   const maxUpTo: number[] = [];
   bySeq.forEach((q, k) => maxUpTo.push(Math.max(q.i, k > 0 ? maxUpTo[k - 1]! : -1)));
-  const minFrom: number[] = new Array(notRestored.length);
-  for (let k = notRestored.length - 1; k >= 0; k--) {
-    minFrom[k] = Math.min(notRestored[k]!.i, k + 1 < notRestored.length ? minFrom[k + 1]! : queued.length);
+  const minFrom: number[] = new Array(localLater.length);
+  for (let k = localLater.length - 1; k >= 0; k--) {
+    minFrom[k] = Math.min(localLater[k]!.i, k + 1 < localLater.length ? minFrom[k + 1]! : queued.length);
   }
   const before = unqueued.map((u) => {
     const applied = countBelow(bySeq, u.seq);
-    const later = countBelow(notRestored, u.seq);
-    const appliedBefore = applied > 0 ? maxUpTo[applied - 1]! + 1 : 0;
-    const bound = later < notRestored.length ? minFrom[later]! : queued.length;
+    const later = countBelow(localLater, u.seq);
+    const appliedBefore = Math.max(applied > 0 ? maxUpTo[applied - 1]! + 1 : 0, u.departed ? sortBefore(queued, u.departed) : 0);
+    const bound = later < localLater.length ? minFrom[later]! : queued.length;
     return Math.max(appliedBefore, Math.min(afterRestored, bound));
   });
   const out: LocalWrite[] = [];
