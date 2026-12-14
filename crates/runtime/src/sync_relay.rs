@@ -476,6 +476,8 @@ fn run_shipper(
     // push: the relay refuses pushes from a lower run once a higher one
     // pushed, so a stopped server's late batch cannot replace this one.
     let mut run = RunNumber::Unclaimed;
+    // When a run request last failed: the next waits HEAD_RETRY.
+    let mut run_failed_at: Option<Instant> = None;
     let push_body = |events: &[ChangeEvent], head: u64, run: RunNumber| {
         serde_json::json!({
             "app": cfg.app,
@@ -547,12 +549,23 @@ fn run_shipper(
             manifest_sent_at = Instant::now();
         }
         let needs_run = matches!(log_epoch.get(), Some(Some(_)));
+        // A closed sink takes no run number: its server has stopped, and a
+        // number taken after the next server's would replace that server.
         if manifest_ok
             && needs_run
             && run == RunNumber::Unclaimed
             && (!batch.is_empty() || report_due)
+            && run_failed_at.is_none_or(|at| at.elapsed() >= HEAD_RETRY)
+            && !closed.load(Ordering::SeqCst)
         {
-            run = claim_run(&agent, &cfg, log_epoch.get().cloned().flatten());
+            let claimed = claim_run(&agent, &cfg, log_epoch.get().cloned().flatten());
+            if closed.load(Ordering::SeqCst) {
+                // Closed while the request ran: the number is not used.
+            } else if claimed == RunNumber::Unclaimed {
+                run_failed_at = Some(Instant::now());
+            } else {
+                run = claimed;
+            }
         }
         // Nothing goes out before the manifest, or before the run number
         // when one is needed.
@@ -1499,6 +1512,125 @@ mod tests {
         assert!(
             lines.iter().all(|line| !line.contains("/sync/manifest")),
             "a closed sink sent a manifest: {lines:?}"
+        );
+    }
+
+    /// A sink that closes while its run request is out does not use the
+    /// number: a push with it could replace the server that started next.
+    #[test]
+    fn a_sink_closed_during_its_run_request_sends_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        static SINK: std::sync::OnceLock<Arc<SyncRelaySink>> = std::sync::OnceLock::new();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/run") {
+                // The server stops while the request is out.
+                SINK.get().expect("sink").close();
+            }
+            200
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "closed-run".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"closed-run"}}"#.into(), |_| {
+                Ok(())
+            });
+        let _ = SINK.set(Arc::clone(&sink));
+        sink.attach_log(Some("boot-a"), 0);
+        let first = expect_requests(&captured, 2);
+        assert!(first[1].0.contains("/sync/run"), "{first:?}");
+        let later = expect_requests_for(&captured, Duration::from_millis(400));
+        assert!(later.is_empty(), "requests after the close: {later:?}");
+    }
+
+    /// A sink closed with events still queued requests no run number for
+    /// them: they are dropped.
+    #[test]
+    fn a_closed_sink_requests_no_run_number() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        static SINK: std::sync::OnceLock<Arc<SyncRelaySink>> = std::sync::OnceLock::new();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/manifest") {
+                // The server takes a write and stops while the manifest is out.
+                let sink = SINK.get().expect("sink");
+                sink.attach_log(Some("boot-a"), 0);
+                sink.push(&numbered_event(1));
+                sink.close();
+            }
+            200
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "closed-first".into(),
+        };
+        let sink = SyncRelaySink::start(
+            cfg,
+            r#"{"manifest":{"name":"closed-first"}}"#.into(),
+            |_| Ok(()),
+        );
+        let _ = SINK.set(Arc::clone(&sink));
+        let first = expect_requests(&captured, 1);
+        assert!(first[0].0.contains("/sync/manifest"), "{first:?}");
+        let later = expect_requests_for(&captured, Duration::from_millis(400));
+        assert!(later.is_empty(), "requests after the close: {later:?}");
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 1);
+    }
+
+    /// A failed run request is tried again after HEAD_RETRY, not on every
+    /// pass of the loop.
+    #[test]
+    fn a_failed_run_request_waits_before_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured =
+            capture_requests(
+                listener,
+                |line| {
+                    if line.contains("/sync/run") {
+                        503
+                    } else {
+                        200
+                    }
+                },
+            );
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "run-down".into(),
+        };
+        let sink =
+            SyncRelaySink::start(
+                cfg,
+                r#"{"manifest":{"name":"run-down"}}"#.into(),
+                |_| Ok(()),
+            );
+        sink.attach_log(Some("boot-a"), 0);
+        // Events wake the loop every few milliseconds.
+        let wait = HEAD_RETRY * 6;
+        let started = Instant::now();
+        let mut seq = 0;
+        while started.elapsed() < wait {
+            seq += 1;
+            sink.push(&numbered_event(seq));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let requests = expect_requests_for(&captured, Duration::from_millis(100));
+        let runs = requests
+            .iter()
+            .filter(|(line, _)| line.contains("/sync/run"))
+            .count();
+        let most = (wait.as_millis() / HEAD_RETRY.as_millis()) as usize + 2;
+        assert!(runs >= 2 && runs <= most, "{runs} run requests in {wait:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|(line, _)| !line.contains("/sync/push")),
+            "no push without a run number"
         );
     }
 
