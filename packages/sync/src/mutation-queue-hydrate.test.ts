@@ -1756,3 +1756,12 @@ test("the queue reports which entries came from the stored queue", async () => {
   expect(queue.fromStoredQueue("s")).toBe(true);
   expect(queue.fromStoredQueue("f")).toBe(false);
 });
+
+test("a mirror read marks every entry it returned as from the stored queue", async () => {
+  const queue = new MutationQueue(fixedStore([]));
+  await queue.hydrate();
+  queue.add({ ...change("s"), op_id: "s" }, undefined, undefined, undefined, 1, undefined, 1);
+  await queue.detachPersistence();
+  queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 1 }]);
+  expect(queue.fromStoredQueue("s")).toBe(true);
+});

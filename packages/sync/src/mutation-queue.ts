@@ -234,7 +234,7 @@ export class MutationQueue {
   /** A wipe was asked for: the next save deletes every stored entry
    *  that is not queued. */
   private wipePending = false;
-  /** Ids the last read of the stored queue returned. */
+  /** Ids the last read or mirror of the stored queue returned. */
   private lastRead = new Set<string>();
   /** Outcomes another writer stored for writes pending here, keyed by
    *  the live entry, until the engine applies them: a save writes these
@@ -613,6 +613,7 @@ export class MutationQueue {
    * queue holds keep their state.
    */
   mirror(entries: PendingMutation[]): void {
+    this.lastRead = new Set(entries.map((m) => m.id));
     let added = false;
     let moved = false;
     for (const { entry, at } of storedOrder(entries, (id) => this.queue.get(id)?.queuedAt)) {
@@ -689,8 +690,8 @@ export class MutationQueue {
   }
 
   /** `mirror()` added this entry: another tab stored it. */
-  /** The entry came from the stored queue: the last read returned it, or
-   *  it is a mirrored copy. */
+  /** The entry came from the stored queue: the last read or mirror
+   *  returned it, or it is a mirrored copy. */
   fromStoredQueue(id: string): boolean {
     return this.lastRead.has(id) || this.mirrored.has(id);
   }

@@ -297,7 +297,7 @@ public final class LocalStore: @unchecked Sendable {
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool, near: Double? = nil) {
         // Applied again without a valid time: it keeps the time it got.
         let queuedAt = MutationQueue.validTime(queuedAt)
-        let held = queuedAt == nil ? writes[change.entity]?[change.row_id]?.first { $0.opId == opId }?.at : nil
+        let held = queuedAt == nil ? heldAtLocked(change.entity, change.row_id, opId: opId) : nil
         let fallback = restored
             ? MutationQueue.advance(lastAt)
             : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
@@ -319,21 +319,34 @@ public final class LocalStore: @unchecked Sendable {
     /// a valid time takes one from the writes around it in `mutations`.
     /// Mirrors the TS `applyPendingWrites`.
     public func applyPendingWrites(_ mutations: [PendingMutation], restored: (PendingMutation) -> Bool) {
-        let times = Self.batchTimes(mutations)
+        // Called before the lock: the closure may read the store.
+        let flags = mutations.map(restored)
         mutate {
+            let known = mutations.map { m in
+                MutationQueue.validTime(m.queuedAt) ?? heldAtLocked(m.change.entity, m.change.row_id, opId: m.id)
+            }
+            let times = Self.batchTimes(known)
             for (i, m) in mutations.enumerated() {
-                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: restored(m), near: times[i])
+                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: flags[i], near: times[i])
             }
         }
     }
 
-    /// Times for the writes of one batch: a write's valid `queuedAt`, else
-    /// one from its neighbours in the batch. A run of writes without one
-    /// goes on the doubles right below the next timed write when they are
-    /// after the timed write before it, else 1 µs apart after that one. A
-    /// batch with no timed write gives none. Mirrors the TS `batchTimes`.
-    static func batchTimes(_ mutations: [PendingMutation]) -> [Double?] {
-        var out = mutations.map { MutationQueue.validTime($0.queuedAt) }
+    /// The time the store gave a write when it was applied before, if it
+    /// was. Caller holds the lock.
+    private func heldAtLocked(_ entity: String, _ id: String, opId: String) -> Double? {
+        writes[entity]?[id]?.first { $0.opId == opId }?.at
+    }
+
+    /// Times for the writes of one batch, from the times known for them (a
+    /// valid `queuedAt`, or the time the store gave the write before): a
+    /// write without one takes one from its neighbours. A run of writes
+    /// without one goes on the doubles right below the next known time when
+    /// they are after the known time before it, else 1 µs apart after that
+    /// one. A batch with no known time gives none. Mirrors the TS
+    /// `batchTimes`.
+    static func batchTimes(_ known: [Double?]) -> [Double?] {
+        var out = known
         var i = 0
         while i < out.count {
             if out[i] != nil {
@@ -344,10 +357,13 @@ public final class LocalStore: @unchecked Sendable {
             while end < out.count, out[end] == nil { end += 1 }
             let before = i > 0 ? out[i - 1] : nil
             let after = end < out.count ? out[end] : nil
-            var below: [Double] = []
+            var below = [Double](repeating: 0, count: end - i)
             if let after {
                 var t = after
-                for _ in i..<end { t = t.nextDown; below.insert(t, at: 0) }
+                for k in stride(from: end - 1, through: i, by: -1) {
+                    t = t.nextDown
+                    below[k - i] = t
+                }
             }
             if after != nil, before == nil || below[0] > before! {
                 for k in i..<end { out[k] = below[k - i] }

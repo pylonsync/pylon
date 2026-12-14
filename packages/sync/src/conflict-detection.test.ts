@@ -992,6 +992,39 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "forwarded" });
   });
 
+  test("a batch uses the times the store gave writes before", () => {
+    const store = new LocalStore();
+    const other1 = { id: "op_o1", change: { entity: "Note", row_id: "o1", kind: "insert" as const, data: { id: "o1" } }, queuedAt: 1 };
+    const other2 = { id: "op_o2", change: { entity: "Note", row_id: "o2", kind: "insert" as const, data: { id: "o2" } }, queuedAt: 10 };
+    const insert = { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } };
+    store.applyPendingWrites([other1, insert, other2], true);
+    store.dropWrite("Note", "o2", "op_o2");
+    store.applyPendingWrites(
+      [other1, insert, { id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" as const } }],
+      true,
+    );
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("a batch works out restored flags before it changes the store", () => {
+    const store = new LocalStore();
+    const seen: Array<unknown> = [];
+    const first = { id: "op_1", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } }, queuedAt: 1 };
+    const second = { id: "op_2", change: { entity: "Note", row_id: "n2", kind: "insert" as const, data: { id: "n2" } }, queuedAt: 2 };
+    store.applyPendingWrites([first, second], () => {
+      seen.push(store.get("Note", "n1"));
+      return true;
+    });
+    expect(seen).toEqual([null, null]);
+    expect(() =>
+      store.applyPendingWrites([{ ...first, id: "op_3", change: { ...first.change, row_id: "n3", data: { id: "n3" } } }, second], (m) => {
+        if (m.id === "op_2") throw new Error("boom");
+        return true;
+      }),
+    ).toThrow("boom");
+    expect(store.get("Note", "n3")).toBeNull();
+  });
+
   test("untimed restored writes take their times from the batch", () => {
     const store = new LocalStore();
     store.applyPendingWrite({ id: "op_x", change: { entity: "Note", row_id: "other", kind: "insert", data: { id: "other" } }, queuedAt: 100 }, true);
