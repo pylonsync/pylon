@@ -503,12 +503,16 @@ export class MutationQueue {
         // next save deletes it.
         if (!current && (this.dirty.has(m.id) || this.wipePending)) continue;
         // Only another writer can have settled a write pending here.
-        if (current?.status === "pending" && m.status !== "pending") settled.push(m);
+        const settledThere = current?.status === "pending" && m.status !== "pending";
+        if (settledThere) settled.push(m);
         const entry = current ?? m;
         // A stored copy with no live entry is the one kept, so its
         // creation time is checked; a live entry's was checked when added.
         const cleaned = !current && dropInvalidCreatedAt(m);
-        if (m.queuedAt !== at || cleaned) this.dirty.set(m.id, ++this.changeCount);
+        // A write settled by another writer is saved when its outcome is
+        // applied here; saving the pending copy first would replace the
+        // stored outcome.
+        if (!settledThere && (m.queuedAt !== at || cleaned)) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -1272,15 +1276,12 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
     let times = next === undefined ? stepped : fitBelow(stepped, latest, next);
-    // No room below `next`: the run shares its time when op id order keeps
-    // the stored order (equal times order by op id).
-    if (
-      next !== undefined &&
-      times.at(-1)! >= next &&
-      (latest === undefined || next >= latest) &&
-      ties.keepsOrder(run, end, next)
-    ) {
-      times = run.map(() => next);
+    // No room below `next`: the run shares the time before it or the
+    // next one when op id order keeps the stored order (equal times order
+    // by op id).
+    if (next !== undefined && times.at(-1)! >= next && (latest === undefined || next >= latest)) {
+      const shared = [latest, next].find((t) => t !== undefined && ties.keepsOrder(run, end, t));
+      if (shared !== undefined) times = run.map(() => shared);
     }
     run.forEach((m, k) => {
       out.push(times[k]!);

@@ -1568,3 +1568,25 @@ test("placing untimed writes between many equal times stays fast", async () => {
   expect(pending.map((m) => m.id)).toEqual(Array.from({ length: 40_001 }, (_, k) => id(k)));
   expect(pending.every((m) => m.queuedAt === 1000)).toBe(true);
 });
+
+test("an untimed write between adjacent times can share the earlier one", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: t });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending" });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: t + 2 ** -12 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "z", "b"]);
+});
+
+test("a time repair does not save a pending copy over a stored outcome", async () => {
+  const disk = mapStore();
+  disk.stored.set("s", { id: "s", change: change("s"), status: "failed", queuedAt: Number.NaN });
+  const queue = new MutationQueue(disk.store);
+  queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 5 }]);
+  const settled = await queue.hydrate();
+  await queue.saved();
+  expect(settled.map((m) => m.id)).toEqual(["s"]);
+  expect(disk.stored.get("s")!.status).toBe("failed");
+});

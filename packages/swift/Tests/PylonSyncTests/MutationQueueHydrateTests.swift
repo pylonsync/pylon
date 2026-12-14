@@ -795,7 +795,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     /// times, and get distinct, finite times in that order. Ids sort
     /// against stored order.
     func testStoredOrderSurvivesTiesAndMissingTimes() async throws {
-        for times: [Double?] in [[7, nil, 7], [nil, nil, 0], [nil, .nan, 5], [nil, -1], [1_800_000_000_000, nil, nil, 1_800_000_000_000.001]] {
+        for times: [Double?] in [[7, nil, 7], [nil, nil, 0], [nil, .nan, 5], [nil, -1], [1_800_000_000_000, nil, 1_800_000_000_000 + 0.000244140625], [1_800_000_000_000, nil, nil, 1_800_000_000_000.001]] {
             let read = await readBack(times)
             let ids = read.map(\.id)
             XCTAssertEqual(ids, ids.sorted(by: >), "stored order for \(times)")
