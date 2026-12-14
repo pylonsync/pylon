@@ -159,6 +159,11 @@ public actor MutationQueue {
     /// replaces what is stored.
     /// The last queue time this queue gave out or read.
     private var lastQueuedAt: Double = 0
+    /// Ids the last read of the stored queue returned.
+    private var lastRead: Set<String> = []
+
+    /// Ids of the entries that came from the stored queue in the last read.
+    public func storedIds() -> Set<String> { lastRead }
 
     public init(persistence: MutationQueuePersistence? = nil) {
         self.persistence = persistence
@@ -254,6 +259,7 @@ public actor MutationQueue {
             return
         }
         let stored = Set(loaded.map(\.id))
+        lastRead = stored
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
         // Stored entries come from earlier runs; they go first, in queue

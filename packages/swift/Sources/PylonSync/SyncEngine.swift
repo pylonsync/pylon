@@ -419,8 +419,10 @@ public actor SyncEngine {
                 await mutations.hydrate()
                 // Disk holds server rows only: show the queued writes over
                 // them, in queue order. The stored ones were made before
-                // this run's writes.
-                store.applyPendingWrites(await mutations.pending(), restored: true)
+                // this run's writes; writes made during the read are not
+                // restored ones.
+                let storedIds = await mutations.storedIds()
+                store.applyPendingWrites(await mutations.pending(), restored: { storedIds.contains($0.id) })
                 queueStored = true
                 persistenceLoaded = true
             } catch {

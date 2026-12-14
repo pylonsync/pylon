@@ -490,6 +490,35 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "a batch marks only the writes from the stored queue as
+    /// restored".
+    func testABatchMarksOnlyStoredWritesAsRestored() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")]), queuedAt: 1)
+        store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        var stored = PendingMutation(id: "op_s", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("stored")]))
+        stored.queuedAt = 2
+        var forwarded = PendingMutation(id: "op_f", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("forwarded")]))
+        forwarded.queuedAt = 3
+        store.applyPendingWrites([stored, forwarded], restored: { $0.id == "op_s" })
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("forwarded"))
+    }
+
+    /// Parity with "untimed restored writes take their times from the
+    /// batch".
+    func testUntimedRestoredWritesTakeTheirTimesFromTheBatch() {
+        let store = LocalStore()
+        var other = PendingMutation(id: "op_x", change: ClientChange(entity: "Note", row_id: "other", kind: .insert, data: [:]))
+        other.queuedAt = 100
+        store.applyPendingWrites([other], restored: true)
+        var insert = PendingMutation(id: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        insert.queuedAt = nil
+        var delete = PendingMutation(id: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        delete.queuedAt = 10
+        store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "a restored batch applied twice keeps the times it gave
     /// untimed writes".
     func testARestoredBatchAppliedTwiceKeepsItsTimes() {

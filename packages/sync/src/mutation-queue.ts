@@ -234,6 +234,8 @@ export class MutationQueue {
   /** A wipe was asked for: the next save deletes every stored entry
    *  that is not queued. */
   private wipePending = false;
+  /** Ids the last read of the stored queue returned. */
+  private lastRead = new Set<string>();
   /** Outcomes another writer stored for writes pending here, keyed by
    *  the live entry, until the engine applies them: a save writes these
    *  in place of the pending copy, so storage keeps the outcome. An entry
@@ -343,6 +345,7 @@ export class MutationQueue {
     this.wipePending = false;
     // Outcomes from this backend's read; the next read finds its own.
     this.storedOutcomes = new WeakMap();
+    this.lastRead = new Set();
     // The next writer may store any of these.
     this.local.clear();
     this.saveFailures = 0;
@@ -503,6 +506,7 @@ export class MutationQueue {
       const ordered = storedOrder(loaded, (id) => live.get(id)?.queuedAt);
       this.storedOutcomes = new WeakMap();
       const storedIds = new Set(ordered.map(({ entry }) => entry.id));
+      this.lastRead = storedIds;
       const merged: Array<{ entry: PendingMutation; at: number }> = [];
       let latest = 0;
       for (const { entry: m, at } of ordered) {
@@ -685,7 +689,13 @@ export class MutationQueue {
   }
 
   /** `mirror()` added this entry: another tab stored it. */
-  isMirrored(id: string): boolean {
+  /** The entry came from the stored queue: the last read returned it, or
+   *  it is a mirrored copy. */
+  fromStoredQueue(id: string): boolean {
+    return this.lastRead.has(id) || this.mirrored.has(id);
+  }
+
+    isMirrored(id: string): boolean {
     return this.mirrored.has(id);
   }
 
@@ -1376,17 +1386,37 @@ class TieIndex {
   }
 
   /**
-   * Times for the run `ids` that keep its stored order: a prefix takes
-   * `latest` and the rest `next`. Null when no split does.
+   * Times for the run `ids` that keep its stored order: the longest prefix
+   * that can take `latest`, the longest suffix that can take `next`, and
+   * the entries between them the doubles right below `next`. Null when
+   * those are not all above `latest`.
    */
   share(ids: string[], from: number, latest: number | undefined, next: number): number[] | null {
+    const n = ids.length;
     const k = this.suffixFrom(ids, 0, from, next);
     if (k === 0) return ids.map(() => next);
-    if (latest === undefined || latest === next) return null;
-    // ids[0..k) take `latest`: they must sort after the entries given it
-    // and before the stored ones from `from` on.
-    if (this.suffixFrom(ids.slice(0, k), 0, from, latest) !== 0) return null;
-    return ids.map((_, i) => (i < k ? latest : next));
+    const p = latest === undefined || latest === next ? 0 : this.prefixTo(ids, k, from, latest);
+    const middle: number[] = [];
+    let t = next;
+    for (let i = k - 1; i >= p; i--) middle[i - p] = t = nextDown(t);
+    if (middle.length > 0 && latest !== undefined && !(middle[0]! > latest)) return null;
+    return [...ids.slice(0, p).map(() => latest!), ...middle, ...ids.slice(k).map(() => next)];
+  }
+
+  /** The largest `p <= limit` where `ids[0..p)` can all take the time `at`
+   *  (see `suffixFrom`). */
+  private prefixTo(ids: string[], limit: number, from: number, at: number): number {
+    const above = this.highest.get(at);
+    const below = this.lowestFrom(at, from);
+    let p = 0;
+    while (
+      p < limit &&
+      (p === 0 ? above === undefined || ids[0]! > above : ids[p - 1]! < ids[p]!) &&
+      (below === undefined || ids[p]! < below)
+    ) {
+      p += 1;
+    }
+    return p;
   }
 
   /** The lowest id among the stored entries with time `at` from index

@@ -1121,10 +1121,10 @@ export class SyncEngine {
   }
 
   /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`).
-   *  `restored`: they come from the stored queue. */
+   *  `restored`: they come from the stored queue (for all, or per write). */
   private reapplyPendingWrites(
     pending: PendingMutation[] = this.mutations.pending(),
-    restored = false,
+    restored: boolean | ((m: PendingMutation) => boolean) = false,
   ): void {
     this.store.applyPendingWrites(pending, restored);
   }
@@ -1433,7 +1433,7 @@ export class SyncEngine {
       if (this.queueStorage) {
         try {
           this.mutations.mirror(await this.queueStorage.loadAll());
-          this.reapplyPendingWrites(this.mutations.pending(), true);
+          this.reapplyPendingWrites(this.mutations.pending(), (m) => this.mutations.fromStoredQueue(m.id));
           shown = true;
         } catch {
           // The stored writes show once the leader's pushes apply.
@@ -2025,7 +2025,8 @@ export class SyncEngine {
     this.settleStoredOutcomes(settled);
     if (this.mutations.storageRead()) {
       this.releaseDroppedCopies(this.mutations.takeDroppedCopies());
-      this.reapplyPendingWrites(this.mutations.pending(), true);
+      // Writes forwarded or made during the read are not restored ones.
+      this.reapplyPendingWrites(this.mutations.pending(), (m) => this.mutations.fromStoredQueue(m.id));
     } else if (replicaLoaded) {
       // A failed read added nothing. This tab's own writes go back over
       // the rows just loaded from the replica; the held copies are not

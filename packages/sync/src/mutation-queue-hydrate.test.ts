@@ -1723,3 +1723,36 @@ test("the untimed writes that can share the next time stay after live writes", a
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "z", "b", "c", "d", "e", "f", "g"]);
 });
+
+test("untimed writes use the times between their neighbours", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  const u = 2 ** -12;
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: t });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending" });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending" });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: t + 2 * u });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "z", "y", "b"]);
+});
+
+test("the queue reports which entries came from the stored queue", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const store: MutationQueuePersistence = {
+    loadAll: async () => {
+      await gate;
+      return [{ id: "s", change: change("s"), status: "pending", queuedAt: 1 }];
+    },
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  const reading = queue.hydrate();
+  queue.add({ ...change("f"), op_id: "f" }, undefined, undefined, undefined, 2, undefined, 2);
+  release();
+  await reading;
+  expect(queue.fromStoredQueue("s")).toBe(true);
+  expect(queue.fromStoredQueue("f")).toBe(false);
+});

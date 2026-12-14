@@ -982,6 +982,29 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("a batch marks only the writes from the stored queue as restored", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    const stored = { id: "op_s", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { title: "stored" } }, queuedAt: 2 };
+    const forwarded = { id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { title: "forwarded" } }, queuedAt: 3 };
+    store.applyPendingWrites([stored, forwarded], (m) => m.id === "op_s");
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "forwarded" });
+  });
+
+  test("untimed restored writes take their times from the batch", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_x", change: { entity: "Note", row_id: "other", kind: "insert", data: { id: "other" } }, queuedAt: 100 }, true);
+    store.applyPendingWrites(
+      [
+        { id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" } } },
+        { id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: 10 },
+      ],
+      true,
+    );
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("a read of the stored queue applies its writes in queue order", async () => {
     const stored = new Map<string, PendingMutation>();
     const persistence: MutationQueuePersistence = {

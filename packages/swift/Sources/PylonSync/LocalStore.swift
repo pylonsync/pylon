@@ -294,7 +294,7 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
+    private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool, near: Double? = nil) {
         // Applied again without a valid time: it keeps the time it got.
         let queuedAt = MutationQueue.validTime(queuedAt)
         let held = queuedAt == nil ? writes[change.entity]?[change.row_id]?.first { $0.opId == opId }?.at : nil
@@ -303,7 +303,7 @@ public final class LocalStore: @unchecked Sendable {
             : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
         addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
             opId: opId,
-            at: queuedAt ?? held ?? fallback,
+            at: queuedAt ?? held ?? near ?? fallback,
             restored: restored, kind: change.kind,
             data: change.data, queued: true, ackedSeq: nil))
     }
@@ -312,11 +312,54 @@ public final class LocalStore: @unchecked Sendable {
     /// notification after all of them: readers never see a row with part
     /// of the queue applied. Mirrors the TS `applyPendingWrites`.
     public func applyPendingWrites(_ mutations: [PendingMutation], restored: Bool = false) {
+        applyPendingWrites(mutations, restored: { _ in restored })
+    }
+
+    /// `applyPendingWrites` with `restored` said per write. A write without
+    /// a valid time takes one from the writes around it in `mutations`.
+    /// Mirrors the TS `applyPendingWrites`.
+    public func applyPendingWrites(_ mutations: [PendingMutation], restored: (PendingMutation) -> Bool) {
+        let times = Self.batchTimes(mutations)
         mutate {
-            for m in mutations {
-                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: restored)
+            for (i, m) in mutations.enumerated() {
+                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: restored(m), near: times[i])
             }
         }
+    }
+
+    /// Times for the writes of one batch: a write's valid `queuedAt`, else
+    /// one from its neighbours in the batch. A run of writes without one
+    /// goes on the doubles right below the next timed write when they are
+    /// after the timed write before it, else 1 µs apart after that one. A
+    /// batch with no timed write gives none. Mirrors the TS `batchTimes`.
+    static func batchTimes(_ mutations: [PendingMutation]) -> [Double?] {
+        var out = mutations.map { MutationQueue.validTime($0.queuedAt) }
+        var i = 0
+        while i < out.count {
+            if out[i] != nil {
+                i += 1
+                continue
+            }
+            var end = i
+            while end < out.count, out[end] == nil { end += 1 }
+            let before = i > 0 ? out[i - 1] : nil
+            let after = end < out.count ? out[end] : nil
+            var below: [Double] = []
+            if let after {
+                var t = after
+                for _ in i..<end { t = t.nextDown; below.insert(t, at: 0) }
+            }
+            if after != nil, before == nil || below[0] > before! {
+                for k in i..<end { out[k] = below[k - i] }
+            } else if var t = before {
+                for k in i..<end {
+                    t = MutationQueue.advance(t)
+                    out[k] = t
+                }
+            }
+            i = end
+        }
+        return out
     }
 
     /// Stop showing a write: the server rejected it, or it left the queue
