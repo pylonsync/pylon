@@ -177,6 +177,8 @@ struct Run {
 
 /// What to wait for before the next pass.
 enum Wait {
+    /// Nothing: the dispatcher is stopping.
+    Stop,
     /// The next wake.
     Wake,
     /// A wake, or the end of a missing number's grace.
@@ -198,6 +200,7 @@ impl Run {
                 self.pass(&log)
             };
             let woke = match wait {
+                Wait::Stop => return,
                 Wait::Wake => woken.recv().map_err(|_| ()),
                 Wait::Until(at) => {
                     match woken.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -217,6 +220,10 @@ impl Run {
     /// number once its grace has ended.
     fn pass(&mut self, log: &ChangeLog) -> Wait {
         loop {
+            // Writes elsewhere can keep a fill going page after page.
+            if self.stopped.load(Ordering::SeqCst) {
+                return Wait::Stop;
+            }
             let run = log.ring_run_after(self.through, PAGE);
             let full = run.events.len() == PAGE;
             if !run.events.is_empty() {
@@ -243,11 +250,15 @@ impl Run {
             }
             match log.fill_after(self.through, PAGE) {
                 Fill::Run(events) => {
+                    let full = events.len() == PAGE;
                     self.deliver(&events);
                     self.gap_closed();
-                    // The durable log has the rest too: read the next
-                    // page now, with no new grace.
-                    self.next_try = Some(Instant::now());
+                    // A full page: the durable log may have the rest, so
+                    // read the next page now. A shorter page stopped at a
+                    // new missing number, which gets its own grace.
+                    if full {
+                        self.next_try = Some(Instant::now());
+                    }
                 }
                 Fill::Failed(error) => {
                     tracing::warn!(
@@ -702,6 +713,69 @@ mod tests {
         seen.wait_for(|s| s.len() >= 600);
         assert_eq!(seen.events(), (1..=600).collect::<Vec<_>>());
         dispatcher.stop();
+    }
+
+    #[test]
+    fn a_missing_number_after_a_fill_gets_its_grace() {
+        let store = Arc::new(Store::default());
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(300));
+        commit(&log, &store, 1);
+        // 2 and 3 never reach the ring. 4 commits and publishes late; 5
+        // is on time. The fill reads 2 and 3 and stops at 4.
+        store.write(2);
+        store.write(3);
+        commit(&log, &store, 5);
+        seen.wait_for(|s| s.len() == 3);
+        assert_eq!(store.reads(), 1);
+        std::thread::sleep(Duration::from_millis(50));
+        commit(&log, &store, 4);
+        seen.wait_for(|s| s.len() == 5);
+        assert_eq!(seen.events(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(store.reads(), 1, "4 arrived inside its grace");
+        assert!(!seen.seen().contains(&Seen::Invalidated));
+        dispatcher.stop();
+    }
+
+    /// A shared log that gains two pages of events from other servers on
+    /// every read.
+    #[derive(Debug, Default)]
+    struct Growing {
+        head: std::sync::atomic::AtomicU64,
+    }
+
+    impl ChangeLogStore for Growing {
+        fn load_recent(&self, _limit: usize, _max_bytes: usize) -> Vec<ChangeEvent> {
+            Vec::new()
+        }
+        fn pull_range(&self, since: u64, limit: usize) -> Result<Vec<ChangeEvent>, StoreReadError> {
+            // Two pages more than were read: delivery never catches up.
+            self.head.fetch_add(2 * PAGE as u64, Ordering::SeqCst);
+            Ok((since + 1..=since + limit as u64).map(event).collect())
+        }
+        fn head(&self) -> pylon_sync::StoreHead {
+            pylon_sync::StoreHead::At(self.head.load(Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn stop_ends_a_fill_that_never_catches_up() {
+        let store = Arc::new(Growing::default());
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1));
+        log.append_peer(event(2));
+        seen.wait_for(|s| s.len() > 2 * PAGE);
+        let (done, stopped) = mpsc::channel();
+        std::thread::spawn(move || {
+            dispatcher.stop();
+            let _ = done.send(());
+        });
+        assert!(
+            stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "stop did not return"
+        );
     }
 
     #[test]
