@@ -10,7 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
-import { advance, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
+import { advance, LOWEST_TIME, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -1402,12 +1402,13 @@ class TieIndex {
     const ids = run.map((m) => m.id);
     const n = ids.length;
     // The lowest time each entry can take: as below, without creation
-    // times or bounds, and the next double instead of 1 µs.
+    // times or bounds, from the lowest valid time, and the next double
+    // instead of 1 µs.
     const bounds: Array<number | undefined> = new Array(n);
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < n; k++) {
-      const t = this.next(previous, previousId, ids[k]!, undefined, floors[k], undefined, nextUp);
+      const t = this.next(previous, previousId, ids[k]!, undefined, floors[k], undefined, nextUp, LOWEST_TIME);
       if (t === null) return null;
       bounds[k] = boundOf(k, t);
       previous = t;
@@ -1434,7 +1435,7 @@ class TieIndex {
     previous = latest;
     previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < n; k++) {
-      const at = this.next(previous, previousId, ids[k]!, run[k]!.createdAt, floors[k], highest[k], advance);
+      const at = this.next(previous, previousId, ids[k]!, run[k]!.createdAt, floors[k], highest[k], advance, 0);
       if (at === null) return null;
       out[k] = at;
       previous = at;
@@ -1446,7 +1447,8 @@ class TieIndex {
   /**
    * The time for entry `id` after `previous` (held by `previousId`): its
    * `created` time when after `previous`, else `previous` when op id
-   * order allows, else `step(previous)`; then above `floor`, at a free
+   * order allows, else `step(previous)`; without `previous`, its
+   * `created` time or `start`, whichever is later. Then above `floor`, at a free
    * time, and no more than `cap` (free, and it leaves room for the
    * rest). Null when that is not after `previous`.
    */
@@ -1458,10 +1460,11 @@ class TieIndex {
     floor: number | undefined,
     cap: number | undefined,
     step: (x: number) => number,
+    start: number,
   ): number | null {
     const shares = previous !== undefined && (previousId === undefined || id > previousId) && this.free(previous, id);
     let t: number;
-    if (previous === undefined) t = Math.max(0, created ?? 0);
+    if (previous === undefined) t = Math.max(start, created ?? start);
     else if (created !== undefined && created > previous) t = created;
     else t = shares ? previous : step(previous);
     if (floor !== undefined && t <= floor) t = nextUp(floor);

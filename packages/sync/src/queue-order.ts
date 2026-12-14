@@ -45,6 +45,9 @@ export function nextDown(x: number): number {
  */
 const VALID_WITHIN = 2 ** 52;
 
+/** The lowest valid queue time (`validTime`). */
+export const LOWEST_TIME = -VALID_WITHIN;
+
 /** `at` when it is a finite time within ±2^52 ms; any other value counts
  *  as missing. */
 export function validTime(at: number | undefined): number | undefined {

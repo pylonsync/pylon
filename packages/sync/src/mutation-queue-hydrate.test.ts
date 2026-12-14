@@ -1874,7 +1874,7 @@ test("legacy placement keeps its rules on random stored queues", async () => {
     return seed / 2 ** 31;
   };
   const e = Number.EPSILON;
-  const times = [1, 1 + e, 1 + 2 * e, 2, 3, 3.001, 1000];
+  const times = [-3, -Number.MIN_VALUE, 0, 1, 1 + e, 1 + 2 * e, 2, 3, 3.001, 1000];
   for (let round = 0; round < 300; round++) {
     const disk = mapStore();
     const n = 2 + Math.floor(random() * 7);
@@ -1980,6 +1980,17 @@ test("a legacy entry stays after a stored entry queued before it was created whe
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["c", "p", "d", "a", "b"]);
+});
+
+test("a legacy entry goes before a later stored entry at time zero or below", async () => {
+  for (const at of [0, -5]) {
+    const disk = mapStore();
+    disk.stored.set("z", { id: "z", change: change("z"), status: "pending" });
+    disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: at });
+    const queue = new MutationQueue(disk.store);
+    await queue.hydrate();
+    expect(queue.pending().map((m) => m.id)).toEqual(["z", "a"]);
+  }
 });
 
 test("a legacy entry above an earlier entry's floor still goes before the later entries it can", async () => {
