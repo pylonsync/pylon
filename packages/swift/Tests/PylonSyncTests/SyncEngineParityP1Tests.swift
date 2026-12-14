@@ -504,46 +504,21 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("forwarded"))
     }
 
-    /// Parity with "untimed writes in a batch take their place in the batch" and
-    /// "a batch works out restored flags before it changes the store": the
-    /// check runs outside the store lock, so it may read the store.
-    func testABatchPlacesUntimedWritesAndChecksRestoredOutsideTheLock() {
+    /// Parity with "untimed queued writes order by when the store first
+    /// applied them". The restored check runs outside the store lock, so
+    /// it may read the store.
+    func testUntimedWritesOrderByFirstApplyAndChecksRunOutsideTheLock() {
         let store = LocalStore()
-        func write(_ id: String, _ row: String, _ kind: ChangeKind, _ at: Double?) -> PendingMutation {
-            var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: row, kind: kind, data: kind == .delete ? nil : [:]))
-            m.queuedAt = at
-            return m
-        }
-        let other1 = write("op_o1", "o1", .insert, 1)
-        let insert = write("op_i", "n1", .insert, nil)
-        store.applyPendingWrites([other1, insert, write("op_o2", "o2", .insert, 10)], restored: true)
-        store.dropWrite("Note", id: "o2", opId: "op_o2")
-        store.applyPendingWrites([other1, insert, write("op_d", "n1", .delete, nil)], restored: { _ in
-            _ = store.get("Note", id: "n1")
-            return true
-        })
-        XCTAssertNil(store.get("Note", id: "n1"))
-
-        let other = LocalStore()
-        let a = write("op_a", "o", .insert, nil)
-        let c = write("op_c", "n1", .delete, 10)
-        other.applyPendingWrites([a, c], restored: true)
-        other.applyPendingWrites([a, write("op_b", "n1", .insert, nil), c], restored: true)
-        XCTAssertNil(other.get("Note", id: "n1"))
-    }
-
-    /// Parity with "untimed restored writes take their times from the
-    /// batch".
-    func testUntimedRestoredWritesTakeTheirTimesFromTheBatch() {
-        let store = LocalStore()
-        var other = PendingMutation(id: "op_x", change: ClientChange(entity: "Note", row_id: "other", kind: .insert, data: [:]))
-        other.queuedAt = 100
-        store.applyPendingWrites([other], restored: true)
         var insert = PendingMutation(id: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
         insert.queuedAt = nil
         var delete = PendingMutation(id: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
-        delete.queuedAt = 10
+        delete.queuedAt = nil
         store.applyPendingWrites([insert, delete], restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+        store.applyPendingWrites([delete, insert], restored: { _ in
+            _ = store.get("Note", id: "n1")
+            return true
+        })
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 

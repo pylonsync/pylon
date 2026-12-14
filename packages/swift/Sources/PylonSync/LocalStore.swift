@@ -294,9 +294,11 @@ public final class LocalStore: @unchecked Sendable {
         }
     }
 
-    private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool, near: Double? = nil) {
-        // Applied again on its own without a valid time: it keeps the time
-        // it got.
+    /// A write without a valid queue time is ordered by when the store first
+    /// applied it, and keeps that time when applied again. The engines give
+    /// every queued write a time; this covers direct callers.
+    private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
+        // Applied again without a valid time: it keeps the time it got.
         let queuedAt = MutationQueue.validTime(queuedAt)
         let held = queuedAt == nil ? heldAtLocked(change.entity, change.row_id, opId: opId) : nil
         let fallback = restored
@@ -304,7 +306,7 @@ public final class LocalStore: @unchecked Sendable {
             : max(Date().timeIntervalSince1970 * 1000, MutationQueue.advance(lastAt))
         addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
             opId: opId,
-            at: queuedAt ?? near ?? held ?? fallback,
+            at: queuedAt ?? held ?? fallback,
             restored: restored, kind: change.kind,
             data: change.data, queued: true, ackedSeq: nil))
     }
@@ -316,18 +318,14 @@ public final class LocalStore: @unchecked Sendable {
         applyPendingWrites(mutations, restored: { _ in restored })
     }
 
-    /// `applyPendingWrites` with `restored` said per write. A write without
-    /// a valid time takes one from the writes around it in `mutations`,
-    /// also when the store applied it before: its place in the batch
-    /// decides.
+    /// `applyPendingWrites` with `restored` said per write.
     /// Mirrors the TS `applyPendingWrites`.
     public func applyPendingWrites(_ mutations: [PendingMutation], restored: (PendingMutation) -> Bool) {
         // Called before the lock: the closure may read the store.
         let flags = mutations.map(restored)
-        let times = Self.batchTimes(mutations.map { MutationQueue.validTime($0.queuedAt) })
         mutate {
             for (i, m) in mutations.enumerated() {
-                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: flags[i], near: times[i])
+                addQueuedLocked(opId: m.id, change: m.change, queuedAt: m.queuedAt, restored: flags[i])
             }
         }
     }
@@ -336,45 +334,6 @@ public final class LocalStore: @unchecked Sendable {
     /// was. Caller holds the lock.
     private func heldAtLocked(_ entity: String, _ id: String, opId: String) -> Double? {
         writes[entity]?[id]?.first { $0.opId == opId }?.at
-    }
-
-    /// Times for the writes of one batch, from their valid queue times: a
-    /// write without one takes one from its neighbours. A run of writes
-    /// without one goes on the doubles right below the next timed write
-    /// when they are after the timed write before it, else 1 µs apart after
-    /// that one. A batch with no timed write gives none. Mirrors the TS
-    /// `batchTimes`.
-    static func batchTimes(_ known: [Double?]) -> [Double?] {
-        var out = known
-        var i = 0
-        while i < out.count {
-            if out[i] != nil {
-                i += 1
-                continue
-            }
-            var end = i
-            while end < out.count, out[end] == nil { end += 1 }
-            let before = i > 0 ? out[i - 1] : nil
-            let after = end < out.count ? out[end] : nil
-            var below = [Double](repeating: 0, count: end - i)
-            if let after {
-                var t = after
-                for k in stride(from: end - 1, through: i, by: -1) {
-                    t = t.nextDown
-                    below[k - i] = t
-                }
-            }
-            if after != nil, before == nil || below[0] > before! {
-                for k in i..<end { out[k] = below[k - i] }
-            } else if var t = before {
-                for k in i..<end {
-                    t = MutationQueue.advance(t)
-                    out[k] = t
-                }
-            }
-            i = end
-        }
-        return out
     }
 
     /// Stop showing a write: the server rejected it, or it left the queue

@@ -992,27 +992,16 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "forwarded" });
   });
 
-  test("untimed writes in a batch take their place in the batch", () => {
+  test("untimed queued writes order by when the store first applied them", () => {
     const store = new LocalStore();
-    const other1 = { id: "op_o1", change: { entity: "Note", row_id: "o1", kind: "insert" as const, data: { id: "o1" } }, queuedAt: 1 };
-    const other2 = { id: "op_o2", change: { entity: "Note", row_id: "o2", kind: "insert" as const, data: { id: "o2" } }, queuedAt: 10 };
-    const insert = { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } };
-    store.applyPendingWrites([other1, insert, other2], true);
-    store.dropWrite("Note", "o2", "op_o2");
-    store.applyPendingWrites(
-      [other1, insert, { id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" as const } }],
-      true,
-    );
+    const insert = { id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } };
+    const del = { id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" as const } };
+    store.applyPendingWrites([insert, del], true);
     expect(store.get("Note", "n1")).toBeNull();
-    // A write applied before without a time and then batched with a new
-    // one before a timed delete stays before the delete.
-    const other = new LocalStore();
-    const a = { id: "op_a", change: { entity: "Note", row_id: "o", kind: "insert" as const, data: { id: "o" } } };
-    const c = { id: "op_c", change: { entity: "Note", row_id: "n1", kind: "delete" as const }, queuedAt: 10 };
-    const b = { id: "op_b", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1" } } };
-    other.applyPendingWrites([a, c], true);
-    other.applyPendingWrites([a, b, c], true);
-    expect(other.get("Note", "n1")).toBeNull();
+    // Applied again, in any batch, they keep their times.
+    store.applyPendingWrites([del, insert], true);
+    store.applyPendingWrite(insert, true);
+    expect(store.get("Note", "n1")).toBeNull();
   });
 
   test("a batch works out restored flags before it changes the store", () => {
@@ -1032,19 +1021,6 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
       }),
     ).toThrow("boom");
     expect(store.get("Note", "n3")).toBeNull();
-  });
-
-  test("untimed restored writes take their times from the batch", () => {
-    const store = new LocalStore();
-    store.applyPendingWrite({ id: "op_x", change: { entity: "Note", row_id: "other", kind: "insert", data: { id: "other" } }, queuedAt: 100 }, true);
-    store.applyPendingWrites(
-      [
-        { id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" } } },
-        { id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: 10 },
-      ],
-      true,
-    );
-    expect(store.get("Note", "n1")).toBeNull();
   });
 
   test("a read of the stored queue applies its writes in queue order", async () => {

@@ -13,7 +13,7 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
-import { advance, nextDown, queueOrder, validTime } from "./queue-order";
+import { advance, queueOrder, validTime } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
@@ -301,17 +301,14 @@ export class LocalStore {
   /**
    * `applyPendingWrite` for each write, with one notification after all
    * of them: readers never see a row with part of the queue applied.
-   * `restored` is for all of them, or says per write. A write without a
-   * valid time takes one from the writes around it in `writes`, also when
-   * the store applied it before: its place in the batch decides.
+   * `restored` is for all of them, or says per write.
    */
   applyPendingWrites<W extends QueuedWrite>(writes: W[], restored: boolean | ((m: W) => boolean) = false): void {
     // Everything is worked out before the first write changes the store.
     const flags = writes.map((m) => (typeof restored === "function" ? restored(m) : restored));
-    const times = batchTimes(writes.map((m) => validTime(m.queuedAt)));
     const entities = new Set<string>();
     writes.forEach((m, i) => {
-      this.addQueued(m, flags[i]!, times[i]);
+      this.addQueued(m, flags[i]!);
       entities.add(m.change.entity);
     });
     this.notifyEntities(entities);
@@ -322,10 +319,14 @@ export class LocalStore {
     return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === m.id)?.at;
   }
 
-  private addQueued(m: QueuedWrite, restored: boolean, near?: number): void {
+  /**
+   * A write without a valid queue time is ordered by when the store first
+   * applied it, and keeps that time when applied again. The engines give
+   * every queued write a time; this covers direct callers.
+   */
+  private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
-    // Applied again on its own without a valid time: it keeps the time it
-    // got.
+    // Applied again without a valid time: it keeps the time it got.
     const queuedAt = validTime(m.queuedAt);
     const held = queuedAt === undefined ? this.heldAt(m) : undefined;
     this.addWrite(
@@ -335,7 +336,6 @@ export class LocalStore {
         opId: m.id,
         at:
           queuedAt ??
-          near ??
           held ??
           (restored ? advance(this.lastAt) : Math.max(Date.now(), advance(this.lastAt))),
         kind,
@@ -913,39 +913,5 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
     out.push(u);
   });
   while (q < queued.length) out.push(queued[q++]!);
-  return out;
-}
-
-/**
- * Times for the writes of one batch, from their valid queue times: a
- * write without one takes one from its neighbours. A run of writes
- * without one goes on the doubles right below the next timed write when
- * they are after the timed write before it, else 1 µs apart after that
- * one. A batch with no timed write gives none.
- */
-function batchTimes(known: Array<number | undefined>): Array<number | undefined> {
-  const out = known.slice();
-  for (let i = 0; i < out.length; ) {
-    if (out[i] !== undefined) {
-      i += 1;
-      continue;
-    }
-    let end = i;
-    while (end < out.length && out[end] === undefined) end += 1;
-    const before = i > 0 ? out[i - 1] : undefined;
-    const after = out[end];
-    const below: number[] = [];
-    if (after !== undefined) {
-      let t = after;
-      for (let k = end - 1; k >= i; k--) below[k - i] = t = nextDown(t);
-    }
-    if (after !== undefined && (before === undefined || below[0]! > before)) {
-      below.forEach((t, k) => (out[i + k] = t));
-    } else if (before !== undefined) {
-      let t = before;
-      for (let k = i; k < end; k++) out[k] = t = advance(t);
-    }
-    i = end;
-  }
   return out;
 }
