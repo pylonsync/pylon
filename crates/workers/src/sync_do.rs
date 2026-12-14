@@ -88,6 +88,11 @@ const DEADLINE_KEY: &str = "deadline";
 /// The `log_epoch` of the last push: the server's change log restarted its
 /// numbers when it changes. Absent for a durable log.
 const LOG_EPOCH_KEY: &str = "log_epoch";
+/// The epochs a newer one replaced, newest last, as a JSON array. A push
+/// from one of them (a stopped server's last batches) is refused with 410.
+const RETIRED_EPOCHS_KEY: &str = "retired_epochs";
+/// How many replaced epochs the DO keeps.
+const RETIRED_EPOCHS_MAX: usize = 32;
 
 #[durable_object]
 pub struct PylonSync {
@@ -102,6 +107,8 @@ pub struct PylonSync {
     order: RefCell<DeliveryOrder>,
     /// See [`LOG_EPOCH_KEY`].
     log_epoch: RefCell<Option<String>>,
+    /// See [`RETIRED_EPOCHS_KEY`].
+    retired_epochs: RefCell<Vec<String>>,
     cluster_ring: RefCell<ClusterRing>,
     /// Per-connection verified claims, keyed by the connection id
     /// carried in the socket's hibernation tag (`c:<id>`). Mirrored in
@@ -126,6 +133,7 @@ impl DurableObject for PylonSync {
             ring: RefCell::new(EventRing::default()),
             order: RefCell::new(DeliveryOrder::default()),
             log_epoch: RefCell::new(None),
+            retired_epochs: RefCell::new(Vec::new()),
             cluster_ring: RefCell::new(ClusterRing::default()),
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
@@ -283,6 +291,7 @@ impl PylonSync {
         let expected: RefCell<u64> = RefCell::new(0);
         let deadline: RefCell<Option<u64>> = RefCell::new(None);
         let log_epoch: RefCell<Option<String>> = RefCell::new(None);
+        let retired_epochs: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let held: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
@@ -311,6 +320,12 @@ impl PylonSync {
                 if let Ok(epoch) = serde_wasm_bindgen::from_value::<String>(value) {
                     *log_epoch.borrow_mut() = Some(epoch);
                 }
+            } else if key_str == RETIRED_EPOCHS_KEY {
+                if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&s) {
+                        *retired_epochs.borrow_mut() = list;
+                    }
+                }
             } else if parse_pending_key(&key_str).is_some() {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
                     if let Ok(ev) = serde_json::from_str::<ChangeEvent>(&s) {
@@ -338,13 +353,26 @@ impl PylonSync {
             }
         });
         *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
-        *self.order.borrow_mut() = DeliveryOrder::hydrate(
-            through.into_inner(),
-            held.into_inner(),
-            expected.into_inner(),
-            deadline.into_inner(),
-        );
+        let through = through.into_inner();
+        let held = held.into_inner();
+        // A held event at or below `through` was delivered before a restart
+        // cut off its delete. Delete it now: a later epoch reuses its number.
+        let obsolete: Vec<u64> = match through {
+            Some(through) => held
+                .iter()
+                .map(|e| e.seq)
+                .filter(|&seq| seq <= through)
+                .collect(),
+            None => held.iter().map(|e| e.seq).collect(),
+        };
+        *self.order.borrow_mut() =
+            DeliveryOrder::hydrate(through, held, expected.into_inner(), deadline.into_inner());
         *self.log_epoch.borrow_mut() = log_epoch.into_inner();
+        *self.retired_epochs.borrow_mut() = retired_epochs.into_inner();
+        let mut storage = self.state.storage();
+        for seq in obsolete {
+            storage.delete(&pending_key(seq)).await?;
+        }
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
             let mut conn_map = self.conns.borrow_mut();
@@ -615,17 +643,16 @@ impl PylonSync {
         }
 
         let mut storage = self.state.storage();
+        // A stopped server's last batches, after a newer run replaced it.
+        if let Some(epoch) = push.log_epoch.as_deref() {
+            if self.retired_epochs.borrow().iter().any(|e| e == epoch) {
+                return Response::error("a newer change-log epoch replaced this one", 410);
+            }
+        }
         // The server's log restarted its numbers: the order, the ring and
         // the connections are all for the old numbers.
         if push.log_epoch != *self.log_epoch.borrow() {
-            self.stop_order().await?;
-            self.end_client_sockets("the server's change log restarted its numbers");
-            if let Some(epoch) = push.log_epoch.as_deref() {
-                storage.put(LOG_EPOCH_KEY, epoch).await?;
-            } else {
-                storage.delete(LOG_EPOCH_KEY).await?;
-            }
-            *self.log_epoch.borrow_mut() = push.log_epoch.clone();
+            self.change_log_epoch(push.log_epoch.clone()).await?;
         }
 
         let events: Vec<ChangeEvent> = push.events.into_iter().filter(|e| e.seq > 0).collect();
@@ -695,6 +722,39 @@ impl PylonSync {
         for seq in dropped {
             storage.delete(&event_key(seq)).await?;
         }
+        Ok(())
+    }
+
+    /// The server's change log restarted its numbers under `epoch`: retire
+    /// the old epoch, drop the order and the ring, and end the client
+    /// connections.
+    async fn change_log_epoch(&self, epoch: Option<String>) -> Result<()> {
+        let mut storage = self.state.storage();
+        let old = self.log_epoch.borrow_mut().take();
+        if let Some(old) = old {
+            let list = {
+                let mut retired = self.retired_epochs.borrow_mut();
+                retired.retain(|e| Some(e) != epoch.as_ref());
+                retired.push(old);
+                let excess = retired.len().saturating_sub(RETIRED_EPOCHS_MAX);
+                retired.drain(..excess);
+                serde_json::to_string(&*retired).unwrap_or_default()
+            };
+            storage.put(RETIRED_EPOCHS_KEY, list).await?;
+        }
+        self.stop_order().await?;
+        self.end_client_sockets("the server's change log restarted its numbers");
+        let cleared = self.ring.borrow_mut().reset(0);
+        storage.put(RING_FLOOR_KEY, 0u64).await?;
+        for seq in cleared {
+            storage.delete(&event_key(seq)).await?;
+        }
+        if let Some(epoch) = epoch.as_deref() {
+            storage.put(LOG_EPOCH_KEY, epoch).await?;
+        } else {
+            storage.delete(LOG_EPOCH_KEY).await?;
+        }
+        *self.log_epoch.borrow_mut() = epoch;
         Ok(())
     }
 

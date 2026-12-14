@@ -99,7 +99,7 @@ pub(crate) fn build_persistent_change_log(
 
     let change_log = Arc::new(change_log_builder);
     if let Some(sink) = shipping {
-        sink.set_log_epoch(change_log.log_epoch());
+        sink.attach_log(change_log.log_epoch(), change_log.current_seq());
     }
 
     // One insert event per row of every entity the log has never seen, so

@@ -79,7 +79,7 @@ const MANIFEST_RETRY_PAUSE: Duration = if cfg!(test) {
 /// release's state within this interval of the last older replica
 /// stopping.
 const REASSERT_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(300)
+    Duration::from_millis(1_000)
 } else {
     Duration::from_secs(60)
 };
@@ -218,7 +218,7 @@ pub struct SyncRelaySink {
     /// numbers up to it do not arrive.
     lost_head: Arc<AtomicU64>,
     /// The change log's epoch, sent with each push. Set by
-    /// [`SyncRelaySink::set_log_epoch`] once the log is built.
+    /// [`SyncRelaySink::attach_log`] once the log is built.
     log_epoch: Arc<std::sync::OnceLock<Option<String>>>,
     pub dropped: Arc<AtomicU64>,
     pub pushed: Arc<AtomicU64>,
@@ -277,11 +277,15 @@ impl ChangeLogSink for SyncRelaySink {
 }
 
 impl SyncRelaySink {
-    /// Record the change log's epoch (`None` for a durable log). Call once,
-    /// after the log is built and before it takes events. The relay resets
-    /// its delivery order when the epoch changes.
-    pub fn set_log_epoch(&self, epoch: Option<&str>) {
-        let _ = self.log_epoch.set(epoch.map(str::to_owned));
+    /// Record the built change log: its epoch (`None` for a durable log)
+    /// and its head. Call once, before the log takes events. The shipper
+    /// then reports both to the relay, so it resets its order when the
+    /// epoch changed, and ends its connections when it is missing numbers
+    /// up to the head (a batch the previous run dropped).
+    pub fn attach_log(&self, epoch: Option<&str>, head: u64) {
+        if self.log_epoch.set(epoch.map(str::to_owned)).is_ok() {
+            self.lost_head.fetch_max(head, Ordering::SeqCst);
+        }
     }
 
     /// Spin up the shipper thread and return the sink, or `None` when
@@ -460,9 +464,13 @@ fn run_shipper(
         );
     }
 
-    // The `head` the relay last accepted, and when one was last sent.
+    // The `head` the relay last accepted, and when a report was last sent.
     let mut head_sent = 0u64;
     let mut head_sent_at: Option<Instant> = None;
+    // A push carrying this run's epoch was accepted.
+    let mut announced = false;
+    // The relay refused this run's epoch (410): a newer run replaced it.
+    let mut retired = false;
     let push_body = |events: &[ChangeEvent], head: u64| {
         serde_json::json!({
             "app": cfg.app,
@@ -505,22 +513,38 @@ fn run_shipper(
             }
             manifest_sent_at = Instant::now();
         }
-        if !manifest_ok && !batch.is_empty() {
+        let head = lost_head.load(Ordering::SeqCst);
+        // A report is the epoch (once per run) or numbers dropped that no
+        // batch has told the relay about. It goes out alone when no batch
+        // carries it, at most every HEAD_RETRY.
+        let report_due = log_epoch.get().is_some()
+            && !retired
+            && (!announced || head > head_sent)
+            && head_sent_at.is_none_or(|at| at.elapsed() >= HEAD_RETRY);
+        if !manifest_ok && (!batch.is_empty() || report_due) {
+            if batch.is_empty() {
+                head_sent_at = Some(Instant::now());
+            }
             manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
             manifest_sent_at = Instant::now();
         }
-        let head = lost_head.load(Ordering::SeqCst);
         if batch.is_empty() {
-            // Numbers were dropped and no batch has told the relay: send
-            // the head alone. A relay that never learns of them keeps its
-            // connections open without the changes.
-            let due = head_sent_at.is_none_or(|at| at.elapsed() >= HEAD_RETRY);
-            if manifest_ok && head > head_sent && due {
+            if manifest_ok && report_due {
                 head_sent_at = Some(Instant::now());
-                if signed_post(&agent, &cfg, "push", &push_body(&[], head)).is_ok() {
-                    head_sent = head;
+                match signed_post(&agent, &cfg, "push", &push_body(&[], head)) {
+                    Ok(()) => {
+                        head_sent = head;
+                        announced = true;
+                    }
+                    Err(PostError::Status(410)) => retired = true,
+                    Err(e) => tracing::warn!("[sync-relay] report of head {head} failed: {e}"),
                 }
             }
+            continue;
+        }
+        if retired {
+            failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            batch.clear();
             continue;
         }
         if !manifest_ok {
@@ -547,6 +571,14 @@ fn run_shipper(
                 // The DO holds no manifest or another server's: a replica on
                 // another release disabled the relay or sent its own, or the
                 // DO lost it. Send ours and retry the batch.
+                // A newer run of this app's change log replaced this one.
+                Err(PostError::Status(410)) => {
+                    retired = true;
+                    tracing::warn!(
+                        "[sync-relay] the relay refused this run's change-log epoch; not sending to it"
+                    );
+                    break;
+                }
                 Err(PostError::Status(409)) if attempt == 0 => {
                     manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
                     manifest_sent_at = Instant::now();
@@ -569,6 +601,7 @@ fn run_shipper(
         if ok {
             pushed.fetch_add(batch.len() as u64, Ordering::Relaxed);
             head_sent = head_sent.max(head);
+            announced |= log_epoch.get().is_some();
         } else {
             failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
             lost_head.fetch_max(max_seq(&batch), Ordering::SeqCst);
@@ -922,7 +955,7 @@ mod tests {
             SyncRelaySink::start(cfg, r#"{"manifest":{"name":"lost-batch"}}"#.into(), |_| {
                 Ok(())
             });
-        sink.set_log_epoch(None);
+        sink.attach_log(None, 0);
         sink.push(&numbered_event(7));
         for _ in 0..2 {
             let body = next_push(&captured);
@@ -936,6 +969,123 @@ mod tests {
         assert!(captured
             .recv_timeout(Duration::from_millis(400))
             .map_or(true, |(line, _)| !line.contains("/sync/push")));
+    }
+
+    /// A failed batch leaves the manifest unconfirmed. The head report
+    /// sends the manifest again at once; it does not wait for the next
+    /// manifest refresh (60 s in production, 1 s here).
+    #[test]
+    fn a_head_report_does_not_wait_for_the_manifest_refresh() {
+        static PUSHES: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The first push gets 409 (the shipper sends its manifest, so the
+        // refresh is not due), the retry 503.
+        let captured = capture_requests(listener, |line| {
+            if !line.contains("/sync/push") {
+                return 200;
+            }
+            match PUSHES.fetch_add(1, Ordering::SeqCst) {
+                0 => 409,
+                1 => 503,
+                _ => 200,
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "head-manifest".into(),
+        };
+        let sink = SyncRelaySink::start(
+            cfg,
+            r#"{"manifest":{"name":"head-manifest"}}"#.into(),
+            |_| Ok(()),
+        );
+        sink.attach_log(None, 0);
+        sink.push(&numbered_event(3));
+        next_push(&captured);
+        next_push(&captured);
+        let failed_at = Instant::now();
+        let body = next_push(&captured);
+        assert_eq!(body["head"], 3);
+        assert!(
+            failed_at.elapsed() < Duration::from_millis(600),
+            "the head waited {:?}",
+            failed_at.elapsed()
+        );
+    }
+
+    /// Attach a log to a new sink and return the first push body.
+    fn first_report(app: &str, epoch: Option<&str>, head: u64) -> serde_json::Value {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: app.into(),
+        };
+        let manifest = format!(r#"{{"manifest":{{"name":"{app}"}}}}"#);
+        let sink = SyncRelaySink::start(cfg, manifest, |_| Ok(()));
+        sink.attach_log(epoch, head);
+        let body = next_push(&captured);
+        // Accepted: not sent again.
+        assert!(captured
+            .recv_timeout(Duration::from_millis(400))
+            .map_or(true, |(line, _)| !line.contains("/sync/push")));
+        body
+    }
+
+    /// A new run of an in-memory log announces its epoch with no change to
+    /// carry it, so the relay drops the previous run's events.
+    #[test]
+    fn a_new_run_reports_its_epoch() {
+        let body = first_report("new-epoch", Some("boot-b"), 0);
+        assert_eq!(body["events"], serde_json::json!([]));
+        assert_eq!(body["log_epoch"], "boot-b");
+        assert_eq!(body["head"], 0);
+    }
+
+    /// A new run of a durable log reports the log's head: a batch the
+    /// previous run dropped before the relay heard of it still ends the
+    /// relay's connections.
+    #[test]
+    fn a_new_run_reports_the_head_of_its_log() {
+        let body = first_report("new-head", None, 41);
+        assert_eq!(body["events"], serde_json::json!([]));
+        assert_eq!(body["head"], 41);
+        assert_eq!(body["log_epoch"], serde_json::Value::Null);
+    }
+
+    /// A relay that refused this run's epoch gets nothing more from it.
+    #[test]
+    fn a_refused_epoch_stops_the_reports() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/push") {
+                410
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "retired".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"retired"}}"#.into(), |_| Ok(()));
+        sink.attach_log(Some("boot-a"), 5);
+        next_push(&captured);
+        sink.push(&numbered_event(6));
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while let Ok((line, _)) =
+            captured.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            assert!(!line.contains("/sync/push"), "a push after the 410");
+        }
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 1);
     }
 
     /// An event the full queue refused is reported in the next batch.
@@ -963,7 +1113,7 @@ mod tests {
                 }
             },
         );
-        sink.set_log_epoch(Some("epoch-1"));
+        sink.attach_log(Some("epoch-1"), 0);
         sink.push(&numbered_event(4));
         sink.push(&numbered_event(5));
         let body = next_push(&captured);

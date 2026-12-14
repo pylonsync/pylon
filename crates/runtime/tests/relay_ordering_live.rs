@@ -35,10 +35,14 @@ fn relay() -> Option<Relay> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // The clock can repeat across parallel tests: the counter keeps each
+    // test on its own DO.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(Relay {
         url: url.trim_end_matches('/').to_string(),
         secret,
-        app: format!("order-test-{nanos:x}"),
+        app: format!("order-test-{nanos:x}-{n}"),
     })
 }
 
@@ -128,6 +132,11 @@ impl Relay {
     }
 
     fn connect(&self) -> Client {
+        self.connect_since(None)
+    }
+
+    /// Connect with a cursor: the relay replays its ring after it.
+    fn connect_since(&self, since: Option<u64>) -> Client {
         let blob = pylon_auth::relay_blob::mint(
             &self.secret,
             &self.app,
@@ -135,11 +144,14 @@ impl Relay {
             now_secs() + 600,
         )
         .unwrap();
-        let ws_url = format!(
+        let mut ws_url = format!(
             "{}/sync/ws?app={}",
             self.url.replacen("http", "ws", 1),
             self.app
         );
+        if let Some(since) = since {
+            ws_url.push_str(&format!("&since={since}"));
+        }
         let mut request = ws_url.into_client_request().unwrap();
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
@@ -168,10 +180,28 @@ struct Read {
 }
 
 impl Client {
-    /// Read frames for `window`, or until the socket closes.
-    fn read_for(&mut self, window: Duration) -> Read {
+    /// Read until the `sync-ready` frame (at most 5 seconds).
+    fn ready(&mut self) -> Read {
+        let end = Instant::now() + Duration::from_secs(5);
         let mut read = Read::default();
-        let end = Instant::now() + window;
+        while Instant::now() < end && read.ready.is_empty() && read.close.is_none() {
+            let more = self.read_until(end, true);
+            read.ready.extend(more.ready);
+            read.seqs.extend(more.seqs);
+            read.close = more.close;
+        }
+        read
+    }
+
+    /// Read for `window`, or until the socket closes.
+    fn read_for(&mut self, window: Duration) -> Read {
+        self.read_until(Instant::now() + window, false)
+    }
+
+    /// Read frames until `end`, or until the socket closes. `one`: stop
+    /// after the first text frame.
+    fn read_until(&mut self, end: Instant, one: bool) -> Read {
+        let mut read = Read::default();
         while Instant::now() < end {
             match self.ws.read() {
                 Ok(Message::Text(text)) => {
@@ -180,6 +210,9 @@ impl Client {
                         read.ready.push(v);
                     } else if let Some(seq) = v.get("seq").and_then(|s| s.as_u64()) {
                         read.seqs.push(seq);
+                    }
+                    if one {
+                        return read;
                     }
                 }
                 Ok(Message::Close(frame)) => {
@@ -218,6 +251,8 @@ const RESYNC: u16 = 4410;
 /// How long to wait for a close the relay sends at once. A read ends at
 /// the close.
 const CLOSE_WAIT: Duration = Duration::from_millis(2_000);
+/// How long to read a new connection's replay.
+const REPLAY_WAIT: Duration = Duration::from_millis(1_500);
 
 #[test]
 fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
@@ -230,7 +265,7 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     // A new relay keeps no order yet; the first batch starts it and ends
     // the connections opened before it.
     let mut early = relay.connect();
-    let r = early.read_for(SHORT);
+    let r = early.ready();
     assert!(!ordered(&r), "{r:?}");
     assert_eq!(relay.push(&digest, &[1]), 200);
     let r = early.read_for(CLOSE_WAIT);
@@ -238,7 +273,7 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
 
     // Two servers interleaved: 3 before 2.
     let mut client = relay.connect();
-    let r = client.read_for(SHORT);
+    let r = client.ready();
     assert!(ordered(&r), "{r:?}");
     assert_eq!(relay.push(&digest, &[3]), 200);
     assert_eq!(
@@ -260,7 +295,7 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     // The next connection gets what comes after the dropped numbers; the
     // late 5 is not delivered.
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
     assert_eq!(relay.push(&digest, &[5]), 200);
     assert_eq!(relay.push(&digest, &[7]), 200);
     assert_eq!(client.read_for(SHORT).seqs, vec![7]);
@@ -274,13 +309,13 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
     assert_eq!(relay.push(&digest, &[8]), 409, "the old rules are refused");
     let mut client = relay.connect();
-    let r = client.read_for(SHORT);
+    let r = client.ready();
     assert!(!ordered(&r), "the order restarts with the next batch");
     assert_eq!(relay.push(&new_digest, &[10]), 200);
     let r = client.read_for(CLOSE_WAIT);
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
     assert_eq!(relay.push(&new_digest, &[11]), 200);
     assert_eq!(client.read_for(SHORT).seqs, vec![11]);
 }
@@ -297,7 +332,7 @@ fn the_relay_ends_connections_on_numbers_a_server_reports_dropped() {
     let digest = relay.send_manifest("1");
     assert_eq!(relay.push(&digest, &[1]), 200);
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
 
     // 2 and 3 were dropped on the server.
     assert_eq!(relay.push_from(&digest, &[], 3, None), 200);
@@ -307,7 +342,7 @@ fn the_relay_ends_connections_on_numbers_a_server_reports_dropped() {
 
     // Reported, then sent within the grace: delivered, the connection stays.
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
     assert_eq!(relay.push_from(&digest, &[], 5, None), 200);
     assert_eq!(relay.push(&digest, &[4, 5]), 200);
     let r = client.read_for(PAST_GRACE);
@@ -326,7 +361,7 @@ fn the_relay_restarts_the_order_when_the_change_log_restarts() {
     let digest = relay.send_manifest("1");
     assert_eq!(relay.push_from(&digest, &[1, 2, 3], 0, Some("boot-a")), 200);
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
     assert_eq!(relay.push_from(&digest, &[4], 0, Some("boot-a")), 200);
     assert_eq!(client.read_for(SHORT).seqs, vec![4]);
 
@@ -334,7 +369,46 @@ fn the_relay_restarts_the_order_when_the_change_log_restarts() {
     let r = client.read_for(CLOSE_WAIT);
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
     let mut client = relay.connect();
-    assert!(ordered(&client.read_for(SHORT)));
+    assert!(ordered(&client.ready()));
     assert_eq!(relay.push_from(&digest, &[2], 0, Some("boot-b")), 200);
     assert_eq!(client.read_for(SHORT).seqs, vec![2]);
+}
+
+/// A stopped server's last batch arrives after the new run started: it is
+/// refused, and the new run's order stays.
+#[test]
+fn the_relay_refuses_a_replaced_change_log_epoch() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    assert_eq!(relay.push_from(&digest, &[1, 2], 0, Some("boot-a")), 200);
+    assert_eq!(relay.push_from(&digest, &[1], 0, Some("boot-b")), 200);
+    let mut client = relay.connect();
+    assert!(ordered(&client.ready()));
+    assert_eq!(relay.push_from(&digest, &[3], 0, Some("boot-a")), 410);
+    assert_eq!(relay.push_from(&digest, &[2], 0, Some("boot-b")), 200);
+    let r = client.read_for(SHORT);
+    assert_eq!(r.seqs, vec![2], "{r:?}");
+    assert_eq!(r.close, None, "{r:?}");
+}
+
+/// A new run that has written nothing yet still clears the old run's
+/// events: a client from 0 is not sent them.
+#[test]
+fn a_new_epoch_with_no_changes_clears_the_old_events() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    assert_eq!(relay.push_from(&digest, &[1, 2, 3], 0, Some("boot-a")), 200);
+    // Without the new run, a client from 0 gets the old events.
+    let mut client = relay.connect_since(Some(0));
+    assert_eq!(client.read_for(REPLAY_WAIT).seqs, vec![1, 2, 3]);
+    assert_eq!(relay.push_from(&digest, &[], 0, Some("boot-b")), 200);
+    let mut client = relay.connect_since(Some(0));
+    let r = client.read_for(REPLAY_WAIT);
+    assert!(r.seqs.is_empty(), "{r:?}");
 }
