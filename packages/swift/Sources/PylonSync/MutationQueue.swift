@@ -164,16 +164,39 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
-    /// Stored queue times are valid within ±2^52 ms; any other value counts
-    /// as missing. A read that finds a time beyond ±2^51 ms numbers the
-    /// queue again from 0, so the times the queue gives out stay far inside
-    /// the valid range. Mirrors the TS `validTime`.
-    static let validWithin: Double = 4_503_599_627_370_496 // 2^52
-    static let rebaseAbove: Double = 2_251_799_813_685_248 // 2^51
-
+    /// A stored time the queue can order: a finite number. Mirrors the TS
+    /// `validTime`.
     static func validTime(_ at: Double?) -> Double? {
-        guard let at, at.isFinite, at.magnitude <= validWithin else { return nil }
+        guard let at, at.isFinite else { return nil }
         return at
+    }
+
+    /// Queue times beyond ±2^51 ms come from a clock far off or from bad
+    /// data. Near the largest double, later times cannot be told apart.
+    static let queueTimeLimit: Double = 2_251_799_813_685_248 // 2^51
+
+    /// Times in queue order (ascending), with the entries below -2^51 ms
+    /// moved to the doubles right below -2^51 and the entries above 2^51 ms
+    /// moved to the doubles that follow 2^51, both in the same order. Times
+    /// in range do not change, and moved entries stay out of range and move
+    /// to the same times on the next read. Mirrors the TS `intoRange`.
+    static func intoRange(_ sorted: [Double]) -> [Double] {
+        var low = 0
+        while low < sorted.count, sorted[low] < -queueTimeLimit { low += 1 }
+        var high = sorted.count
+        while high > low, sorted[high - 1] > queueTimeLimit { high -= 1 }
+        var out = sorted
+        var t = -queueTimeLimit
+        for i in stride(from: low - 1, through: 0, by: -1) {
+            t = t.nextDown
+            out[i] = t
+        }
+        t = queueTimeLimit
+        for i in high..<out.count {
+            t = advance(t)
+            out[i] = t
+        }
+        return out
     }
 
     /// 1 µs after `x`, or the next double when that does not change it. At
@@ -288,6 +311,11 @@ public actor MutationQueue {
             older[i].queuedAt = Self.advance(older[i - 1].queuedAt!)
             mark(older[i].id, older[i])
         }
+        let inRange = Self.intoRange(older.map { $0.queuedAt! })
+        for i in older.indices where older[i].queuedAt != inRange[i] {
+            older[i].queuedAt = inRange[i]
+            mark(older[i].id, older[i])
+        }
         let latest = older.last?.queuedAt ?? 0
         // Entries added this run before or during the read follow, in the
         // order they were added. Each gets a time after the one before it
@@ -312,19 +340,7 @@ public actor MutationQueue {
             if !stored.contains(m.id) { mark(m.id, m) }
         }
         queue = older + fresh
-        if queue.contains(where: { $0.queuedAt!.magnitude > Self.rebaseAbove }) {
-            // Times this far out leave no room for later writes: number the
-            // queue again from 0, in its order, and save it.
-            var t: Double = 0
-            for i in queue.indices {
-                queue[i].queuedAt = t
-                mark(queue[i].id, queue[i])
-                t = Self.advance(t)
-            }
-            lastQueuedAt = queue.last!.queuedAt!
-        } else {
-            lastQueuedAt = max(lastQueuedAt, queue.last?.queuedAt ?? 0)
-        }
+        lastQueuedAt = max(lastQueuedAt, queue.last?.queuedAt ?? 0)
 
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.

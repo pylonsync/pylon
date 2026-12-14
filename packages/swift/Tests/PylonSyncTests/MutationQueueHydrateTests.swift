@@ -853,24 +853,35 @@ final class MutationQueueHydrateTests: XCTestCase {
         }
     }
 
-    /// Parity with "a read numbers a queue with far-out times again, in
-    /// order"; a write queued before the read stays after the stored one.
-    func testAReadNumbersAQueueWithFarOutTimesAgain() async throws {
-        var z = stored("z")
-        z.queuedAt = 1e100
-        let disk = GatedSnapshotStore([z])
+    /// Parity with "a read moves far-out queue times into range, in order".
+    func testAReadMovesFarOutQueueTimesIntoRange() async throws {
+        var entries: [PendingMutation] = []
+        for (id, at) in [("z", 1e300), ("y", 2e300), ("x", -1e300), ("w", 1000.0)] {
+            var e = stored(id)
+            e.queuedAt = at
+            entries.append(e)
+        }
+        let disk = GatedSnapshotStore(entries)
         await disk.release()
         let queue = MutationQueue()
-        let early = await queue.add(change("a"))
         await queue.attachPersistence(disk)
         await queue.hydrate()
-        let later = await queue.add(change("b"))
+        let added = await queue.add(change("a"))
+        let order = ["x", "w", "z", "y", added]
         let pending = await queue.pending()
-        XCTAssertEqual(pending.map(\.id), ["z", early, later])
-        let times = pending.map { $0.queuedAt! }
-        XCTAssertEqual(times, times.sorted())
-        XCTAssertEqual(Set(times).count, times.count)
-        XCTAssertTrue(times.allSatisfy { $0.magnitude < MutationQueue.rebaseAbove })
+        XCTAssertEqual(pending.map(\.id), order)
+        let saved = await disk.stored
+        XCTAssertEqual(saved.first { $0.id == "w" }?.queuedAt, 1000)
+        XCTAssertTrue(saved.allSatisfy { $0.queuedAt!.magnitude < 4_503_599_627_370_496 })
+        // The next read keeps the order and the times.
+        let again = GatedSnapshotStore(saved)
+        await again.release()
+        let reread = MutationQueue()
+        await reread.attachPersistence(again)
+        await reread.hydrate()
+        let next = await reread.pending()
+        XCTAssertEqual(next.map(\.id), order)
+        XCTAssertEqual(next.map(\.queuedAt), pending.map(\.queuedAt))
     }
 
     /// Parity with "queue times advance after a very large stored time".

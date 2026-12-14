@@ -505,6 +505,11 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
+        // A time changed here and not saved yet is newer than the stored one.
+        if (current && this.dirty.has(m.id) && current.queuedAt !== undefined) {
+          merged.push({ entry, at: current.queuedAt });
+          continue;
+        }
         if (m.queuedAt !== at) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
@@ -522,20 +527,7 @@ export class MutationQueue {
       }
       merged.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
-      if (merged.some(({ at }) => Math.abs(at) > REBASE_ABOVE)) {
-        // Times this far out leave no room for later writes: number the
-        // queue again from 0, in its order, and save it.
-        let t = 0;
-        for (const item of merged) {
-          item.at = t;
-          item.entry.queuedAt = t;
-          this.dirty.set(item.entry.id, ++this.changeCount);
-          t = advance(t);
-        }
-        this.lastQueuedAt = merged.at(-1)!.at;
-      } else {
-        this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
-      }
+      this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
       const last = merged.at(-1);
       this.tail = last ? { at: last.at, id: last.entry.id } : null;
       // Copies of stored entries are this queue's own entries now.
@@ -1215,25 +1207,54 @@ function newOpId(): string {
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
+  // Stored times go into range first, so an untimed entry before the
+  // lowest one has room below it.
+  const stored = entries.map((m) => validTime(m.queuedAt));
+  const distinct = [...new Set(stored.filter((t) => t !== undefined))].sort((a, b) => a - b);
+  const moved = new Map(intoRange(distinct).map((t, i) => [distinct[i]!, t]));
   const times = legacyTimes(
-    entries.map((m) => ({ at: validTime(m.queuedAt), createdAt: validTime(m.createdAt) })),
+    entries.map((m, i) => ({
+      at: stored[i] === undefined ? undefined : moved.get(stored[i]!),
+      createdAt: validTime(m.createdAt),
+    })),
   );
-  return entries
+  const sorted = entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
+  const inRange = intoRange(sorted.map(({ at }) => at));
+  return sorted.map(({ entry }, i) => ({ entry, at: inRange[i]! }));
+}
+
+/** A stored time the queue can order: a finite number. Any other value
+ *  counts as missing. */
+function validTime(at: number | undefined): number | undefined {
+  return at !== undefined && Number.isFinite(at) ? at : undefined;
 }
 
 /**
- * Stored queue times are valid within ±2^52 ms; any other value counts as
- * missing. A read that finds a time beyond ±2^51 ms numbers the queue
- * again from 0, so the times the queue gives out stay far inside the
- * valid range.
+ * Queue times beyond ±2^51 ms come from a clock far off or from bad data.
+ * Near the largest double, later times cannot be told apart.
  */
-const VALID_WITHIN = 2 ** 52;
-const REBASE_ABOVE = 2 ** 51;
+const QUEUE_TIME_LIMIT = 2 ** 51;
 
-function validTime(at: number | undefined): number | undefined {
-  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= VALID_WITHIN ? at : undefined;
+/**
+ * Times in queue order (ascending), with the entries below -2^51 ms moved
+ * to the doubles right below -2^51 and the entries above 2^51 ms moved to
+ * the doubles that follow 2^51, both in the same order. Times in range do
+ * not change, so the queue order does not change, and moved entries stay
+ * out of range and move to the same times on the next read.
+ */
+function intoRange(sorted: number[]): number[] {
+  let low = 0;
+  while (low < sorted.length && sorted[low]! < -QUEUE_TIME_LIMIT) low += 1;
+  let high = sorted.length;
+  while (high > low && sorted[high - 1]! > QUEUE_TIME_LIMIT) high -= 1;
+  if (low === 0 && high === sorted.length) return sorted;
+  const out = sorted.slice();
+  justBelow(low, -QUEUE_TIME_LIMIT)!.forEach((t, i) => (out[i] = t));
+  let t = QUEUE_TIME_LIMIT;
+  for (let i = high; i < out.length; i++) out[i] = t = advance(t);
+  return out;
 }
 
 /**
