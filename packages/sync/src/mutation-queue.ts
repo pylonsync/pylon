@@ -234,8 +234,9 @@ export class MutationQueue {
   /** A wipe was asked for: the next save deletes every stored entry
    *  that is not queued. */
   private wipePending = false;
-  /** Queue times a read gave stored entries, until a save stores them. */
-  private retimed = new Map<string, number>();
+  /** Forwarded writes that came without a queue time, until a read: the
+   *  stored copy's time wins over the one this queue gave them. */
+  private provisional = new Set<string>();
   /** The change count of the last wipe. */
   private wipeCount = 0;
   /** Set by a save that found more to write: the highest change count
@@ -424,7 +425,6 @@ export class MutationQueue {
     // No storage: nothing will ever need these.
     if (!this.persistence) {
       this.dirty.clear();
-      this.retimed.clear();
       this.wipePending = false;
     }
     if (!this.saving) this.releaseWaiters(Infinity);
@@ -495,7 +495,17 @@ export class MutationQueue {
       // entries go first. An entry also queued here keeps its live
       // object: this queue's state is the newer one.
       const live = this.queue;
-      const ordered = storedOrder(loaded);
+      const loadedIds = new Set(loaded.map((m) => m.id));
+      // An entry also queued here keeps its live time: an earlier read may
+      // have moved it, or a tab forwarded it again. A copy of a stored
+      // entry and a write forwarded without a time take the stored time.
+      const liveTime = (id: string): number | undefined =>
+        this.mirrored.has(id) || this.provisional.has(id) ? undefined : validTime(live.get(id)?.queuedAt);
+      const others: number[] = [];
+      for (const [id, m] of live) {
+        if (!loadedIds.has(id) && !this.mirrored.has(id)) others.push(queueTime(m));
+      }
+      const { ordered, place } = storedOrder(loaded, liveTime, others);
       const storedIds = new Set(ordered.map(({ entry }) => entry.id));
       const merged: Array<{ entry: PendingMutation; at: number }> = [];
       let latest = 0;
@@ -508,24 +518,11 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
-        // A time an earlier read gave it and not saved yet is newer than
-        // the stored one.
-        // The live entry must still hold that time: an entry removed and
-        // queued again has its own.
-        const retimed = this.retimed.get(m.id);
-        this.retimed.delete(m.id);
-        if (retimed !== undefined && current?.queuedAt === retimed) {
-          this.retimed.set(m.id, retimed);
-          merged.push({ entry, at: retimed });
-          continue;
-        }
-        if (m.queuedAt !== at) {
-          this.dirty.set(m.id, ++this.changeCount);
-          this.retimed.set(m.id, at);
-        }
+        if (m.queuedAt !== at) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
+      this.provisional.clear();
       for (const [id, m] of live) {
         if (storedIds.has(id)) continue;
         // A copy of a stored entry that is gone: it was sent or wiped.
@@ -533,7 +530,8 @@ export class MutationQueue {
           this.droppedCopies.push(m);
           continue;
         }
-        merged.push({ entry: m, at: queueTime(m) });
+        m.queuedAt = place(queueTime(m));
+        merged.push({ entry: m, at: m.queuedAt });
         // Added before storage attached, or during the read.
         this.dirty.set(id, ++this.changeCount);
       }
@@ -591,6 +589,8 @@ export class MutationQueue {
       createdAt: createdAt ?? Date.now(),
       queuedAt: keptTime(queuedAt) ?? this.nextQueuedAt(),
     };
+    // A forwarded write (it has an op id) without a usable time.
+    if (id === change.op_id && keptTime(queuedAt) === undefined) this.provisional.add(id);
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
     if (autoBaseSeq) entry.autoBaseSeq = true;
@@ -612,7 +612,8 @@ export class MutationQueue {
    */
   mirror(entries: PendingMutation[]): void {
     let added = false;
-    for (const { entry, at } of storedOrder(entries)) {
+    const held = Array.from(this.queue.values(), queueTime);
+    for (const { entry, at } of storedOrder(entries, () => undefined, held).ordered) {
       if (this.queue.has(entry.id)) continue;
       this.enqueue({ ...entry, queuedAt: at });
       this.mirrored.add(entry.id);
@@ -1177,9 +1178,7 @@ export class MutationQueue {
       }
     }
     for (const [id, count] of batch) {
-      if (this.dirty.get(id) !== count) continue;
-      this.dirty.delete(id);
-      this.retimed.delete(id);
+      if (this.dirty.get(id) === count) this.dirty.delete(id);
     }
     this.saveFailures = 0;
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -1218,23 +1217,32 @@ function newOpId(): string {
  * Duplicate ids keep the first copy. An entry has its stored time; one
  * stored without a time (by an older client) gets one from `legacyTimes`.
  */
-function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
+function storedOrder(
+  loaded: PendingMutation[],
+  liveTime: (id: string) => number | undefined,
+  others: number[],
+): { ordered: Array<{ entry: PendingMutation; at: number }>; place: (at: number) => number } {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
-  // Far-out stored times move into range first. The moved times are
-  // `entries.length + 1` apart, so untimed entries between them fit.
-  const stored = entries.map((m) => validTime(m.queuedAt));
-  const distinct = [...new Set(stored.filter((t) => t !== undefined))].sort((a, b) => a - b);
-  const moved = new Map(intoRange(distinct, entries.length + 1).map((t, i) => [distinct[i]!, t]));
+  // Far-out times, stored and live together, move into range first. The
+  // moved times are one more than the entry count apart, so untimed
+  // entries between them fit.
+  const stored = entries.map((m) => liveTime(m.id) ?? validTime(m.queuedAt));
+  const timed = [...stored, ...others].filter((t): t is number => t !== undefined);
+  const distinct = [...new Set(timed)].sort((a, b) => a - b);
+  const gap = entries.length + others.length + 1;
+  const moved = new Map(intoRange(distinct, gap).map((t, i) => [distinct[i]!, t]));
+  const place = (at: number): number => moved.get(at) ?? at;
   const times = legacyTimes(
     entries.map((m, i) => ({
-      at: stored[i] === undefined ? undefined : moved.get(stored[i]!),
+      at: stored[i] === undefined ? undefined : place(stored[i]!),
       createdAt: keptTime(m.createdAt),
     })),
   );
-  return entries
+  const ordered = entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
+  return { ordered, place };
 }
 
 /** A stored time the queue can order: a finite number. Any other value

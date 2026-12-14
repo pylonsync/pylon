@@ -1478,6 +1478,25 @@ test("a write removed and forwarded again sorts by its own time", async () => {
   queue.add({ ...change("z"), op_id: "z" }, undefined, undefined, undefined, 3, undefined, 3);
   queue.add({ ...change("y"), op_id: "y" }, undefined, undefined, undefined, 5, undefined, 5);
   await queue.hydrate();
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["z", 3],
+    ["y", 5],
+  ]);
+});
+
+test("a live write before stored times near the keep bound stays first", async () => {
+  const store: MutationQueuePersistence = {
+    loadAll: async () => [
+      { id: "s1", change: change("s1"), status: "pending", queuedAt: KEEP },
+      { id: "s2", change: change("s2"), status: "pending", queuedAt: KEEP + 1 },
+    ],
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  queue.add({ ...change("live"), op_id: "z_live" }, undefined, undefined, undefined, 1, undefined, KEEP - 1);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z_live", "s1", "s2"]);
   const times = queue.pending().map((m) => m.queuedAt!);
-  expect(times).toEqual([...times].sort((a, b) => a - b));
+  expect(times.every((t) => Math.abs(t) <= KEEP)).toBe(true);
 });
