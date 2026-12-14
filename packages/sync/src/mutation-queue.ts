@@ -234,6 +234,11 @@ export class MutationQueue {
   /** A wipe was asked for: the next save deletes every stored entry
    *  that is not queued. */
   private wipePending = false;
+  /** Outcomes another writer stored for writes pending here, keyed by
+   *  the live entry, until the engine applies them: a save writes these
+   *  in place of the pending copy, so storage keeps the outcome. An entry
+   *  removed and queued again is a new object and gets none. */
+  private storedOutcomes = new WeakMap<PendingMutation, PendingMutation>();
   /** The change count of the last wipe. */
   private wipeCount = 0;
   /** Set by a save that found more to write: the highest change count
@@ -422,6 +427,7 @@ export class MutationQueue {
     // No storage: nothing will ever need these.
     if (!this.persistence) {
       this.dirty.clear();
+      this.storedOutcomes = new WeakMap();
       this.wipePending = false;
     }
     if (!this.saving) this.releaseWaiters(Infinity);
@@ -503,16 +509,15 @@ export class MutationQueue {
         // next save deletes it.
         if (!current && (this.dirty.has(m.id) || this.wipePending)) continue;
         // Only another writer can have settled a write pending here.
-        const settledThere = current?.status === "pending" && m.status !== "pending";
-        if (settledThere) settled.push(m);
+        if (current?.status === "pending" && m.status !== "pending") {
+          settled.push(m);
+          this.storedOutcomes.set(current, m);
+        }
         const entry = current ?? m;
         // A stored copy with no live entry is the one kept, so its
         // creation time is checked; a live entry's was checked when added.
-        const cleaned = !current && dropInvalidCreatedAt(m);
-        // A write settled by another writer is saved when its outcome is
-        // applied here; saving the pending copy first would replace the
-        // stored outcome.
-        if (!settledThere && (m.queuedAt !== at || cleaned)) this.dirty.set(m.id, ++this.changeCount);
+        const cleaned = dropInvalidCreatedAt(m) && !current;
+        if (m.queuedAt !== at || cleaned) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -1148,13 +1153,13 @@ export class MutationQueue {
         const upserts: PendingMutation[] = [];
         for (const id of batch.keys()) {
           const m = this.queue.get(id);
-          if (m) upserts.push({ ...m });
+          if (m) upserts.push(this.forSave(m));
           else removed.add(id);
         }
         for (const m of upserts) this.local.delete(m.id);
         await persistence.saveChanges(upserts, [...removed]);
       } else {
-        const snapshot = Array.from(this.queue.values(), (m) => ({ ...m }));
+        const snapshot = Array.from(this.queue.values(), (m) => this.forSave(m));
         for (const m of snapshot) this.local.delete(m.id);
         await persistence.saveAll(snapshot);
       }
@@ -1195,6 +1200,17 @@ export class MutationQueue {
     this.retryTimer = null;
     this.releaseStored();
     return true;
+  }
+
+  /**
+   * The copy of `m` to save: the stored outcome while another writer's
+   * outcome for it waits for the engine (see `storedOutcomes`), else `m`.
+   */
+  private forSave(m: PendingMutation): PendingMutation {
+    const outcome = this.storedOutcomes.get(m);
+    if (outcome && m.status === "pending") return { ...outcome, queuedAt: m.queuedAt };
+    if (outcome) this.storedOutcomes.delete(m);
+    return { ...m };
   }
 
   /** Retry after 1 s, doubling to 30 s. The entries stay queued in memory
@@ -1275,14 +1291,15 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const run = entries.slice(i, end);
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
-    let times = next === undefined ? stepped : fitBelow(stepped, latest, next);
-    // No room below `next`: the run shares the next time, or else the
-    // time before it, when op id order keeps the stored order (equal times
-    // order by op id). The next time keeps it after live writes queued
-    // before that time.
-    if (next !== undefined && times.at(-1)! >= next && (latest === undefined || next >= latest)) {
-      const shared = [next, latest].find((t) => t !== undefined && ties.keepsOrder(run, end, t));
-      if (shared !== undefined) times = run.map(() => shared);
+    let times = stepped;
+    if (next !== undefined && stepped.at(-1)! >= next) {
+      // No room below `next` at the creation times: the run shares the
+      // next time (after live writes queued before it), or splits between
+      // the time before it and the next one, when op id order keeps the
+      // stored order (equal times order by op id). Else it goes right
+      // below `next`.
+      const shared = latest === undefined || next >= latest ? ties.share(run, end, latest, next) : null;
+      times = shared ?? fitBelow(stepped, latest, next);
     }
     run.forEach((m, k) => {
       out.push(times[k]!);
@@ -1324,16 +1341,41 @@ class TieIndex {
     if (high === undefined || id > high) this.highest.set(at, id);
   }
 
-  /** Whether `run`, given the time `at`, sorts after every entry given
-   *  `at` so far and before every stored entry with `at` from `from` on. */
-  keepsOrder(run: Array<{ id: string }>, from: number, at: number): boolean {
-    let previous = this.highest.get(at);
-    for (const { id } of run) {
-      if (previous !== undefined && id <= previous) return false;
-      previous = id;
+  /**
+   * Times for `run` that keep its stored order: all `next`, or a prefix
+   * `latest` and the rest `next`. An entry given a time must sort after
+   * every entry given that time so far and before every stored entry with
+   * it from `from` on. Null when no split does.
+   */
+  share(run: Array<{ id: string }>, from: number, latest: number | undefined, next: number): number[] | null {
+    const ids = run.map((m) => m.id);
+    const n = ids.length;
+    // The shortest k where ids[k..n) can take `next`.
+    const aboveNext = this.highest.get(next);
+    const belowNext = this.lowestFrom(next, from);
+    let k = n;
+    if (belowNext === undefined || ids[n - 1]! < belowNext) {
+      while (k > 0 && (k === n || ids[k - 1]! < ids[k]!) && (aboveNext === undefined || ids[k - 1]! > aboveNext)) {
+        k -= 1;
+      }
     }
+    if (k === 0) return ids.map(() => next);
+    if (latest === undefined || latest === next) return null;
+    // ids[0..k) take `latest`: they must sort after the entries given it
+    // and before the stored ones from `from` on.
+    const aboveLatest = this.highest.get(latest);
+    const belowLatest = this.lowestFrom(latest, from);
+    if (aboveLatest !== undefined && !(ids[0]! > aboveLatest)) return null;
+    for (let i = 1; i < k; i++) if (!(ids[i - 1]! < ids[i]!)) return null;
+    if (belowLatest !== undefined && !(ids[k - 1]! < belowLatest)) return null;
+    return ids.map((_, i) => (i < k ? latest : next));
+  }
+
+  /** The lowest id among the stored entries with time `at` from index
+   *  `from` on. */
+  private lowestFrom(at: number, from: number): string | undefined {
     const list = this.later.get(at);
-    if (!list) return true;
+    if (!list) return undefined;
     let lo = 0;
     let hi = list.index.length;
     while (lo < hi) {
@@ -1341,7 +1383,7 @@ class TieIndex {
       if (list.index[mid]! < from) lo = mid + 1;
       else hi = mid;
     }
-    return lo === list.index.length || list.lowest[lo]! > previous!;
+    return lo === list.index.length ? undefined : list.lowest[lo];
   }
 }
 

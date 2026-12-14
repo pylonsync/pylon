@@ -1609,3 +1609,50 @@ test("untimed writes share the next time before the earlier one", async () => {
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "b", "c", "d"]);
 });
+
+test("a full-snapshot save keeps a stored outcome until the engine applies it", async () => {
+  let stored: PendingMutation[] = [
+    { id: "s", change: change("s"), status: "failed", queuedAt: 5 },
+    { id: "t", change: change("t"), status: "pending", queuedAt: 6, createdAt: 2 ** 53 },
+  ];
+  const store: MutationQueuePersistence = {
+    loadAll: async () => stored.map((m) => ({ ...m })),
+    saveAll: async (all) => {
+      stored = all.map((m) => ({ ...m }));
+    },
+  };
+  const queue = new MutationQueue(store);
+  queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 5 }]);
+  const settled = await queue.hydrate();
+  await queue.saved();
+  expect(settled.map((m) => m.id)).toEqual(["s"]);
+  expect(stored.find((m) => m.id === "s")!.status).toBe("failed");
+});
+
+test("untimed writes that do not fit share the next time after live writes", async () => {
+  const t = 1_800_000_000_000;
+  const store: MutationQueuePersistence = {
+    loadAll: async () => [
+      ...["a", "b", "c", "d", "e"].map((id) => ({ id, change: change(id), status: "pending" as const, createdAt: t })),
+      { id: "f", change: change("f"), status: "pending" as const, queuedAt: t },
+    ],
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, t, undefined, t - 0.001);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["x", "a", "b", "c", "d", "e", "f"]);
+});
+
+test("an untimed run splits between the time before it and the next one", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: t });
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending" });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: t + 2 ** -12 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "z", "b", "c"]);
+});
