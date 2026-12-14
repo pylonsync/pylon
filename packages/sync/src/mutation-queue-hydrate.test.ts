@@ -1086,3 +1086,13 @@ test("tabs put writes with equal queue times in one order", () => {
     clock.mockRestore();
   }
 });
+
+test("entries an older client stored keep their place before a timed entry at the same time", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", createdAt: 1000, queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "c"]);
+});

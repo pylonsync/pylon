@@ -420,7 +420,7 @@ public actor SyncEngine {
                 // Disk holds server rows only: show the queued writes over
                 // them, in queue order. The stored ones were made before
                 // this run's writes.
-                store.applyPendingWrites(await mutations.pendingWithRanks(), restored: true)
+                store.applyPendingWrites(await mutations.pending(), restored: true)
                 queueStored = true
                 persistenceLoaded = true
             } catch {
@@ -1310,7 +1310,7 @@ public actor SyncEngine {
             change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
         return id
     }
@@ -1326,7 +1326,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 
@@ -1340,7 +1340,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
-            onQueued: { [store] m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) })
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 

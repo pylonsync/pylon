@@ -10,6 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
+import { queueOrder } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -261,10 +262,6 @@ export class MutationQueue {
   private remoteSaveWaiters = new Map<string, (() => void)[]>();
   /** The last queue time this queue gave out or read. */
   private lastQueuedAt = 0;
-  /** Queue position of each entry (see `rankOf`). */
-  private ranks = new Map<string, number>();
-  private lastRank = 0;
-  private rankEpochs = 0;
   /** The last entry's place in queue order (`queueOrder`), or null: an
    *  entry after it is appended without a search. */
   private tail: QueuePlace | null = null;
@@ -508,7 +505,7 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
-        if (m.queuedAt === undefined) this.dirty.set(m.id, ++this.changeCount);
+        if (m.queuedAt !== at) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -526,7 +523,6 @@ export class MutationQueue {
       merged.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
       this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
-      this.rankAll();
       const last = merged.at(-1);
       this.tail = last ? { at: last.at, id: last.entry.id } : null;
       // Copies of stored entries are this queue's own entries now.
@@ -620,13 +616,11 @@ export class MutationQueue {
     if (index === -1) {
       this.queue.set(entry.id, entry);
       this.tail = { at, id: entry.id };
-      this.ranks.set(entry.id, ++this.lastRank);
       return;
     }
     const entries = [...this.queue.values()];
     entries.splice(index, 0, entry);
     this.queue = new Map(entries.map((m) => [m.id, m]));
-    this.rankAll();
   }
 
   /** Queue time for an entry added here: later than every queue time
@@ -637,29 +631,6 @@ export class MutationQueue {
     return this.lastQueuedAt;
   }
 
-  /**
-   * The entry's position in the queue, or undefined when it is not
-   * queued. Ranks follow queue order. The store applies queued writes in
-   * rank order (`LocalStore.applyPendingWrite`). An entry added at the
-   * end gets the next rank. A read of the stored queue, or an entry that
-   * goes before others, ranks every entry again after all earlier ranks
-   * and changes `rankEpoch`.
-   */
-  rankOf(id: string): number | undefined {
-    return this.ranks.get(id);
-  }
-
-  /** Changes when every entry is ranked again: the store needs the whole
-   *  queue applied again to see the new ranks. */
-  rankEpoch(): number {
-    return this.rankEpochs;
-  }
-
-  private rankAll(): void {
-    this.ranks.clear();
-    for (const id of this.queue.keys()) this.ranks.set(id, ++this.lastRank);
-    this.rankEpochs += 1;
-  }
 
 
   /** Pending entries a follower forwards to the leader: those it made,
@@ -751,7 +722,6 @@ export class MutationQueue {
     if (nextOwner !== undefined) entry.owner = nextOwner;
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.delete(id);
-    this.ranks.delete(id);
     this.enqueue(entry);
     if (this.persistence) this.local.add(newId);
     this.flush([entry], [id]);
@@ -805,7 +775,6 @@ export class MutationQueue {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") return false;
     this.queue.delete(id);
-    this.ranks.delete(id);
     this.flush([], [id]);
     this.changed();
     return true;
@@ -941,8 +910,7 @@ export class MutationQueue {
     for (const [id, m] of this.queue) {
       if (m.status === "applied") {
         this.queue.delete(id);
-        this.ranks.delete(id);
-        removedIds.push(id);
+            removedIds.push(id);
       }
     }
     if (removedIds.length > 0) {
@@ -971,7 +939,6 @@ export class MutationQueue {
   discard(id: string): void {
     const m = this.get(id);
     this.queue.delete(id);
-    this.ranks.delete(id);
     this.flush([], [id]);
     if (m) this.changed();
     this.confirmSaved([id]);
@@ -995,7 +962,6 @@ export class MutationQueue {
    *  ack of failures. */
   remove(id: string): void {
     if (!this.queue.delete(id)) return;
-    this.ranks.delete(id);
     this.flush([], [id]);
     this.changed();
     this.confirmSaved([id]);
@@ -1015,7 +981,6 @@ export class MutationQueue {
   clearAll(): void {
     const dropped = this.queue;
     this.queue = new Map();
-    this.ranks.clear();
     this.tail = null;
     this.mirrored.clear();
     // Stored entries go too, including ones this queue never read. A
@@ -1231,8 +1196,10 @@ function newOpId(): string {
 
 /**
  * Stored entries in queue order, each with its queue time. An entry
- * stored without one (by an older client) gets a time after the stored
- * entries before it. Duplicate ids keep the first copy.
+ * stored without one (by an older client) takes the latest time of the
+ * stored entries before it. Entries with equal times keep their stored
+ * order, then get distinct times in that order (1 µs apart), so the order
+ * is the same by `queueOrder`. Duplicate ids keep the first copy.
  */
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const out: Array<{ entry: PendingMutation; at: number }> = [];
@@ -1241,31 +1208,22 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
   for (const m of loaded) {
     if (seen.has(m.id)) continue;
     seen.add(m.id);
-    // Distinct from the entries before it, so the id tie-break in
-    // `queueOrder` does not move it.
-    const after = out.length > 0 ? previous + 0.001 : 0;
-    const at = m.queuedAt ?? Math.max(after, m.createdAt ?? 0);
+    const at = m.queuedAt ?? Math.max(previous, m.createdAt ?? 0);
     previous = Math.max(previous, at);
     out.push({ entry: m, at });
   }
-  return out.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
+  // Stable: equal times keep their stored order.
+  out.sort((x, y) => x.at - y.at);
+  for (let i = 1; i < out.length; i++) {
+    if (out[i]!.at <= out[i - 1]!.at) out[i]!.at = out[i - 1]!.at + 0.001;
+  }
+  return out;
 }
 
 /** An entry's place in queue order. */
 interface QueuePlace {
   at: number;
   id: string;
-}
-
-/**
- * Queue order: by queue time, then by id. One queue gives out distinct
- * times; equal times come from different tabs, and the id puts them in
- * the same order in every tab.
- */
-function queueOrder(aAt: number, aId: string, bAt: number, bId: string): number {
-  if (aAt !== bAt) return aAt - bAt;
-  if (aId === bId) return 0;
-  return aId < bId ? -1 : 1;
 }
 
 /** When an entry entered the queue (see `queuedAt`). */

@@ -542,7 +542,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         final class Seen: @unchecked Sendable { var ids: [String] = [] }
         let seen = Seen()
-        let add = Task { await queue.add(self.change("a"), onQueued: { m, _ in seen.ids.append(m.id) }) }
+        let add = Task { await queue.add(self.change("a"), onQueued: { seen.ids.append($0.id) }) }
         try await Task.sleep(nanoseconds: 20_000_000)
         let pending = await queue.pending().map(\.id)
         XCTAssertEqual(seen.ids, pending, "registered while the save waits")
@@ -552,7 +552,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     }
 
     /// Writes get increasing queue times; a stored entry without one
-    /// takes the time of the stored entry before it.
+    /// takes a time just after the stored entry before it.
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -564,7 +564,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
-        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.0"])
+        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.001"])
         let all = await queue.pending()
         let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
         XCTAssertGreaterThan(ta, 100)
@@ -603,19 +603,19 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.attachPersistence(disk)
         await queue.hydrate()
         let saved = await disk.stored.first { $0.id == "legacy" }?.queuedAt
-        XCTAssertEqual(saved, 100)
+        XCTAssertEqual(saved, 100.001)
         let ids = await queue.pending().map(\.id)
         XCTAssertEqual(ids, ["c", "a", "legacy"])
     }
 
     /// What `SyncEngine` does: show each write when it is queued, and the
     /// whole queue after a read.
-    private func show(_ store: LocalStore) -> @Sendable (PendingMutation, Double) -> Void {
-        { m, rank in store.applyPendingWrite(opId: m.id, change: m.change, rank: rank) }
+    private func show(_ store: LocalStore) -> @Sendable (PendingMutation) -> Void {
+        { m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) }
     }
 
     private func showRead(_ queue: MutationQueue, _ store: LocalStore) async {
-        store.applyPendingWrites(await queue.pendingWithRanks(), restored: true)
+        store.applyPendingWrites(await queue.pending(), restored: true)
     }
 
     /// Reading the queue keeps a newer optimistic write over an older
@@ -716,6 +716,25 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         await showRead(queue, store)
         XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "entries an older client stored keep their place
+    /// before a timed entry at the same time".
+    func testLegacyEntriesKeepTheirPlaceBeforeATimedEntryAtTheSameTime() async throws {
+        var timed = stored("c"); timed.queuedAt = 1000
+        var a = stored("a"); a.queuedAt = nil
+        var b = stored("b"); b.queuedAt = nil
+        var first = stored("first"); first.queuedAt = 1000
+        let disk = GatedSnapshotStore([first, a, b, timed])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let entries = await queue.pending()
+        XCTAssertEqual(entries.map(\.id), ["first", "a", "b", "c"])
+        let times = entries.map { $0.queuedAt! }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(times).count, times.count, "distinct")
     }
 
     /// Parity with "readers see the stored queue applied all at once".

@@ -394,6 +394,29 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1"), ["id": "n1", "title": "server"])
     }
 
+    /// Parity with "a store and a queue used without the engine apply a
+    /// write timed before others in queue order".
+    func testAWriteTimedBeforeOthersAppliesInQueueOrder() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: 9)
+        store.applyPendingWrite(
+            opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "older"]), queuedAt: 7)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "an accepted write keeps its place over an earlier
+    /// pending write".
+    func testAnAcceptedWriteKeepsItsPlaceOverAnEarlierPendingWrite() {
+        let store = LocalStore()
+        store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a"]))
+        let first = ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "first"])
+        store.applyPendingWrite(opId: "op_1", change: first, queuedAt: 1)
+        store.applyPendingWrite(opId: "op_2", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "second"]), queuedAt: 2)
+        store.ackWrite("Note", id: "n1", opId: "op_2", seq: 5)
+        store.applyPendingWrite(opId: "op_1", change: first, queuedAt: 1)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "second")
+    }
+
     /// Parity with "queued writes after an optimistic row apply over it".
     func testQueuedWritesAfterAnUnqueuedRowApplyOverIt() {
         let store = LocalStore()
@@ -404,13 +427,13 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
-    /// Queued writes apply in queue order (`rank`), whatever order they
+    /// Queued writes apply in queue order (`queuedAt`), whatever order they
     /// are applied in.
     func testQueuedWritesApplyInQueueOrder() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["title": "a"]))
-        store.applyPendingWrite(opId: "op_new", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "new"]), rank: 2)
-        store.applyPendingWrite(opId: "op_old", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "old"]), rank: 1)
+        store.applyPendingWrite(opId: "op_new", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "new"]), queuedAt: 2)
+        store.applyPendingWrite(opId: "op_old", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "old"]), queuedAt: 1)
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "new")
     }
 
@@ -419,9 +442,9 @@ final class SyncEngineParityP1Tests: XCTestCase {
     func testApplyingTheQueueAgainKeepsANewerUnqueuedWrite() {
         let store = LocalStore()
         let insert = ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "queued"])
-        store.applyPendingWrite(opId: "op_i", change: insert, rank: 1)
+        store.applyPendingWrite(opId: "op_i", change: insert, queuedAt: 1)
         store.optimisticDelete("Note", id: "n1")
-        store.applyPendingWrite(opId: "op_i", change: insert, rank: 2, restored: true)
+        store.applyPendingWrite(opId: "op_i", change: insert, queuedAt: 2, restored: true)
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
@@ -443,7 +466,7 @@ final class SyncEngineParityP1Tests: XCTestCase {
         store.optimisticDelete("Note", id: "n1")
         store.applyPendingWrite(
             opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["title": "stored"]),
-            rank: 1, restored: true)
+            queuedAt: 1, restored: true)
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
@@ -451,7 +474,7 @@ final class SyncEngineParityP1Tests: XCTestCase {
     func testQueuedWritesAfterAnOptimisticRowApplyOverIt() {
         let store = LocalStore()
         store.optimisticInsertWithId("Note", id: "n1", ["title": "draft"])
-        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), rank: 1)
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: 1)
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 

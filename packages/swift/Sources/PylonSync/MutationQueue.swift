@@ -159,26 +159,9 @@ public actor MutationQueue {
     /// replaces what is stored.
     /// The last queue time this queue gave out or read.
     private var lastQueuedAt: Double = 0
-    /// Queue position of each entry (see `rank(of:)`).
-    private var ranks: [String: Double] = [:]
-    private var lastRank: Double = 0
 
     public init(persistence: MutationQueuePersistence? = nil) {
         self.persistence = persistence
-    }
-
-    /// The entry's position in the queue, or `nil` when it is not queued.
-    /// Ranks follow queue order. The store applies queued writes in rank
-    /// order (`LocalStore.applyPendingWrite`). A read of the stored queue
-    /// ranks every entry again, after all earlier ranks. Mirrors the TS
-    /// `rankOf`.
-    public func rank(of id: String) -> Double? {
-        ranks[id]
-    }
-
-    /// The pending entries with their ranks, read together.
-    public func pendingWithRanks() -> [(mutation: PendingMutation, rank: Double?)] {
-        pending().map { ($0, ranks[$0.id]) }
     }
 
     /// Queue time for an entry added here: later than every queue time this
@@ -254,7 +237,8 @@ public actor MutationQueue {
         for m in queue where live[m.id] == nil { live[m.id] = m }
         // Stored entries come from earlier runs; they go first, in queue
         // time order. One without a time (from an older client) takes the
-        // time of the stored entry before it, and is saved with it.
+        // latest time of the stored entries before it. A time set or
+        // changed here is saved.
         var older: [PendingMutation] = []
         var seen = Set<String>()
         var latest: Double = 0
@@ -274,6 +258,12 @@ public actor MutationQueue {
         older = older.enumerated()
             .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
             .map(\.element)
+        // Equal times keep their stored order, then get distinct times in
+        // that order (1 µs apart): the store orders writes by time, then id.
+        for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
+            older[i].queuedAt = older[i - 1].queuedAt! + 0.001
+            mark(older[i].id, older[i])
+        }
         // Entries added this run before or during the read follow, in the
         // order they were added. When the clock moved back since the
         // stored entries were made, they all move later by the same amount,
@@ -292,11 +282,7 @@ public actor MutationQueue {
         }
         queue = older + fresh
         lastQueuedAt = max(lastQueuedAt, queue.compactMap(\.queuedAt).max() ?? 0)
-        ranks.removeAll()
-        for m in queue {
-            lastRank += 1
-            ranks[m.id] = lastRank
-        }
+
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
         var ordered = Set<String>()
@@ -336,7 +322,7 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
-        onQueued: (@Sendable (PendingMutation, Double) -> Void)? = nil
+        onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
         var changeWithOp = change
@@ -350,12 +336,10 @@ public actor MutationQueue {
             entry.ownerPending = true
         }
         queue.append(entry)
-        lastRank += 1
-        ranks[id] = lastRank
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
-        onQueued?(entry, lastRank)
+        onQueued?(entry)
         await flush(upserts: [entry])
         return id
     }
@@ -439,7 +423,6 @@ public actor MutationQueue {
         let applied = queue.filter { $0.status == .applied }.map(\.id)
         guard !applied.isEmpty else { return }
         queue.removeAll { $0.status == .applied }
-        for id in applied { ranks.removeValue(forKey: id) }
         await flush(upserts: [], removedIds: applied)
     }
 
@@ -450,7 +433,6 @@ public actor MutationQueue {
     public func wipeAll() async {
         let dropped = queue
         queue.removeAll()
-        ranks.removeAll()
         for m in dropped { mark(m.id, nil) }
         wipeRequest += 1
         changeCount += 1
@@ -489,7 +471,6 @@ public actor MutationQueue {
     public func discard(_ id: String) async {
         let m = queue.first(where: { $0.id == id })
         queue.removeAll { $0.id == id }
-        ranks.removeValue(forKey: id)
         await flush(upserts: [], removedIds: [id])
         let err = MutationRejectedError(
             code: "DISCARDED",
@@ -504,7 +485,6 @@ public actor MutationQueue {
 
     public func remove(_ id: String) async {
         queue.removeAll { $0.id == id }
-        ranks.removeValue(forKey: id)
         await flush(upserts: [], removedIds: [id])
     }
 

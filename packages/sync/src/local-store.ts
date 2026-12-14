@@ -13,19 +13,20 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
+import { queueOrder } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
  * A local write applied over a row. A row's writes apply in this order:
- * - queued writes in queue order (`rank`);
+ * - queued writes in queue order (`queueOrder` of `at` and `opId`);
  * - a write outside the queue after every queued write that was applied
  *   before it or restored from storage, and before queued writes this
  *   store applied later for the first time.
  */
 interface LocalWrite {
   opId: string;
-  /** Queue position of a queued write (`MutationQueue.rankOf`). */
-  rank: number;
+  /** Queue time of a queued write (`PendingMutation.queuedAt`). */
+  at: number;
   /** Set when the write is first applied, and kept when it is applied
    *  again. */
   seq: number;
@@ -46,6 +47,7 @@ interface LocalWrite {
 export interface QueuedWrite {
   id: string;
   change: ClientChange;
+  queuedAt?: number;
 }
 
 export class LocalStore {
@@ -61,9 +63,8 @@ export class LocalStore {
   private unqueuedCount = 0;
   /** Source of `LocalWrite.seq`. */
   private writeSeq = 0;
-  /** Rank for a queued write applied without one: after every rank so
-   *  far. */
-  private lastRank = 0;
+  /** The latest queue time of a queued write applied here. */
+  private lastAt = 0;
   /**
    * `(entity, row_id) → deletedAt seq`. A row in this map has been
    * deleted; any insert/update event older than its tombstone seq is
@@ -264,7 +265,7 @@ export class LocalStore {
     write: Omit<LocalWrite, "seq" | "restored">,
     restored = false,
   ): void {
-    if (write.queued) this.lastRank = Math.max(this.lastRank, write.rank);
+    if (write.queued) this.lastAt = Math.max(this.lastAt, write.at);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
     const entry: LocalWrite =
@@ -278,64 +279,37 @@ export class LocalStore {
   }
 
   /**
-   * Show a queued write over its row, at its queue position `rank`
-   * (`MutationQueue.rankOf`; without one, after every queued write so
-   * far). Applying the same op id again replaces the earlier copy.
+   * Show a queued write over its row, in queue order (`queuedAt`, then
+   * the op id; without a queue time, after every queued write so far).
+   * Applying the same op id again replaces the earlier copy.
    * `restored`: the write comes from the stored queue, so it was made
    * before the writes this store holds; it has no effect on a write
    * already applied.
    */
-  applyPendingWrite(m: QueuedWrite, rank?: number, restored = false): void {
-    this.addQueued(m, rank, restored);
+  applyPendingWrite(m: QueuedWrite, restored = false): void {
+    this.addQueued(m, restored);
     this.notify(m.change.entity);
   }
 
-  /**
-   * `applyPendingWrite` for each write, with one notification after all
-   * of them: readers never see a row with part of the queue applied.
-   * `ranks`: the queue ranked its entries again; each queued write the
-   * store holds takes its new rank first (a write the queue no longer
-   * holds keeps its rank, below every new one).
-   */
-  applyPendingWrites(
-    writes: Array<{ write: QueuedWrite; rank?: number }>,
-    restored = false,
-    ranks?: (opId: string) => number | undefined,
-  ): void {
+  /** `applyPendingWrite` for each write, with one notification after all
+   *  of them: readers never see a row with part of the queue applied. */
+  applyPendingWrites(writes: QueuedWrite[], restored = false): void {
     const entities = new Set<string>();
-    if (ranks) {
-      for (const [entity, rows] of this.writes) {
-        for (const [id, ws] of rows) {
-          let changed = false;
-          const next = ws.map((w) => {
-            const rank = w.queued ? ranks(w.opId) : undefined;
-            if (rank === undefined || rank === w.rank) return w;
-            changed = true;
-            this.lastRank = Math.max(this.lastRank, rank);
-            return { ...w, rank };
-          });
-          if (!changed) continue;
-          this.setWrites(entity, id, arrange(next));
-          this.refresh(entity, id);
-          entities.add(entity);
-        }
-      }
-    }
-    for (const { write, rank } of writes) {
-      this.addQueued(write, rank, restored);
-      entities.add(write.change.entity);
+    for (const m of writes) {
+      this.addQueued(m, restored);
+      entities.add(m.change.entity);
     }
     this.notifyEntities(entities);
   }
 
-  private addQueued(m: QueuedWrite, rank: number | undefined, restored: boolean): void {
+  private addQueued(m: QueuedWrite, restored: boolean): void {
     const { entity, row_id: id, kind, data } = m.change;
     this.addWrite(
       entity,
       id,
       {
         opId: m.id,
-        rank: rank ?? this.lastRank + 1,
+        at: m.queuedAt ?? this.lastAt + 0.001,
         kind,
         ...(data ? { data } : {}),
         queued: true,
@@ -408,7 +382,7 @@ export class LocalStore {
   private addUnqueued(entity: string, id: string, kind: ClientChange["kind"], data?: Row): void {
     this.addWrite(entity, id, {
       opId: `local_${++this.unqueuedCount}`,
-      rank: 0,
+      at: 0,
       kind,
       ...(data ? { data } : {}),
       queued: false,
@@ -854,15 +828,15 @@ export class LocalStore {
 }
 
 /**
- * The order a row's writes apply in (see `LocalWrite`): queued writes by
- * rank, then each write outside the queue after every queued write
+ * The order a row's writes apply in (see `LocalWrite`): queued writes in
+ * queue order, then each write outside the queue after every queued write
  * applied before it or restored, and after the earlier writes outside
  * the queue.
  */
 function arrange(ws: LocalWrite[]): LocalWrite[] {
   const out = ws
     .filter((w) => w.queued)
-    .sort((a, b) => a.rank - b.rank || a.seq - b.seq);
+    .sort((a, b) => queueOrder(a.at, a.opId, b.at, b.opId));
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
   for (const u of unqueued) {
     let at = 0;
