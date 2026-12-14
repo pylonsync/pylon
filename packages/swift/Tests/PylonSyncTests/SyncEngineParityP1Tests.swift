@@ -417,6 +417,28 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["title"]?.stringValue, "second")
     }
 
+    /// Parity with "a restored write does not move an optimistic row past a
+    /// later queued delete".
+    func testARestoredWriteDoesNotMoveAnOptimisticRowPastALaterDelete() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["title": "draft"])
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: 5)
+        store.applyPendingWrite(
+            opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": "stored"]),
+            queuedAt: 9, restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
+    /// Parity with "many optimistic updates to one row stay fast".
+    func testManyOptimisticUpdatesToOneRowStayFast() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["n": 0])
+        let started = Date()
+        for i in 1...3000 { store.optimisticUpdate("Note", id: "n1", ["n": .int(Int64(i))]) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+        XCTAssertEqual(store.get("Note", id: "n1")?["n"], .int(3000))
+    }
+
     /// Parity with "queued writes after an optimistic row apply over it".
     func testQueuedWritesAfterAnUnqueuedRowApplyOverIt() {
         let store = LocalStore()

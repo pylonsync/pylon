@@ -167,10 +167,9 @@ public actor MutationQueue {
     /// Queue times for stored entries, in stored order. An entry with a
     /// time keeps it. A run of entries without one (stored by an older
     /// client) gets strictly increasing times after every entry before it,
-    /// 1 µs apart (from 0 when none). When those do not fit below a later
-    /// entry with a greater time, times spread evenly between are used if
-    /// the gap holds distinct values. Mirrors the TS `legacyTimes` (Swift
-    /// entries have no `createdAt`).
+    /// 1 µs apart (from 0 when none). Before a later entry with a time, the
+    /// ones that do not fit below it are fitted by `fitBelow`. Mirrors the
+    /// TS `legacyTimes` (Swift entries have no `createdAt`).
     static func legacyTimes(_ entries: [Double?]) -> [Double] {
         var out: [Double] = []
         var latest: Double?
@@ -186,27 +185,39 @@ public actor MutationQueue {
             while end < entries.count, entries[end] == nil { end += 1 }
             let count = end - i
             let next = end < entries.count ? entries[end] : nil
-            func fits(_ times: [Double]) -> Bool {
-                for k in times.indices where times[k] <= (k == 0 ? (latest ?? -.infinity) : times[k - 1]) {
-                    return false
-                }
-                return next.map { times.last! < $0 } ?? true
-            }
-            var times: [Double] = []
+            var stepped: [Double] = []
             var previous = latest
             for _ in 0..<count {
                 let t = previous.map { $0 + 0.001 } ?? 0
-                times.append(t)
+                stepped.append(t)
                 previous = t
             }
-            if let next, !fits(times) {
-                let from = latest ?? 0
-                let spread = (1...count).map { from + (next - from) * Double($0) / Double(count + 1) }
-                if fits(spread) { times = spread }
-            }
+            let times = next.map { fitBelow(stepped, latest: latest, next: $0) } ?? stepped
             out.append(contentsOf: times)
             latest = max(latest ?? times.last!, times.last!)
             i = end
+        }
+        return out
+    }
+
+    /// `stepped` (strictly increasing, after `latest`) fitted below `next`:
+    /// the longest prefix below it is kept, and the rest are spread evenly
+    /// between that prefix and `next` when the gap holds strictly increasing
+    /// values. When it does not, `stepped` is returned unchanged. Mirrors
+    /// the TS `fitBelow`.
+    static func fitBelow(_ stepped: [Double], latest: Double?, next: Double) -> [Double] {
+        var keep = 0
+        while keep < stepped.count, stepped[keep] < next { keep += 1 }
+        if keep == stepped.count { return stepped }
+        let from = keep > 0 ? stepped[keep - 1] : (latest ?? 0)
+        let rest = stepped.count - keep
+        var out = Array(stepped[..<keep])
+        var previous = keep > 0 ? from : (latest ?? -.infinity)
+        for k in 1...rest {
+            let t = from + (next - from) * Double(k) / Double(rest + 1)
+            guard t > previous, t < next else { return stepped }
+            out.append(t)
+            previous = t
         }
         return out
     }

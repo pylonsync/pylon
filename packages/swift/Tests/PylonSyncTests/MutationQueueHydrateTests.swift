@@ -775,6 +775,17 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(Set(times).count, times.count)
     }
 
+    /// Legacy entries that fit before a timed entry keep their times; the
+    /// rest are fitted between.
+    func testLegacyTimesKeepTheEntriesThatFit() {
+        XCTAssertEqual(MutationQueue.fitBelow([900, 1000], latest: nil, next: 1000), [900, 950])
+        XCTAssertEqual(MutationQueue.legacyTimes([nil, nil, 1000]), [0, 0.001, 1000])
+        let t = 1_800_000_000_000.0
+        let tight = Array(MutationQueue.legacyTimes([t, nil, nil, nil, nil, t + 0.001])[1...4])
+        XCTAssertEqual(tight, tight.sorted())
+        XCTAssertEqual(Set(tight).count, 4)
+    }
+
     /// Parity with "readers see the stored queue applied all at once".
     func testReadersSeeTheStoredQueueAppliedAllAtOnce() async throws {
         let store = LocalStore()

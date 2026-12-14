@@ -214,17 +214,12 @@ export class LocalStore {
     const base = this.server.get(entity)?.get(id) ?? null;
     const ws = this.writes.get(entity)?.get(id);
     let row: Row | null = base;
-    if (ws && ws.length > 0) {
-      for (const w of ws) {
-        if (w.kind === "delete") {
-          row = null;
-        } else if (w.kind === "update") {
-          if (row) row = { ...row, ...(w.data ?? {}), id };
-        } else {
-          row = { ...(row ?? {}), ...(w.data ?? {}), id };
-        }
-      }
-    }
+    for (const w of ws ?? []) row = applyWrite(row, w, id);
+    this.show(entity, id, row);
+  }
+
+  /** Set the row readers see. Does not notify. */
+  private show(entity: string, id: string, row: Row | null): void {
     let table = this.tables.get(entity);
     if (row) {
       if (!table) {
@@ -273,9 +268,20 @@ export class LocalStore {
         ? { ...write, seq: ++this.writeSeq, restored }
         : { ...write, seq: ws[same]!.seq, restored: ws[same]!.restored };
     if (same !== -1) ws.splice(same, 1);
+    // A new write goes last when it is outside the queue, or queued after
+    // every queued write and not restored (see `arrange`).
+    const last =
+      same === -1 &&
+      (!entry.queued ||
+        (!entry.restored && !ws.some((w) => w.queued && queueOrder(w.at, w.opId, entry.at, entry.opId) > 0)));
     ws.push(entry);
-    this.setWrites(entity, id, arrange(ws));
-    this.refresh(entity, id);
+    this.setWrites(entity, id, last ? ws : arrange(ws));
+    if (last) {
+      // The row readers see gets just this write.
+      this.show(entity, id, applyWrite(this.tables.get(entity)?.get(id) ?? null, entry, id));
+    } else {
+      this.refresh(entity, id);
+    }
   }
 
   /**
@@ -827,23 +833,42 @@ export class LocalStore {
   }
 }
 
+/** The row with one local write applied. */
+function applyWrite(row: Row | null, w: LocalWrite, id: string): Row | null {
+  if (w.kind === "delete") return null;
+  if (w.kind === "update") return row ? { ...row, ...(w.data ?? {}), id } : null;
+  return { ...(row ?? {}), ...(w.data ?? {}), id };
+}
+
 /**
  * The order a row's writes apply in (see `LocalWrite`): queued writes in
- * queue order, then each write outside the queue after every queued write
- * applied before it or restored, and after the earlier writes outside
- * the queue.
+ * queue order, and each write outside the queue after the earlier writes
+ * outside the queue and after every queued write applied before it or
+ * restored, but before the first queued write this store applied later
+ * for the first time (that write was made after it).
  */
 function arrange(ws: LocalWrite[]): LocalWrite[] {
-  const out = ws
-    .filter((w) => w.queued)
-    .sort((a, b) => queueOrder(a.at, a.opId, b.at, b.opId));
+  const queued = ws.filter((w) => w.queued).sort((a, b) => queueOrder(a.at, a.opId, b.at, b.opId));
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
-  for (const u of unqueued) {
-    let at = 0;
-    out.forEach((w, i) => {
-      if (!w.queued || w.restored || w.seq < u.seq) at = i + 1;
+  if (unqueued.length === 0) return queued;
+  // How many queued writes go before each write outside the queue.
+  const before = unqueued.map((u) => {
+    let after = 0;
+    let bound = queued.length;
+    queued.forEach((q, i) => {
+      if (q.restored || q.seq < u.seq) after = i + 1;
+      else if (bound === queued.length) bound = i;
     });
-    out.splice(at, 0, u);
-  }
+    return Math.min(after, bound);
+  });
+  const out: LocalWrite[] = [];
+  let q = 0;
+  let floor = 0;
+  unqueued.forEach((u, k) => {
+    floor = Math.max(floor, before[k]!);
+    while (q < floor) out.push(queued[q++]!);
+    out.push(u);
+  });
+  while (q < queued.length) out.push(queued[q++]!);
   return out;
 }

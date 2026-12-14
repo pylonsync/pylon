@@ -160,23 +160,29 @@ public final class LocalStore: @unchecked Sendable {
     /// local writes.
     private func refreshLocked(entity: String, id: String) {
         var row = server[entity]?[id]
-        for w in writes[entity]?[id] ?? [] {
-            switch w.kind {
-            case .delete:
-                row = nil
-            case .update:
-                if var r = row {
-                    for (k, v) in w.data ?? [:] { r[k] = v }
-                    r["id"] = .string(id)
-                    row = r
-                }
-            case .insert:
-                var r = row ?? [:]
-                for (k, v) in w.data ?? [:] { r[k] = v }
-                r["id"] = .string(id)
-                row = r
-            }
+        for w in writes[entity]?[id] ?? [] { row = Self.apply(w, to: row, id: id) }
+        showLocked(entity: entity, id: id, row)
+    }
+
+    /// The row with one local write applied.
+    private static func apply(_ w: LocalWrite, to row: Row?, id: String) -> Row? {
+        switch w.kind {
+        case .delete:
+            return nil
+        case .update:
+            guard var r = row else { return nil }
+            for (k, v) in w.data ?? [:] { r[k] = v }
+            r["id"] = .string(id)
+            return r
+        case .insert:
+            var r = row ?? [:]
+            for (k, v) in w.data ?? [:] { r[k] = v }
+            r["id"] = .string(id)
+            return r
         }
+    }
+
+    private func showLocked(entity: String, id: String, _ row: Row?) {
         if let row {
             tables[entity, default: [:]][id] = row
         } else {
@@ -212,21 +218,52 @@ public final class LocalStore: @unchecked Sendable {
             writeSeq += 1
             entry.seq = writeSeq
         }
+        let isNew = ws.count == (writes[entity]?[id]?.count ?? 0)
+        // A new write goes last when it is outside the queue, or queued
+        // after every queued write and not restored (see `arrange`).
+        let last = isNew && (!entry.queued || (!entry.restored && !ws.contains {
+            $0.queued && ($0.at, $0.opId) > (entry.at, entry.opId)
+        }))
         ws.append(entry)
-        setWritesLocked(entity: entity, id: id, Self.arrange(ws))
-        refreshLocked(entity: entity, id: id)
+        let arranged = last ? ws : Self.arrange(ws)
+        setWritesLocked(entity: entity, id: id, arranged)
+        if isNew, arranged.last?.opId == entry.opId {
+            // Applies last: the row readers see gets just this write.
+            showLocked(entity: entity, id: id, Self.apply(entry, to: tables[entity]?[id], id: id))
+        } else {
+            refreshLocked(entity: entity, id: id)
+        }
     }
 
     /// The order a row's writes apply in (see `LocalWrite`): queued writes
-    /// in queue order, then each write outside the queue after every queued write
-    /// applied before it or restored, and after the earlier writes outside
-    /// the queue. Mirrors the TS `arrange`.
+    /// in queue order, and each write outside the queue after the earlier
+    /// writes outside the queue and after every queued write applied before
+    /// it or restored, but before the first queued write this store applied
+    /// later for the first time (that write was made after it). Mirrors the
+    /// TS `arrange`.
     private static func arrange(_ ws: [LocalWrite]) -> [LocalWrite] {
-        var out = ws.filter(\.queued).sorted { ($0.at, $0.opId) < ($1.at, $1.opId) }
-        for u in ws.filter({ !$0.queued }).sorted(by: { $0.seq < $1.seq }) {
-            let at = (out.lastIndex { !$0.queued || $0.restored || $0.seq < u.seq } ?? -1) + 1
-            out.insert(u, at: at)
+        let queued = ws.filter(\.queued).sorted { ($0.at, $0.opId) < ($1.at, $1.opId) }
+        let unqueued = ws.filter { !$0.queued }.sorted { $0.seq < $1.seq }
+        if unqueued.isEmpty { return queued }
+        var out: [LocalWrite] = []
+        out.reserveCapacity(ws.count)
+        var q = 0
+        var floor = 0
+        for u in unqueued {
+            var after = 0
+            var bound = queued.count
+            for (i, w) in queued.enumerated() {
+                if w.restored || w.seq < u.seq {
+                    after = i + 1
+                } else if bound == queued.count {
+                    bound = i
+                }
+            }
+            floor = max(floor, min(after, bound))
+            while q < floor { out.append(queued[q]); q += 1 }
+            out.append(u)
         }
+        out.append(contentsOf: queued[q...])
         return out
     }
 

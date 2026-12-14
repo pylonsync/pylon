@@ -1086,6 +1086,26 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("second");
   });
 
+  test("a restored write does not move an optimistic row past a later queued delete", () => {
+    const store = new LocalStore();
+    store.optimisticInsertWithId("Note", "n1", { title: "draft" });
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: 5 });
+    store.applyPendingWrite(
+      { id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "other tab" } }, queuedAt: 9 },
+      true,
+    );
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
+  test("many optimistic updates to one row stay fast", () => {
+    const store = new LocalStore();
+    store.optimisticInsertWithId("Note", "n1", { n: 0 });
+    const started = performance.now();
+    for (let i = 1; i <= 3000; i++) store.optimisticUpdate("Note", "n1", { n: i });
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", n: 3000 });
+  });
+
   test("a store and a queue built separately keep the order writes were made in", () => {
     const store = new LocalStore();
     const queue = new MutationQueue();

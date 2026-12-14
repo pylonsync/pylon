@@ -1213,9 +1213,8 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
  * keeps it. A run of entries without one (stored by an older client)
  * gets strictly increasing times after every entry before it: each at
  * its `createdAt`, or 1 µs after the one before when that is later (from
- * 0 when none). When those do not fit below a later entry with a greater
- * time, times spread evenly between are used if the gap holds distinct
- * values.
+ * 0 when none). Before a later entry with a time, the ones that do not
+ * fit below it are fitted by `fitBelow`.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
 function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): number[] {
@@ -1233,19 +1232,34 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
     while (end < entries.length && entries[end]!.at === undefined) end += 1;
     const run = entries.slice(i, end);
     const next = entries[end]?.at;
-    const fits = (times: number[]): boolean =>
-      times.every((t, k) => t > (k === 0 ? (latest ?? -Infinity) : times[k - 1]!)) &&
-      (next === undefined || times.at(-1)! < next);
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
-    let times = stepped;
-    if (next !== undefined && !fits(stepped)) {
-      const from = latest ?? 0;
-      const spread = run.map((_, k) => from + ((next - from) * (k + 1)) / (run.length + 1));
-      if (fits(spread)) times = spread;
-    }
+    const times = next === undefined ? stepped : fitBelow(stepped, latest, next);
     for (const t of times) out.push(t);
     latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
     i = end;
+  }
+  return out;
+}
+
+/**
+ * `stepped` (strictly increasing, after `latest`) fitted below `next`: the
+ * longest prefix below it is kept, and the rest are spread evenly between
+ * that prefix and `next` when the gap holds strictly increasing values.
+ * When it does not, `stepped` is returned unchanged.
+ */
+function fitBelow(stepped: number[], latest: number | undefined, next: number): number[] {
+  let keep = 0;
+  while (keep < stepped.length && stepped[keep]! < next) keep += 1;
+  if (keep === stepped.length) return stepped;
+  const from = keep > 0 ? stepped[keep - 1]! : (latest ?? 0);
+  const rest = stepped.length - keep;
+  const out = stepped.slice(0, keep);
+  let previous = keep > 0 ? from : (latest ?? -Infinity);
+  for (let k = 1; k <= rest; k++) {
+    const t = from + ((next - from) * k) / (rest + 1);
+    if (!(t > previous) || !(t < next)) return stepped;
+    out.push(t);
+    previous = t;
   }
   return out;
 }

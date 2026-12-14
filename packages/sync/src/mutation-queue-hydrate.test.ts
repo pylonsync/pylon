@@ -1156,3 +1156,15 @@ test("a large queue an older client stored loads", async () => {
   await queue.hydrate();
   expect(queue.pending().length).toBe(n);
 });
+
+test("legacy entries that fit keep their creation times when later ones do not", async () => {
+  const disk = mapStore();
+  disk.stored.set("l900", { id: "l900", change: change("l900"), status: "pending", createdAt: 900 });
+  disk.stored.set("l1000", { id: "l1000", change: change("l1000"), status: "pending", createdAt: 1000 });
+  disk.stored.set("timed", { id: "timed", change: change("timed"), status: "pending", createdAt: 1000, queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, 800, undefined, 800);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["live", "l900", "l1000", "timed"]);
+  expect(queue.get("l900")!.queuedAt).toBe(900);
+});
