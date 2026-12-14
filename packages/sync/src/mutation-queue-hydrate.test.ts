@@ -1285,7 +1285,7 @@ test("legacy entries before the lowest stored time get finite times", async () =
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "low"]);
 });
 
-test("a read moves far-out queue times into range, in order", async () => {
+test("stored queue times beyond ±2^52 ms count as missing", async () => {
   const disk = mapStore();
   const far = 1e300;
   disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: far });
@@ -1295,38 +1295,19 @@ test("a read moves far-out queue times into range, in order", async () => {
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
   queue.add({ ...change("a"), op_id: "a" });
-  // A write another tab queued at a normal time keeps its place.
   queue.add({ ...change("b"), op_id: "b" }, undefined, undefined, undefined, 2000, undefined, 2000);
   await queue.saved();
-  expect(queue.pending().map((m) => m.id)).toEqual(["x", "w", "b", "z", "y", "a"]);
+  // Untimed entries keep their stored place.
+  const order = ["z", "y", "x", "w", "b", "a"];
+  expect(queue.pending().map((m) => m.id)).toEqual(order);
   expect(disk.stored.get("w")!.queuedAt).toBe(1000);
-  for (const m of disk.stored.values()) expect(Math.abs(m.queuedAt!)).toBeLessThan(2 ** 52);
+  for (const m of disk.stored.values()) expect(Math.abs(m.queuedAt!)).toBeLessThanOrEqual(KEEP);
   // The next read keeps the order and the times.
   const times = new Map([...disk.stored.values()].map((m) => [m.id, m.queuedAt]));
   const again = new MutationQueue(disk.store);
   await again.hydrate();
-  expect(again.pending().map((m) => m.id)).toEqual(["x", "w", "b", "z", "y", "a"]);
+  expect(again.pending().map((m) => m.id)).toEqual(order);
   for (const m of again.pending()) expect(m.queuedAt).toBe(times.get(m.id));
-});
-
-test("a time changed and not saved stays over the stored time on the next read", async () => {
-  const disk = mapStore();
-  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: 2 ** 51 + 2 ** 49 });
-  let fail = true;
-  const failing = {
-    ...disk.store,
-    saveChanges: async (up: PendingMutation[], rm: string[]) => {
-      if (fail) throw new Error("disk full");
-      await disk.store.saveChanges!(up, rm);
-    },
-  };
-  const queue = new MutationQueue(failing);
-  await queue.hydrate();
-  queue.add({ ...change("a"), op_id: "a" });
-  await new Promise((r) => setTimeout(r, 20));
-  await queue.hydrate();
-  expect(queue.pending().map((m) => m.id)).toEqual(["z", "a"]);
-  fail = false;
 });
 
 test("a legacy write fitted between stored entries stays after a live write just before the next", async () => {
@@ -1389,7 +1370,7 @@ test("an untimed entry between two far-out stored times keeps its place", async 
   expect(queue.pending().map((m) => m.id)).toEqual(["before", "zlegacy", "after"]);
 });
 
-test("moved queue times stay when earlier entries leave", async () => {
+test("times given to out-of-range stored entries stay when earlier entries leave", async () => {
   const disk = mapStore();
   for (const [id, at] of [["p", KEEP + 1], ["q", KEEP + 2], ["r", KEEP + 3]] as const) {
     disk.stored.set(id, { id, change: change(id), status: "pending", queuedAt: at });
@@ -1445,7 +1426,7 @@ test("a forwarded queue time out of range gets this queue's next time", () => {
   expect(queue.pending().every((m) => Math.abs(m.queuedAt!) <= KEEP)).toBe(true);
 });
 
-test("writes after a stored time at the keep bound stay in order", async () => {
+test("writes after a stored time at the bound stay in order", async () => {
   let stored: PendingMutation[] = [{ id: "x", change: change("x"), status: "pending", queuedAt: KEEP }];
   const store: MutationQueuePersistence = {
     loadAll: async () => stored.map((m) => ({ ...m })),
@@ -1462,29 +1443,7 @@ test("writes after a stored time at the keep bound stay in order", async () => {
   expect(queue.pending().map((m) => m.id)).toEqual(["x", b, c]);
 });
 
-test("a write removed and forwarded again sorts by its own time", async () => {
-  const store: MutationQueuePersistence = {
-    loadAll: async () => [{ id: "z", change: change("z"), status: "pending", queuedAt: KEEP + 5 }],
-    saveAll: async () => {
-      throw new Error("disk full");
-    },
-    saveChanges: async () => {
-      throw new Error("disk full");
-    },
-  };
-  const queue = new MutationQueue(store);
-  await queue.hydrate();
-  queue.remove("z");
-  queue.add({ ...change("z"), op_id: "z" }, undefined, undefined, undefined, 3, undefined, 3);
-  queue.add({ ...change("y"), op_id: "y" }, undefined, undefined, undefined, 5, undefined, 5);
-  await queue.hydrate();
-  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
-    ["z", 3],
-    ["y", 5],
-  ]);
-});
-
-test("a live write before stored times near the keep bound stays first", async () => {
+test("a live write before stored times at the bound stays first", async () => {
   const store: MutationQueuePersistence = {
     loadAll: async () => [
       { id: "s1", change: change("s1"), status: "pending", queuedAt: KEEP },
@@ -1497,6 +1456,4 @@ test("a live write before stored times near the keep bound stays first", async (
   queue.add({ ...change("live"), op_id: "z_live" }, undefined, undefined, undefined, 1, undefined, KEEP - 1);
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["z_live", "s1", "s2"]);
-  const times = queue.pending().map((m) => m.queuedAt!);
-  expect(times.every((t) => Math.abs(t) <= KEEP)).toBe(true);
 });

@@ -164,53 +164,16 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
-    /// A stored time the queue can order: a finite number. Mirrors the TS
-    /// `validTime`.
+    /// Queue times are valid within ±2^52 ms (about 142,000 years from
+    /// 1970). Larger ones come from a clock far off or from bad data: near
+    /// the largest double, later times cannot be told apart. A stored time
+    /// within 1 ms of the bound can put the writes queued after it out of
+    /// order. Mirrors the TS `validTime`.
+    static let validWithin: Double = 4_503_599_627_370_496 // 2^52
+
     static func validTime(_ at: Double?) -> Double? {
-        guard let at, at.isFinite else { return nil }
+        guard let at, at.isFinite, at.magnitude <= validWithin else { return nil }
         return at
-    }
-
-    /// Queue times within ±2^52 ms keep their value. Larger ones come from
-    /// a clock far off or from bad data: near the largest double, later
-    /// times cannot be told apart. Moved times go past ±2^51 ms, so they
-    /// stay after every normal time. Mirrors the TS constants.
-    static let keepWithin: Double = 4_503_599_627_370_496 // 2^52
-    static let movedPast: Double = 2_251_799_813_685_248 // 2^51
-
-    /// Distinct times in ascending order, with the times beyond ±2^52 ms
-    /// moved in the same order: the low ones to integers below -2^51 and
-    /// the first kept time, the high ones to integers above 2^51 and the
-    /// last kept time, `gap` apart. Kept times beyond ±2^51 ms move too when
-    /// they leave too little room for that. Other kept times do not change.
-    /// Moved times land within ±2^52 ms, so the next read keeps them.
-    /// Mirrors the TS `intoRange`.
-    static func intoRange(_ sorted: [Double], gap: Double) -> [Double] {
-        var low = 0
-        while low < sorted.count, sorted[low] < -keepWithin { low += 1 }
-        var high = sorted.count
-        while high > low, sorted[high - 1] > keepWithin { high -= 1 }
-        if low == 0, high == sorted.count { return sorted }
-        // Kept times beyond ±2^51 that leave no room for the moved ones move
-        // too.
-        if high < sorted.count {
-            while high > low, sorted[high - 1] > movedPast,
-                  sorted[high - 1].rounded(.up) + Double(sorted.count - high + 1) * gap > keepWithin {
-                high -= 1
-            }
-        }
-        if low > 0 {
-            while high > low, sorted[low] < -movedPast,
-                  sorted[low].rounded(.down) - Double(low + 1) * gap < -keepWithin {
-                low += 1
-            }
-        }
-        var out = sorted
-        let bottom = (high > low ? min(-movedPast, sorted[low]) : -movedPast).rounded(.down)
-        for i in 0..<low { out[i] = bottom - Double(low - i) * gap }
-        let top = (high > low ? max(movedPast, sorted[high - 1]) : movedPast).rounded(.up)
-        for i in high..<out.count { out[i] = top + Double(i - high + 1) * gap }
-        return out
     }
 
     /// 1 µs after `x`, or the next double when that does not change it. At
@@ -321,16 +284,6 @@ public actor MutationQueue {
         older = older.enumerated()
             .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
             .map(\.element)
-        // Far-out times move into range; equal times stay equal. The moved
-        // times are `older.count + 1` apart, so the tie pass below fits
-        // equal times between them.
-        let distinct = Array(Set(older.map { $0.queuedAt! })).sorted()
-        let gap = Double(older.count + 1)
-        let moved = Dictionary(uniqueKeysWithValues: zip(distinct, Self.intoRange(distinct, gap: gap)))
-        for i in older.indices where moved[older[i].queuedAt!] != older[i].queuedAt {
-            older[i].queuedAt = moved[older[i].queuedAt!]
-            mark(older[i].id, older[i])
-        }
         for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
             older[i].queuedAt = Self.advance(older[i - 1].queuedAt!)
             mark(older[i].id, older[i])
