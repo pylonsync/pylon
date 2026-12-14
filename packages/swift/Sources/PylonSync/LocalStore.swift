@@ -73,6 +73,10 @@ public final class LocalStore: @unchecked Sendable {
         /// queued writes applied before it that have left the row. It stays
         /// after the queued writes that sort before that one.
         var departed: OrderKey?
+        /// The same for stored writes applied after it that applied before
+        /// it and have left; this holds as the stored writes do (see
+        /// `arrange`).
+        var departedStored: OrderKey?
 
         var key: OrderKey { OrderKey(at: at, opId: opId, seq: seq, untimed: untimed) }
     }
@@ -254,7 +258,9 @@ public final class LocalStore: @unchecked Sendable {
         // `arrange`).
         let sortsAfter = { (w: LocalWrite) -> Bool in
             if w.queued { return Self.writeOrder(entry.key, w.key) }
-            return w.departed.map { Self.writeOrder(entry.key, $0) } ?? false
+            if w.departed.map({ Self.writeOrder(entry.key, $0) }) ?? false { return true }
+            // A write made here later stays over the write outside the queue.
+            return entry.source != .local && (w.departedStored.map { Self.writeOrder(entry.key, $0) } ?? false)
         }
         let last = isNew && (!entry.queued || (entry.source != .stored && !ws.contains(where: sortsAfter)))
         ws.append(entry)
@@ -281,22 +287,31 @@ public final class LocalStore: @unchecked Sendable {
 
     /// The row's writes (`ws`, in order) without the ones `gone` picks, in
     /// order. A write outside the queue records the last leaving queued
-    /// write that applies before it (`LocalWrite.departed`), so it keeps its
-    /// place. Mirrors the TS `leave`.
+    /// write that applies before it, as `departed` when that write was
+    /// applied before it and as `departedStored` when it is a stored one
+    /// applied after it, so it keeps its place. Mirrors the TS `leave`.
     private static func leave(_ ws: [LocalWrite], _ gone: (LocalWrite) -> Bool) -> [LocalWrite] {
-        var lastLeft: LocalWrite?
+        var left: [LocalWrite] = []
         var kept: [LocalWrite] = []
+        // The later of `held` and `q` in queue order.
+        func later(_ held: OrderKey?, _ q: LocalWrite?) -> OrderKey? {
+            guard let q else { return held }
+            if let held, writeOrder(q.key, held) { return held }
+            return q.key
+        }
         for w in ws {
             if gone(w) {
-                if w.queued { lastLeft = w }
+                if w.queued { left.append(w) }
                 continue
             }
-            guard !w.queued, let left = lastLeft else {
+            if w.queued || left.isEmpty {
                 kept.append(w)
                 continue
             }
+            // `left` is in queue order: the last match is the latest one.
             var out = w
-            if out.departed.map({ writeOrder($0, left.key) }) ?? true { out.departed = left.key }
+            out.departed = later(w.departed, left.last { $0.seq < w.seq })
+            out.departedStored = later(w.departedStored, left.last { $0.seq > w.seq && $0.source == .stored })
             kept.append(out)
         }
         return arrange(kept)
@@ -361,7 +376,8 @@ public final class LocalStore: @unchecked Sendable {
                 applied > 0 ? maxUpTo[applied - 1] + 1 : 0,
                 u.departed.map { d in sortBefore(d) } ?? 0)
             let bound = later < localLater.count ? minFrom[later] : queued.count
-            floor = max(floor, max(appliedBefore, min(afterRestored, bound)))
+            let afterStored = max(afterRestored, u.departedStored.map { d in sortBefore(d) } ?? 0)
+            floor = max(floor, max(appliedBefore, min(afterStored, bound)))
             while q < floor { out.append(queued[q]); q += 1 }
             out.append(u)
         }

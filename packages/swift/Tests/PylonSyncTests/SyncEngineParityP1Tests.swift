@@ -617,6 +617,17 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(stored.get("Note", id: "n1")?["title"], .string("optimistic"))
     }
 
+    /// Parity with "a local write made after a stored write left still goes
+    /// over an optimistic row".
+    func testALocalWriteAfterAStoredWriteLeftGoesOverTheOptimisticRow() {
+        let store = LocalStore()
+        store.optimisticInsertWithId("Note", id: "n1", ["title": .string("draft")])
+        store.applyPendingWrite(opId: "op_s", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("stored")]), queuedAt: 9, source: .stored)
+        store.dropWrite("Note", id: "n1", opId: "op_s")
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), queuedAt: 5)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {

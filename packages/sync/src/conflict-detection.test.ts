@@ -1343,6 +1343,15 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")?.title).toBe("optimistic");
   });
 
+  test("a local write made after a stored write left still goes over an optimistic row", () => {
+    const store = new LocalStore();
+    store.optimisticInsertWithId("Note", "n1", { title: "draft" });
+    store.applyPendingWrite({ id: "op_s", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "stored" } }, queuedAt: 9 }, "stored");
+    store.dropWrite("Note", "n1", "op_s");
+    store.applyPendingWrite({ id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: 5 });
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });
