@@ -575,6 +575,25 @@ final class ConnectionFenceTests: XCTestCase {
         await engine.stop()
     }
 
+    /// Each failed entity has its own backoff: Note's first failure is
+    /// retried after 250 ms, while Todo, three failures in, waits 1 s.
+    func testANewFailureGetsItsOwnFirstDelay() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList(503, times: 3)
+        await engine.reconcile(["Todo"])
+        try await waitUntil("three Todo failures") { await server.listReads == 3 }
+        try await settle(50)
+        await server.setFailNextNote(429)
+        let failedAt = Date()
+        await engine.reconcile(["Note"])
+        try await waitUntil("the Note retry") { await server.noteReads == 2 }
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 0.6)
+        let todoReads = await server.listReads
+        XCTAssertEqual(todoReads, 3, "Todo waits for its own delay")
+        await engine.stop()
+    }
+
     func testAServerWithoutSyncReadyStillSyncsAfterTheWait() async throws {
         let server = LogServer()
         let sockets = Sockets()

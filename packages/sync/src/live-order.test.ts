@@ -5,6 +5,7 @@
 // connected catches a lost change that has no later change after it.
 
 import { afterEach, expect, test } from "bun:test";
+import { SyncEngine } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
 import type { Row } from "./types";
 
@@ -349,4 +350,90 @@ test("a periodic pull whose rebuild failed leaves the initial sync unsettled", a
   await env.flush(100);
   expect(armed).toBe(2);
   expect(env.engine.isInitialSyncSettled()).toBe(false);
+});
+
+/** Shorter retry timing for one test: 10 ms base and 10 ms spacing. */
+function fastRetries(): () => void {
+  const statics = SyncEngine as unknown as Record<string, number>;
+  const saved = {
+    base: statics.PENDING_RECONCILE_RETRY_BASE_MS,
+    interval: statics.PENDING_RECONCILE_MIN_INTERVAL_MS,
+  };
+  statics.PENDING_RECONCILE_RETRY_BASE_MS = 10;
+  statics.PENDING_RECONCILE_MIN_INTERVAL_MS = 10;
+  return () => {
+    statics.PENDING_RECONCILE_RETRY_BASE_MS = saved.base;
+    statics.PENDING_RECONCILE_MIN_INTERVAL_MS = saved.interval;
+  };
+}
+
+/** Alpha's reads always fail with 503; Beta's succeed. Alpha's read
+ *  number `gateAt` waits for the returned release. */
+function failAlpha(gateAt: number): { reads: Map<string, number>; release: () => void; gated: () => boolean } {
+  const reads = new Map<string, number>();
+  let open: (() => void) | null = null;
+  let waiting = false;
+  const gate = new Promise<void>((r) => {
+    open = r;
+  });
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const m = url.match(/\/api\/entities\/(\w+)\/cursor/);
+    if (m && (m[1] === "Alpha" || m[1] === "Beta")) {
+      const n = (reads.get(m[1]) ?? 0) + 1;
+      reads.set(m[1], n);
+      if (m[1] === "Beta") return new Response('{"data":[],"next_cursor":null,"has_more":false}', { status: 200 });
+      if (n === gateAt) {
+        waiting = true;
+        await gate;
+      }
+      return new Response('{"error":{"code":"DOWN","message":"no"}}', { status: 503 });
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  const restoreTiming = fastRetries();
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+    restoreTiming();
+  };
+  return { reads, release: () => open?.(), gated: () => waiting };
+}
+
+async function until(check: () => boolean, ms = 3_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+test("a hint during a failing fetch does not wait for that entity's backoff", async () => {
+  env = await connected({ ordered: true });
+  const alpha = failAlpha(7);
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  engine.queuePendingReconcile(["Alpha"]);
+  // Six failures: Alpha's next delay is 10 ms * 2^6 = 640 ms.
+  await until(alpha.gated);
+  engine.queuePendingReconcile(["Beta"]);
+  alpha.release();
+  const releasedAt = Date.now();
+  await until(() => (alpha.reads.get("Beta") ?? 0) === 1, 2_000);
+  expect(Date.now() - releasedAt).toBeLessThan(300);
+  expect(alpha.reads.get("Alpha")).toBe(7);
+});
+
+test("a hint does not wait for another entity's retry timer", async () => {
+  env = await connected({ ordered: true });
+  const alpha = failAlpha(Number.POSITIVE_INFINITY);
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  engine.queuePendingReconcile(["Alpha"]);
+  await until(() => (alpha.reads.get("Alpha") ?? 0) === 7);
+  // Alpha's eighth read is 1.28 s away.
+  await env.flush(20);
+  const hintedAt = Date.now();
+  engine.queuePendingReconcile(["Beta"]);
+  await until(() => (alpha.reads.get("Beta") ?? 0) === 1, 2_000);
+  expect(Date.now() - hintedAt).toBeLessThan(400);
+  expect(alpha.reads.get("Alpha")).toBe(7);
 });

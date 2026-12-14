@@ -286,16 +286,12 @@ public actor SyncEngine {
     /// connection runs a full reconcile. Parity with TS `resyncAfterReconnect`.
     private var resyncAfterReconnect = false
     private var reconcileInFlight = false
-    /// Entities whose last reconcile fetch failed (offline, a 5xx). They
-    /// are fetched again with backoff until one succeeds. Parity with the
-    /// TS `pendingReconcile` retry.
-    private var failedReconcile: Set<String> = []
+    /// Entities whose last reconcile fetch failed (offline, a 5xx). Each
+    /// is fetched again with its own backoff until a fetch succeeds.
+    /// Parity with the TS `pendingReconcile` retry.
+    private var failedReconcile: [String: ReconcileRetry] = [:]
+    /// Sleeps until the earliest due retry.
     private var reconcileRetryTask: Task<Void, Never>?
-    private var reconcileRetries = 0
-    /// The failed entities whose retry came due during a sweep. The
-    /// sweep's end retries them; a failure from the sweep itself waits for
-    /// its own delay.
-    private var reconcileRetryDue: Set<String> = []
     private static let reconcileRetryBaseMs: UInt64 = 250
     private static let reconcileRetryMaxMs: UInt64 = 300_000
     /// Requests that arrived while a reconcile was running. Drained by the
@@ -979,49 +975,56 @@ public actor SyncEngine {
         for w in waiters { w.resume() }
     }
 
-    /// Fetch the entities whose reconcile failed again, after a delay that
-    /// doubles with each failed round (250 ms up to 5 minutes).
-    private func scheduleReconcileRetry() {
-        if failedReconcile.isEmpty {
-            reconcileRetryTask?.cancel()
-            reconcileRetryTask = nil
-            reconcileRetries = 0
-            reconcileRetryDue = []
-            return
-        }
-        // In the background the failed entities wait for `enterForeground`.
-        guard isLive, reconcileRetryTask == nil else { return }
-        // The retry came due during a sweep: run it now, at the same
-        // backoff. Only a failed fetch raises it.
-        let due = reconcileRetryDue.intersection(failedReconcile)
-        reconcileRetryDue = []
-        if !due.isEmpty {
-            reconcileRetryTask = Task { [weak self] in await self?.retryFailedReconcile(only: due) }
-            return
-        }
-        reconcileRetries += 1
-        let exponent = UInt64(min(reconcileRetries - 1, 20))
+    /// A failed entity's retry: failed fetches in a row, and when the next
+    /// one may run.
+    private struct ReconcileRetry {
+        var attempts: Int
+        var dueAt: Date
+    }
+
+    /// Record a failed fetch of `entity`. Its delay doubles with each
+    /// failure in a row (250 ms up to 5 minutes).
+    private func recordReconcileFailure(_ entity: String) {
+        let attempts = (failedReconcile[entity]?.attempts ?? 0) + 1
+        let exponent = UInt64(min(attempts - 1, 20))
         let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
+        failedReconcile[entity] = ReconcileRetry(
+            attempts: attempts,
+            dueAt: Date().addingTimeInterval(Double(delayMs) / 1000)
+        )
+    }
+
+    /// Wake at the earliest due retry. A sweep in flight calls this when it
+    /// ends; in the background the failed entities wait for
+    /// `enterForeground`.
+    private func scheduleReconcileRetry() {
+        reconcileRetryTask?.cancel()
+        reconcileRetryTask = nil
+        guard isLive, !reconcileInFlight,
+              let earliest = failedReconcile.values.map(\.dueAt).min()
+        else { return }
+        let delay = max(0, earliest.timeIntervalSinceNow)
         reconcileRetryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard !Task.isCancelled, let self else { return }
             await self.retryFailedReconcile()
         }
     }
 
-    /// Fetch the failed entities again, or only those in `only`.
-    private func retryFailedReconcile(only: Set<String>? = nil) async {
+    /// Fetch the failed entities that are due. The others wait for their
+    /// own due time.
+    private func retryFailedReconcile() async {
         reconcileRetryTask = nil
-        let entities = only.map { $0.intersection(failedReconcile) } ?? failedReconcile
-        guard isLive, !entities.isEmpty else { return }
-        // A sweep in flight runs the retry when it ends (see
-        // `scheduleReconcileRetry`); joining it would fetch after it even
-        // if the app went to the background.
-        if reconcileInFlight {
-            reconcileRetryDue.formUnion(entities)
+        // A sweep in flight reschedules when it ends; joining it would
+        // fetch after it even if the app went to the background.
+        guard isLive, !reconcileInFlight else { return }
+        let now = Date()
+        let due = failedReconcile.filter { $0.value.dueAt <= now }.map(\.key)
+        if due.isEmpty {
+            scheduleReconcileRetry()
             return
         }
-        await reconcile(Array(entities))
+        await reconcile(due)
     }
 
     /// No response, 408, 429 or a 5xx. Parity with the TS reconcile.
@@ -1041,9 +1044,7 @@ public actor SyncEngine {
     private func cancelReconcileRetry() {
         reconcileRetryTask?.cancel()
         reconcileRetryTask = nil
-        failedReconcile = []
-        reconcileRetries = 0
-        reconcileRetryDue = []
+        failedReconcile = [:]
     }
 
     /// One per reconcile fetch in flight: the ids of the entity's rows that
@@ -1087,7 +1088,7 @@ public actor SyncEngine {
             do {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
-                failedReconcile.remove(entity)
+                failedReconcile[entity] = nil
                 dropEntity(entity, tombstoneSeq: tombstoneSeq)
                 continue
             } catch {
@@ -1096,13 +1097,13 @@ public actor SyncEngine {
                 // Offline, 408, 429 or a 5xx: fetched again by
                 // `scheduleReconcileRetry`. Another failure would fail again.
                 if Self.isRetryableFetchError(error) {
-                    failedReconcile.insert(entity)
+                    recordReconcileFailure(entity)
                 } else {
-                    failedReconcile.remove(entity)
+                    failedReconcile[entity] = nil
                 }
                 continue
             }
-            failedReconcile.remove(entity)
+            failedReconcile[entity] = nil
             // The session flipped during the fetch: the rows were read
             // under the old session and would tombstone rows the new one
             // can see. Fetched again under the new session.

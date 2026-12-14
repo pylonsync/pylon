@@ -393,6 +393,16 @@ function isRetryableFetchError(err: unknown): boolean {
   return status === undefined || status === 408 || status === 429 || status >= 500;
 }
 
+/** An entity waiting for a reconcile (see `queuePendingReconcile`). */
+interface PendingReconcile {
+  /** Orders requests, so a pass clears only the ones made before it. */
+  seq: number;
+  /** Failed fetches in a row. */
+  attempts: number;
+  /** When the next fetch may run, in ms since the Unix epoch. */
+  dueAt: number;
+}
+
 export class SyncEngine {
   private config: SyncEngineConfig;
   private cursor: SyncCursor = { last_seq: 0 };
@@ -2710,7 +2720,7 @@ export class SyncEngine {
     await this.pull();
     if (this.mutations.pending().length > 0) await this.push();
     if (this.running && !this.suspended) this.transport?.start();
-    if (this.pendingReconcile.size > 0) this.schedulePendingReconcile(SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS);
+    this.schedulePendingReconcile();
   }
 
   /**
@@ -3941,7 +3951,7 @@ export class SyncEngine {
     // hint during the fetch) may name rows its response does not hold.
     // A permanent failure clears them too: a retry would fail again.
     for (const e of [...done, ...failed]) {
-      const requestedAt = this.pendingReconcile.get(e);
+      const requestedAt = this.pendingReconcile.get(e)?.seq;
       if (requestedAt !== undefined && requestedAt <= startedAt) this.pendingReconcile.delete(e);
     }
     if (skipped.length > 0) this.queuePendingReconcile(skipped);
@@ -3949,11 +3959,10 @@ export class SyncEngine {
 
   /** Entities to reconcile that have not reconciled yet: named by a server
    *  hint (`sync-reconcile`), or skipped by an earlier reconcile. */
-  private pendingReconcile = new Map<string, number>();
+  private pendingReconcile = new Map<string, PendingReconcile>();
   /** Numbers each pending request, so a pass clears only older ones. */
   private pendingReconcileSeq = 0;
   private pendingReconcileTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingReconcileRetries = 0;
   /** A flush is in the operation queue or running. */
   private pendingReconcileQueued = false;
   /** Bumped by stop() and resetReplica(): pending work queued before it
@@ -3980,27 +3989,56 @@ export class SyncEngine {
    * will tell this replica) and for entities an earlier reconcile skipped.
    * Requests are merged, run at most once a second, and an entity whose
    * fetch failed is retried with backoff until it lands or the engine
-   * stops. The backoff doubles up to PENDING_RECONCILE_RETRY_MAX_MS.
+   * stops. Each entity has its own backoff, doubling up to
+   * PENDING_RECONCILE_RETRY_MAX_MS; a new request for an entity in backoff
+   * keeps its due time.
    */
   private queuePendingReconcile(entities: string[]): void {
-    for (const e of entities) this.pendingReconcile.set(e, ++this.pendingReconcileSeq);
-    this.schedulePendingReconcile(SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS);
+    const dueAt = Date.now() + SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS;
+    for (const e of entities) {
+      const current = this.pendingReconcile.get(e);
+      const inBackoff = current !== undefined && current.attempts > 0;
+      this.pendingReconcile.set(e, {
+        seq: ++this.pendingReconcileSeq,
+        attempts: current?.attempts ?? 0,
+        dueAt: inBackoff ? current.dueAt : dueAt,
+      });
+    }
+    this.schedulePendingReconcile();
   }
 
-  private schedulePendingReconcile(delayMs: number): void {
-    if (this.pendingReconcileTimer !== null || !this.running) return;
-    const wait = Math.max(delayMs, this.lastPendingReconcileAt + SyncEngine.PENDING_RECONCILE_MIN_INTERVAL_MS - Date.now());
+  /** Set the timer for the earliest due entity. A flush in the queue sets
+   *  it when it ends. */
+  private schedulePendingReconcile(): void {
+    if (!this.running || this.suspended || this.pendingReconcileQueued) return;
+    if (this.pendingReconcileTimer !== null) {
+      clearTimeout(this.pendingReconcileTimer);
+      this.pendingReconcileTimer = null;
+    }
+    if (this.pendingReconcile.size === 0) return;
+    const earliest = Math.min(...[...this.pendingReconcile.values()].map((p) => p.dueAt));
+    const now = Date.now();
+    const wait = Math.max(earliest - now, this.lastPendingReconcileAt + SyncEngine.PENDING_RECONCILE_MIN_INTERVAL_MS - now, 0);
     this.pendingReconcileTimer = setTimeout(() => {
       this.pendingReconcileTimer = null;
       void this.flushPendingReconcile();
     }, wait);
   }
 
+  /** The wait before retry `attempts` of an entity whose fetch failed. */
+  private static pendingReconcileBackoffMs(attempts: number): number {
+    return Math.min(
+      // The exponent is capped so the product stays a finite number.
+      SyncEngine.PENDING_RECONCILE_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 30),
+      SyncEngine.PENDING_RECONCILE_RETRY_MAX_MS,
+    );
+  }
+
   private async flushPendingReconcile(): Promise<void> {
     // In the background the pending entities wait for `enterForeground`.
     if (!this.running || this.suspended || this.pendingReconcile.size === 0) return;
-    // One flush waits in the queue at a time. It takes every entity pending
-    // when it starts; the ones it puts back wait for its retry delay.
+    // One flush waits in the queue at a time. It takes the entities due
+    // when it starts; the others wait for their own due time.
     if (this.pendingReconcileQueued) return;
     const epoch = this.pendingReconcileEpoch;
     this.lastPendingReconcileAt = Date.now();
@@ -4008,7 +4046,7 @@ export class SyncEngine {
     // The entities stay pending until this runs, so a reconcile that runs
     // first and clears one (a success, or a failure that would repeat)
     // removes it from this one.
-    let taken: string[] = [];
+    let taken = new Map<string, PendingReconcile>();
     let skipped: string[];
     try {
       // Queued like any reconcile, and dropped if stop() or resetReplica()
@@ -4018,33 +4056,33 @@ export class SyncEngine {
         // The app went to the background while this waited: the entities
         // wait for `enterForeground`.
         if (this.suspended) return null;
-        taken = [...this.pendingReconcile.keys()];
-        this.pendingReconcile.clear();
-        if (taken.length === 0) return null;
-        return this.reconcileInner(taken);
+        const now = Date.now();
+        for (const [e, p] of this.pendingReconcile) {
+          if (p.dueAt <= now) taken.set(e, p);
+        }
+        for (const e of taken.keys()) this.pendingReconcile.delete(e);
+        if (taken.size === 0) return null;
+        return this.reconcileInner([...taken.keys()]);
       });
-      if (result === null) return;
-      skipped = result.skipped;
+      skipped = result === null ? [] : result.skipped;
     } catch {
-      skipped = taken;
+      skipped = [...taken.keys()];
     } finally {
       if (epoch === this.pendingReconcileEpoch) this.pendingReconcileQueued = false;
     }
     if (epoch !== this.pendingReconcileEpoch) return;
+    // A request made during the fetch stays as it is: it is due now.
+    const now = Date.now();
     for (const e of skipped) {
-      if (!this.pendingReconcile.has(e)) this.pendingReconcile.set(e, ++this.pendingReconcileSeq);
+      if (this.pendingReconcile.has(e)) continue;
+      const attempts = (taken.get(e)?.attempts ?? 0) + 1;
+      this.pendingReconcile.set(e, {
+        seq: ++this.pendingReconcileSeq,
+        attempts,
+        dueAt: now + SyncEngine.pendingReconcileBackoffMs(attempts),
+      });
     }
-    this.pendingReconcileRetries = skipped.length > 0 ? this.pendingReconcileRetries + 1 : 0;
-    if (this.pendingReconcile.size === 0) return;
-    const delay =
-      skipped.length > 0
-        ? Math.min(
-            // The exponent is capped so the product stays a finite number.
-            SyncEngine.PENDING_RECONCILE_RETRY_BASE_MS * 2 ** Math.min(this.pendingReconcileRetries - 1, 30),
-            SyncEngine.PENDING_RECONCILE_RETRY_MAX_MS,
-          )
-        : SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS;
-    this.schedulePendingReconcile(delay);
+    this.schedulePendingReconcile();
   }
 
   /** Drop pending reconciles, including queued ones (stop, replica reset). */
@@ -4056,7 +4094,6 @@ export class SyncEngine {
       this.pendingReconcileTimer = null;
     }
     this.pendingReconcile.clear();
-    this.pendingReconcileRetries = 0;
   }
 
   /** `reconcile`, resolving with the entities it reconciled and the ones

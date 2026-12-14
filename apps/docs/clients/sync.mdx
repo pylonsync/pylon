@@ -234,7 +234,7 @@ A change can skip numbers: the numbers in between belong to rows this client can
 
 While a live connection is open, the engine also pulls every 60 to 90 seconds (`liveCatchUpIntervalMs`; 0 turns it off). That pull reads a change the server committed but the connection lost, when no later change shows the gap.
 
-A reconcile read that fails with no response, 408, 429 or a 5xx is retried. Another failure (a 400, or a response that does not parse) is not, because it would fail again. It also clears a retry queued for that entity, and a full reconcile with such a failure does not count as a match with the server. While the app is in the background (`enterBackground()`), retries wait; `enterForeground()` runs them.
+A reconcile read that fails with no response, 408, 429 or a 5xx is retried. Each entity has its own delay: 250ms after the first failure, doubling with each failure in a row up to 5 minutes. A hint for another entity does not wait for that delay. Another failure (a 400, or a response that does not parse) is not, because it would fail again. It also clears a retry queued for that entity, and a full reconcile with such a failure does not count as a match with the server. While the app is in the background (`enterBackground()`), retries wait; `enterForeground()` runs them.
 
 The hold keeps at most 10,000 changes or 16 MiB. Past that, and after a text frame the engine cannot read, the engine applies no more live changes until a pull that started after that point succeeds. A pull succeeds only when it reaches the last page; one that stops early (the server reports more pages but its cursor does not move) fails and is retried. A change frame must have a positive `seq`, an `entity`, a `row_id`, and a `kind` of `insert`, `update` or `delete`.
 
