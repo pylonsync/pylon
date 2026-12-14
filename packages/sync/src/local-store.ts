@@ -377,7 +377,12 @@ export class LocalStore {
       let row = rows.get(key);
       if (!row) {
         const ws = [...(this.writesOn(entity, id) ?? [])];
-        row = { entity, id, ws, at: new Map(ws.map((w, k) => [w.opId, k])), added: [] };
+        // The first write with each op id, as `addWrite` matches.
+        const at = new Map<string, number>();
+        ws.forEach((w, k) => {
+          if (!at.has(w.opId)) at.set(w.opId, k);
+        });
+        row = { entity, id, ws, at, added: [] };
         rows.set(key, row);
       }
       const { ws, at, added } = row;

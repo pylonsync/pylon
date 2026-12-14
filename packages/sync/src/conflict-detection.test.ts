@@ -1395,6 +1395,26 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
   });
 
 
+  test("a batch matches the first write with an op id, as one write at a time does", () => {
+    const one = new LocalStore();
+    const batch = new LocalStore();
+    for (const store of [one, batch]) {
+      // A queued write whose op id the store also gives its first optimistic edit.
+      store.applyPendingWrite({ id: "local_1", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", v: 0 } }, queuedAt: 1 });
+      store.optimisticUpdate("Note", "n1", { edit: 1 });
+    }
+    const writes = [
+      { id: "local_1", change: { entity: "Note", row_id: "n1", kind: "insert" as const, data: { id: "n1", v: 1 } }, queuedAt: 1 },
+      { id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update" as const, data: { u: 1 } }, queuedAt: 2 },
+    ];
+    for (const m of writes) one.applyPendingWrite(m, "stored");
+    batch.applyPendingWrites(writes, "stored");
+    expect(batch.get("Note", "n1")).toEqual(one.get("Note", "n1"));
+    const ids = (store: LocalStore) =>
+      (store as unknown as { writesOn(e: string, id: string): Array<{ opId: string; queued: boolean }> }).writesOn("Note", "n1").map((w) => `${w.opId}:${w.queued}`);
+    expect(ids(batch)).toEqual(ids(one));
+  });
+
   test("replaying many stored writes on one row stays fast", () => {
     const store = new LocalStore();
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "2026-01-01T00:00:00Z" });
