@@ -20,8 +20,9 @@ import type { ChangeEvent, ClientChange, Row } from "./types";
  * A local write applied over a row. A row's writes apply in this order:
  * - queued writes in queue order (`writeOrder`);
  * - a write outside the queue after every queued write that was applied
- *   before it or restored from storage, and before queued writes this
- *   store applied later for the first time.
+ *   before it, and after every one restored from storage unless that
+ *   puts it after a queued write this store applied later for the first
+ *   time (see `arrange`).
  */
 interface LocalWrite {
   opId: string;
@@ -888,17 +889,18 @@ function writeOrder(a: LocalWrite, b: LocalWrite): number {
 /**
  * The order a row's writes apply in (see `LocalWrite`): queued writes in
  * queue order, and each write outside the queue after the earlier writes
- * outside the queue and after every queued write applied before it or
- * restored, but before the first queued write this store applied later
- * for the first time (that write was made after it).
+ * outside the queue and after every queued write applied before it (those
+ * existed when it was made). It also goes after every restored queued
+ * write, but not past the first queued write this store applied later for
+ * the first time (that write was made after it).
  */
 function arrange(ws: LocalWrite[]): LocalWrite[] {
   const queued = ws.filter((w) => w.queued).sort(writeOrder);
   const unqueued = ws.filter((w) => !w.queued).sort((a, b) => a.seq - b.seq);
   if (unqueued.length === 0) return queued;
   // How many queued writes go before each write outside the queue: past
-  // every restored one and every one applied before it, but not past the
-  // first one applied after it.
+  // every one applied before it; past every restored one, but not past
+  // the first one applied after it.
   let afterRestored = 0;
   queued.forEach((q, i) => {
     if (q.restored) afterRestored = i + 1;
@@ -922,9 +924,9 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
       if (bySeq[mid]!.seq < u.seq) lo = mid + 1;
       else hi = mid;
     }
-    const after = Math.max(afterRestored, lo > 0 ? maxUpTo[lo - 1]! + 1 : 0);
+    const appliedBefore = lo > 0 ? maxUpTo[lo - 1]! + 1 : 0;
     const bound = lo < bySeq.length ? minFrom[lo]! : queued.length;
-    return Math.min(after, bound);
+    return Math.max(appliedBefore, Math.min(afterRestored, bound));
   });
   const out: LocalWrite[] = [];
   let q = 0;

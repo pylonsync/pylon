@@ -1265,6 +1265,17 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("an older forwarded write does not move an optimistic edit before queued writes made before it", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "base" } }, queuedAt: 1 });
+    store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "queued" } }, queuedAt: 5 });
+    store.optimisticUpdate("Note", "n1", { title: "optimistic" });
+    store.applyPendingWrites([
+      { id: "op_f", change: { entity: "Note", row_id: "n1", kind: "update", data: { flag: true } }, queuedAt: 3 },
+    ]);
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", title: "optimistic", flag: true });
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });

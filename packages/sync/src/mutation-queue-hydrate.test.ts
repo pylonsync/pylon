@@ -1765,3 +1765,15 @@ test("a mirror read marks every entry it returned as from the stored queue", asy
   queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 1 }]);
   expect(queue.fromStoredQueue("s")).toBe(true);
 });
+
+test("untimed writes with increasing ids share a time between their neighbours", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: t });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending" });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: t + 2 ** -11 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "b", "c", "a"]);
+});

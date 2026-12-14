@@ -25,8 +25,9 @@ public final class LocalStore: @unchecked Sendable {
     /// A local write applied over a row. A row's writes apply in this order:
     /// - queued writes in queue order (`writeOrder`);
     /// - a write outside the queue after every queued write that was applied
-    ///   before it or restored from storage, and before queued writes this
-    ///   store applied later for the first time.
+    ///   before it, and after every one restored from storage unless that
+    ///   puts it after a queued write this store applied later for the
+    ///   first time (see `arrange`).
     private struct LocalWrite {
         var opId: String
         /// Queue time of a queued write (`PendingMutation.queuedAt`).
@@ -253,16 +254,17 @@ public final class LocalStore: @unchecked Sendable {
     /// The order a row's writes apply in (see `LocalWrite`): queued writes
     /// in queue order, and each write outside the queue after the earlier
     /// writes outside the queue and after every queued write applied before
-    /// it or restored, but before the first queued write this store applied
-    /// later for the first time (that write was made after it). Mirrors the
-    /// TS `arrange`.
+    /// it (those existed when it was made). It also goes after every
+    /// restored queued write, but not past the first queued write this
+    /// store applied later for the first time (that write was made after
+    /// it). Mirrors the TS `arrange`.
     private static func arrange(_ ws: [LocalWrite]) -> [LocalWrite] {
         let queued = ws.filter(\.queued).sorted(by: writeOrder)
         let unqueued = ws.filter { !$0.queued }.sorted { $0.seq < $1.seq }
         if unqueued.isEmpty { return queued }
         // How many queued writes go before each write outside the queue:
-        // past every restored one and every one applied before it, but not
-        // past the first one applied after it.
+        // past every one applied before it; past every restored one, but
+        // not past the first one applied after it.
         let afterRestored = (queued.lastIndex { $0.restored } ?? -1) + 1
         let bySeq = queued.enumerated().filter { !$0.element.restored }
             .map { (seq: $0.element.seq, i: $0.offset) }
@@ -286,9 +288,9 @@ public final class LocalStore: @unchecked Sendable {
                 let mid = (lo + hi) / 2
                 if bySeq[mid].seq < u.seq { lo = mid + 1 } else { hi = mid }
             }
-            let after = max(afterRestored, lo > 0 ? maxUpTo[lo - 1] + 1 : 0)
+            let appliedBefore = lo > 0 ? maxUpTo[lo - 1] + 1 : 0
             let bound = lo < bySeq.count ? minFrom[lo] : queued.count
-            floor = max(floor, min(after, bound))
+            floor = max(floor, max(appliedBefore, min(afterRestored, bound)))
             while q < floor { out.append(queued[q]); q += 1 }
             out.append(u)
         }

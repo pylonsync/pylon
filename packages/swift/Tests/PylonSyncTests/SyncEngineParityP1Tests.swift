@@ -524,6 +524,20 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "an older forwarded write does not move an optimistic
+    /// edit before queued writes made before it".
+    func testAnOlderForwardedWriteKeepsTheOptimisticEditOnTop() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")]), queuedAt: 1)
+        store.applyPendingWrite(opId: "op_u", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["title": .string("queued")]), queuedAt: 5)
+        store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        var forwarded = PendingMutation(id: "op_f", change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["flag": .bool(true)]))
+        forwarded.queuedAt = 3
+        store.applyPendingWrites([forwarded])
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"))
+        XCTAssertEqual(store.get("Note", id: "n1")?["flag"], .bool(true))
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {
