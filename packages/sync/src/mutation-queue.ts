@@ -492,7 +492,7 @@ export class MutationQueue {
       // entries go first. An entry also queued here keeps its live
       // object: this queue's state is the newer one.
       const live = this.queue;
-      const ordered = storedOrder(loaded);
+      const ordered = storedOrder(loaded, (id) => live.get(id)?.queuedAt);
       const storedIds = new Set(ordered.map(({ entry }) => entry.id));
       const merged: Array<{ entry: PendingMutation; at: number }> = [];
       let latest = 0;
@@ -595,13 +595,32 @@ export class MutationQueue {
    */
   mirror(entries: PendingMutation[]): void {
     let added = false;
-    for (const { entry, at } of storedOrder(entries)) {
-      if (this.queue.has(entry.id)) continue;
+    let moved = false;
+    for (const { entry, at } of storedOrder(entries, (id) => this.queue.get(id)?.queuedAt)) {
+      const held = this.queue.get(entry.id);
+      if (held) {
+        // A held entry takes the stored time, as a read does.
+        if (held.queuedAt !== at) {
+          held.queuedAt = at;
+          moved = true;
+        }
+        continue;
+      }
       this.enqueue({ ...entry, queuedAt: at });
       this.mirrored.add(entry.id);
       added = true;
     }
-    if (added) this.changed();
+    if (moved) this.reorder();
+    if (added || moved) this.changed();
+  }
+
+  /** Sort the queue again after entries' queue times changed. */
+  private reorder(): void {
+    const entries = [...this.queue.values()].sort((a, b) => queueOrder(queueTime(a), a.id, queueTime(b), b.id));
+    this.queue = new Map(entries.map((m) => [m.id, m]));
+    const last = entries.at(-1);
+    this.tail = last ? { at: queueTime(last), id: last.id } : null;
+    if (last) this.lastQueuedAt = Math.max(this.lastQueuedAt, queueTime(last));
   }
 
   /** Put an entry in its place in queue order (`queueOrder`). */
@@ -1199,10 +1218,20 @@ function newOpId(): string {
  * Duplicate ids keep the first copy. An entry has its stored time; one
  * stored without a time (by an older client) gets one from `legacyTimes`.
  */
-function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
+function storedOrder(
+  loaded: PendingMutation[],
+  liveTime: (id: string) => number | undefined,
+): Array<{ entry: PendingMutation; at: number }> {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
-  const times = legacyTimes(entries.map((m) => ({ at: validTime(m.queuedAt), createdAt: validTime(m.createdAt) })));
+  // A valid stored time wins. An entry stored without one and also held
+  // here takes the time it has here.
+  const times = legacyTimes(
+    entries.map((m) => ({
+      at: validTime(m.queuedAt) ?? validTime(liveTime(m.id)),
+      createdAt: validTime(m.createdAt),
+    })),
+  );
   return entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));

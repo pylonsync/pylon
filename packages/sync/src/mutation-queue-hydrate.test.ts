@@ -1457,3 +1457,35 @@ test("a live write before stored times at the bound stays first", async () => {
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["z_live", "s1", "s2"]);
 });
+
+test("a follower takes the stored time of a write it holds, as a read does", () => {
+  const follower = new MutationQueue();
+  follower.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, 1, undefined, 30);
+  follower.mirror([
+    { id: "a", change: { ...change("a"), op_id: "a" }, status: "pending", queuedAt: 10 },
+    { id: "b", change: { ...change("b"), op_id: "b" }, status: "pending", queuedAt: 20 },
+  ]);
+  expect(follower.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["a", 10],
+    ["b", 20],
+  ]);
+  // Later writes still go last.
+  const next = follower.add(change("c"));
+  expect(follower.pending().at(-1)!.id).toBe(next);
+});
+
+test("a write stored without a time keeps the time it has here", async () => {
+  const store: MutationQueuePersistence = {
+    loadAll: async () => [{ id: "retry", change: change("retry"), status: "pending", createdAt: 1 }],
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  queue.add({ ...change("update"), op_id: "update" }, undefined, undefined, undefined, 1, undefined, 5);
+  queue.add({ ...change("retry"), op_id: "retry" }, undefined, undefined, undefined, 1, undefined, 10);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["update", 5],
+    ["retry", 10],
+  ]);
+});
