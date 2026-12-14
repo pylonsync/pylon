@@ -4,7 +4,7 @@ import "fake-indexeddb/auto";
 
 import { expect, spyOn, test } from "bun:test";
 import { MutationQueue, type MutationQueuePersistence, type PendingMutation } from "./mutation-queue";
-import { nextDown as nextDownOf } from "./queue-order";
+import { nextDown as nextDownOf, nextUp as nextUpOf } from "./queue-order";
 
 function change(id: string) {
   return { op_id: id, entity: "A", row_id: id, kind: "delete" as const };
@@ -1969,6 +1969,21 @@ test("stored entries a legacy entry goes after at its lowest time do not bound i
   // `b` was created after `a` was queued, so `b` and `c` go after `a`;
   // nothing then keeps them below 1000.
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "b", "c"]);
+});
+
+test("a legacy entry takes its lowest time when no time up to its bound is free", async () => {
+  const t = 1_800_000_000_000;
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "p", change: change("p"), status: "pending", queuedAt: t },
+      { id: "c", change: change("c"), status: "pending", createdAt: t },
+      { id: "a", change: change("a"), status: "pending", queuedAt: nextUpOf(t) },
+      { id: "b", change: change("b"), status: "pending", queuedAt: nextUpOf(nextUpOf(t)) },
+    ]),
+  );
+  await queue.hydrate();
+  // `c` cannot go before `a` (op id order at `a`'s time); it goes before `b`.
+  expect(queue.pending().map((m) => m.id)).toEqual(["p", "a", "c", "b"]);
 });
 
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {

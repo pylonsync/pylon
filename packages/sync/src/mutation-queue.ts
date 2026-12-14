@@ -1427,9 +1427,10 @@ class TieIndex {
     // op id order allows, else the double below. Undefined for no limit.
     // At that time the entry goes after the stored entries from `from` on
     // with lower op ids; it takes the highest time below it where it goes
-    // before all of them, when one is not below its lowest time. Below
-    // its creation time, the stored entries were queued before it existed
-    // and it goes after them (its floor), so any time there will do.
+    // before all of them, else its lowest time (where it goes after only
+    // the entries it cannot go before). Below its creation time, the
+    // stored entries were queued before it existed and it goes after
+    // them (its floor), so any time there will do.
     const highest: Array<number | undefined> = new Array(n);
     let t: number | undefined;
     for (let k = n - 1; k >= 0; k--) {
@@ -1443,7 +1444,7 @@ class TieIndex {
       if (created === undefined || t >= created) {
         let free = this.freeAtOrBelow(t, ids[k]!);
         if (created !== undefined && free < created) free = Math.max(free, nextDown(created));
-        if (free >= lowest[k]!) t = free;
+        t = free >= lowest[k]! ? free : lowest[k]!;
       }
       highest[k] = t;
     }
