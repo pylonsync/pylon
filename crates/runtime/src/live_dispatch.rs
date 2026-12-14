@@ -228,7 +228,11 @@ impl Run {
             if full {
                 continue;
             }
-            if run.next.is_none() {
+            // Behind with nothing in the ring after `through`: the head
+            // moved past it (a fill or pull read a store head above the
+            // ring's events, or the ring evicted them).
+            let behind = run.next.is_some() || self.through < log.current_seq();
+            if !behind {
                 self.gap_closed();
                 return Wait::Wake;
             }
@@ -241,6 +245,9 @@ impl Run {
                 Fill::Run(events) => {
                     self.deliver(&events);
                     self.gap_closed();
+                    // The durable log has the rest too: read the next
+                    // page now, with no new grace.
+                    self.next_try = Some(Instant::now());
                 }
                 Fill::Failed(error) => {
                     tracing::warn!(
@@ -664,15 +671,36 @@ mod tests {
         let (seen, dispatcher) = start(&log, Duration::from_millis(1));
         commit(&log, &store, 1);
         // Another server committed 2 and 4; the bus delivered only 3.
-        store.write(2);
-        commit(&log, &store, 3);
-        store.write(4);
+        for seq in 2..=4 {
+            store.write(seq);
+        }
+        log.append_peer(event(3));
         seen.wait_for(|s| s.len() >= 4);
         assert_eq!(seen.events(), vec![1, 2, 3, 4]);
         assert!(log
             .pull(&pylon_sync::SyncCursor { last_seq: 4 }, 10)
             .is_ok());
         assert!(!seen.seen().contains(&Seen::Invalidated));
+        dispatcher.stop();
+    }
+
+    #[test]
+    fn a_fill_past_one_page_reaches_the_store_head() {
+        let store = Arc::new(Store {
+            shared: true,
+            ..Default::default()
+        });
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1));
+        commit(&log, &store, 1);
+        // Other servers committed 2..=600; the bus delivered only 3.
+        for seq in 2..=600 {
+            store.write(seq);
+        }
+        log.append_peer(event(3));
+        seen.wait_for(|s| s.len() >= 600);
+        assert_eq!(seen.events(), (1..=600).collect::<Vec<_>>());
         dispatcher.stop();
     }
 

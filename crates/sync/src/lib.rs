@@ -1593,14 +1593,10 @@ impl ChangeLog {
             prev = event.seq;
             run.push(event);
         }
-        if !run.is_empty() {
-            return Fill::Run(run);
-        }
-        match self.read_head() {
-            StoreHead::Unavailable => Fill::Failed(StoreReadError::Unavailable),
-            _ => Fill::Missing {
-                head: self.current_seq(),
-            },
+        if run.is_empty() {
+            Fill::Missing { head }
+        } else {
+            Fill::Run(run)
         }
     }
 
