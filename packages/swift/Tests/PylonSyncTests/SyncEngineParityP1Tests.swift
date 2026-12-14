@@ -452,6 +452,17 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2)
     }
 
+    /// Parity with "a queued write without a queue time goes after stored
+    /// writes timed before now".
+    func testAnUntimedQueuedWriteGoesAfterStoredWritesTimedBeforeNow() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        store.applyPendingWrite(
+            opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]),
+            queuedAt: Date().timeIntervalSince1970 * 1000 - 60_000, restored: true)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "many optimistic updates to one row stay fast".
     func testManyOptimisticUpdatesToOneRowStayFast() {
         let store = LocalStore()

@@ -1196,3 +1196,14 @@ test("legacy entries keep the creation times that leave room for the rest", asyn
   expect(queue.pending().map((m) => m.id)).toEqual(["live", "l0", "l1", "l2", "l3", "l4", "l5", "after"]);
   expect(queue.get("l0")!.queuedAt).toBe(t - 500);
 });
+
+test("a legacy entry fitted below a timed entry stays after an earlier live write", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  disk.stored.set("legacy", { id: "legacy", change: change("legacy"), status: "pending", createdAt: t });
+  disk.stored.set("timed", { id: "timed", change: change("timed"), status: "pending", queuedAt: t });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("live"), op_id: "live" }, undefined, undefined, undefined, t - 1, undefined, t - 1);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["live", "legacy", "timed"]);
+});

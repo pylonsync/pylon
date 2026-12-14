@@ -1270,7 +1270,9 @@ function fitBelow(stepped: number[], latest: number | undefined, next: number): 
 /** The first `keep` of `stepped`, then the rest spread evenly below
  *  `next`; null when the gap does not hold strictly increasing values. */
 function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
-  const from = keep > 0 ? stepped[keep - 1]! : (latest ?? 0);
+  // With nothing stored before the run, the spread starts 1 ms below `next`,
+  // so the run stays after writes queued before it.
+  const from = keep > 0 ? stepped[keep - 1]! : (latest ?? next - 1);
   const rest = stepped.length - keep;
   const out = stepped.slice(0, keep);
   let previous = keep > 0 ? from : (latest ?? -Infinity);

@@ -226,7 +226,9 @@ public actor MutationQueue {
     /// The first `keep` of `stepped`, then the rest spread evenly below
     /// `next`; `nil` when the gap does not hold strictly increasing values.
     private static func spread(_ stepped: [Double], keep: Int, latest: Double?, next: Double) -> [Double]? {
-        let from = keep > 0 ? stepped[keep - 1] : (latest ?? 0)
+        // With nothing stored before the run, the spread starts 1 ms below
+        // `next`.
+        let from = keep > 0 ? stepped[keep - 1] : (latest ?? next - 1)
         let rest = stepped.count - keep
         var out = Array(stepped[..<keep])
         var previous = keep > 0 ? from : (latest ?? -.infinity)
@@ -311,9 +313,8 @@ public actor MutationQueue {
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
         // Stored entries come from earlier runs; they go first, in queue
-        // order (time, then id). An entry keeps its stored time; one stored
-        // without a time (by an older client) gets one from `legacyTimes`,
-        // and is saved with it.
+        // time order. One stored without a time (by an older client) gets
+        // one from `legacyTimes`. A time set or changed here is saved.
         var older: [PendingMutation] = []
         var seen = Set<String>()
         for m in loaded where seen.insert(m.id).inserted {
@@ -327,8 +328,17 @@ public actor MutationQueue {
             older[i].queuedAt = times[i]
             mark(older[i].id, older[i])
         }
-        older.sort { ($0.queuedAt!, $0.id) < ($1.queuedAt!, $1.id) }
-        let latest = times.max() ?? 0
+        // One writer stores this queue, so equal times keep their stored
+        // order, and get distinct times in it (1 µs apart): the store orders
+        // writes by time, then id.
+        older = older.enumerated()
+            .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
+            .map(\.element)
+        for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
+            older[i].queuedAt = older[i - 1].queuedAt! + 0.001
+            mark(older[i].id, older[i])
+        }
+        let latest = older.last?.queuedAt ?? 0
         // Entries added this run before or during the read follow, in the
         // order they were added. When the clock moved back since the
         // stored entries were made, they all move later by the same amount,

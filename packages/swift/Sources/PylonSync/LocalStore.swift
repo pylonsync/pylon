@@ -282,7 +282,8 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     /// Show a queued write over its row, in queue order (`queuedAt`, then
-    /// the op id; without a queue time, after every queued write so far).
+    /// the op id; without a queue time, now or after every queued write so
+    /// far, whichever is later).
     /// Applying the same op id again replaces the earlier copy.
     /// `restored`: the write comes from the stored queue, so it was made
     /// before the writes this store holds; it has no effect on a write
@@ -295,7 +296,8 @@ public final class LocalStore: @unchecked Sendable {
 
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
         addWriteLocked(entity: change.entity, id: change.row_id, LocalWrite(
-            opId: opId, at: queuedAt ?? lastAt + 0.001, restored: restored, kind: change.kind,
+            opId: opId, at: queuedAt ?? max(Date().timeIntervalSince1970 * 1000, lastAt + 0.001),
+            restored: restored, kind: change.kind,
             data: change.data, queued: true, ackedSeq: nil))
     }
 

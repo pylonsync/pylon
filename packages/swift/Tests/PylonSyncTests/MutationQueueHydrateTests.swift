@@ -797,6 +797,25 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertLessThan(kept.last!, t.nextUp)
     }
 
+    /// Stored entries with equal times (saved that way by a build of this
+    /// client) keep their stored order.
+    func testStoredEntriesWithEqualTimesKeepTheirStoredOrder() async throws {
+        var entries: [PendingMutation] = []
+        for id in ["mut_z", "mut_a", "mut_m"] {
+            var m = stored(id)
+            m.queuedAt = 0
+            entries.append(m)
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let pending = await queue.pending()
+        XCTAssertEqual(pending.map(\.id), ["mut_z", "mut_a", "mut_m"])
+        XCTAssertEqual(Set(pending.map { $0.queuedAt! }).count, 3)
+    }
+
     /// Parity with "readers see the stored queue applied all at once".
     func testReadersSeeTheStoredQueueAppliedAllAtOnce() async throws {
         let store = LocalStore()
