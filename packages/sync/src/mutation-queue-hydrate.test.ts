@@ -1656,3 +1656,56 @@ test("an untimed run splits between the time before it and the next one", async 
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "z", "b", "c"]);
 });
+
+function fixedStore(entries: PendingMutation[]): MutationQueuePersistence {
+  return { loadAll: async () => entries.map((m) => ({ ...m })), saveAll: async () => {}, saveChanges: async () => {} };
+}
+
+test("untimed writes keep creation times that fit before sharing the next time", async () => {
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "a", change: change("a"), status: "pending", createdAt: 900 },
+      { id: "b", change: change("b"), status: "pending", createdAt: 1000 },
+      { id: "c", change: change("c"), status: "pending", queuedAt: 1000 },
+    ]),
+  );
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, 950, undefined, 950);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "b", "c"]);
+});
+
+test("an untimed write that cannot share the next time goes right below it", async () => {
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "a", change: change("a"), status: "pending", queuedAt: 1000 },
+      { id: "z", change: change("z"), status: "pending", createdAt: 2000 },
+      { id: "b", change: change("b"), status: "pending", queuedAt: 2000 },
+    ]),
+  );
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, 1999, undefined, 1999);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "z", "b"]);
+});
+
+test("a stored outcome from an earlier backend is not saved after a newer read", async () => {
+  let stored: PendingMutation[] = [];
+  const first: MutationQueuePersistence = {
+    loadAll: async () => [{ id: "s", change: change("s"), status: "failed", queuedAt: 5 }],
+    saveAll: async () => {},
+  };
+  const second: MutationQueuePersistence = {
+    loadAll: async () => [{ id: "s", change: change("s"), status: "pending", queuedAt: 5 }],
+    saveAll: async (all) => {
+      stored = all.map((m) => ({ ...m }));
+    },
+  };
+  const queue = new MutationQueue(first);
+  queue.mirror([{ id: "s", change: change("s"), status: "pending", queuedAt: 5 }]);
+  await queue.hydrate();
+  await queue.detachPersistence();
+  queue.attachPersistence(second);
+  expect(await queue.hydrate()).toEqual([]);
+  queue.add(change("next"));
+  await queue.saved();
+  expect(stored.find((m) => m.id === "s")!.status).toBe("pending");
+});

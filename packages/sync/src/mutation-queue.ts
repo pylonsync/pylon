@@ -341,6 +341,8 @@ export class MutationQueue {
     this.attachment += 1;
     this.storage = "read";
     this.wipePending = false;
+    // Outcomes from this backend's read; the next read finds its own.
+    this.storedOutcomes = new WeakMap();
     // The next writer may store any of these.
     this.local.clear();
     this.saveFailures = 0;
@@ -499,6 +501,7 @@ export class MutationQueue {
       // object: this queue's state is the newer one.
       const live = this.queue;
       const ordered = storedOrder(loaded, (id) => live.get(id)?.queuedAt);
+      this.storedOutcomes = new WeakMap();
       const storedIds = new Set(ordered.map(({ entry }) => entry.id));
       const merged: Array<{ entry: PendingMutation; at: number }> = [];
       let latest = 0;
@@ -1293,13 +1296,20 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
     let times = stepped;
     if (next !== undefined && stepped.at(-1)! >= next) {
-      // No room below `next` at the creation times: the run shares the
-      // next time (after live writes queued before it), or splits between
-      // the time before it and the next one, when op id order keeps the
-      // stored order (equal times order by op id). Else it goes right
-      // below `next`.
-      const shared = latest === undefined || next >= latest ? ties.share(run, end, latest, next) : null;
-      times = shared ?? fitBelow(stepped, latest, next);
+      // No room below `next` at the creation times. The entries whose
+      // creation times fit keep them; the rest share `next` (after live
+      // writes queued before it) when op id order keeps the stored order
+      // (equal times order by op id), or go right below `next`. Else the
+      // run splits between the time before it and `next`.
+      const forward = latest === undefined || next >= latest;
+      let keep = 0;
+      while (stepped[keep]! < next) keep += 1;
+      if (forward && ties.takes(run.slice(keep), end, next)) {
+        times = [...stepped.slice(0, keep), ...run.slice(keep).map(() => next)];
+      } else {
+        times = fitBelow(stepped, latest, next);
+        if (times.at(-1)! >= next && forward) times = ties.share(run, end, latest, next) ?? times;
+      }
     }
     run.forEach((m, k) => {
       out.push(times[k]!);
@@ -1339,6 +1349,17 @@ class TieIndex {
   place(at: number, id: string): void {
     const high = this.highest.get(at);
     if (high === undefined || id > high) this.highest.set(at, id);
+  }
+
+  /** Whether every entry of `run` can take the time `at` (see `share`). */
+  takes(run: Array<{ id: string }>, from: number, at: number): boolean {
+    let previous = this.highest.get(at);
+    for (const { id } of run) {
+      if (previous !== undefined && id <= previous) return false;
+      previous = id;
+    }
+    const below = this.lowestFrom(at, from);
+    return below === undefined || previous === undefined || previous < below;
   }
 
   /**
