@@ -1,32 +1,48 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import {
+	ChevronRight,
+	Lock,
+	Package,
+	PanelLeft,
+	Plus,
+	Search,
+	Settings,
+	ShoppingBag,
+	Users,
+} from "lucide-react";
 
-// A loop that shows one write moving through Pylon. A web app in a browser and
-// a Swift app on an iPhone read the same Order table. One of them adds an
-// order, the server saves it and checks the access rule, and the other app
-// gets the new row. The two apps take turns. With reduced motion the panel
-// shows one finished write and does not loop.
+// A loop that shows one write moving through Pylon. A web app in Safari and a
+// Swift app on an iPhone read the same Order table. One of them adds an order,
+// the server saves it and checks the access rule, and the other app gets the
+// new row. The two apps take turns. With reduced motion the panel shows one
+// finished write and does not loop.
+//
+// Both devices are drawn at their real sizes (the iPhone at 393×852 points)
+// and scaled down with CSS zoom, so the proportions and type sizes match a
+// real screen.
 
 type Side = "web" | "ios";
 type Row = { id: number; customer: string; total: string; fresh?: "sending" | "new" };
 
 const WRITES: { customer: string; total: string }[] = [
-	{ customer: "Ada", total: "42.00" },
-	{ customer: "Lin", total: "18.50" },
-	{ customer: "Sam", total: "96.10" },
-	{ customer: "Kai", total: "7.25" },
-	{ customer: "Noa", total: "64.80" },
-	{ customer: "Eli", total: "23.40" },
+	{ customer: "Ada Park", total: "42.00" },
+	{ customer: "Lin Chen", total: "18.50" },
+	{ customer: "Sam Ortiz", total: "96.10" },
+	{ customer: "Kai Novak", total: "7.25" },
+	{ customer: "Noa Levi", total: "64.80" },
+	{ customer: "Eli Brooks", total: "23.40" },
 ];
 
 const START: Row[] = [
-	{ id: 1041, customer: "Mia", total: "31.00" },
-	{ id: 1040, customer: "Raj", total: "12.75" },
-	{ id: 1039, customer: "Zoe", total: "54.20" },
+	{ id: 1041, customer: "Mia Torres", total: "31.00" },
+	{ id: 1040, customer: "Raj Patel", total: "12.75" },
+	{ id: 1039, customer: "Zoe Kim", total: "54.20" },
+	{ id: 1038, customer: "Leo Grant", total: "88.00" },
 ];
 
-const KEEP = 4;
+const KEEP = 5;
 const NAME: Record<Side, string> = { web: "web app", ios: "iPhone app" };
 
 /** 0: idle. 1: one app adds the row. 2: the server saves it. 3: the other app gets it. */
@@ -95,97 +111,142 @@ export function SyncDemo() {
 	];
 
 	return (
-		<figure className="sync-demo">
-			<figcaption className="sync-caption">
-				Add an order in one app. It appears in the other app.
-			</figcaption>
+		<figure className="sync-demo" aria-label="A web app and an iPhone app stay in sync">
 			<div className="sync-stage">
-				<div className="mock-window">
-					<div className="mock-window-bar" aria-hidden="true">
-						<span className="mock-lights">
+				<div className="dev-mac" aria-label="A web app in Safari">
+					<div className="mac-toolbar">
+						<span className="mac-lights" aria-hidden="true">
 							<i />
 							<i />
 							<i />
 						</span>
-						<span className="mock-tab">Orders · My App</span>
+						<PanelLeft size={16} strokeWidth={1.6} className="mac-tool" aria-hidden="true" />
+						<span className="mac-url">
+							<Lock size={11} strokeWidth={2.2} aria-hidden="true" />
+							my-app.com/orders
+						</span>
 					</div>
-					<div className="mock-address" aria-hidden="true">
-						<svg viewBox="0 0 16 16" width="9" height="9" fill="currentColor">
-							<path d="M4 7V5a4 4 0 1 1 8 0v2h1v8H3V7h1zm2 0h4V5a2 2 0 1 0-4 0v2z" />
-						</svg>
-						my-app.com/orders
-					</div>
-					<div className="mock-web">
-						<div className="mock-web-head">
-							<span>Orders</span>
-							<span className="mock-btn" data-pressed={phase === 1 && from === "web"}>
-								New order
+					<div className="mac-app">
+						<nav className="mac-side" aria-hidden="true">
+							<div className="mac-brand">
+								<span className="mac-logo" />
+								Acme
+							</div>
+							<span className="on">
+								<ShoppingBag size={15} strokeWidth={1.7} />
+								Orders
 							</span>
-						</div>
-						<table>
-							<thead>
-								<tr>
-									<th>Order</th>
-									<th>Customer</th>
-									<th className="num">Total</th>
-								</tr>
-							</thead>
-							<tbody>
-								{web.map((r) => (
-									<tr key={r.id} data-fresh={r.fresh}>
-										<td className="muted">#{r.id}</td>
-										<td>{r.customer}</td>
-										<td className="num">${r.total}</td>
+							<span>
+								<Users size={15} strokeWidth={1.7} />
+								Customers
+							</span>
+							<span>
+								<Package size={15} strokeWidth={1.7} />
+								Products
+							</span>
+							<span>
+								<Settings size={15} strokeWidth={1.7} />
+								Settings
+							</span>
+						</nav>
+						<div className="mac-main">
+							<div className="mac-head">
+								<div>
+									<h4>Orders</h4>
+									<p>Today</p>
+								</div>
+								<span className="mac-btn" data-pressed={phase === 1 && from === "web"}>
+									<Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+									New order
+								</span>
+							</div>
+							<table>
+								<thead>
+									<tr>
+										<th>Order</th>
+										<th>Customer</th>
+										<th>Status</th>
+										<th className="num">Total</th>
 									</tr>
-								))}
-							</tbody>
-						</table>
+								</thead>
+								<tbody>
+									{web.map((r) => (
+										<tr key={r.id} data-fresh={r.fresh}>
+											<td className="muted">#{r.id}</td>
+											<td>{r.customer}</td>
+											<td className="muted">{r.fresh === "sending" ? "Saving…" : "Paid"}</td>
+											<td className="num">${r.total}</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
 					</div>
 				</div>
 
-				<div className="mock-phone">
-					<span className="mock-phone-btn a" aria-hidden="true" />
-					<span className="mock-phone-btn b" aria-hidden="true" />
-					<span className="mock-phone-btn c" aria-hidden="true" />
-					<div className="mock-screen">
-						<div className="mock-status" aria-hidden="true">
-							<span>9:41</span>
-							<span className="mock-island" />
-							<span className="mock-status-icons">
-								<svg viewBox="0 0 18 12" width="13" height="9" fill="currentColor">
+				<div className="dev-phone" aria-label="A Swift app on an iPhone">
+					<span className="ph-btn ph-action" aria-hidden="true" />
+					<span className="ph-btn ph-up" aria-hidden="true" />
+					<span className="ph-btn ph-down" aria-hidden="true" />
+					<span className="ph-btn ph-power" aria-hidden="true" />
+					<div className="ph-screen">
+						<div className="ph-status" aria-hidden="true">
+							<span className="ph-time">9:41</span>
+							<span className="ph-island" />
+							<span className="ph-icons">
+								<svg viewBox="0 0 18 12" width="18" height="12" fill="currentColor">
 									<rect x="0" y="8" width="3" height="4" rx="1" />
-									<rect x="5" y="5" width="3" height="7" rx="1" />
-									<rect x="10" y="2.5" width="3" height="9.5" rx="1" />
+									<rect x="5" y="5.5" width="3" height="6.5" rx="1" />
+									<rect x="10" y="3" width="3" height="9" rx="1" />
 									<rect x="15" y="0" width="3" height="12" rx="1" />
 								</svg>
-								<svg viewBox="0 0 16 12" width="11" height="9" fill="currentColor">
-									<path d="M8 2.2c2.3 0 4.4.9 6 2.4l1.2-1.3A10.3 10.3 0 0 0 8 .4 10.3 10.3 0 0 0 .8 3.3L2 4.6a8.5 8.5 0 0 1 6-2.4zm0 3.6c1.3 0 2.5.5 3.4 1.3l1.2-1.3A6.8 6.8 0 0 0 8 4a6.8 6.8 0 0 0-4.6 1.8l1.2 1.3c.9-.8 2.1-1.3 3.4-1.3zM8 9.4 6 11.6h4z" />
+								<svg viewBox="0 0 16 12" width="16" height="12" fill="currentColor">
+									<path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.3-1.3A10.4 10.4 0 0 0 8 .4 10.4 10.4 0 0 0 .7 3.4L2 4.7a8.6 8.6 0 0 1 6-2.4zm0 3.6c1.3 0 2.5.5 3.4 1.3l1.3-1.3A6.6 6.6 0 0 0 8 4.1a6.6 6.6 0 0 0-4.7 1.8l1.3 1.3C5.5 6.4 6.7 5.9 8 5.9zm0 3.4L6 11.4h4z" />
 								</svg>
-								<svg viewBox="0 0 26 12" width="19" height="9" fill="none">
-									<rect x=".5" y=".5" width="22" height="11" rx="3" stroke="currentColor" opacity=".5" />
-									<rect x="2" y="2" width="17" height="8" rx="1.8" fill="currentColor" />
-									<rect x="24" y="4" width="1.5" height="4" rx=".7" fill="currentColor" opacity=".5" />
+								<svg viewBox="0 0 27 13" width="27" height="13" fill="none">
+									<rect x=".5" y=".5" width="23" height="12" rx="3.8" stroke="currentColor" opacity=".4" />
+									<rect x="2" y="2" width="20" height="9" rx="2.5" fill="currentColor" />
+									<path d="M25 4.5v4a2.2 2.2 0 0 0 0-4z" fill="currentColor" opacity=".4" />
 								</svg>
 							</span>
 						</div>
-						<div className="mock-nav">
-							<span className="mock-plus" data-pressed={phase === 1 && from === "ios"}>
-								+
+						<div className="ph-nav">
+							<span className="ph-plus" data-pressed={phase === 1 && from === "ios"}>
+								<Plus size={22} strokeWidth={2.4} aria-hidden="true" />
 							</span>
 						</div>
-						<div className="mock-large-title">Orders</div>
-						<ul className="mock-list">
+						<h4 className="ph-title">Orders</h4>
+						<div className="ph-search" aria-hidden="true">
+							<Search size={16} strokeWidth={2.2} />
+							Search
+						</div>
+						<ul className="ph-list">
 							{ios.map((r) => (
 								<li key={r.id} data-fresh={r.fresh}>
-									<span>
-										{r.customer}
+									<span className="ph-cell">
+										<span>{r.customer}</span>
 										<small>#{r.id}</small>
 									</span>
-									<span className="num">${r.total}</span>
+									<span className="ph-total">${r.total}</span>
+									<ChevronRight size={16} strokeWidth={2.4} className="ph-chev" aria-hidden="true" />
 								</li>
 							))}
 						</ul>
-						<span className="mock-home" aria-hidden="true" />
+						<div className="ph-tabs" aria-hidden="true">
+							<span className="on">
+								<ShoppingBag size={24} strokeWidth={1.8} />
+								Orders
+							</span>
+							<span>
+								<Users size={24} strokeWidth={1.8} />
+								Customers
+							</span>
+							<span>
+								<Settings size={24} strokeWidth={1.8} />
+								Settings
+							</span>
+						</div>
+						<span className="ph-home" aria-hidden="true" />
 					</div>
 				</div>
 			</div>

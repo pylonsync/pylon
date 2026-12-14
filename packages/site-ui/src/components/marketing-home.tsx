@@ -254,7 +254,7 @@ export function MarketingPage({ initialSignedIn = false }: { initialSignedIn?: b
 
 	return (
 		<Sheet signedIn={signedIn}>
-			<section className="hero hero-grid" aria-labelledby="headline">
+			<section className="hero" aria-labelledby="headline">
 				<div>
 					<h1 id="headline" className="wordmark">
 						<PylonMark aria-hidden="true" />
@@ -305,8 +305,11 @@ export function MarketingPage({ initialSignedIn = false }: { initialSignedIn?: b
 						</figure>
 					</details>
 				</div>
-				<SyncDemo />
 			</section>
+
+			<Section id="live" title="Live sync" caption="Add an order in one app. It appears in the other app.">
+				<SyncDemo />
+			</Section>
 
 			<Section id="why" title="Why Pylon" caption="Fewer services to run. Less sync code to write.">
 				<div className="why-compare">
