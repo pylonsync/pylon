@@ -976,10 +976,11 @@ public actor SyncEngine {
     }
 
     /// A failed entity's retry: failed fetches in a row, and when the next
-    /// one may run.
+    /// one may run. `ContinuousClock` keeps counting while the device
+    /// sleeps, and a change of the device's time does not move it.
     private struct ReconcileRetry {
         var attempts: Int
-        var dueAt: Date
+        var dueAt: ContinuousClock.Instant
     }
 
     /// Record a failed fetch of `entity`. Its delay doubles with each
@@ -990,7 +991,7 @@ public actor SyncEngine {
         let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
         failedReconcile[entity] = ReconcileRetry(
             attempts: attempts,
-            dueAt: Date().addingTimeInterval(Double(delayMs) / 1000)
+            dueAt: .now + .milliseconds(Int(delayMs))
         )
     }
 
@@ -1003,9 +1004,8 @@ public actor SyncEngine {
         guard isLive, !reconcileInFlight,
               let earliest = failedReconcile.values.map(\.dueAt).min()
         else { return }
-        let delay = max(0, earliest.timeIntervalSinceNow)
         reconcileRetryTask = Task { [weak self] in
-            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            if earliest > .now { try? await Task.sleep(until: earliest, clock: .continuous) }
             guard !Task.isCancelled, let self else { return }
             await self.retryFailedReconcile()
         }
@@ -1018,7 +1018,7 @@ public actor SyncEngine {
         // A sweep in flight reschedules when it ends; joining it would
         // fetch after it even if the app went to the background.
         guard isLive, !reconcileInFlight else { return }
-        let now = Date()
+        let now = ContinuousClock.now
         let due = failedReconcile.filter { $0.value.dueAt <= now }.map(\.key)
         if due.isEmpty {
             scheduleReconcileRetry()

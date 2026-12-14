@@ -437,3 +437,61 @@ test("a hint does not wait for another entity's retry timer", async () => {
   expect(Date.now() - hintedAt).toBeLessThan(400);
   expect(alpha.reads.get("Alpha")).toBe(7);
 });
+
+test("hints that keep coming do not hold back the reconcile", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Gamma/cursor")) {
+      reads += 1;
+      return Promise.resolve(new Response('{"data":[],"next_cursor":null,"has_more":false}', { status: 200 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  // A hint every 50 ms, inside the 100 ms debounce each time.
+  for (let i = 0; i < 12; i++) {
+    engine.queuePendingReconcile(["Gamma"]);
+    await env.flush(50);
+  }
+  expect(reads).toBeGreaterThanOrEqual(1);
+});
+
+test("a hint during a failed retry keeps the entity's backoff", async () => {
+  env = await connected({ ordered: true });
+  const alpha = failAlpha(4);
+  const engine = env.engine as unknown as {
+    queuePendingReconcile(entities: string[]): void;
+    pendingReconcile: Map<string, { attempts: number }>;
+    pendingReconcileQueued: boolean;
+  };
+  engine.queuePendingReconcile(["Alpha"]);
+  await until(alpha.gated);
+  engine.queuePendingReconcile(["Alpha"]);
+  alpha.release();
+  // The fourth failure's flush ends; the next waits 80 ms.
+  await until(() => !engine.pendingReconcileQueued);
+  expect(alpha.reads.get("Alpha")).toBe(4);
+  expect(engine.pendingReconcile.get("Alpha")?.attempts).toBe(4);
+});
+
+test("a retry runs on time after the device clock moves back", async () => {
+  env = await connected({ ordered: true });
+  const alpha = failAlpha(Number.POSITIVE_INFINITY);
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  engine.queuePendingReconcile(["Alpha"]);
+  await until(() => (alpha.reads.get("Alpha") ?? 0) === 1);
+  const realNow = Date.now;
+  Date.now = () => realNow() - 3_600_000;
+  try {
+    // The retry is due 10 ms after the failure.
+    await until(() => (alpha.reads.get("Alpha") ?? 0) >= 2, 1_000);
+  } finally {
+    Date.now = realNow;
+  }
+});

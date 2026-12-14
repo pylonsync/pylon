@@ -399,8 +399,14 @@ interface PendingReconcile {
   seq: number;
   /** Failed fetches in a row. */
   attempts: number;
-  /** When the next fetch may run, in ms since the Unix epoch. */
+  /** When the next fetch may run, on the `monotonicMs` clock. */
   dueAt: number;
+}
+
+/** Milliseconds on a clock that a change of the device's time does not
+ *  move. */
+function monotonicMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
 export class SyncEngine {
@@ -3968,7 +3974,7 @@ export class SyncEngine {
   /** Bumped by stop() and resetReplica(): pending work queued before it
    *  does not run. */
   private pendingReconcileEpoch = 0;
-  private lastPendingReconcileAt = 0;
+  private lastPendingReconcileAt = Number.NEGATIVE_INFINITY;
   /** Hints that arrive this close together share one reconcile. */
   private static readonly PENDING_RECONCILE_DEBOUNCE_MS = 100;
   /** At most one hinted reconcile per this interval. */
@@ -3994,14 +4000,15 @@ export class SyncEngine {
    * keeps its due time.
    */
   private queuePendingReconcile(entities: string[]): void {
-    const dueAt = Date.now() + SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS;
+    const dueAt = monotonicMs() + SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS;
     for (const e of entities) {
       const current = this.pendingReconcile.get(e);
-      const inBackoff = current !== undefined && current.attempts > 0;
+      // An entity already pending keeps its due time: hints that keep
+      // coming do not hold it back, and one in backoff stays in it.
       this.pendingReconcile.set(e, {
         seq: ++this.pendingReconcileSeq,
         attempts: current?.attempts ?? 0,
-        dueAt: inBackoff ? current.dueAt : dueAt,
+        dueAt: current === undefined ? dueAt : current.dueAt,
       });
     }
     this.schedulePendingReconcile();
@@ -4017,7 +4024,7 @@ export class SyncEngine {
     }
     if (this.pendingReconcile.size === 0) return;
     const earliest = Math.min(...[...this.pendingReconcile.values()].map((p) => p.dueAt));
-    const now = Date.now();
+    const now = monotonicMs();
     const wait = Math.max(earliest - now, this.lastPendingReconcileAt + SyncEngine.PENDING_RECONCILE_MIN_INTERVAL_MS - now, 0);
     this.pendingReconcileTimer = setTimeout(() => {
       this.pendingReconcileTimer = null;
@@ -4041,7 +4048,7 @@ export class SyncEngine {
     // when it starts; the others wait for their own due time.
     if (this.pendingReconcileQueued) return;
     const epoch = this.pendingReconcileEpoch;
-    this.lastPendingReconcileAt = Date.now();
+    this.lastPendingReconcileAt = monotonicMs();
     this.pendingReconcileQueued = true;
     // The entities stay pending until this runs, so a reconcile that runs
     // first and clears one (a success, or a failure that would repeat)
@@ -4056,7 +4063,7 @@ export class SyncEngine {
         // The app went to the background while this waited: the entities
         // wait for `enterForeground`.
         if (this.suspended) return null;
-        const now = Date.now();
+        const now = monotonicMs();
         for (const [e, p] of this.pendingReconcile) {
           if (p.dueAt <= now) taken.set(e, p);
         }
@@ -4071,16 +4078,15 @@ export class SyncEngine {
       if (epoch === this.pendingReconcileEpoch) this.pendingReconcileQueued = false;
     }
     if (epoch !== this.pendingReconcileEpoch) return;
-    // A request made during the fetch stays as it is: it is due now.
-    const now = Date.now();
+    // A failed entity waits for its backoff. A request for it made during
+    // the fetch keeps its number and takes the backoff too: the server
+    // failed it either way.
+    const now = monotonicMs();
     for (const e of skipped) {
-      if (this.pendingReconcile.has(e)) continue;
       const attempts = (taken.get(e)?.attempts ?? 0) + 1;
-      this.pendingReconcile.set(e, {
-        seq: ++this.pendingReconcileSeq,
-        attempts,
-        dueAt: now + SyncEngine.pendingReconcileBackoffMs(attempts),
-      });
+      const dueAt = now + SyncEngine.pendingReconcileBackoffMs(attempts);
+      const newer = this.pendingReconcile.get(e);
+      this.pendingReconcile.set(e, { seq: newer?.seq ?? ++this.pendingReconcileSeq, attempts, dueAt });
     }
     this.schedulePendingReconcile();
   }
