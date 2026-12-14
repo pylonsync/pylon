@@ -359,12 +359,13 @@ impl std::fmt::Display for PostError {
     }
 }
 
+/// POST a signed body; returns the response body.
 fn signed_post(
     agent: &ureq::Agent,
     cfg: &RelayConfig,
     path: &str,
     body: &str,
-) -> Result<(), PostError> {
+) -> Result<String, PostError> {
     let ts = now_secs();
     let sig = pylon_auth::trusted_mint::sign(&cfg.secret, ts, body.as_bytes());
     let url = format!(
@@ -378,7 +379,7 @@ fn signed_post(
         .set("X-Pylon-Relay-Timestamp", &ts.to_string())
         .set("X-Pylon-Relay-Signature", &sig)
         .send_string(body)
-        .map(|_| ())
+        .map(|resp| resp.into_string().unwrap_or_default())
         .map_err(|e| match e {
             ureq::Error::Status(code, _) => PostError::Status(code),
             other => PostError::Transport(other.to_string()),
@@ -448,7 +449,7 @@ fn run_shipper(
                 return ManifestPush::Closed;
             }
             match signed_post(&agent, &cfg, "manifest", &manifest_json) {
-                Ok(()) => return ManifestPush::Accepted,
+                Ok(_) => return ManifestPush::Accepted,
                 Err(e) => {
                     tracing::warn!("[sync-relay] manifest push attempt {attempt} failed: {e}");
                 }
@@ -471,11 +472,19 @@ fn run_shipper(
     let mut announced = false;
     // The relay refused this run's epoch (410): a newer run replaced it.
     let mut retired = false;
-    let push_body = |events: &[ChangeEvent], head: u64| {
+    // A server with an in-memory log takes a run number before its first
+    // push: the relay refuses pushes from a lower run once a higher one
+    // pushed, so a stopped server's late batch cannot replace this one.
+    let mut run = RunNumber::Unclaimed;
+    let push_body = |events: &[ChangeEvent], head: u64, run: RunNumber| {
         serde_json::json!({
             "app": cfg.app,
             "manifest_digest": manifest_digest,
             "log_epoch": log_epoch.get().cloned().flatten(),
+            "run": match run {
+                RunNumber::Claimed(n) => Some(n),
+                RunNumber::Unclaimed | RunNumber::Unsupported => None,
+            },
             "head": head,
             "events": events,
         })
@@ -537,11 +546,22 @@ fn run_shipper(
             manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
             manifest_sent_at = Instant::now();
         }
+        let needs_run = matches!(log_epoch.get(), Some(Some(_)));
+        if manifest_ok
+            && needs_run
+            && run == RunNumber::Unclaimed
+            && (!batch.is_empty() || report_due)
+        {
+            run = claim_run(&agent, &cfg, log_epoch.get().cloned().flatten());
+        }
+        // Nothing goes out before the manifest, or before the run number
+        // when one is needed.
+        let ready = manifest_ok && (!needs_run || run != RunNumber::Unclaimed);
         if batch.is_empty() {
-            if manifest_ok && report_due {
+            if ready && report_due {
                 head_sent_at = Some(Instant::now());
-                match signed_post(&agent, &cfg, "push", &push_body(&[], head)) {
-                    Ok(()) => {
+                match signed_post(&agent, &cfg, "push", &push_body(&[], head, run)) {
+                    Ok(_) => {
                         head_sent = head;
                         announced = true;
                     }
@@ -554,9 +574,9 @@ fn run_shipper(
             }
             continue;
         }
-        if !manifest_ok {
+        if !ready {
             tracing::warn!(
-                "[sync-relay] {} event(s) not sent: the relay has not accepted the manifest",
+                "[sync-relay] {} event(s) not sent: the relay has not accepted the manifest or given a run number",
                 batch.len()
             );
             failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
@@ -567,11 +587,11 @@ fn run_shipper(
         // `app` inside the signed body binds this push to its target
         // app: the DO rejects it if the routed `?app=` differs, so a
         // captured signed push can't be replayed to another app's DO.
-        let body = push_body(&batch, head);
+        let body = push_body(&batch, head, run);
         let mut ok = false;
         for attempt in 0..2u32 {
             match signed_post(&agent, &cfg, "push", &body) {
-                Ok(()) => {
+                Ok(_) => {
                     ok = true;
                     break;
                 }
@@ -614,6 +634,38 @@ fn run_shipper(
             lost_head.fetch_max(max_seq(&batch), Ordering::SeqCst);
         }
         batch.clear();
+    }
+}
+
+/// This server's run number from the relay (`POST /sync/run`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunNumber {
+    /// Not taken yet: nothing is sent until it is.
+    Unclaimed,
+    Claimed(u64),
+    /// A relay on an older release, without the endpoint (404).
+    Unsupported,
+}
+
+fn claim_run(agent: &ureq::Agent, cfg: &RelayConfig, log_epoch: Option<String>) -> RunNumber {
+    #[derive(serde::Deserialize)]
+    struct Run {
+        run: u64,
+    }
+    let body = serde_json::json!({ "app": cfg.app, "log_epoch": log_epoch }).to_string();
+    match signed_post(agent, cfg, "run", &body) {
+        Ok(resp) => match serde_json::from_str::<Run>(&resp) {
+            Ok(r) => RunNumber::Claimed(r.run),
+            Err(e) => {
+                tracing::warn!("[sync-relay] bad run number response: {e}");
+                RunNumber::Unclaimed
+            }
+        },
+        Err(PostError::Status(404)) => RunNumber::Unsupported,
+        Err(e) => {
+            tracing::warn!("[sync-relay] run number request failed: {e}");
+            RunNumber::Unclaimed
+        }
     }
 }
 
@@ -697,7 +749,17 @@ mod tests {
             reader.read_exact(&mut body).unwrap();
             let mut stream = reader.into_inner();
             let code = status(&request_line);
-            let _ = write!(stream, "HTTP/1.1 {code} X\r\ncontent-length: 0\r\n\r\n");
+            // A run request that succeeds gets run number 7.
+            let reply = if code == 200 && request_line.contains("/sync/run") {
+                r#"{"run":7}"#
+            } else {
+                ""
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\ncontent-length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
             if tx
                 .send((request_line, String::from_utf8(body).unwrap()))
                 .is_err()
@@ -720,6 +782,20 @@ mod tests {
                     .unwrap_or_else(|_| panic!("the relay received {i} of {n} requests"))
             })
             .collect()
+    }
+
+    /// Every request the relay receives within `wait`.
+    fn expect_requests_for(
+        rx: &std::sync::mpsc::Receiver<(String, String)>,
+        wait: Duration,
+    ) -> Vec<(String, String)> {
+        let deadline = Instant::now() + wait;
+        let mut out = Vec::new();
+        while let Ok(request) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            out.push(request);
+        }
+        out
     }
 
     fn customer_event(ssn: &str) -> ChangeEvent {
@@ -1051,6 +1127,131 @@ mod tests {
         assert_eq!(body["events"], serde_json::json!([]));
         assert_eq!(body["log_epoch"], "boot-b");
         assert_eq!(body["head"], 0);
+        assert_eq!(body["run"], 7, "the run number from the relay");
+    }
+
+    /// A server with an in-memory log takes its run number before its first
+    /// push, and every push carries it.
+    #[test]
+    fn a_run_number_is_taken_before_the_first_push() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "run-first".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, r#"{"manifest":{"name":"run-first"}}"#.into(), |_| {
+            Ok(())
+        });
+        sink.attach_log(Some("boot-a"), 0);
+        let first = expect_requests(&captured, 3);
+        assert!(first[0].0.contains("/sync/manifest"), "{first:?}");
+        assert!(first[1].0.contains("/sync/run"), "{first:?}");
+        let claim: serde_json::Value = serde_json::from_str(&first[1].1).unwrap();
+        assert_eq!(claim["app"], "run-first");
+        assert!(first[2].0.contains("/sync/push"), "{first:?}");
+        sink.push(&numbered_event(1));
+        let push = next_push(&captured);
+        assert_eq!(push["run"], 7);
+        let later = expect_requests_for(&captured, Duration::from_millis(300));
+        assert!(
+            later.iter().all(|(line, _)| !line.contains("/sync/run")),
+            "one run request: {later:?}"
+        );
+    }
+
+    /// A durable log takes no run number: its replicas share one numbering.
+    #[test]
+    fn a_durable_log_takes_no_run_number() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "durable-run".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"durable-run"}}"#.into(), |_| {
+                Ok(())
+            });
+        sink.attach_log(None, 0);
+        sink.push(&numbered_event(1));
+        let requests = expect_requests_for(&captured, Duration::from_millis(400));
+        assert!(
+            requests.iter().any(|(line, _)| line.contains("/sync/push")),
+            "{requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(line, _)| !line.contains("/sync/run")),
+            "{requests:?}"
+        );
+    }
+
+    /// A relay on an older release answers 404 to the run request. The
+    /// server pushes without a run number.
+    #[test]
+    fn a_relay_without_run_numbers_still_gets_pushes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured =
+            capture_requests(
+                listener,
+                |line| {
+                    if line.contains("/sync/run") {
+                        404
+                    } else {
+                        200
+                    }
+                },
+            );
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "old-relay".into(),
+        };
+        let sink = SyncRelaySink::start(cfg, r#"{"manifest":{"name":"old-relay"}}"#.into(), |_| {
+            Ok(())
+        });
+        sink.attach_log(Some("boot-a"), 0);
+        next_push(&captured);
+        sink.push(&numbered_event(1));
+        let push = next_push(&captured);
+        assert_eq!(push["events"][0]["seq"], 1);
+        assert_eq!(push["run"], serde_json::Value::Null);
+    }
+
+    /// Until the relay gives a run number, nothing is pushed: a push
+    /// without one could not be refused once a later server pushes.
+    #[test]
+    fn a_failed_run_request_holds_the_pushes() {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/run") && RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
+                503
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "run-503".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"run-503"}}"#.into(), |_| Ok(()));
+        sink.attach_log(Some("boot-a"), 0);
+        let first = expect_requests(&captured, 2);
+        assert!(first[1].0.contains("/sync/run"), "{first:?}");
+        sink.push(&numbered_event(1));
+        // The next pass takes the number, then pushes with it.
+        let push = next_push(&captured);
+        assert_eq!(push["run"], 7);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
     }
 
     /// A new run of a durable log reports the log's head: a batch the
@@ -1118,9 +1319,10 @@ mod tests {
                 Ok(())
             });
         sink.attach_log(Some("boot-a"), 0);
-        let first = expect_requests(&captured, 2);
+        let first = expect_requests(&captured, 3);
         assert!(first[0].0.contains("/sync/manifest"), "{first:?}");
-        assert!(first[1].0.contains("/sync/push"), "{first:?}");
+        assert!(first[1].0.contains("/sync/run"), "{first:?}");
+        assert!(first[2].0.contains("/sync/push"), "{first:?}");
         let refused_at = Instant::now();
         let next = expect_requests(&captured, 2);
         assert!(next[0].0.contains("/sync/manifest"), "{next:?}");

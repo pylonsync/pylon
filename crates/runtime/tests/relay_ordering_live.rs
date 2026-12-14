@@ -112,6 +112,32 @@ impl Relay {
     /// A push from a server that dropped every number up to `head`, with
     /// change-log epoch `epoch`.
     fn push_from(&self, digest: &str, seqs: &[u64], head: u64, epoch: Option<&str>) -> u16 {
+        self.push_run(digest, seqs, head, epoch, None)
+    }
+
+    /// Take a run number for `epoch`.
+    fn claim_run(&self, epoch: &str) -> u64 {
+        let body = serde_json::json!({ "app": self.app, "log_epoch": epoch }).to_string();
+        let ts = now_secs();
+        let sig = pylon_auth::trusted_mint::sign(&self.secret, ts, body.as_bytes());
+        let resp = ureq::post(&format!("{}/sync/run?app={}", self.url, self.app))
+            .set("Content-Type", "application/json")
+            .set("X-Pylon-Relay-Timestamp", &ts.to_string())
+            .set("X-Pylon-Relay-Signature", &sig)
+            .send_string(&body)
+            .expect("run number");
+        let value: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+        value["run"].as_u64().expect("a run number")
+    }
+
+    fn push_run(
+        &self,
+        digest: &str,
+        seqs: &[u64],
+        head: u64,
+        epoch: Option<&str>,
+        run: Option<u64>,
+    ) -> u16 {
         let events: Vec<_> = seqs
             .iter()
             .map(|seq| {
@@ -125,7 +151,7 @@ impl Relay {
             .collect();
         let body = serde_json::json!({
             "app": self.app, "manifest_digest": digest, "events": events,
-            "head": head, "log_epoch": epoch,
+            "head": head, "log_epoch": epoch, "run": run,
         })
         .to_string();
         self.post("push", &body)
@@ -452,4 +478,78 @@ fn a_retired_run_is_refused_before_the_manifest_check() {
     let digest = relay.send_manifest("2");
     assert_eq!(relay.push_from(&digest, &[1], 0, Some("boot-b")), 200);
     assert_eq!(relay.push_from(&old_digest, &[2], 0, Some("boot-a")), 410);
+}
+
+/// A restart: run A's first push is delayed past run B's start. The DO
+/// refuses it, and B keeps delivering.
+#[test]
+fn a_late_push_from_the_previous_run_is_refused() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    let a = relay.claim_run("boot-a");
+    let b = relay.claim_run("boot-b");
+    assert!(b > a, "run numbers increase: {a} then {b}");
+    assert_eq!(
+        relay.push_run(&digest, &[1], 0, Some("boot-b"), Some(b)),
+        200
+    );
+    assert_eq!(
+        relay.push_run(&digest, &[1], 0, Some("boot-a"), Some(a)),
+        410
+    );
+    let mut client = relay.connect();
+    assert!(ordered(&client.ready()));
+    assert_eq!(
+        relay.push_run(&digest, &[2], 0, Some("boot-b"), Some(b)),
+        200
+    );
+    assert_eq!(client.read_for(SHORT).seqs, vec![2]);
+}
+
+/// Run A's late push lands before run B's first push: A is accepted, then
+/// B's push replaces it and A is refused from then on.
+#[test]
+fn the_next_run_replaces_a_late_push_from_the_previous_one() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    let a = relay.claim_run("boot-a");
+    let b = relay.claim_run("boot-b");
+    assert_eq!(
+        relay.push_run(&digest, &[1], 0, Some("boot-a"), Some(a)),
+        200
+    );
+    assert_eq!(
+        relay.push_run(&digest, &[1], 0, Some("boot-b"), Some(b)),
+        200
+    );
+    assert_eq!(
+        relay.push_run(&digest, &[2], 0, Some("boot-a"), Some(a)),
+        410
+    );
+}
+
+/// A run number taken by a server that never pushes blocks no one.
+#[test]
+fn a_run_number_that_never_pushes_blocks_no_one() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    let b = relay.claim_run("boot-b");
+    let _late = relay.claim_run("boot-a");
+    assert_eq!(
+        relay.push_run(&digest, &[1], 0, Some("boot-b"), Some(b)),
+        200
+    );
+    assert_eq!(
+        relay.push_run(&digest, &[2], 0, Some("boot-b"), Some(b)),
+        200
+    );
 }

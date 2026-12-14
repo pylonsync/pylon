@@ -476,6 +476,13 @@ impl DeliveryOrder {
     }
 }
 
+/// Whether a push from run `pushed` comes from a server that a later one
+/// replaced: the DO accepted a push from a higher run (`current`). A push
+/// without a run (from a server that takes none) is never refused here.
+pub fn run_is_replaced(pushed: Option<u64>, current: Option<u64>) -> bool {
+    matches!((pushed, current), (Some(pushed), Some(current)) if pushed < current)
+}
+
 /// Storage key for an event held behind a missing number.
 pub fn pending_key(seq: u64) -> String {
     format!("p:{seq:020}")
@@ -1098,6 +1105,15 @@ mod tests {
         assert!(order.expect(9));
         order.stop();
         assert_eq!(order.expected(), 0);
+    }
+
+    #[test]
+    fn a_lower_run_is_replaced() {
+        assert!(run_is_replaced(Some(1), Some(2)));
+        assert!(!run_is_replaced(Some(2), Some(2)));
+        assert!(!run_is_replaced(Some(3), Some(2)));
+        assert!(!run_is_replaced(None, Some(2)), "a server without runs");
+        assert!(!run_is_replaced(Some(1), None), "no run accepted yet");
     }
 
     #[test]

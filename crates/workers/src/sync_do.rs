@@ -22,6 +22,12 @@
 //!   the relay cannot run). Drops the manifest, closes client sockets
 //!   with 4409, and refuses new ones until a manifest is accepted again.
 //!   Machine-to-machine cluster sockets stay open.
+//! - `POST /sync/run` (machine, HMAC) — `{"app":…, "log_epoch":…}` →
+//!   `{"run":n}`. A server with an in-memory change log takes a run
+//!   number before its first push; numbers increase with each request.
+//!   A push carries it, and a push from a lower run than the highest one
+//!   accepted is refused with 410: a stopped server's last batch cannot
+//!   replace the server that started after it.
 //! - `POST /sync/push` (machine, HMAC) — `{"events":[ChangeEvent…]}`
 //!   with RAW `data`/`prev_data`. Delivered in number order, filtered per
 //!   subscriber, then kept in the ring ([`DeliveryOrder`]). An event above
@@ -60,7 +66,7 @@ use worker::{
 
 use crate::relay_core::{
     cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, parse_pending_key,
-    pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
+    pending_key, run_is_replaced, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
     CLUSTER_RING_CAPACITY, RING_CAPACITY,
 };
 use pylon_auth::relay_blob::RelayAuthClaims;
@@ -91,6 +97,10 @@ const LOG_EPOCH_KEY: &str = "log_epoch";
 /// The epochs a newer one replaced, newest last, as a JSON array. A push
 /// from one of them (a stopped server's last batches) is refused with 410.
 const RETIRED_EPOCHS_KEY: &str = "retired_epochs";
+/// The next number `POST /sync/run` hands out.
+const RUN_NEXT_KEY: &str = "run_next";
+/// The highest run number of an accepted push.
+const RUN_KEY: &str = "run";
 /// How many replaced epochs the DO keeps.
 const RETIRED_EPOCHS_MAX: usize = 32;
 
@@ -109,6 +119,10 @@ pub struct PylonSync {
     log_epoch: RefCell<Option<String>>,
     /// See [`RETIRED_EPOCHS_KEY`].
     retired_epochs: RefCell<Vec<String>>,
+    /// See [`RUN_NEXT_KEY`].
+    run_next: RefCell<u64>,
+    /// See [`RUN_KEY`].
+    run: RefCell<Option<u64>>,
     cluster_ring: RefCell<ClusterRing>,
     /// Per-connection verified claims, keyed by the connection id
     /// carried in the socket's hibernation tag (`c:<id>`). Mirrored in
@@ -134,6 +148,8 @@ impl DurableObject for PylonSync {
             order: RefCell::new(DeliveryOrder::default()),
             log_epoch: RefCell::new(None),
             retired_epochs: RefCell::new(Vec::new()),
+            run_next: RefCell::new(1),
+            run: RefCell::new(None),
             cluster_ring: RefCell::new(ClusterRing::default()),
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
@@ -151,6 +167,7 @@ impl DurableObject for PylonSync {
         match (method, path.as_str()) {
             (Method::Post, "/sync/manifest") => self.handle_manifest(&mut req).await,
             (Method::Post, "/sync/disable") => self.handle_disable(&mut req).await,
+            (Method::Post, "/sync/run") => self.handle_run(&mut req).await,
             (Method::Post, "/sync/push") => self.handle_push(&mut req).await,
             (Method::Post, "/sync/cluster/push") => self.handle_cluster_push(&mut req).await,
             (Method::Get, "/sync/cluster/ws") => self.handle_cluster_ws(&req).await,
@@ -292,6 +309,8 @@ impl PylonSync {
         let deadline: RefCell<Option<u64>> = RefCell::new(None);
         let log_epoch: RefCell<Option<String>> = RefCell::new(None);
         let retired_epochs: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let run_next: RefCell<u64> = RefCell::new(1);
+        let run: RefCell<Option<u64>> = RefCell::new(None);
         let held: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
@@ -319,6 +338,14 @@ impl PylonSync {
             } else if key_str == LOG_EPOCH_KEY {
                 if let Ok(epoch) = serde_wasm_bindgen::from_value::<String>(value) {
                     *log_epoch.borrow_mut() = Some(epoch);
+                }
+            } else if key_str == RUN_NEXT_KEY {
+                if let Ok(n) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *run_next.borrow_mut() = n;
+                }
+            } else if key_str == RUN_KEY {
+                if let Ok(n) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *run.borrow_mut() = Some(n);
                 }
             } else if key_str == RETIRED_EPOCHS_KEY {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
@@ -370,6 +397,8 @@ impl PylonSync {
             DeliveryOrder::hydrate(through, held, expected.into_inner(), deadline.into_inner());
         *self.log_epoch.borrow_mut() = log_epoch.into_inner();
         *self.retired_epochs.borrow_mut() = retired_epochs.into_inner();
+        *self.run_next.borrow_mut() = run_next.into_inner();
+        *self.run.borrow_mut() = run.into_inner();
         let mut storage = self.state.storage();
         for seq in obsolete {
             storage.delete(&pending_key(seq)).await?;
@@ -557,6 +586,37 @@ impl PylonSync {
         }
     }
 
+    /// Hand out the next run number. The current run changes only when a
+    /// push from a higher run arrives, so a number taken by a server that
+    /// never pushes blocks no one.
+    async fn handle_run(&self, req: &mut Request) -> Result<Response> {
+        let app = routed_app(req);
+        let body = match self.verified_body(req, &app).await {
+            Ok(b) => b,
+            Err(resp) => return Ok(resp),
+        };
+        #[derive(serde::Deserialize)]
+        struct Claim {
+            #[serde(default)]
+            app: String,
+        }
+        let claim: Claim = match serde_json::from_str(&body) {
+            Ok(c) => c,
+            Err(e) => return Response::error(format!("bad run payload: {e}"), 400),
+        };
+        if claim.app != app {
+            return Response::error("run app mismatch", 403);
+        }
+        let run = {
+            let mut next = self.run_next.borrow_mut();
+            let run = (*next).max(1);
+            *next = run + 1;
+            run
+        };
+        self.state.storage().put(RUN_NEXT_KEY, run + 1).await?;
+        Response::from_json(&serde_json::json!({ "run": run }))
+    }
+
     async fn handle_disable(&self, req: &mut Request) -> Result<Response> {
         let app = routed_app(req);
         let body = match self.verified_body(req, &app).await {
@@ -619,6 +679,10 @@ impl PylonSync {
             /// The sender's change-log epoch; `None` for a durable log.
             #[serde(default)]
             log_epoch: Option<String>,
+            /// The sender's number from `POST /sync/run`; `None` from a
+            /// server that does not take one.
+            #[serde(default)]
+            run: Option<u64>,
             /// Every number up to this one exists; the sender dropped some
             /// of them. 0: none dropped.
             #[serde(default)]
@@ -638,7 +702,8 @@ impl PylonSync {
         // strings carry a boot time, but a clock moved back at boot would
         // make a new run look older and refuse it for good.
         if let Some(epoch) = push.log_epoch.as_deref() {
-            if self.retired_epochs.borrow().iter().any(|e| e == epoch) {
+            let replaced = run_is_replaced(push.run, *self.run.borrow());
+            if replaced || self.retired_epochs.borrow().iter().any(|e| e == epoch) {
                 return Response::error("a newer change-log epoch replaced this one", 410);
             }
         }
@@ -661,6 +726,9 @@ impl PylonSync {
         // the connections are all for the old numbers.
         if push.log_epoch != *self.log_epoch.borrow() {
             self.change_log_epoch(push.log_epoch.clone()).await?;
+        }
+        if let (Some(_), Some(run)) = (push.log_epoch.as_ref(), push.run) {
+            self.accept_run(run).await?;
         }
 
         let events: Vec<ChangeEvent> = push.events.into_iter().filter(|e| e.seq > 0).collect();
@@ -736,6 +804,25 @@ impl PylonSync {
     /// The server's change log restarted its numbers under `epoch`: retire
     /// the old epoch, drop the order and the ring, and end the client
     /// connections.
+    /// Record `run` as the current run if it is the highest one accepted.
+    /// The counter moves past it too, so a later `POST /sync/run` hands
+    /// out a higher number even if the counter was lost.
+    async fn accept_run(&self, run: u64) -> Result<()> {
+        if self.run.borrow().is_some_and(|current| current >= run) {
+            return Ok(());
+        }
+        *self.run.borrow_mut() = Some(run);
+        let mut storage = self.state.storage();
+        storage.put(RUN_KEY, run).await?;
+        let next = {
+            let mut next = self.run_next.borrow_mut();
+            *next = (*next).max(run + 1);
+            *next
+        };
+        storage.put(RUN_NEXT_KEY, next).await?;
+        Ok(())
+    }
+
     async fn change_log_epoch(&self, epoch: Option<String>) -> Result<()> {
         let mut storage = self.state.storage();
         let old = self.log_epoch.borrow_mut().take();
