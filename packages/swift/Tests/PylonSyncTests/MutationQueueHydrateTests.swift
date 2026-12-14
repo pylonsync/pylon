@@ -914,6 +914,38 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(r?.queuedAt, time)
     }
 
+    /// Kept times at the bound move with the moved ones, so the next read
+    /// keeps every time; ties between moved times leave kept times alone.
+    func testMovedTimesNearTheBoundStayAndLeaveKeptTimesAlone() async throws {
+        let keep = MutationQueue.keepWithin
+        var entries: [PendingMutation] = []
+        for (id, at) in [("p", keep), ("q", keep + 10)] {
+            var e = stored(id)
+            e.queuedAt = at
+            entries.append(e)
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let first = MutationQueue()
+        await first.attachPersistence(disk)
+        await first.hydrate()
+        _ = await first.add(change("after"))
+        let saved = await disk.stored
+        XCTAssertTrue(saved.allSatisfy { $0.queuedAt!.magnitude <= keep })
+        let time = saved.first { $0.id == "q" }!.queuedAt
+        let rest = GatedSnapshotStore(saved.filter { $0.id != "p" })
+        await rest.release()
+        let second = MutationQueue()
+        await second.attachPersistence(rest)
+        await second.hydrate()
+        let q = await second.pending().first { $0.id == "q" }
+        XCTAssertEqual(q?.queuedAt, time)
+
+        let ties = await readBack([-1e300, -1e300, -1e300, -MutationQueue.movedPast])
+        XCTAssertEqual(ties.map(\.id), ["mut_zzzz", "mut_zzz", "mut_zz", "mut_z"])
+        XCTAssertEqual(ties.last?.queuedAt, -MutationQueue.movedPast)
+    }
+
     /// Parity with "queue times advance after a very large stored time".
     func testQueueTimesAdvanceAfterAVeryLargeStoredTime() async throws {
         var big = stored("big")

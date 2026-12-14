@@ -510,8 +510,12 @@ export class MutationQueue {
         const entry = current ?? m;
         // A time an earlier read gave it and not saved yet is newer than
         // the stored one.
-        const retimed = current ? this.retimed.get(m.id) : undefined;
-        if (retimed !== undefined) {
+        // The live entry must still hold that time: an entry removed and
+        // queued again has its own.
+        const retimed = this.retimed.get(m.id);
+        this.retimed.delete(m.id);
+        if (retimed !== undefined && current?.queuedAt === retimed) {
+          this.retimed.set(m.id, retimed);
           merged.push({ entry, at: retimed });
           continue;
         }
@@ -1257,8 +1261,10 @@ function keptTime(at: number | undefined): number | undefined {
  * Distinct times in ascending order, with the times beyond ±2^52 ms moved
  * in the same order: the low ones to integers below -2^51 and the first
  * kept time, the high ones to integers above 2^51 and the last kept time,
- * `gap` apart. Kept times do not change. Moved times land within ±2^52 ms
- * (while `gap` × their count stays under 2^51), so the next read keeps them.
+ * `gap` apart. Kept times beyond ±2^51 ms move too when they leave too
+ * little room for that. Other kept times do not change. Moved times land
+ * within ±2^52 ms (while `gap` × their count stays under 2^51), so the
+ * next read keeps them.
  */
 function intoRange(sorted: number[], gap: number): number[] {
   let low = 0;
@@ -1266,11 +1272,25 @@ function intoRange(sorted: number[], gap: number): number[] {
   let high = sorted.length;
   while (high > low && sorted[high - 1]! > KEEP_WITHIN) high -= 1;
   if (low === 0 && high === sorted.length) return sorted;
-  const kept = high > low;
+  // Kept times beyond ±2^51 that leave no room for the moved ones move too.
+  if (high < sorted.length) {
+    while (
+      high > low &&
+      sorted[high - 1]! > MOVED_PAST &&
+      Math.ceil(sorted[high - 1]!) + (sorted.length - high + 1) * gap > KEEP_WITHIN
+    ) {
+      high -= 1;
+    }
+  }
+  if (low > 0) {
+    while (high > low && sorted[low]! < -MOVED_PAST && Math.floor(sorted[low]!) - (low + 1) * gap < -KEEP_WITHIN) {
+      low += 1;
+    }
+  }
   const out = sorted.slice();
-  const bottom = Math.floor(kept ? Math.min(-MOVED_PAST, sorted[low]!) : -MOVED_PAST);
+  const bottom = Math.floor(high > low ? Math.min(-MOVED_PAST, sorted[low]!) : -MOVED_PAST);
   for (let i = low - 1; i >= 0; i--) out[i] = bottom - (low - i) * gap;
-  const top = Math.ceil(kept ? Math.max(MOVED_PAST, sorted[high - 1]!) : MOVED_PAST);
+  const top = Math.ceil(high > low ? Math.max(MOVED_PAST, sorted[high - 1]!) : MOVED_PAST);
   for (let i = high; i < out.length; i++) out[i] = top + (i - high + 1) * gap;
   return out;
 }

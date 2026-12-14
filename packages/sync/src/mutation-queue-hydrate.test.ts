@@ -1444,3 +1444,40 @@ test("a forwarded queue time out of range gets this queue's next time", () => {
   expect(queue.pending().map((m) => m.id)).toEqual([first, "a_huge", next]);
   expect(queue.pending().every((m) => Math.abs(m.queuedAt!) <= KEEP)).toBe(true);
 });
+
+test("writes after a stored time at the keep bound stay in order", async () => {
+  let stored: PendingMutation[] = [{ id: "x", change: change("x"), status: "pending", queuedAt: KEEP }];
+  const store: MutationQueuePersistence = {
+    loadAll: async () => stored.map((m) => ({ ...m })),
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  await queue.hydrate();
+  const b = queue.add({ ...change("b"), op_id: "z_b" });
+  const c = queue.add({ ...change("c"), op_id: "a_c" });
+  // `b` was saved; `c` was not.
+  stored = [stored[0]!, { ...queue.get(b)! }];
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["x", b, c]);
+});
+
+test("a write removed and forwarded again sorts by its own time", async () => {
+  const store: MutationQueuePersistence = {
+    loadAll: async () => [{ id: "z", change: change("z"), status: "pending", queuedAt: KEEP + 5 }],
+    saveAll: async () => {
+      throw new Error("disk full");
+    },
+    saveChanges: async () => {
+      throw new Error("disk full");
+    },
+  };
+  const queue = new MutationQueue(store);
+  await queue.hydrate();
+  queue.remove("z");
+  queue.add({ ...change("z"), op_id: "z" }, undefined, undefined, undefined, 3, undefined, 3);
+  queue.add({ ...change("y"), op_id: "y" }, undefined, undefined, undefined, 5, undefined, 5);
+  await queue.hydrate();
+  const times = queue.pending().map((m) => m.queuedAt!);
+  expect(times).toEqual([...times].sort((a, b) => a - b));
+});

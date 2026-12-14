@@ -181,20 +181,34 @@ public actor MutationQueue {
     /// Distinct times in ascending order, with the times beyond ±2^52 ms
     /// moved in the same order: the low ones to integers below -2^51 and
     /// the first kept time, the high ones to integers above 2^51 and the
-    /// last kept time, `gap` apart. Kept times do not change. Moved times
-    /// land within ±2^52 ms, so the next read keeps them. Mirrors the TS
-    /// `intoRange`.
+    /// last kept time, `gap` apart. Kept times beyond ±2^51 ms move too when
+    /// they leave too little room for that. Other kept times do not change.
+    /// Moved times land within ±2^52 ms, so the next read keeps them.
+    /// Mirrors the TS `intoRange`.
     static func intoRange(_ sorted: [Double], gap: Double) -> [Double] {
         var low = 0
         while low < sorted.count, sorted[low] < -keepWithin { low += 1 }
         var high = sorted.count
         while high > low, sorted[high - 1] > keepWithin { high -= 1 }
         if low == 0, high == sorted.count { return sorted }
-        let kept = high > low
+        // Kept times beyond ±2^51 that leave no room for the moved ones move
+        // too.
+        if high < sorted.count {
+            while high > low, sorted[high - 1] > movedPast,
+                  sorted[high - 1].rounded(.up) + Double(sorted.count - high + 1) * gap > keepWithin {
+                high -= 1
+            }
+        }
+        if low > 0 {
+            while high > low, sorted[low] < -movedPast,
+                  sorted[low].rounded(.down) - Double(low + 1) * gap < -keepWithin {
+                low += 1
+            }
+        }
         var out = sorted
-        let bottom = (kept ? min(-movedPast, sorted[low]) : -movedPast).rounded(.down)
+        let bottom = (high > low ? min(-movedPast, sorted[low]) : -movedPast).rounded(.down)
         for i in 0..<low { out[i] = bottom - Double(low - i) * gap }
-        let top = (kept ? max(movedPast, sorted[high - 1]) : movedPast).rounded(.up)
+        let top = (high > low ? max(movedPast, sorted[high - 1]) : movedPast).rounded(.up)
         for i in high..<out.count { out[i] = top + Double(i - high + 1) * gap }
         return out
     }
@@ -307,9 +321,12 @@ public actor MutationQueue {
         older = older.enumerated()
             .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
             .map(\.element)
-        // Far-out times move into range; equal times stay equal.
+        // Far-out times move into range; equal times stay equal. The moved
+        // times are `older.count + 1` apart, so the tie pass below fits
+        // equal times between them.
         let distinct = Array(Set(older.map { $0.queuedAt! })).sorted()
-        let moved = Dictionary(uniqueKeysWithValues: zip(distinct, Self.intoRange(distinct, gap: 1)))
+        let gap = Double(older.count + 1)
+        let moved = Dictionary(uniqueKeysWithValues: zip(distinct, Self.intoRange(distinct, gap: gap)))
         for i in older.indices where moved[older[i].queuedAt!] != older[i].queuedAt {
             older[i].queuedAt = moved[older[i].queuedAt!]
             mark(older[i].id, older[i])
