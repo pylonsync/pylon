@@ -1476,7 +1476,7 @@ test("a follower takes the stored time of a write it holds, as a read does", () 
   expect(follower.pending().at(-1)!.id).toBe(next);
 });
 
-test("a write stored without a time keeps the time it has here", async () => {
+test("a held write stored without a time takes the time every tab gives it", async () => {
   const store: MutationQueuePersistence = {
     loadAll: async () => [{ id: "retry", change: change("retry"), status: "pending", createdAt: 1 }],
     saveAll: async () => {},
@@ -1487,8 +1487,8 @@ test("a write stored without a time keeps the time it has here", async () => {
   queue.add({ ...change("retry"), op_id: "retry" }, undefined, undefined, undefined, 1, undefined, 10);
   await queue.hydrate();
   expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["retry", 1],
     ["update", 5],
-    ["retry", 10],
   ]);
 });
 
@@ -1889,13 +1889,13 @@ test("legacy placement keeps its rules on random stored queues", async () => {
       stored.push(m);
       disk.stored.set(id, m);
     }
-    // A tab that already holds some of the timed entries places the rest
-    // as a new tab does.
+    // A tab that already holds some of the entries, with any times,
+    // gives every entry the times a new tab gives it.
     const holding = new MutationQueue(fixedStore(stored.map((m) => ({ ...m }))));
     for (const m of stored) {
-      if (m.queuedAt !== undefined && random() < 0.5) {
-        holding.add({ ...m.change, op_id: m.id }, undefined, undefined, undefined, m.queuedAt, undefined, m.queuedAt);
-      }
+      if (random() >= 0.5) continue;
+      const at = times[Math.floor(random() * times.length)]!;
+      holding.add({ ...m.change, op_id: m.id }, undefined, undefined, undefined, at, undefined, at);
     }
     await holding.hydrate();
     const queue = new MutationQueue(disk.store);
@@ -1911,9 +1911,15 @@ test("legacy placement keeps its rules on random stored queues", async () => {
         expect(at).toBe(m.queuedAt);
         continue;
       }
-      // An untimed entry goes after every entry stored before it.
+      // An untimed entry goes after every entry stored before it, and
+      // after the later entries queued before it was created.
       for (const before of stored.slice(0, k)) {
         expect(position.get(before.id)!).toBeLessThan(position.get(m.id)!);
+      }
+      for (const later of stored.slice(k + 1)) {
+        if (later.queuedAt !== undefined && m.createdAt !== undefined && later.queuedAt < m.createdAt) {
+          expect(position.get(later.id)!).toBeLessThan(position.get(m.id)!);
+        }
       }
     }
     // Read again: the saved times give the same queue.
@@ -1964,6 +1970,32 @@ test("a tab that holds a stored entry places legacy entries as a new tab does", 
   expect(fresh.pending().map((m) => m.id)).toEqual(["c", "b", "a"]);
 });
 
+test("a legacy entry stays after a stored entry queued before it was created when a later one has an earlier bound", async () => {
+  const disk = mapStore();
+  disk.stored.set("p", { id: "p", change: change("p"), status: "pending", queuedAt: 6 });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: 20 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 10 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 5 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 15 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["c", "p", "d", "a", "b"]);
+});
+
+test("a tab that holds an entry stored without a time gives every entry the times a new tab does", async () => {
+  const stored = (): PendingMutation[] => [
+    { id: "z", change: change("z"), status: "pending", createdAt: 10 },
+    { id: "b", change: change("b"), status: "pending", queuedAt: 20 },
+    { id: "a", change: change("a"), status: "pending", createdAt: 9 },
+  ];
+  const fresh = new MutationQueue(fixedStore(stored()));
+  await fresh.hydrate();
+  const holding = new MutationQueue(fixedStore(stored()));
+  holding.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, 9, undefined, 10);
+  await holding.hydrate();
+  expect(holding.pending().map((m) => [m.id, m.queuedAt])).toEqual(fresh.pending().map((m) => [m.id, m.queuedAt]));
+});
+
 test("a legacy entry goes after later stored entries queued before it was created", async () => {
   const disk = mapStore();
   disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
@@ -2002,7 +2034,19 @@ test("legacy placement stays fast next to long runs of taken times", async () =>
     down = nextDownOf(down);
     below.stored.set(`b${pad(k)}`, { id: `b${pad(k)}`, change: change(`b${k}`), status: "pending", queuedAt: down });
   }
-  for (const disk of [above, below]) {
+  // Untimed entries created at t, each followed by a timed entry before
+  // t, then stored entries with lower ids on the doubles from t down.
+  const across = mapStore();
+  for (let k = 0; k < 1000; k++) {
+    across.stored.set(`z${pad(k)}`, { id: `z${pad(k)}`, change: change(`z${k}`), status: "pending", createdAt: t });
+    across.stored.set(`y${pad(k)}`, { id: `y${pad(k)}`, change: change(`y${k}`), status: "pending", queuedAt: t - 1000 });
+  }
+  let from = t;
+  for (let k = 0; k < 1000; k++) {
+    across.stored.set(`a${pad(k)}`, { id: `a${pad(k)}`, change: change(`a${k}`), status: "pending", queuedAt: from });
+    from = nextDownOf(from);
+  }
+  for (const disk of [above, below, across]) {
     const started = performance.now();
     await new MutationQueue(disk.store).hydrate();
     expect(performance.now() - started).toBeLessThan(200);
