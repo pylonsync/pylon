@@ -700,6 +700,9 @@ describe("sync scenarios", () => {
     await env.start();
     await env.flush();
     engineRef = env.engine;
+    // The frame comes from a connection that keeps the order: its number
+    // skipping ahead is not a lost change.
+    (engineRef as unknown as { connectionOrdered: boolean }).connectionOrdered = true;
 
     for (let i = 1; i <= 30; i++) {
       env.server.insert("Note", { id: `n${i}`, title: `t${i}` });

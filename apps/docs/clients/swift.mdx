@@ -365,6 +365,10 @@ A custom backend can conform to `MutationQueuePersistence` only (`saveAll` and `
 
 Queue times are valid within ±2^52 ms (about 142,000 years from 1970). A read gives an entry stored with a time outside that range a valid time in the table's order. Near the bound there are no free times left, so write order is not kept in every case (for example, a write queued after an acknowledged write at the bound can go under it after a restart).
 
+## Live delivery
+
+The Swift engine reads `sync-ready` the same way as the TypeScript engine (see [Sync engine](/clients/sync)). On a connection whose `sync-ready` carries `ordered: 1`, a change that skips numbers applies at once. Without it, the engine pulls once. While connected, the engine pulls every `liveCatchUpInterval` to 1.5 times that, in seconds (default 60). A reconcile read that fails with no response, 408, 429 or a 5xx is retried with backoff; another failure is not.
+
 ## Background and foreground
 
 iOS suspends an app a few seconds after it goes to the background, and its sockets close. The sync engine follows the app's lifecycle so that the user does not see stale data when they come back:
@@ -373,7 +377,7 @@ iOS suspends an app a few seconds after it goes to the background, and its socke
 - **Coming back:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
 - **Network back:** when the device goes from no network to a network, the engine connects again at once.
 
-An app launched in the background (background app refresh, a silent push) starts in the background state and opens no live connection. While the app is in the background, the engine makes no automatic retries; `syncNow()` still runs.
+An app launched in the background (background app refresh, a silent push) starts in the background state and opens no live connection. While the app is in the background, the engine makes no automatic retries; `syncNow()` still runs. A reconcile read that failed waits and runs when the app comes back.
 
 This is on by default on iOS, iPadOS, tvOS, visionOS and watchOS. To call the steps yourself, turn it off:
 

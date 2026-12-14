@@ -247,6 +247,13 @@ export interface SyncEngineConfig {
    */
   autoReconcileIntervalMs?: number;
   /**
+   * While a WebSocket or SSE connection is open, the leader pulls once
+   * every interval to 1.5 times the interval (random). A pull catches a
+   * change that never reached the connection and had no later change
+   * after it. Default 60000 (60 to 90 seconds).
+   */
+  liveCatchUpIntervalMs?: number;
+  /**
    * Keep the local replica across ORG switches (same user). Default
    * `true`: a tenant flip wipes the replica and re-bootstraps, because
    * tenant-scoped read policies (`auth.tenantId == data.orgId`) mean
@@ -360,6 +367,11 @@ interface ReconcileOutcome {
   /** The pending-request sequence when the pass began fetching. Callers
    *  that share the pass clear only requests at or below it. */
   startedAt: number;
+}
+
+/** No response, 408, 429 or a 5xx. Parity with the Swift engine. */
+function isRetryableFetchStatus(status: number | undefined): boolean {
+  return status === undefined || status === 408 || status === 429 || status >= 500;
 }
 
 export class SyncEngine {
@@ -697,6 +709,13 @@ export class SyncEngine {
   /** A connection is open (between `openConnection` and
    *  `closeConnection`). */
   private connectionOpen = false;
+  /** The open connection's `sync-ready` frame carried `ordered: 1`: the
+   *  server sends its changes in number order and ends the connection
+   *  when it cannot. A live change may then skip numbers (another user's
+   *  rows). Without it, a skipped number may be a lost change. */
+  private connectionOrdered = false;
+  /** The periodic pull of the open connection (`liveCatchUpIntervalMs`). */
+  private liveCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
   /** `pullStarts` when the open connection's `sync-ready` arrived; null
    *  before it does. A pull numbered above it started after the server
    *  registered the connection. */
@@ -2466,8 +2485,15 @@ export class SyncEngine {
     const acceptZeroSnapshot = opts.isSnapshot === true && this.cursor.last_seq === 0;
     let high = this.cursor.last_seq;
     const filtered: ChangeEvent[] = [];
+    // A leader's broadcast already passed this check on the leader.
+    const checkGaps = live && !opts.fromBroadcast && !this.connectionOrdered;
     for (const c of changes) {
       if (typeof c.seq !== "number") continue;
+      if (checkGaps && c.seq > high + 1) {
+        // The changes from here on arrive through the catch-up pull.
+        this.onLiveGap();
+        break;
+      }
       const keep = acceptZeroSnapshot
         ? c.seq >= this.cursor.last_seq
         : live
@@ -2665,6 +2691,7 @@ export class SyncEngine {
     await this.pull();
     if (this.mutations.pending().length > 0) await this.push();
     if (this.running && !this.suspended) this.transport?.start();
+    if (this.pendingReconcile.size > 0) this.schedulePendingReconcile(SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS);
   }
 
   /**
@@ -2738,8 +2765,10 @@ export class SyncEngine {
     this.connectionGeneration += 1;
     const generation = this.connectionGeneration;
     this.connectionOpen = true;
+    this.connectionOrdered = false;
     this.connectionReadyAt = null;
     this.connectionHold = { generation, events: [], bytes: 0, overflowed: false };
+    this.scheduleLiveCatchUp(generation);
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, SyncEngine.SYNC_READY_TIMEOUT_MS);
       this.syncReadyWaiter = () => {
@@ -2789,9 +2818,10 @@ export class SyncEngine {
   }
 
   /** The open connection's `sync-ready` frame. */
-  private onSyncReady(): void {
+  private onSyncReady(ordered: boolean): void {
     if (!this.connectionOpen || this.connectionReadyAt !== null) return;
     this.connectionReadyAt = this.pullStarts;
+    this.connectionOrdered = ordered;
     if (this.syncReadyWaiter) {
       this.syncReadyWaiter();
       this.syncReadyWaiter = null;
@@ -2876,10 +2906,42 @@ export class SyncEngine {
   private closeConnection(): void {
     this.connectionGeneration += 1;
     this.connectionOpen = false;
+    this.connectionOrdered = false;
+    if (this.liveCatchUpTimer !== null) {
+      clearTimeout(this.liveCatchUpTimer);
+      this.liveCatchUpTimer = null;
+    }
     this.connectionReadyAt = null;
     this.connectionHold = null;
     this.syncReadyWaiter?.();
     this.syncReadyWaiter = null;
+  }
+
+  /** Pull every `liveCatchUpIntervalMs` to 1.5 times that while the
+   *  connection `generation` is open. */
+  private scheduleLiveCatchUp(generation: number): void {
+    if (this.liveCatchUpTimer !== null) clearTimeout(this.liveCatchUpTimer);
+    const base = this.config.liveCatchUpIntervalMs ?? 60_000;
+    this.liveCatchUpTimer = setTimeout(() => {
+      this.liveCatchUpTimer = null;
+      if (generation !== this.connectionGeneration || !this.running || this.suspended) return;
+      // pull() joins a pull in flight; a follower's pull is the leader's.
+      void this.pull().catch(() => {});
+      this.scheduleLiveCatchUp(generation);
+    }, base + Math.random() * base * 0.5);
+  }
+
+  /** A live change skipped a number on a connection that does not keep
+   *  the order: the change in between may be lost. Stop applying live
+   *  changes until a pull that starts now succeeds. Jumps before that
+   *  pull starts share it. */
+  private onLiveGap(): void {
+    const mark = this.pullStarts;
+    if (this.catchUpRequired && this.catchUpAfter >= mark) return;
+    this.requireCatchUp(mark);
+    if (this.running && !this.suspended) {
+      void this.pullStartedAfter(mark, () => this.running && !this.suspended);
+    }
   }
 
   /** A live frame could not be read. Later frames must not move the
@@ -3898,7 +3960,8 @@ export class SyncEngine {
   }
 
   private async flushPendingReconcile(): Promise<void> {
-    if (!this.running || this.pendingReconcile.size === 0) return;
+    // In the background the pending entities wait for `enterForeground`.
+    if (!this.running || this.suspended || this.pendingReconcile.size === 0) return;
     const epoch = this.pendingReconcileEpoch;
     const entities = [...this.pendingReconcile.keys()];
     this.pendingReconcile.clear();
@@ -4079,9 +4142,9 @@ export class SyncEngine {
           done.push(entity);
           return;
         }
-        // Not reconciled (offline, a 5xx): reported, so a server hint
-        // stays pending and retries.
-        skipped.push(entity);
+        // Not reconciled (offline, 408, 429, a 5xx): reported, so a server
+        // hint stays pending and retries. Another failure would fail again.
+        if (isRetryableFetchStatus(status)) skipped.push(entity);
         return;
       }
       // Successful fetch — the entity is readable, so any prior 403 streak
@@ -6141,7 +6204,7 @@ export class SyncEngine {
    *  onChangeEvent → enqueueApply). Anything else lands here. */
   private dispatchInboundMessage(msg: Record<string, unknown>): void {
     if (msg.type === "sync-ready") {
-      this.onSyncReady();
+      this.onSyncReady(msg.ordered === 1);
       return;
     }
     // Presence event.

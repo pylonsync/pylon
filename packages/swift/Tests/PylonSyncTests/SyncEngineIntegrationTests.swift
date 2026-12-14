@@ -222,6 +222,8 @@ final class SyncEngineIntegrationTests: XCTestCase {
         )
         let engine = await SyncEngine(config: SyncEngineConfig(baseURL: URL(string: "http://test.invalid")!, transport: .poll), client: client)
         transport.setHandler { [server] req in try await server.handle(req) }
+        // The live frame comes from a connection that keeps the order.
+        await engine.assumeOrderedConnection()
         await engine.pull()
         let boot = await engine.currentCursor()
         XCTAssertEqual(boot.last_seq, 1)

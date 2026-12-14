@@ -416,7 +416,7 @@ final class AppLifecycleTests: XCTestCase {
         // Lift the connection fence: sync-ready, then the connection's pull.
         let pullsBefore = await server.pulls
         try await waitUntil("the socket is read") { sockets.last != nil }
-        sockets.last!.deliver(#"{"type":"sync-ready"}"#)
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
         try await waitUntil("the connection pull runs") { await server.pulls > pullsBefore }
         try await Task.sleep(nanoseconds: 20_000_000)
         let saved = try await persistence.inner.loadCursor()?.last_seq ?? 0

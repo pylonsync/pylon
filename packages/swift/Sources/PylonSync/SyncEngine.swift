@@ -44,6 +44,11 @@ public struct SyncEngineConfig: Sendable {
     /// It also reconnects when the network comes back. Default `true`. Set
     /// `false` to call `enterBackground()` and `enterForeground()` yourself.
     public var followsAppLifecycle: Bool
+    /// While a live connection is open, pull every `liveCatchUpInterval`
+    /// to 1.5 times that, in seconds. The pull reads a change the server
+    /// committed but the connection lost, when no later change shows the
+    /// gap. Default 60. Parity with the TS engine's `liveCatchUpIntervalMs`.
+    public var liveCatchUpInterval: TimeInterval
 
     public enum TransportType: String, Sendable {
         case websocket
@@ -61,7 +66,8 @@ public struct SyncEngineConfig: Sendable {
         appName: String = "default",
         resetOnTenantFlip: Bool = true,
         relay: Bool = false,
-        followsAppLifecycle: Bool = true
+        followsAppLifecycle: Bool = true,
+        liveCatchUpInterval: TimeInterval = 60
     ) {
         self.baseURL = baseURL
         self.wsURL = wsURL
@@ -73,6 +79,7 @@ public struct SyncEngineConfig: Sendable {
         self.resetOnTenantFlip = resetOnTenantFlip
         self.relay = relay
         self.followsAppLifecycle = followsAppLifecycle
+        self.liveCatchUpInterval = liveCatchUpInterval
     }
 }
 
@@ -131,6 +138,12 @@ public actor SyncEngine {
     /// A connection is open (between `openConnection` and
     /// `closeConnection`).
     private var connectionOpen = false
+    /// The open connection's `sync-ready` carried `ordered: 1`: changes
+    /// arrive in number order, so a skipped number is a change this client
+    /// cannot read. Without it, a skipped number may be a lost change.
+    private var connectionOrdered = false
+    /// The open connection's periodic pull (`liveCatchUpInterval`).
+    private var liveCatchUpTask: Task<Void, Never>?
     /// `pullStarts` when the open connection's `sync-ready` arrived; nil
     /// before it does. A pull numbered above it started after the server
     /// registered the connection.
@@ -521,6 +534,7 @@ public actor SyncEngine {
         await push()
         await pull()
         await connectTransport()
+        scheduleReconcileRetry()
     }
 
     /// The network came back. If the live connection is down, connect
@@ -787,7 +801,7 @@ public actor SyncEngine {
                 if pullStart > catchUpAfter {
                     catchUpRequired = false
                     for change in held {
-                        await applyLiveEvent(change)
+                        guard await applyLiveEvent(change) else { break }
                     }
                 } else {
                     // This pull started before the frame that set the
@@ -963,10 +977,13 @@ public actor SyncEngine {
     /// doubles with each failed round (250 ms up to 5 minutes).
     private func scheduleReconcileRetry() {
         if failedReconcile.isEmpty {
+            reconcileRetryTask?.cancel()
+            reconcileRetryTask = nil
             reconcileRetries = 0
             return
         }
-        guard running, reconcileRetryTask == nil else { return }
+        // In the background the failed entities wait for `enterForeground`.
+        guard isLive, reconcileRetryTask == nil else { return }
         reconcileRetries += 1
         let exponent = UInt64(min(reconcileRetries - 1, 20))
         let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
@@ -979,8 +996,21 @@ public actor SyncEngine {
 
     private func retryFailedReconcile() async {
         reconcileRetryTask = nil
-        guard running, !failedReconcile.isEmpty else { return }
+        guard isLive, !failedReconcile.isEmpty else { return }
         await reconcile(Array(failedReconcile))
+    }
+
+    /// No response, 408, 429 or a 5xx. Parity with the TS reconcile.
+    private static func isRetryableFetchError(_ error: Error) -> Bool {
+        guard let error = error as? PylonError else { return true }
+        switch error {
+        case .transport:
+            return true
+        case .http(let status, _, _):
+            return status == 408 || status == 429 || status >= 500
+        default:
+            return false
+        }
     }
 
     /// Drop the retry (stop, replica reset).
@@ -1036,8 +1066,15 @@ public actor SyncEngine {
                 dropEntity(entity, tombstoneSeq: tombstoneSeq)
                 continue
             } catch {
-                // Offline or a 5xx: fetched again by `scheduleReconcileRetry`.
-                failedReconcile.insert(entity)
+                // A reset during the fetch dropped the old replica's retries.
+                guard replicaEpoch == epochBefore else { continue }
+                // Offline, 408, 429 or a 5xx: fetched again by
+                // `scheduleReconcileRetry`. Another failure would fail again.
+                if Self.isRetryableFetchError(error) {
+                    failedReconcile.insert(entity)
+                } else {
+                    failedReconcile.remove(entity)
+                }
                 continue
             }
             failedReconcile.remove(entity)
@@ -1698,8 +1735,10 @@ public actor SyncEngine {
     private func openConnection(generation: UInt64) {
         endSyncReadyWait()
         connectionOpen = true
+        connectionOrdered = false
         connectionReadyAt = nil
         connectionHold = ConnectionHold(generation: generation)
+        scheduleLiveCatchUp(generation: generation)
         Task { [weak self] in await self?.runConnectionPull(generation: generation, waitForReady: true) }
     }
 
@@ -1707,6 +1746,9 @@ public actor SyncEngine {
     /// cursor; the next connection's pull delivers them.
     private func closeConnection() {
         connectionOpen = false
+        connectionOrdered = false
+        liveCatchUpTask?.cancel()
+        liveCatchUpTask = nil
         connectionReadyAt = nil
         connectionHold = nil
         endSyncReadyWait()
@@ -1768,13 +1810,46 @@ public actor SyncEngine {
         }
         // Events the pull already applied are below the cursor and skipped.
         for change in hold.events {
-            await applyLiveEvent(change)
+            guard await applyLiveEvent(change) else { break }
         }
     }
 
+    /// Pull every `liveCatchUpInterval` to 1.5 times that while the
+    /// connection `generation` is open.
+    private func scheduleLiveCatchUp(generation: UInt64) {
+        liveCatchUpTask?.cancel()
+        let base = config.liveCatchUpInterval
+        liveCatchUpTask = Task { [weak self] in
+            while true {
+                let wait = base + Double.random(in: 0...(base * 0.5))
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                guard !Task.isCancelled, let self,
+                      await self.liveCatchUpIsCurrent(generation) else { return }
+                await self.pull()
+            }
+        }
+    }
+
+    private func liveCatchUpIsCurrent(_ generation: UInt64) -> Bool {
+        connectionIsCurrent(generation) && !suspended
+    }
+
+    /// A live change skipped a number on a connection that does not keep
+    /// the order: the change in between may be lost. Stop applying live
+    /// changes until a pull that starts now succeeds. Jumps before that
+    /// pull starts share it.
+    private func onLiveGap() {
+        let mark = pullStarts
+        if catchUpRequired && catchUpAfter >= mark { return }
+        requireCatchUp(after: mark)
+        guard pullHoldOwner == nil else { return }
+        startCatchUpPull()
+    }
+
     /// The open connection's `sync-ready` frame.
-    private func onSyncReady() {
+    private func onSyncReady(ordered: Bool) {
         guard connectionOpen, connectionReadyAt == nil else { return }
+        connectionOrdered = ordered
         connectionReadyAt = pullStarts
         if syncReadyWaiter != nil {
             endSyncReadyWait()
@@ -1855,6 +1930,12 @@ public actor SyncEngine {
         }
     }
 
+    /// Tests: frames passed to `handleTextFrame` come from a connection
+    /// that keeps the order, so a skipped number is not a lost change.
+    func assumeOrderedConnection() {
+        connectionOrdered = true
+    }
+
     // Internal (not private) so tests can inject a live frame mid-pull —
     // the leapfrog regression drives this exact entry point.
     func handleTextFrame(_ text: String) async {
@@ -1868,7 +1949,7 @@ public actor SyncEngine {
             return
         }
         if parsed.type == "sync-ready" {
-            onSyncReady()
+            onSyncReady(ordered: parsed.ordered == 1)
             return
         }
         // Change-shaped, but not a whole change; or neither a change nor a
@@ -1934,7 +2015,16 @@ public actor SyncEngine {
     /// for the writer and reach disk in the next transaction (group
     /// commit), so a burst of frames costs one SQLite transaction per
     /// write in flight instead of two per frame.
-    private func applyLiveEvent(_ change: ChangeEvent) async {
+    ///
+    /// Returns false when the change skipped a number on a connection that
+    /// does not keep the order: the changes from it on arrive through the
+    /// catch-up pull.
+    @discardableResult
+    private func applyLiveEvent(_ change: ChangeEvent) async -> Bool {
+        if !connectionOrdered && change.seq > cursor.last_seq + 1 {
+            onLiveGap()
+            return false
+        }
         if change.seq > cursor.last_seq {
             noteTouchedForReconcile([change])
             let rows = store.applyChangesInMemory([change])
@@ -1942,6 +2032,7 @@ public actor SyncEngine {
             store.releaseAcked(change.seq)
             await persistInOrder(rows, cursor: cursor, wait: false)
         }
+        return true
     }
 
     /// Queue rows (+ cursor) for the writer. `wait: true` returns once
@@ -2436,6 +2527,8 @@ private struct WSEnvelope: Decodable {
     let data: [String: JSONValue]?
     let timestamp: String?
     let type: String?
+    /// `sync-ready` only: 1 when changes arrive in number order.
+    let ordered: Int?
 
     func toChangeEvent() -> ChangeEvent? {
         guard let seq, let entity, let row_id, let kind else { return nil }

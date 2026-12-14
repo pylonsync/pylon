@@ -226,9 +226,15 @@ The engine sends the auth token via the `bearer.<percent-encoded-token>` Sec-Web
 
 Each text frame is a JSON `ChangeEvent` or a typed message (`{"type": ...}`); binary frames go to whichever consumer registered via `engine.onBinaryFrame(handler)`. The Loro CRDT integration uses this for binary CRDT updates.
 
-The first frame on every connection (WebSocket, SSE stream, or relay socket) is `sync-ready`. The server's WebSocket and SSE connections send `{"type":"sync-ready","ordered":1}`; the relay sends `{"type":"sync-ready"}`. The server sends it when the connection is registered for change fan-out, so every change committed after it reaches the connection. The engine holds the connection's changes until a pull that started after `sync-ready` has finished, then applies the held changes that the pull did not already deliver. A change committed between an earlier pull and the connection's registration therefore arrives through that pull. Against an older server that does not send `sync-ready`, the engine pulls after 2 seconds. If `sync-ready` arrives after those 2 seconds, the engine holds changes again and pulls once more.
+The first frame on every connection (WebSocket, SSE stream, or relay socket) is `sync-ready`. The server's WebSocket and SSE connections send `{"type":"sync-ready","ordered":1}`. The relay sends it with `ordered: 1` once it keeps the order (see [Sync relay](/operations/sync-relay)), and `{"type":"sync-ready"}` before that. The server sends it when the connection is registered for change fan-out, so every change committed after it reaches the connection. The engine holds the connection's changes until a pull that started after `sync-ready` has finished, then applies the held changes that the pull did not already deliver. A change committed between an earlier pull and the connection's registration therefore arrives through that pull. Against an older server that does not send `sync-ready`, the engine pulls after 2 seconds. If `sync-ready` arrives after those 2 seconds, the engine holds changes again and pulls once more.
 
 On a connection with `ordered: 1`, the server sends changes in number order, each before any higher number. When it cannot send a change to a connection (the connection's queue is full, or the change is no longer in the log), it ends the connection: a WebSocket closes with code 4410 (`resync required`) and an SSE stream ends. It does the same when it cannot send a `sync-reconcile` or `session-changed` frame. The engine reconnects and pulls from its last cursor. A pull does not bring back those two frames, so after a 4410 close or the end of an SSE stream the engine also reads `/api/auth/me` and reconciles every entity on the new connection, even if it reconciled a moment earlier. If the session read fails, the engine does both again on the next connection.
+
+A change can skip numbers: the numbers in between belong to rows this client cannot read. On a connection with `ordered: 1`, the engine applies such a change at once. On a connection without it (an older server, or a relay that does not keep the order yet), a skipped number can be a lost change. The engine then stops applying live changes and pulls once. Changes that skip numbers before that pull starts share it.
+
+While a live connection is open, the engine also pulls every 60 to 90 seconds (`liveCatchUpIntervalMs`). That pull reads a change the server committed but the connection lost, when no later change shows the gap.
+
+A reconcile read that fails with no response, 408, 429 or a 5xx is retried. Another failure (a 400, for example) is not, because it would fail again. While the app is in the background (`enterBackground()`), retries wait; `enterForeground()` runs them.
 
 The hold keeps at most 10,000 changes or 16 MiB. Past that, and after a text frame the engine cannot read, the engine applies no more live changes until a pull that started after that point succeeds. A pull succeeds only when it reaches the last page; one that stops early (the server reports more pages but its cursor does not move) fails and is retried. A change frame must have a positive `seq`, an `entity`, a `row_id`, and a `kind` of `insert`, `update` or `delete`.
 
@@ -335,6 +341,7 @@ type SyncEngineConfig = {
   transport?: "websocket" | "sse" | "poll";  // default "websocket"
   wsUrl?: string;                             // override WS URL
   pollInterval?: number;                      // default 1000ms (poll mode)
+  liveCatchUpIntervalMs?: number;             // default 60000ms; pull while connected
   reconnectDelay?: number;                    // default 1000ms (backoff base)
   token?: string;                             // overrides storage
   persist?: boolean;                          // default true in browser

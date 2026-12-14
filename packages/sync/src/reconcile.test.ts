@@ -987,7 +987,10 @@ describe("a reconcile whose fetch raced change events", () => {
     const engine = makeEngine();
     const inner = engine as unknown as Internals & {
       handleRowRevocation(entity: string, rowId: string, tombstoneSeq: number): void;
+      connectionOrdered: boolean;
     };
+    // Event 2 comes from a connection that keeps the order.
+    inner.connectionOrdered = true;
     seedStore(engine, "Folder", [{ id: "f1", name: "Team" }]);
     // The server read f1 before it revoked it. A later event for another
     // row moves the cursor past the revocation.

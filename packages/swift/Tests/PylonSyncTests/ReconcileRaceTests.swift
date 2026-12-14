@@ -164,6 +164,8 @@ final class ReconcileRaceTests: XCTestCase {
                 frame(3, "insert", "f3", name: "Third"),
             ],
             fetches: fetches)
+        // Event 3 comes from a connection that keeps the order.
+        await engine.assumeOrderedConnection()
         await engine.handleTextFrame(frame(1, "insert", "f1", name: "Team"))
         await engine.reconcile(["Folder"])
         let got = await names(engine)

@@ -58,9 +58,23 @@ final class ConnectionFenceTests: XCTestCase {
         /// share made while the client was away.
         private var shared: [[String: Any]] = []
         func share(_ id: String) { shared.append(["id": id]) }
-        /// The next reconcile read answers 503.
-        private var failNextList = false
-        func setFailNextList() { failNextList = true }
+        /// The next reconcile reads answer this status, one each.
+        private var listFailures: [Int] = []
+        func setFailNextList(_ status: Int = 503, times: Int = 1) {
+            listFailures += Array(repeating: status, count: times)
+        }
+        /// While set, a reconcile read waits for `openList()`.
+        private var listGated = false
+        private var listWaiters: [CheckedContinuation<Void, Never>] = []
+        func gateList() { listGated = true }
+        func openList() {
+            listGated = false
+            let waiters = listWaiters
+            listWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+        var listFailuresLeft: Int { listFailures.count }
+        var listReads: Int { paths.filter { $0 == "/api/entities/Todo/cursor" }.count }
 
         func handle(_ req: URLRequest) async throws -> (Int, Data) {
             paths.append(req.url?.path ?? "")
@@ -100,9 +114,10 @@ final class ConnectionFenceTests: XCTestCase {
                 }
                 return (200, data)
             case "/api/entities/Todo/cursor":
-                if failNextList {
-                    failNextList = false
-                    return (503, unavailable)
+                if listGated { await withCheckedContinuation { listWaiters.append($0) } }
+                if !listFailures.isEmpty {
+                    let status = listFailures.removeFirst()
+                    return (status, Data(#"{"error":{"code":"FAILED","message":"no"}}"#.utf8))
                 }
                 let rows = log.compactMap { $0["data"] as? [String: Any] } + shared
                 let body: [String: Any] = ["data": rows, "next_cursor": NSNull(), "has_more": false]
@@ -152,7 +167,8 @@ final class ConnectionFenceTests: XCTestCase {
     }
 
     private func makeEngine(
-        _ server: LogServer, _ sockets: Sockets, retryBase: TimeInterval = 60
+        _ server: LogServer, _ sockets: Sockets, retryBase: TimeInterval = 60,
+        liveCatchUp: TimeInterval = 60
     ) async -> SyncEngine {
         let http = MockTransport { req in try await server.handle(req) }
         let client = PylonClient(
@@ -165,7 +181,8 @@ final class ConnectionFenceTests: XCTestCase {
             baseURL: URL(string: "http://test.invalid")!,
             transport: .websocket,
             reconnectBaseDelay: retryBase,
-            followsAppLifecycle: false
+            followsAppLifecycle: false,
+            liveCatchUpInterval: liveCatchUp
         )
         return await SyncEngine(config: cfg, client: client) { _, _ in
             let socket = Socket()
@@ -279,6 +296,180 @@ final class ConnectionFenceTests: XCTestCase {
         sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
         try await waitUntil("the shared row") { await self.row(engine, "shared") }
         await engine.stop()
+    }
+
+    private func startedEngine(_ server: LogServer, _ sockets: Sockets) async throws -> SyncEngine {
+        _ = await server.insert("t1")
+        let engine = await makeEngine(server, sockets, retryBase: 0.01)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await settle(300)
+        return engine
+    }
+
+    /// A 400 fails again on retry: it is not retried.
+    func testAReconcileThatFailsWithA400IsNotRetried() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList(400)
+        let before = await server.listReads
+        await engine.reconcile(["Todo"])
+        try await settle(600)
+        let after = await server.listReads
+        XCTAssertEqual(after, before + 1)
+        await engine.stop()
+    }
+
+    /// A fetch that a replica reset overtook does not queue a retry for
+    /// the new replica.
+    func testAFailedFetchFromBeforeAResetIsNotRetried() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.gateList()
+        await server.setFailNextList()
+        let before = await server.listReads
+        let sweep = Task { await engine.reconcile(["Todo"]) }
+        try await waitUntil("the gated read") { await server.listReads == before + 1 }
+        await engine.resetReplica()
+        await server.openList()
+        await sweep.value
+        try await settle(600)
+        let after = await server.listReads
+        XCTAssertEqual(after, before + 1)
+        await engine.stop()
+    }
+
+    /// In the background a failed entity waits; the foreground retries it.
+    func testAFailedReconcileWaitsForTheForeground() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList()
+        let before = await server.listReads
+        await engine.reconcile(["Todo"])
+        await engine.enterBackground()
+        try await settle(600)
+        let inBackground = await server.listReads
+        XCTAssertEqual(inBackground, before + 1)
+        await server.share("shared")
+        await engine.enterForeground()
+        try await waitUntil("the shared row") { await self.row(engine, "shared") }
+        await engine.stop()
+    }
+
+    /// A sweep that succeeds while a long retry wait runs ends that wait:
+    /// the next failure retries after the first delay (250 ms), not the
+    /// remainder of the long one.
+    func testASuccessEndsTheRetryWait() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        // Three failed rounds: the next wait is one second.
+        await server.setFailNextList(times: 3)
+        await engine.reconcile(["Todo"])
+        try await waitUntil("three failed reads") { await server.listFailuresLeft == 0 }
+        try await settle(50)
+        await engine.reconcile(["Todo"])
+        await server.setFailNextList()
+        await server.share("shared")
+        await engine.reconcile(["Todo"])
+        let failedAt = Date()
+        try await waitUntil("the shared row") { await self.row(engine, "shared") }
+        XCTAssertLessThan(Date().timeIntervalSince(failedAt), 0.8)
+        await engine.stop()
+    }
+
+    // MARK: Delivery order (parity with live-order.test.ts)
+
+    /// Start, open the connection with this `sync-ready`, and wait for the
+    /// connection's pull.
+    private func connected(
+        _ server: LogServer, _ sockets: Sockets, ready: String, liveCatchUp: TimeInterval = 60
+    ) async throws -> SyncEngine {
+        let engine = await makeEngine(server, sockets, retryBase: 0.01, liveCatchUp: liveCatchUp)
+        await engine.start()
+        try await waitUntil("the socket") { sockets.count > 0 }
+        let before = await server.pulls
+        sockets.last!.deliver(ready)
+        try await waitUntil("the connection pull") { await server.pulls > before }
+        try await settle(50)
+        return engine
+    }
+
+    /// 1 reaches this client, 2 to 99 belong to other users, then 100.
+    private func writeAroundOthers(_ server: LogServer, _ socket: Socket) async {
+        socket.deliver(await server.insert("mine-1"))
+        for i in 2...99 { _ = await server.insert("theirs-\(i)") }
+        socket.deliver(await server.insert("mine-100"))
+    }
+
+    func testAnOrderedConnectionAppliesASkippedNumberWithoutAPull() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await connected(server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#)
+        let before = await server.pulls
+        await writeAroundOthers(server, sockets.last!)
+        try await waitUntil("mine-100") { await self.row(engine, "mine-100") }
+        try await settle(100)
+        let after = await server.pulls
+        XCTAssertEqual(after, before)
+        let cursor = await engine.currentCursor().last_seq
+        XCTAssertEqual(cursor, 100)
+        await engine.stop()
+    }
+
+    func testAConnectionWithoutTheOrderCatchesUpWithOnePull() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await connected(server, sockets, ready: #"{"type":"sync-ready"}"#)
+        let before = await server.pulls
+        await writeAroundOthers(server, sockets.last!)
+        try await waitUntil("mine-100") { await self.row(engine, "mine-100") }
+        try await settle(100)
+        let after = await server.pulls
+        XCTAssertEqual(after, before + 1)
+        let skipped = await row(engine, "theirs-50")
+        XCTAssertTrue(skipped, "the pull read the skipped numbers")
+        await engine.stop()
+    }
+
+    func testALostLastChangeArrivesThroughThePeriodicPull() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await connected(
+            server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#, liveCatchUp: 0.05)
+        _ = await server.insert("lost")
+        try await waitUntil("the lost row") { await self.row(engine, "lost") }
+        await engine.stop()
+    }
+
+    func testTheOrderIsReadAgainOnEachConnection() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await connected(server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#)
+        sockets.last!.serverClose(resync: false)
+        try await waitUntil("a second socket") { sockets.count > 1 }
+        // An older server: no `sync-ready`; the pull runs after the wait.
+        let pullsAtOpen = await server.pulls
+        try await waitUntil("the connection pull") { await server.pulls > pullsAtOpen }
+        try await settle(50)
+        let before = await server.pulls
+        await writeAroundOthers(server, sockets.last!)
+        try await waitUntil("mine-100") { await self.row(engine, "mine-100") }
+        try await settle(100)
+        let after = await server.pulls
+        XCTAssertEqual(after, before + 1)
+        await engine.stop()
+    }
+
+    func testAStoppedEngineMakesNoPeriodicPull() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await connected(
+            server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#, liveCatchUp: 0.03)
+        await engine.stop()
+        let before = await server.pulls
+        try await settle(200)
+        let after = await server.pulls
+        XCTAssertEqual(after, before)
     }
 
     func testAServerWithoutSyncReadyStillSyncsAfterTheWait() async throws {

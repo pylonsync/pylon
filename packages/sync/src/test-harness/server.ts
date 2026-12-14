@@ -582,6 +582,12 @@ export class TestServer {
   /** Send `sync-ready` once a socket is registered. Older servers do
    *  not. */
   sendsSyncReady = true;
+  /** `sync-ready` carries `ordered: 1`. Older servers and relays send
+   *  the frame without it. */
+  syncReadyOrdered = true;
+  /** The next logged change reaches no socket, as if lost on the way.
+   *  A pull still returns it. */
+  dropNextBroadcast = false;
   /** While set, a new socket opens but is not registered for fan-out
    *  (and gets no `sync-ready`) until the promise resolves. */
   registrationGate: Promise<void> | null = null;
@@ -643,6 +649,10 @@ export class TestServer {
       | Row
       | undefined;
     if (!dataForVisibility) return;
+    if (this.dropNextBroadcast) {
+      this.dropNextBroadcast = false;
+      return;
+    }
     for (const [userId, subs] of this.subscribers) {
       const session = Array.from(this.sessions.values()).find(
         (s) => s.userId === userId,
