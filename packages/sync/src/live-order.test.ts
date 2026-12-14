@@ -290,3 +290,63 @@ test("a periodic pull that rebuilt the replica settles the initial sync", async 
   expect(env.engine.isSynced()).toBe(true);
   expect(env.engine.isInitialSyncSettled()).toBe(true);
 });
+
+test("two hinted retries queued behind a long operation make one fetch each", async () => {
+  env = await connected({ ordered: true });
+  const counts = new Map<string, number>();
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const m = url.match(/\/api\/entities\/(\w+)\/cursor/);
+    if (m && (m[1] === "Alpha" || m[1] === "Beta")) {
+      counts.set(m[1], (counts.get(m[1]) ?? 0) + 1);
+      return Promise.resolve(new Response('{"error":{"code":"DOWN","message":"no"}}', { status: 503 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  const engine = env.engine as unknown as { queuePendingReconcile(entities: string[]): void };
+  const release = blockQueue(env);
+  engine.queuePendingReconcile(["Alpha"]);
+  // Past the one-second spacing, so the second hint schedules its own flush.
+  await env.flush(1_200);
+  engine.queuePendingReconcile(["Beta"]);
+  await env.flush(300);
+  release();
+  // Inside the first retry delay (250 ms).
+  await env.flush(150);
+  expect(counts.get("Alpha")).toBe(1);
+  expect(counts.get("Beta")).toBe(1);
+});
+
+test("a periodic pull whose rebuild failed leaves the initial sync unsettled", async () => {
+  env = await connected({ ordered: true, liveCatchUpIntervalMs: 60_000 });
+  let armed = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/sync/pull") && armed < 2) {
+      armed += 1;
+      const status = armed === 1 ? 410 : 503;
+      return Promise.resolve(new Response('{"error":{"code":"X","message":"no"}}', { status }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  // Fire the periodic pull now.
+  const internals = env.engine as unknown as {
+    config: { liveCatchUpIntervalMs?: number };
+    connectionGeneration: number;
+    scheduleLiveCatchUp(generation: number): void;
+  };
+  internals.config.liveCatchUpIntervalMs = 1;
+  internals.scheduleLiveCatchUp(internals.connectionGeneration);
+  internals.config.liveCatchUpIntervalMs = 60_000;
+  await env.flush(100);
+  expect(armed).toBe(2);
+  expect(env.engine.isInitialSyncSettled()).toBe(false);
+});

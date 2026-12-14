@@ -2952,10 +2952,13 @@ export class SyncEngine {
       void this.opQueue
         .enqueue("live-catch-up", async () => {
           if (!current()) return;
+          const succeeded = this.lastSucceededPullStart;
           await this.pullInner();
-          // Like `pull()`: a pull that rebuilt the replica (a 410) cleared
-          // the initial-sync signal.
-          if (this.isMultiTabLeader) this.markInitialSyncSettled();
+          // A pull that rebuilt the replica (a 410) cleared the
+          // initial-sync signal. Only a successful one settles it again.
+          if (this.isMultiTabLeader && this.lastSucceededPullStart > succeeded) {
+            this.markInitialSyncSettled();
+          }
         })
         .catch(() => {});
       this.scheduleLiveCatchUp(generation);
@@ -3951,6 +3954,8 @@ export class SyncEngine {
   private pendingReconcileSeq = 0;
   private pendingReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingReconcileRetries = 0;
+  /** A flush is in the operation queue or running. */
+  private pendingReconcileQueued = false;
   /** Bumped by stop() and resetReplica(): pending work queued before it
    *  does not run. */
   private pendingReconcileEpoch = 0;
@@ -3994,8 +3999,12 @@ export class SyncEngine {
   private async flushPendingReconcile(): Promise<void> {
     // In the background the pending entities wait for `enterForeground`.
     if (!this.running || this.suspended || this.pendingReconcile.size === 0) return;
+    // One flush waits in the queue at a time. It takes every entity pending
+    // when it starts; the ones it puts back wait for its retry delay.
+    if (this.pendingReconcileQueued) return;
     const epoch = this.pendingReconcileEpoch;
     this.lastPendingReconcileAt = Date.now();
+    this.pendingReconcileQueued = true;
     // The entities stay pending until this runs, so a reconcile that runs
     // first and clears one (a success, or a failure that would repeat)
     // removes it from this one.
@@ -4018,6 +4027,8 @@ export class SyncEngine {
       skipped = result.skipped;
     } catch {
       skipped = taken;
+    } finally {
+      if (epoch === this.pendingReconcileEpoch) this.pendingReconcileQueued = false;
     }
     if (epoch !== this.pendingReconcileEpoch) return;
     for (const e of skipped) {
@@ -4039,6 +4050,7 @@ export class SyncEngine {
   /** Drop pending reconciles, including queued ones (stop, replica reset). */
   private cancelPendingReconcile(): void {
     this.pendingReconcileEpoch += 1;
+    this.pendingReconcileQueued = false;
     if (this.pendingReconcileTimer !== null) {
       clearTimeout(this.pendingReconcileTimer);
       this.pendingReconcileTimer = null;

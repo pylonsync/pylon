@@ -78,6 +78,9 @@ final class ConnectionFenceTests: XCTestCase {
         private var noteGated = false
         private var noteWaiters: [CheckedContinuation<Void, Never>] = []
         func gateNote() { noteGated = true }
+        /// The next read of Note answers this status.
+        private var noteFailure: Int?
+        func setFailNextNote(_ status: Int) { noteFailure = status }
         func openNote() {
             noteGated = false
             let waiters = noteWaiters
@@ -126,6 +129,10 @@ final class ConnectionFenceTests: XCTestCase {
                 return (200, data)
             case "/api/entities/Note/cursor":
                 if noteGated { await withCheckedContinuation { noteWaiters.append($0) } }
+                if let status = noteFailure {
+                    noteFailure = nil
+                    return (status, Data(#"{"error":{"code":"FAILED","message":"no"}}"#.utf8))
+                }
                 return (200, Data(#"{"data":[],"next_cursor":null,"has_more":false}"#.utf8))
             case "/api/entities/Todo/cursor":
                 if listGated { await withCheckedContinuation { listWaiters.append($0) } }
@@ -542,6 +549,29 @@ final class ConnectionFenceTests: XCTestCase {
         await sweep.value
         try await waitUntil("the shared row") { await self.row(engine, "shared") }
         XCTAssertLessThan(Date().timeIntervalSince(openedAt), 0.35)
+        await engine.stop()
+    }
+
+    /// The retry that came due during a sweep fetches only the entity
+    /// that was due. The sweep's own failure (Note, 429) waits for its
+    /// first delay.
+    func testADueRetryLeavesTheSweepsOwnFailureToItsDelay() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList()
+        await engine.reconcile(["Todo"])
+        await server.gateNote()
+        await server.setFailNextNote(429)
+        let sweep = Task { await engine.reconcile(["Note"]) }
+        try await waitUntil("the Note read") { await server.noteReads == 1 }
+        try await settle(400)
+        let todoBefore = await server.listReads
+        await server.openNote()
+        await sweep.value
+        try await waitUntil("the Todo retry") { await server.listReads > todoBefore }
+        try await settle(100)
+        let noteReads = await server.noteReads
+        XCTAssertEqual(noteReads, 1, "Note waits for its own delay")
         await engine.stop()
     }
 
