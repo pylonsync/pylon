@@ -4,12 +4,8 @@
 // ships and is reachable from a TypeScript app. No "use both" sections: a /vs
 // page makes the case for Pylon.
 
-// Live since 2026-08-25. These pages were held back pre-launch to keep the
-// site on what Pylon offers rather than competitor framing. Instant Cloud's
-// shutdown changed the calculus: people are searching for a replacement
-// backend now, and the InstantDB page plus the migration guide are the honest
-// answer to that search. Every consumer — marketing-nav, site-footer, the /vs
-// + /vs/[slug] routes, and the sitemap — respects this flag.
+// Turns the /vs pages on. The top bar, the footer, the /vs and /vs/[slug]
+// routes, and the sitemap all read this flag.
 export const COMPARISONS_ENABLED = true;
 
 export type ComparisonTableRow = {
@@ -54,8 +50,8 @@ export const COMPARISONS: Comparison[] = [
 		competitorUrl: "https://supabase.com",
 		keyword: "Supabase alternative",
 		metaDescription:
-			"Open-source Supabase alternative. One Pylon binary provides auth, sync, file storage, row-level security, and native faceted search.",
-		lede: "Supabase packages Postgres with GoTrue, PostgREST, Realtime, Storage, and Studio. Pylon provides most of that surface in one binary and can run on Postgres. The choice comes down to the trade-offs below.",
+			"Self-hosted Supabase alternative. One Pylon binary provides auth, sync, file storage, row-level security, and native faceted search.",
+		lede: "Supabase packages Postgres with GoTrue, PostgREST, Realtime, Storage, and Studio. Pylon provides most of that surface in one binary and can run on Postgres.",
 		tldr: {
 			chooseCompetitor:
 				"You want raw SQL as your primary interface (CTEs, materialized views, pgvector), you're comfortable operating multi-service deployments, or you need Postgres tools (Metabase, Hex, Retool) hitting your data directly.",
@@ -106,7 +102,7 @@ export const COMPARISONS: Comparison[] = [
 			"File storage with signed URLs",
 			"Row-level access control (RLS for Supabase, policies for Pylon)",
 			"Web + mobile SDKs",
-			"Self-hostable, FOSS-licensed",
+			"Self-hostable, with public source code",
 			"Managed cloud option",
 		],
 		competitorBetter: [
@@ -116,7 +112,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				title: "pgvector at million-scale",
-				body: "pgvector's approximate indexes (HNSW, IVFFlat) handle million-row vector tables. Pylon ships built-in vector search (field.vector + ctx.db.vectorSearch) as exact k-NN — perfect recall and zero index maintenance to roughly 100k rows per entity; past that, pgvector's ANN wins.",
+				body: "pgvector's approximate indexes (HNSW, IVFFlat) handle million-row vector tables. Pylon ships built-in vector search (field.vector + ctx.db.vectorSearch) as exact k-NN. It has perfect recall and no index to maintain up to roughly 100k rows per entity. Past that, pgvector's ANN wins.",
 			},
 			{
 				title: "Larger ecosystem",
@@ -138,7 +134,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				title: "Vector search with zero setup",
-				body: "embedding: field.vector(1536) is one schema line; ctx.llm.embed and ctx.db.vectorSearch are built in. No extension to enable, no index DDL, no separate vector database until you genuinely outgrow exact search.",
+				body: "embedding: field.vector(1536) is one schema line; ctx.llm.embed and ctx.db.vectorSearch are built in. You enable no extension, write no index DDL, and run no separate vector database until you outgrow exact search.",
 			},
 			{
 				title: "Functions share a transaction with writes",
@@ -192,13 +188,13 @@ export const COMPARISONS: Comparison[] = [
 		competitorUrl: "https://convex.dev",
 		keyword: "Convex alternative",
 		metaDescription:
-			"Open-source Convex alternative. Pylon packages TypeScript-first reactive queries, native search, and SSR in one permissively licensed binary you can self-host on a small VPS.",
-		lede: "Pylon and Convex are the two TypeScript-first reactive backends. Both ship reactive queries, schema-as-code, and a managed cloud. The honest differences are licensing, deployment shape, and what's in the box.",
+			"Self-hosted Convex alternative. Pylon packages TypeScript-first reactive queries, native search, and SSR in one binary you can self-host on a small VPS.",
+		lede: "Pylon and Convex are the two TypeScript-first reactive backends. Both ship reactive queries, schema-as-code, and a managed cloud. They differ in deployment shape and in the features included.",
 		tldr: {
 			chooseCompetitor:
 				"You want the most polished pure-TS dev loop, you'll stay on Convex's cloud (or accept their FSL-licensed self-host), and you don't need native SSR or faceted search.",
 			choosePylon:
-				"You want a single-binary self-host, a permissive license, native faceted search, or server-rendered React in the same process.",
+				"You want a single-binary self-host, native faceted search, or server-rendered React in the same process.",
 		},
 		architecture: [
 			{
@@ -213,13 +209,13 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				dim: "License",
-				pylon: "MIT OR Apache-2.0",
-				competitor: "FSL — converts to Apache after 2 yrs",
+				pylon: "FSL-1.1 server (Apache 2.0 after 2 years), MIT clients",
+				competitor: "FSL (converts to Apache after 2 years)",
 			},
 			{
 				dim: "Self-host on day 1",
-				pylon: "Yes — one binary",
-				competitor: "Yes — multi-service",
+				pylon: "Yes, one binary",
+				competitor: "Yes, multi-service",
 			},
 			{
 				dim: "Faceted search",
@@ -228,7 +224,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				dim: "Native SSR",
-				pylon: "Yes — React in the same binary",
+				pylon: "Yes, React in the same binary",
 				competitor: "Pair with Next.js",
 			},
 			{
@@ -249,7 +245,7 @@ export const COMPARISONS: Comparison[] = [
 		competitorBetter: [
 			{
 				title: "Pure-TS dev loop polish",
-				body: "Convex has invested heavily in DX polish. Type inference flows end-to-end without a codegen step. Pylon's TS flow is tight, but Convex's is a touch tighter out of the box.",
+				body: "Convex has put a lot of work into its developer experience. Type inference runs end to end without a codegen step. Convex's TypeScript flow is a little tighter than Pylon's by default.",
 			},
 			{
 				title: "Larger team + ecosystem",
@@ -257,7 +253,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				title: "Vector search at million-scale",
-				body: "Convex's vector indexes are approximate and built for large tables. Pylon's built-in vector search (field.vector + ctx.llm.embed + ctx.db.vectorSearch) is exact k-NN — perfect recall to roughly 100k rows per entity; past that, Convex's ANN wins.",
+				body: "Convex's vector indexes are approximate and built for large tables. Pylon's built-in vector search (field.vector + ctx.llm.embed + ctx.db.vectorSearch) is exact k-NN, with perfect recall up to roughly 100k rows per entity. Past that, Convex's ANN wins.",
 			},
 		],
 		pylonBetter: [
@@ -274,12 +270,8 @@ export const COMPARISONS: Comparison[] = [
 				body: "Pylon server-renders your frontend from the same binary, including file routing, <Link>, <Image>, metadata, and streaming. Convex pairs with a separate Next.js host.",
 			},
 			{
-				title: "Permissive license",
-				body: "MIT OR Apache-2.0. Convex's FSL bars you from running a competing managed Convex for two years. An edge case for most, but meaningful for devtools companies.",
-			},
-			{
 				title: "A first-class Swift engine",
-				body: "The full sync engine ported to Swift and kept at parity, for native iOS and Mac. Convex's mobile story is React Native.",
+				body: "The full sync engine runs in Swift at parity with the web client, for native iOS and Mac. Convex supports mobile through React Native.",
 			},
 		],
 		migration: [
@@ -289,7 +281,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				competitor: "query / mutation / action",
-				pylon: "Same names, identical mental model",
+				pylon: "The same names and model",
 			},
 			{ competitor: "useQuery(api.tasks.list)", pylon: 'db.useQuery("Task")' },
 			{
@@ -320,18 +312,18 @@ export const COMPARISONS: Comparison[] = [
 		competitorUrl: "https://firebase.google.com",
 		keyword: "Firebase alternative",
 		metaDescription:
-			"Open-source Firebase alternative. Pylon ships realtime sync, auth, functions, file storage, and faceted search in one self-hostable binary with in-process functions.",
+			"Self-hosted Firebase alternative. Pylon ships realtime sync, auth, functions, file storage, and faceted search in one self-hostable binary with in-process functions.",
 		lede: "Firebase combines Firestore, Realtime Database, Auth, Cloud Functions, and Storage for mobile apps. Pylon covers much of that surface and adds declarative schema, faceted search, and native SSR.",
 		tldr: {
 			chooseCompetitor:
 				"You're building a mobile-first app, you want Google's ecosystem (FCM push, Crashlytics, GA4) tightly integrated, and you accept a closed-source backend.",
 			choosePylon:
-				"You want self-host, a permissive license, declarative schema instead of schemaless documents, faceted search without Algolia, or no cold starts on functions.",
+				"You want self-host, declarative schema instead of schemaless documents, faceted search without Algolia, or no cold starts on functions.",
 		},
 		architecture: [
 			{
 				dim: "License",
-				pylon: "MIT OR Apache-2.0",
+				pylon: "FSL-1.1 server (Apache 2.0 after 2 years), MIT clients",
 				competitor: "Closed source",
 			},
 			{
@@ -359,7 +351,7 @@ export const COMPARISONS: Comparison[] = [
 				pylon: "Built-in (full-text + facets)",
 				competitor: "Mirror to Algolia / Typesense",
 			},
-			{ dim: "Open source", pylon: "Yes", competitor: "No" },
+			{ dim: "Source code", pylon: "Public (FSL-1.1, Apache 2.0 after two years)", competitor: "Closed" },
 		],
 		sameShape: [
 			"Real-time sync over WebSocket",
@@ -372,10 +364,10 @@ export const COMPARISONS: Comparison[] = [
 		competitorBetter: [
 			{
 				title: "Google ecosystem integrations",
-				body: "FCM push, Crashlytics, GA4, Remote Config, A/B testing, in-app messaging. Mobile-app-shaped concerns are first-class. With Pylon you'd integrate FCM + a crash reporter + your analytics provider on top.",
+				body: "FCM push, Crashlytics, GA4, Remote Config, A/B testing, in-app messaging. Firebase covers these mobile needs directly. With Pylon you add FCM, a crash reporter, and your analytics provider yourself.",
 			},
 			{
-				title: "Mobile-first SDKs maturity",
+				title: "Mature mobile SDKs",
 				body: "Firebase's iOS, Android, and Unity SDKs are deeply integrated with platform features (push tokens, app-startup hooks, offline persistence) and have years of polish.",
 			},
 			{
@@ -449,8 +441,8 @@ export const COMPARISONS: Comparison[] = [
 		competitorUrl: "https://instantdb.com",
 		keyword: "InstantDB alternative",
 		metaDescription:
-			"Open-source InstantDB alternative. Pylon combines optimistic local-first sync, server functions, row-level policies, native SSR, and self-hosting in one binary.",
-		lede: "Instant Cloud is shutting down. Signups are closed, hosted apps stop on August 31, 2027, and the team has joined OpenAI — Instant stays open source but unmaintained, so your options are self-hosting a Clojure/JVM stack or moving. InstantDB and Pylon both center on local-first, optimistic sync; Pylon adds server functions, policies, SSR, and a managed cloud in one binary. Step-by-step move: docs.pylonsync.com/migrate/instantdb.",
+			"Self-hosted InstantDB alternative. Pylon combines optimistic local-first sync, server functions, row-level policies, native SSR, and self-hosting in one binary.",
+		lede: "Instant Cloud is shutting down. Signups are closed, hosted apps stop on August 31, 2027, and the team has joined OpenAI. Instant stays open source but unmaintained, so you can self-host a Clojure/JVM stack or move. InstantDB and Pylon both center on local-first, optimistic sync; Pylon adds server functions, policies, SSR, and a managed cloud in one binary. Step-by-step move: docs.pylonsync.com/migrate/instantdb.",
 		tldr: {
 			chooseCompetitor:
 				"You want the purest client-side local-first DX, you like the InstaQL graph query language, your backend logic is light enough to live in permission rules and the client, and you have the operations appetite to self-host an unmaintained JVM + Postgres 16 stack now that the hosted option is ending.",
@@ -480,7 +472,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				dim: "Native SSR",
-				pylon: "Yes — React in the same binary",
+				pylon: "Yes, React in the same binary",
 				competitor: "Client-first; pair a renderer",
 			},
 			{
@@ -532,7 +524,7 @@ export const COMPARISONS: Comparison[] = [
 			},
 			{
 				title: "Faceted search in the box",
-				body: "Add search: to an entity for full-text hits + live facet counts, and field.vector for built-in vector search — same binary. Deferred work runs through ctx.scheduler; multi-step durable workflows through ctx.workflows.",
+				body: "Add search: to an entity for full-text hits + live facet counts, and field.vector for built-in vector search, in the same binary. Deferred work runs through ctx.scheduler; multi-step durable workflows through ctx.workflows.",
 			},
 			{
 				title: "Self-host as one binary",

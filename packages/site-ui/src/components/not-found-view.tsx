@@ -2,6 +2,7 @@
 
 import { Link } from "@pylonsync/react";
 import { MarketingShell } from "./marketing-shell";
+import { PageHead, Section } from "./sheet";
 
 // The 404 body, for both audiences at once.
 //
@@ -28,7 +29,7 @@ const DESTINATIONS: { href: string; label: string; note: string; external?: bool
 ];
 
 const MACHINE_READABLE: { href: string; label: string; note: string }[] = [
-	{ href: "/llms.txt", label: "/llms.txt", note: "What Pylon is for, and where everything lives" },
+	{ href: "/llms.txt", label: "/llms.txt", note: "What Pylon is for, and where to find each resource" },
 	{ href: "/sitemap.xml", label: "/sitemap.xml", note: "Every public page on this site" },
 	{ href: "/openapi.json", label: "/openapi.json", note: "The agent API, described" },
 	{ href: "/mcp.json", label: "/mcp.json", note: "The MCP server manifest" },
@@ -37,70 +38,47 @@ const MACHINE_READABLE: { href: string; label: string; note: string }[] = [
 export function NotFoundView({ signedIn = false }: { signedIn?: boolean }) {
 	return (
 		<MarketingShell signedIn={signedIn}>
-			<div className="mx-auto max-w-[760px] px-5 py-20 sm:px-8 sm:py-28">
-				<p className="font-mono text-[12px] text-[var(--color-ink-4)]">404</p>
-				<h1 className="mt-3 text-[32px] font-semibold leading-tight tracking-tight text-[var(--color-ink)] sm:text-[40px]">
-					That page does not exist
-				</h1>
-				<p className="mt-5 max-w-[58ch] text-[15.5px] leading-[1.7] text-[var(--color-ink-2)]">
-					The URL is wrong or the page has moved. Here is where to look next.
-				</p>
+			<PageHead
+				crumbs={[{ label: "404" }]}
+				title="That page does not exist"
+				lede="The URL is wrong, or the page moved. These pages exist."
+			/>
 
-				<h2 className="mt-12 text-[15px] font-semibold tracking-tight text-[var(--color-ink)]">
-					Pages
-				</h2>
-				<ul className="mt-4 flex flex-col gap-2.5">
-					{DESTINATIONS.map((d) => (
-						<li key={d.href} className="text-[14.5px] leading-[1.5]">
-							{d.external ? (
-								<a
-									href={d.href}
-									className="text-[var(--color-ink)] underline underline-offset-4"
-								>
-									{d.label}
-								</a>
-							) : (
-								<Link
-									href={d.href}
-									className="text-[var(--color-ink)] underline underline-offset-4"
-								>
-									{d.label}
-								</Link>
-							)}
-							<span className="text-[var(--color-ink-3)]"> — {d.note}</span>
-						</li>
-					))}
-				</ul>
-
-				<h2 className="mt-10 text-[15px] font-semibold tracking-tight text-[var(--color-ink)]">
-					Machine-readable
-				</h2>
-				<ul className="mt-4 flex flex-col gap-2.5">
-					{MACHINE_READABLE.map((d) => (
-						<li key={d.href} className="text-[14.5px] leading-[1.5]">
-							<a
-								href={d.href}
-								className="font-mono text-[13.5px] text-[var(--color-ink)] underline underline-offset-4"
-							>
-								{d.label}
+			<Section id="pages" title="Pages">
+				<div className="links one">
+					{DESTINATIONS.map((d) =>
+						d.external ? (
+							<a key={d.href} className="row-link" href={d.href}>
+								<strong>{d.label.toLowerCase()}</strong>
+								<span className="arrow">↗</span>
+								<span>{d.note}</span>
 							</a>
-							<span className="text-[var(--color-ink-3)]"> — {d.note}</span>
-						</li>
-					))}
-				</ul>
+						) : (
+							<Link key={d.href} className="row-link" href={d.href}>
+								<strong>{d.label.toLowerCase()}</strong>
+								<span className="arrow">→</span>
+								<span>{d.note}</span>
+							</Link>
+						),
+					)}
+				</div>
+			</Section>
 
-				<p className="mt-10 text-[14px] leading-[1.7] text-[var(--color-ink-3)]">
-					Still stuck?{" "}
-					<Link
-						href="/contact"
-						className="text-[var(--color-ink)] underline underline-offset-4"
-					>
-						Contact us
-					</Link>
-					. If you followed a link from our own site, say where — that is a bug
-					on our side.
+			<Section id="machine" title="Machine-readable">
+				<div className="links one">
+					{MACHINE_READABLE.map((d) => (
+						<a key={d.href} className="row-link" href={d.href}>
+							<strong>{d.label}</strong>
+							<span className="arrow">→</span>
+							<span>{d.note}</span>
+						</a>
+					))}
+				</div>
+				<p className="foot">
+					<span>if a link on this site sent you here, tell us which link.</span>
+					<Link href="/contact">contact us</Link>
 				</p>
-			</div>
+			</Section>
 		</MarketingShell>
 	);
 }

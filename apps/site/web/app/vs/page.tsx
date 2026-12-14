@@ -13,12 +13,12 @@ export const metadata: Metadata = COMPARISONS_ENABLED
 	? {
 			title: "Pylon vs. Supabase, Convex, Firebase, and InstantDB",
 			description:
-				"Honest, side-by-side comparisons of Pylon against the realtime backends it overlaps with — Supabase, Convex, Firebase, and InstantDB. Architecture, trade-offs, and migration.",
+				"Side-by-side comparisons of Pylon with Supabase, Convex, Firebase, and InstantDB. Each page covers the architecture, the trade-offs, and the migration.",
 			canonical: "/vs",
 			openGraph: {
-				title: "How Pylon compares — Supabase, Convex, Firebase, InstantDB",
+				title: "How Pylon compares with Supabase, Convex, Firebase, and InstantDB",
 				description:
-					"Side-by-side comparisons of Pylon against the realtime backends it overlaps with.",
+					"Side-by-side comparisons of Pylon with other realtime backends.",
 				url: "https://www.pylonsync.com/vs",
 				type: "website",
 			},
@@ -26,7 +26,7 @@ export const metadata: Metadata = COMPARISONS_ENABLED
 				card: "summary_large_image",
 				title: "How Pylon compares",
 				description:
-					"Honest comparisons against Supabase, Convex, Firebase, and InstantDB.",
+					"Comparisons with Supabase, Convex, Firebase, and InstantDB.",
 			},
 		}
 	: { title: "Pylon", robots: "noindex" };

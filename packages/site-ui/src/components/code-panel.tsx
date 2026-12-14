@@ -1,16 +1,16 @@
 "use client";
 
-// Shared code surface for the marketing site. Lives here rather than inside a
-// page so the landing page, the product pages, and anything added later render
-// code identically — the product pages previously used a separate dark-on-black
-// block, which read as a different design system on the same site.
-//
-// Tokenizing is deliberately lightweight (strings, keywords, identifiers,
-// punctuation) instead of pulling in a highlighter: marketing samples are short
-// and hand-written, and a real grammar would cost more bundle than it earns.
+import type { ReactNode } from "react";
+import { CopyButton } from "./sheet";
+
+// Shared code surface for the marketing site, so every page shows code the
+// same way. The highlighter colors strings, keywords, identifiers, and
+// punctuation only: the samples are short and hand-written, and a real grammar
+// would add more bundle than it is worth. The t-* classes live in globals.css.
 
 const CODE_KEYWORDS = new Set([
 	"const",
+	"let",
 	"entity",
 	"policy",
 	"field",
@@ -19,100 +19,87 @@ const CODE_KEYWORDS = new Set([
 	"null",
 	"import",
 	"export",
+	"from",
 	"default",
+	"async",
 	"await",
 	"function",
 	"return",
+	"new",
+	"if",
+	"else",
 ]);
 
 export function highlightLine(line: string): React.ReactNode {
-	if (line.trimStart().startsWith("//") || line.trimStart().startsWith("#")) {
-		return <span className="text-[var(--color-ink-4)]">{line}</span>;
-	}
 	if (line === "") return " ";
-	const parts = line.match(/("[^"]*")|([A-Za-z_$][\w$]*)|([^A-Za-z_$"]+)/g) ?? [
-		line,
-	];
+	const trimmed = line.trimStart();
+	if (trimmed.startsWith("//") || trimmed.startsWith("#")) {
+		return <span className="t-comment">{line}</span>;
+	}
+	const parts = line.match(
+		/("[^"]*"|'[^']*'|`[^`]*`)|(\d+(?:\.\d+)?)|([A-Za-z_$][\w$]*)|([^A-Za-z_$"'`\d]+)/g,
+	) ?? [line];
 	return parts.map((tok, i) => {
-		if (tok.startsWith('"')) {
-			return (
-				<span key={i} className="text-[var(--color-status-live)]">
-					{tok}
-				</span>
-			);
-		}
-		if (CODE_KEYWORDS.has(tok)) {
-			return (
-				<span key={i} className="text-[var(--color-brand)]">
-					{tok}
-				</span>
-			);
-		}
-		if (/^[A-Za-z_$]/.test(tok)) {
-			return (
-				<span key={i} className="text-[var(--color-ink-2)]">
-					{tok}
-				</span>
-			);
-		}
-		return (
-			<span key={i} className="text-[var(--color-ink-3)]">
-				{tok}
-			</span>
-		);
+		const key = `${i}:${tok}`;
+		if (/^["'`]/.test(tok)) return <span key={key} className="t-str">{tok}</span>;
+		if (/^\d/.test(tok)) return <span key={key} className="t-num">{tok}</span>;
+		if (CODE_KEYWORDS.has(tok)) return <span key={key} className="t-kw">{tok}</span>;
+		if (/^[A-Za-z_$]/.test(tok)) return <span key={key} className="t-id">{tok}</span>;
+		return <span key={key} className="t-punct">{tok}</span>;
 	});
 }
 
-// Shell samples get a cobalt `$` and no tokenizing — running the TypeScript
-// keyword pass over a command line mis-colours ordinary words.
-function renderLine(line: string, shell: boolean): React.ReactNode {
-	if (!shell) return highlightLine(line);
+// Shell samples: a `$` line is a command, every other line is output. The
+// TypeScript pass would color ordinary words in a command line as keywords.
+function renderShellLine(line: string): React.ReactNode {
 	const trimmed = line.trimStart();
 	if (!trimmed.startsWith("$")) {
-		return <span className="text-[var(--color-ink-3)]">{line || " "}</span>;
+		const tone = trimmed.startsWith("✓") ? "ok" : trimmed.startsWith("✗") ? "err" : "out";
+		return <span className={tone}>{line || " "}</span>;
 	}
-	const indent = line.slice(0, line.length - trimmed.length);
-	return (
-		<>
-			{indent}
-			<span className="text-[var(--color-brand)]">$</span>
-			<span className="text-[var(--color-ink-2)]">{trimmed.slice(1)}</span>
-		</>
-	);
+	return <span className="cmd">{trimmed.replace(/^\$\s?/, "")}</span>;
 }
 
 export function CodePanel({
 	filename,
 	code,
 	shell = false,
+	status,
 	className,
 }: {
 	filename: string;
 	code: string;
 	shell?: boolean;
+	/** Text at the right of the title bar, e.g. "ready". Without it the bar shows a copy control. */
+	status?: ReactNode;
 	className?: string;
 }) {
+	const lines = code.replace(/\n$/, "").split("\n");
 	return (
-		<div
-			className={`w-full min-w-0 max-w-full overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-rule)] bg-[var(--color-paper-1)] shadow-[0_30px_60px_-40px_rgba(15,23,42,0.4)] ${className ?? ""}`}
-		>
-			{/* Filename strip, not a fake window: the traffic-light dots here were
-			    one of five sets on the landing page, and a file is not a window.
-			    The browser frame around the dashboard screenshot keeps its dots —
-			    that one is genuinely a browser. */}
-			<div className="flex items-center gap-2.5 border-b border-[var(--color-rule)] px-4 py-2.5">
-				<span className="truncate font-mono text-[10.5px] text-[var(--color-ink-3)]">
-					{filename}
-				</span>
-			</div>
-			<pre className="overflow-x-auto px-5 py-4 font-mono text-[12.5px] leading-[1.7] text-[var(--color-ink-2)]">
-				<code>
-					{code.split("\n").map((line, i) => (
-						// eslint-disable-next-line react/no-array-index-key
-						<div key={i}>{renderLine(line, shell)}</div>
-					))}
-				</code>
+		<figure className={`screen w-full min-w-0 max-w-full ${className ?? ""}`}>
+			<figcaption className="screen-head">
+				<span className="truncate">{filename}</span>
+				{status ?? <CopyButton text={code} />}
+			</figcaption>
+			<pre>
+				{shell ? (
+					<code>
+						{lines.map((line, i) => (
+							// biome-ignore lint/suspicious/noArrayIndexKey: static lines
+							<span key={i} className="block">
+								{renderShellLine(line)}
+							</span>
+						))}
+					</code>
+				) : (
+					<code className="code-lines">
+						{lines.map((line, i) => (
+							// biome-ignore lint/suspicious/noArrayIndexKey: static lines
+							<span key={i}>{highlightLine(line)}</span>
+						))}
+					</code>
+				)}
 			</pre>
-		</div>
+		</figure>
 	);
 }

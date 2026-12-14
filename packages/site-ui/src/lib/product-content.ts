@@ -22,9 +22,9 @@ export interface ProductContent {
 	slug: string;
 	/** Short label for index cards + breadcrumbs. */
 	navLabel: string;
-	/** Eyebrow above the H1. */
+	/** Category name for the primitive. */
 	category: string;
-	/** H1 — punchy, benefit-led. */
+	/** The page title. */
 	title: string;
 	/** Lede paragraph under the H1. */
 	tagline: string;
@@ -54,16 +54,16 @@ export const PRODUCTS: Record<string, ProductContent> = {
 		category: "Sync engine",
 		title: "Live queries over WebSocket.",
 		tagline:
-			"db.useQuery is a WebSocket subscription. Pylon walks the change log on every write and pushes the exact diff to each subscribed client, keeping the UI current without polling or cache invalidation.",
+			"db.useQuery is a WebSocket subscription. On every write, Pylon reads the change log and pushes the exact diff to each subscribed client. The UI stays current without polling or cache invalidation.",
 		highlights: [
-			"Subscriptions update in milliseconds because the server pushes diffs instead of waiting for clients to poll",
+			"The server pushes diffs, so subscriptions update in milliseconds without polling",
 			"Local-first: reads hit an in-browser store, writes apply optimistically and reconcile",
 			"Queue mutations offline and sync them when the connection returns",
 			"Multi-tab coherent via a leader election over BroadcastChannel",
 		],
 		replaces: [
 			"A WebSocket server, plus reconnect and backoff logic",
-			"A client cache and the invalidation rules that keep it honest",
+			"A client cache and its invalidation rules",
 			"Optimistic update plumbing and its rollback path",
 			"A polling loop, or an SSE fallback for browsers that drop the socket",
 		],
@@ -87,12 +87,12 @@ function Messages({ roomId }: { roomId: string }) {
 				body: "On every write, Pylon walks an append-only change log and finds the affected subscriptions. Clients receive a minimal insert, update, or tombstone instead of fetching the result again. A 10,000-row table therefore updates as cheaply as a 10-row one.",
 			},
 			{
-				title: "Optimistic by default, consistent always",
+				title: "Optimistic writes that stay consistent",
 				body: "Mutations apply locally before the round-trip so the UI never waits on the network. The engine tracks each pending op, reconciles against the authoritative server state when the ack lands, and rolls back cleanly if a policy rejects the write. One engine handles the race conditions that otherwise spread across optimistic UI code.",
 			},
 			{
-				title: "One engine, every client",
-				body: "The same sync protocol drives the TypeScript engine in the browser and the Swift engine on iOS and Mac. Both speak the same wire format, hold the same guarantees, and stay at feature parity. Your web and native apps see the same data the same way.",
+				title: "The same engine on web, iOS, and Mac",
+				body: "The same sync protocol drives the TypeScript engine in the browser and the Swift engine on iOS and Mac. Both use the same wire format and the same guarantees, and they stay at feature parity.",
 			},
 		],
 		metaTitle: "Pylon Sync Engine: live queries over WebSocket, local-first",
@@ -105,9 +105,9 @@ function Messages({ roomId }: { roomId: string }) {
 		slug: "database",
 		navLabel: "Database",
 		category: "Database",
-		title: "Typed schema. Migrations on save.",
+		title: "A typed schema with migrations on save.",
 		tagline:
-			"Declare entities in TypeScript with field.string / int / datetime / id and composite indexes. Pylon diffs the schema and applies migrations automatically. SQLite is the one-file default. Point DATABASE_URL at Postgres and the same schema follows.",
+			"Declare entities in TypeScript with field.string / int / datetime / id and composite indexes. Pylon diffs the schema and applies migrations automatically. SQLite is the one-file default. Point DATABASE_URL at Postgres to run the same schema there.",
 		highlights: [
 			"One fully typed schema file gives your editor every field",
 			"Migrations apply on save in dev; no migration files to hand-author",
@@ -139,7 +139,7 @@ const Message = entity("Message", {
 		},
 		sections: [
 			{
-				title: "Field types that mean something",
+				title: "Typed fields",
 				body: "field.id(\"Room\") is a typed foreign key, field.richtext() carries formatting, field.datetime() is timezone-correct, field.encrypted() is sealed at rest. Add .readonly() to block HTTP PATCH from rewriting identity fields, .index() for composite indexes. The types flow all the way to db.useQuery on the client.",
 			},
 			{
@@ -147,13 +147,13 @@ const Message = entity("Message", {
 				body: "Prototype on SQLite. It is a file, ships in the binary, and needs no setup. When you need Postgres, bring your own connection string or use managed Postgres on Cloud (private beta), then change one environment variable. The schema, queries, policies, and sync engine stay the same; only the storage target changes.",
 			},
 			{
-				title: "Migrations you don't babysit",
-				body: "Change a field, save the file, and Pylon diffs the live schema against your declaration and applies the migration. In production the same diff runs as a guarded step on deploy. No migrations/ folder full of timestamped SQL to keep in order.",
+				title: "Migrations on save",
+				body: "Change a field, save the file, and Pylon diffs the live schema against your declaration and applies the migration. In production the same diff runs as a guarded step on deploy. You do not keep a migrations/ folder of timestamped SQL in order.",
 			},
 		],
 		metaTitle: "Pylon Database: typed schema, auto migrations, SQLite or Postgres",
 		metaDescription:
-			"Declare entities in TypeScript. Migrations apply on save. SQLite by default with zero setup; point DATABASE_URL at Postgres and the same schema follows.",
+			"Declare entities in TypeScript. Migrations apply on save. SQLite by default with zero setup; point DATABASE_URL at Postgres to run the same schema there.",
 		related: ["sync", "auth", "search"],
 	},
 
@@ -191,15 +191,15 @@ const messagePolicy = policy({
 		},
 		sections: [
 			{
-				title: "Every provider, one config",
-				body: "Turn on magic-link and a wall of OAuth providers from the same auth() block. Generic OIDC discovery means any IdP that publishes a discovery document works without a bespoke integration. Guest sessions let anonymous users interact before they sign up; API keys authenticate scripts and machine clients.",
+				title: "All providers in one config",
+				body: "Turn on magic-link and OAuth providers in the same auth() block. Generic OIDC discovery means any IdP that publishes a discovery document works without a bespoke integration. Guest sessions let anonymous users interact before they sign up; API keys authenticate scripts and machine clients.",
 			},
 			{
-				title: "Policies that can't be bypassed",
+				title: "Policies on every read and write",
 				body: "Access rules such as auth.userId == data.authorId and auth.tenantId == data.orgId live next to the entity they protect. Pylon enforces them on every read and write, including sync subscriptions. The policy linter flags entities without a policy at dev startup, and unguarded entities default to deny.",
 			},
 			{
-				title: "Multi-tenant without the footguns",
+				title: "Tenant scoping",
 				body: "Sessions carry an active tenant. Scope reads with auth.tenantId == data.orgId and the engine filters every subscription, list route, and export by tenant automatically. The tenant check lives in one policy instead of being reimplemented across endpoints.",
 			},
 		],
@@ -220,7 +220,7 @@ const messagePolicy = policy({
 			"query / mutation / action with validated, typed arguments",
 			"The filename is the RPC name: functions/sendMessage.ts is callable as sendMessage",
 			"ctx.db honors policies; ctx.auth carries the caller; ctx.error throws typed failures",
-			"Writes emit change events, so live queries update with zero extra wiring",
+			"Writes emit change events, so live queries update with no extra code",
 			"Test logic and components with `pylon test`, Bun, and @testing-library",
 		],
 		replaces: [
@@ -250,10 +250,10 @@ export default mutation({
 		sections: [
 			{
 				title: "Validated arguments, end to end",
-				body: "v.string(), v.id(\"Room\"), v.object({…}) describe the shape once. Pylon validates inbound calls and infers the handler's argument types, turning a mistyped field into a local type error instead of a production 500.",
+				body: "v.string(), v.id(\"Room\"), v.object({…}) describe the shape once. Pylon validates inbound calls and infers the handler's argument types. A mistyped field becomes a local type error instead of a production 500.",
 			},
 			{
-				title: "The context object is the whole backend",
+				title: "The context object",
 				body: "ctx.db reads and writes through the policy engine using the caller's identity. ctx.auth carries the user and tenant. ctx.error throws structured errors the client can switch on. ctx.schedule enqueues background work; ctx.llm calls a model. The ORM, the job queue, and the auth layer are already part of the context.",
 			},
 			{
@@ -261,7 +261,7 @@ export default mutation({
 				body: "Every mutation and action that writes emits typed change events. Any db.useQuery watching affected rows updates instantly. The function returns the row; Pylon handles channels, cache invalidation, and refetching.",
 			},
 			{
-				title: "Test it without standing anything up",
+				title: "Tests with no extra services",
 				body: "Keep gating, pricing, and validation decisions in plain functions and test them with `pylon test`, Bun’s runner against an in-memory Pylon. Component tests render with @testing-library + happy-dom, wired into every new app by default. You do not need fixtures, a test database, or framework mocks.",
 			},
 		],
@@ -361,11 +361,11 @@ function AvatarPicker() {
 				body: "Pylon gives the client a short-lived presigned URL, so the bytes go straight to the bucket and large files do not tie up a server worker. The same access policies that guard your rows also guard downloads.",
 			},
 			{
-				title: "The same code, any backend",
-				body: "Develop against the local filesystem with nothing to configure. In production, point one variable at R2, Backblaze, MinIO, or S3. The storage driver changes underneath the same upload API, so your code does not.",
+				title: "One upload API for every backend",
+				body: "Develop against the local filesystem with nothing to configure. In production, point one variable at R2, Backblaze, MinIO, or S3. The storage driver changes. Your upload code stays the same.",
 			},
 			{
-				title: "Files are first-class rows",
+				title: "Files are rows",
 				body: "An uploaded file is a record in your schema with an owner, content type, and size. You can query it, gate it with a policy, and sync it like any other row. Owner-scoping on download prevents users from retrieving another user's file by guessing its id.",
 			},
 		],
@@ -460,7 +460,7 @@ export default workflow({
 		},
 		sections: [
 			{
-				title: "Workflows that outlive the process",
+				title: "Workflows continue after a restart",
 				body: "A workflow can sleep for three days, wait for a webhook, then continue after a deploy or crash. Pylon checkpoints each step, replays completed steps from their recorded results, and resumes at the next one. The workflow runs in the same runtime as your app.",
 			},
 			{
@@ -469,7 +469,7 @@ export default workflow({
 			},
 			{
 				title: "Cron as code",
-				body: "Scheduled jobs are declared in the manifest, so the cron expression sits in your repo, goes through review, and ships atomically with the function it triggers. No clicking schedules into a dashboard that drifts from the code.",
+				body: "Scheduled jobs are declared in the manifest, so the cron expression sits in your repo, goes through review, and ships atomically with the function it triggers. You do not enter schedules in a dashboard that drifts from the code.",
 			},
 		],
 		metaTitle: "Pylon Workflows: durable workflows, background jobs, and cron",
@@ -514,7 +514,7 @@ export default function ProductPage({ params }) {
 				body: "The Pylon binary that holds your schema, runs your functions, and drives the sync engine also server-renders your React. The frontend and backend share one server, origin, deployment, and session on every request. This site uses that architecture.",
 			},
 			{
-				title: "The conventions you already know",
+				title: "Familiar conventions",
 				body: "app/ file routing with dynamic [slug] and catch-all [...slug] segments. <Link> for client navigation, <Image> with srcset and an optimizer. export const metadata or generateMetadata for SEO. loading.tsx for streaming fallbacks, error.tsx and not-found.tsx for boundaries.",
 			},
 			{
@@ -554,10 +554,10 @@ export default function ProductPage({ params }) {
 			},
 			{
 				title: "See the system working",
-				body: "Watch the change log stream as mutations land, inspect which subscriptions a write touched, and tail structured logs with the request context attached. When something's off in production, you're looking at the live system, not reconstructing it from log lines.",
+				body: "Watch the change log stream as mutations land, inspect which subscriptions a write touched, and tail structured logs with the request context attached. When something goes wrong in production, you read the live system instead of log lines.",
 			},
 			{
-				title: "Same tool, every environment",
+				title: "The same tool in every environment",
 				body: "Studio is part of the binary, so it runs without setup in development and behind the admin gate in production. It works the same against local, staging, and cloud deployments.",
 			},
 		],
@@ -571,7 +571,7 @@ export default function ProductPage({ params }) {
 		slug: "cloud",
 		navLabel: "Stack0 Cloud",
 		category: "Stack0 Cloud",
-		title: "Push to GitHub. It's live.",
+		title: "Push to GitHub to deploy.",
 		tagline:
 			"Stack0 Cloud runs the same binary you run locally. Connect a repo and every push deploys. Resize machines, add replicas, expand regions, bring your domain, and turn on SSO from one dashboard.",
 		highlights: [
@@ -597,7 +597,7 @@ export default function ProductPage({ params }) {
 		sections: [
 			{
 				title: "The same binary, managed",
-				body: "There's no special cloud build of your app. Stack0 Cloud runs the identical runtime you run on localhost, so what passes in dev behaves in production. Connect a repo for push-to-deploy with preview environments per pull request, or cut releases manually with pylon deploy.",
+				body: "Stack0 Cloud runs the same runtime you run on localhost, with no special cloud build. Code that passes in development behaves the same in production. Connect a repo for push-to-deploy with preview environments per pull request, or cut releases manually with pylon deploy.",
 			},
 			{
 				title: "Scale from the dashboard",
@@ -618,7 +618,7 @@ export default function ProductPage({ params }) {
 		slug: "swift",
 		navLabel: "Swift SDK",
 		category: "Swift SDK",
-		title: "Native iOS and Mac, same engine.",
+		title: "The same sync engine on iOS and Mac.",
 		tagline:
 			"The Pylon sync engine is ported to Swift and kept at parity with TypeScript. Generate a typed Swift client from your schema with live queries, optimistic writes, offline reconciliation, and a Loro CRDT bridge.",
 		highlights: [

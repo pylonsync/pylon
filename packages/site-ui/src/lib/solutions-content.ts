@@ -35,11 +35,11 @@ export const SOLUTIONS_CONTENT: Record<string, SolutionContent> = {
 		tagline:
 			"Reads hit an in-browser store, writes apply optimistically, and everything reconciles with the server in the background. Your app stays responsive offline and syncs when it reconnects, with no sync layer for you to write.",
 		problem:
-			"Offline-capable apps usually require a local cache, optimistic updates, conflict resolution, and a reconnect protocol. The races between those layers can consume months that should go into the product itself.",
+			"Offline-capable apps usually require a local cache, optimistic updates, conflict resolution, and a reconnect protocol. Teams can spend months on the races between those layers.",
 		capabilities: [
 			{
 				title: "Optimistic writes, reconciled",
-				body: "Mutations apply to the local store immediately so the UI never waits on the network. The sync engine tracks each pending op, reconciles against authoritative server state on ack, and rolls back cleanly if a policy rejects it. The race conditions are solved once, in the engine, not re-solved in every component.",
+				body: "Mutations apply to the local store immediately so the UI never waits on the network. The sync engine tracks each pending op, reconciles against authoritative server state on ack, and rolls back cleanly if a policy rejects it. The engine handles the race conditions, so your components do not.",
 				primitives: ["sync", "functions"],
 			},
 			{
@@ -76,7 +76,7 @@ export const SOLUTIONS_CONTENT: Record<string, SolutionContent> = {
 			},
 			{
 				title: "Shared state that persists",
-				body: "Ephemeral signals go over broadcast; the document itself is rows in your typed database, synced live to every participant. Because both run on the same server, the persistent state and the presence layer never disagree about who changed what.",
+				body: "Ephemeral signals go over broadcast; the document itself is rows in your typed database, synced live to every participant. Both run on the same server, so the persistent state and the presence layer stay consistent.",
 				primitives: ["sync", "realtime"],
 			},
 			{
@@ -99,7 +99,7 @@ export const SOLUTIONS_CONTENT: Record<string, SolutionContent> = {
 		tagline:
 			"Call a model from a server function, stream the result into rows your UI is already subscribed to, and run long agent loops as durable workflows that survive restarts. The model, the state, and the realtime layer live in one server.",
 		problem:
-			"AI products are mostly plumbing: a model call, a place to stream tokens, a way to push partial results to the client, durable state for multi-step agents, and background jobs for the slow parts. Stitched together from a model SDK, a queue, a websocket service, and a database, it's a lot of moving parts to keep coherent.",
+			"AI products are mostly plumbing: a model call, a place to stream tokens, a way to push partial results to the client, durable state for multi-step agents, and background jobs for the slow parts. Built from a model SDK, a queue, a WebSocket service, and a database, that is many parts to keep consistent.",
 		capabilities: [
 			{
 				title: "Models from a server function",
@@ -129,9 +129,9 @@ export const SOLUTIONS_CONTENT: Record<string, SolutionContent> = {
 		category: "Solution",
 		title: "Native iOS and Mac, same backend.",
 		tagline:
-			"The Swift SDK runs the full Pylon sync engine natively, giving iOS and Mac apps the same live queries, optimistic writes, and offline behavior as the web. Generate a typed Swift client from your schema.",
+			"The Swift SDK runs the full Pylon sync engine natively. iOS and Mac apps get the same live queries, optimistic writes, and offline behavior as the web. Generate a typed Swift client from your schema.",
 		problem:
-			"Cross-platform usually means the web app and the native app drift: different data layers, different caching, different bugs. A REST SDK on mobile loses the local-first behavior the web client has, and keeping two hand-written sync implementations honest is a losing battle.",
+			"Cross-platform usually means the web app and the native app drift: different data layers, different caching, different bugs. A REST SDK on mobile loses the local-first behavior the web client has, and two hand-written sync implementations are hard to keep consistent.",
 		capabilities: [
 			{
 				title: "The engine, in Swift",
@@ -140,7 +140,7 @@ export const SOLUTIONS_CONTENT: Record<string, SolutionContent> = {
 			},
 			{
 				title: "Parity, enforced",
-				body: "The TypeScript and Swift engines are held at feature parity by policy: every sync fix lands in both. That's what keeps a web app and a native Mac app on one backend from diverging into platform-specific data bugs.",
+				body: "The TypeScript and Swift engines are held at feature parity by policy: every sync fix lands in both. This keeps a web app and a native Mac app on one backend from diverging into platform-specific data bugs.",
 				primitives: ["swift"],
 			},
 			{

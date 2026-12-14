@@ -8,12 +8,12 @@ export const revalidate = 3600; // 1 hour
 export const metadata: Metadata = {
 	title: "Pylon solutions: local-first, collaboration, AI, and mobile",
 	description:
-		"How teams use Pylon: local-first apps, realtime collaboration, AI apps & agents, and native mobile with the Swift SDK. The same primitives, very different products.",
+		"How teams use Pylon: local-first apps, realtime collaboration, AI apps and agents, and native mobile apps with the Swift SDK.",
 	canonical: "/solutions",
 	openGraph: {
 		title: "Pylon Solutions: local-first, collaboration, AI, mobile",
 		description:
-			"How teams put Pylon's primitives to work across very different products.",
+			"Local-first apps, realtime collaboration, AI apps, and mobile apps on Pylon.",
 		url: "https://www.pylonsync.com/solutions",
 		type: "website",
 	},

@@ -59,7 +59,7 @@ COPY --chown=pylon:pylon apps/site/public /app/public
 # copy under public/.
 COPY --chown=pylon:pylon skills/pylon/SKILL.md /app/public/pylon-skill.md
 
-# Install frontend deps (react, react-dom, ui-sdk, lucide, next-themes,
+# Install frontend deps (react, react-dom, ui-sdk,
 # @tailwindcss/cli, …). The base image symlinks @pylonsync/* into node_modules
 # but NOT these, and there is no workspace hoisting inside the image — so
 # without an install here BOTH the SSR render (react-dom/server) and the client

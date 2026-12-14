@@ -1,17 +1,9 @@
-// Single source of truth for the marketing site's information architecture.
-// The mega-menu nav, the footer, and the section-index pages (/product,
-// /solutions, /developers) all read from this so the structure stays in lockstep.
-//
-// Mirrors the Supabase model — Product / Solutions / Developers / Compare /
-// Pricing / Docs — populated with Pylon's actual offering: the framework
-// primitives, Stack0 Cloud, the Swift SDK, use-case solutions, and the
-// competitor comparisons. Each link carries a lucide icon so the mega-menu
-// renders Supabase-style icon tiles.
+// The marketing site's link lists. The footer and the index pages (/product,
+// /solutions, /developers) read from this file, so they stay in step.
 
 import {
-	type LucideIcon,
-	Bot,
 	BookOpen,
+	Bot,
 	Boxes,
 	Braces,
 	Cloud,
@@ -20,25 +12,28 @@ import {
 	HardDrive,
 	History,
 	LayoutDashboard,
+	LayoutTemplate,
 	Lock,
-	RefreshCw,
 	Radio,
+	RefreshCw,
 	Search,
 	Server,
 	Smartphone,
+	SquareTerminal,
 	Users,
 	Workflow,
 	Zap,
+	type LucideIcon,
 } from "lucide-react";
 
 export interface NavLink {
 	label: string;
 	href: string;
-	/** One-line description shown in the mega-menu. */
+	/** One-line description shown on the index pages. */
 	desc?: string;
 	/** External (full URL) — rendered as a plain <a>, not a client <Link>. */
 	external?: boolean;
-	/** lucide icon rendered in the mega-menu / index cards. */
+	/** The icon on the index pages. */
 	icon?: LucideIcon;
 }
 
@@ -47,7 +42,7 @@ export interface NavGroup {
 	links: NavLink[];
 }
 
-/** The twelve framework primitives + cloud + clients, as /product/* pages. */
+/** The framework primitives, hosting, and clients, as /product/* pages. */
 export const PRODUCT_GROUPS: NavGroup[] = [
 	{
 		title: "Build",
@@ -55,62 +50,62 @@ export const PRODUCT_GROUPS: NavGroup[] = [
 			{
 				label: "Sync engine",
 				href: "/product/sync",
-				desc: "Live queries over WebSocket. Local-first, offline-ready.",
 				icon: RefreshCw,
+				desc: "Live queries over WebSocket. Local-first, offline-ready.",
 			},
 			{
 				label: "Database",
 				href: "/product/database",
-				desc: "Typed schema, migrations on save. SQLite or Postgres.",
 				icon: Database,
+				desc: "Typed schema, migrations on save. SQLite or Postgres.",
 			},
 			{
 				label: "Auth & policies",
 				href: "/product/auth",
-				desc: "Magic-link, 25+ OAuth, OIDC. Row-level access rules.",
 				icon: Lock,
+				desc: "Magic-link, 25+ OAuth, OIDC. Row-level access rules.",
 			},
 			{
 				label: "Server functions",
 				href: "/product/functions",
-				desc: "Queries, mutations, actions in TypeScript. Filename is the RPC.",
 				icon: Braces,
+				desc: "Queries, mutations, actions in TypeScript. Filename is the RPC.",
 			},
 			{
 				label: "Realtime",
 				href: "/product/realtime",
-				desc: "Rooms, presence, and authoritative tick-based shards.",
 				icon: Radio,
+				desc: "Rooms, presence, and authoritative tick-based shards.",
 			},
 			{
 				label: "Storage",
 				href: "/product/storage",
-				desc: "Presigned uploads to local disk or any S3 bucket.",
 				icon: HardDrive,
+				desc: "Presigned uploads to local disk or any S3 bucket.",
 			},
 			{
 				label: "Search",
 				href: "/product/search",
-				desc: "BM25 ranking + live facets, right in your database.",
 				icon: Search,
+				desc: "BM25 ranking and live facets in your database.",
 			},
 			{
 				label: "Workflows & jobs",
 				href: "/product/workflows",
-				desc: "Durable workflows, background jobs, version-controlled cron.",
 				icon: Workflow,
+				desc: "Durable workflows, background jobs, version-controlled cron.",
 			},
 			{
 				label: "SSR",
 				href: "/product/ssr",
-				desc: "Native React server rendering, with <Link> and <Image>.",
 				icon: Server,
+				desc: "Native React server rendering, with <Link> and <Image>.",
 			},
 			{
 				label: "Studio",
 				href: "/product/studio",
-				desc: "Browse tables, tail logs, run mutations at /studio.",
 				icon: LayoutDashboard,
+				desc: "Browse tables, tail logs, run mutations at /studio.",
 			},
 		],
 	},
@@ -124,8 +119,8 @@ export const PRODUCT_GROUPS: NavGroup[] = [
 				// one is the framework's hosting story; that one is the product.
 				label: "Managed hosting",
 				href: "/product/cloud",
-				desc: "Push to GitHub, it's live. Scaling, regions, domains, SSO.",
 				icon: Cloud,
+				desc: "Push to GitHub to deploy. Scaling, regions, domains, SSO.",
 			},
 		],
 	},
@@ -135,8 +130,8 @@ export const PRODUCT_GROUPS: NavGroup[] = [
 			{
 				label: "Swift SDK",
 				href: "/product/swift",
-				desc: "Native iOS & Mac — the same sync engine, in Swift.",
 				icon: Smartphone,
+				desc: "The same sync engine in Swift, for iOS and Mac.",
 			},
 		],
 	},
@@ -144,38 +139,36 @@ export const PRODUCT_GROUPS: NavGroup[] = [
 
 export const SOLUTIONS: NavLink[] = [
 	{
-		// Stack0 Cloud is its own product on its own domain now, so this leaves the
-		// site rather than pointing at /smallware — that route moved with the
-		// control plane and 404s here.
+		// Stack0 Cloud is a separate product on its own domain.
 		label: "Stack0 Cloud",
 		href: "https://cloud.stack0.dev",
+		icon: Boxes,
 		external: true,
 		desc: "Purpose-built tools for a handful of users, with deployment, auth, data, and backups included.",
-		icon: Boxes,
 	},
 	{
 		label: "Local-first apps",
 		href: "/solutions/local-first",
-		desc: "Instant, offline-capable apps that sync when they reconnect.",
 		icon: Zap,
+		desc: "Instant, offline-capable apps that sync when they reconnect.",
 	},
 	{
 		label: "Realtime collaboration",
 		href: "/solutions/collaboration",
-		desc: "Multiplayer docs, boards, and presence out of the box.",
 		icon: Users,
+		desc: "Multiplayer docs, boards, and presence, built in.",
 	},
 	{
 		label: "AI apps & agents",
 		href: "/solutions/ai-apps",
-		desc: "ctx.llm + live state for agentic, streaming experiences.",
 		icon: Bot,
+		desc: "ctx.llm and live state for streaming AI apps and agents.",
 	},
 	{
 		label: "Mobile (Swift)",
 		href: "/solutions/mobile",
-		desc: "Native iOS/Mac with the first-class Swift SDK + Loro bridge.",
 		icon: Smartphone,
+		desc: "Native iOS and Mac apps with the Swift SDK and the Loro bridge.",
 	},
 ];
 
@@ -183,34 +176,34 @@ export const DEVELOPERS: NavLink[] = [
 	{
 		label: "Documentation",
 		href: "https://docs.pylonsync.com",
+		icon: BookOpen,
 		desc: "Guides, the schema model, the policy DSL, the API reference.",
 		external: true,
-		icon: BookOpen,
 	},
 	{
 		label: "Examples",
 		href: "/developers/examples",
+		icon: LayoutTemplate,
 		desc: "Production-shaped apps: chat, marketplace, multiplayer, more.",
-		icon: Boxes,
 	},
 	{
 		label: "Claude skill",
 		href: "/skill",
-		desc: "One file that teaches Claude Code to write Pylon that compiles.",
 		icon: FileCode2,
+		desc: "One file that teaches Claude Code to write Pylon that compiles.",
 	},
 	{
 		label: "Developer resources",
 		href: "/developers",
+		icon: SquareTerminal,
 		desc: "Docs, the CLI, templates, the MCP server, and the agent API spec.",
-		icon: Braces,
 	},
 	{
 		label: "Changelog",
 		href: "https://github.com/pylonsync/pylon-releases/releases",
+		icon: History,
 		desc: "What shipped, release by release.",
 		external: true,
-		icon: History,
 	},
 ];
 
@@ -222,12 +215,3 @@ export const COMPARISONS: NavLink[] = [
 	{ label: "Pylon vs InstantDB", href: "/vs/instantdb" },
 	{ label: "All comparisons", href: "/vs" },
 ];
-
-/** Top-level nav items, in order. */
-export const TOP_NAV = [
-	{ label: "Product", key: "product" },
-	{ label: "Solutions", key: "solutions" },
-	{ label: "Developers", key: "developers" },
-	{ label: "Compare", key: "compare" },
-	{ label: "Docs", href: "https://docs.pylonsync.com", external: true },
-] as const;

@@ -6,12 +6,12 @@ import { ProductIndexView } from "@pylon-site/ui/components/product-index-view";
 export const cache = "auth-bucketed";
 export const revalidate = 3600; // 1 hour
 export const metadata: Metadata = {
-	title: "Pylon product: one framework, every primitive",
+	title: "Pylon product: database, sync, auth, functions, and more",
 	description:
-		"Explore the database, sync, auth, server functions, realtime, storage, search, and SSR primitives that ship with Pylon.",
+		"The database, sync, auth, server functions, realtime, storage, search, and SSR parts of Pylon.",
 	canonical: "/product",
 	openGraph: {
-		title: "Pylon: one framework, every primitive",
+		title: "Pylon: database, sync, auth, functions, and more",
 		description:
 			"Database, sync, auth, functions, realtime, storage, search, and SSR.",
 		url: "https://www.pylonsync.com/product",
@@ -19,7 +19,7 @@ export const metadata: Metadata = {
 	},
 	twitter: {
 		card: "summary_large_image",
-		title: "Pylon: one framework, every primitive",
+		title: "Pylon: database, sync, auth, functions, and more",
 		description:
 			"Pylon ships database, sync, auth, functions, realtime, search, and more in one framework.",
 	},

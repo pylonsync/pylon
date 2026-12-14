@@ -22,9 +22,8 @@ type Sitemap = SitemapEntry[];
 // so adding a /product, /solutions, or /vs page is picked up automatically — no
 // hand-maintained XML.
 //
-// Canonical host is www. It used to be the apex here while every page's
-// `canonical` said www, so each sitemap URL sent the crawler through a 308 to
-// a URL that disagreed with the one it was told was canonical.
+// The canonical host is www, the same host as each page's `canonical`. An apex
+// URL here would send the crawler through a 308 to a different URL.
 const SITE = SITE_URL;
 
 export default function sitemap(): Sitemap {
@@ -54,9 +53,6 @@ export default function sitemap(): Sitemap {
     { url: `${SITE}/contact`, changeFrequency: "monthly", priority: 0.6 },
     { url: `${SITE}/privacy`, changeFrequency: "yearly", priority: 0.3 },
     { url: `${SITE}/terms`, changeFrequency: "yearly", priority: 0.3 },
-    // `/smallware` used to be listed here and answers 404 — the page moved to
-    // cloud.stack0.dev in the brand split and the entry outlived it. A dead URL
-    // in a sitemap is a crawler telling itself the site is stale.
   ];
   for (const slug of PRODUCT_SLUGS) {
     entries.push({

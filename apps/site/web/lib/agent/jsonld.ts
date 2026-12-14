@@ -78,7 +78,7 @@ export function softwareApplicationLd() {
     softwareHelp: { "@type": "CreativeWork", url: DOCS_URL },
     programmingLanguage: ["TypeScript", "Rust"],
     description:
-      "Pylon is a realtime full-stack framework built for coding agents. A realtime full-stack framework with a Rust core. The database, transactions, and sync engine are Rust; the typed schema, row-level policies, and server functions are TypeScript on top of them. Live queries, auth, an API, and React server rendering are included. SQLite by default, Postgres when you need it.",
+      "Pylon is a realtime full-stack framework for coding agents, with a Rust core. The database, transactions, and sync engine are Rust; the typed schema, row-level policies, and server functions are TypeScript on top of them. Live queries, auth, an API, and React server rendering are included. SQLite by default, Postgres when you need it.",
     featureList: [
       "Typed schema with automatic migrations",
       "Row-level access policies",
@@ -109,7 +109,7 @@ export function webSiteLd() {
     url: `${SITE_URL}/`,
     name: "Pylon",
     description:
-      "Pylon is a full-stack framework built for agents to ship high-performance and secure apps quickly.",
+      "Pylon is a full-stack TypeScript framework with live sync and a Rust core. The database, auth, server functions, live queries, file storage, search, background jobs, and React server rendering come in one binary. SQLite by default, Postgres when you need it.",
     inLanguage: "en",
     publisher: { "@id": ORG_ID },
   };

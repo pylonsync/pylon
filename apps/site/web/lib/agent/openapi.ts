@@ -81,7 +81,7 @@ export function openApiDocument() {
       description: [
         "Search and read the Pylon documentation, list the starter templates, and fetch the",
         "agent authoring guide. Every endpoint is public, read-only, unauthenticated, and",
-        "rate-limited by the framework's own limiter — there is no key to request and no",
+        "rate-limited by the framework's own limiter. There is no key to request and no",
         "form to fill in.",
         "",
         "The same four operations are available over MCP (Streamable HTTP) at " + `${SITE_URL}/mcp.`,
@@ -230,7 +230,7 @@ export function openApiDocument() {
             "Model Context Protocol endpoint. Send one JSON-RPC 2.0 message per request with",
             "`Accept: application/json, text/event-stream`. Supported methods: initialize,",
             "server/discover, notifications/initialized, ping, tools/list, tools/call.",
-            "The server is stateless — it issues no session id and needs none back.",
+            "The server is stateless. It issues no session id and needs none back.",
             "Tools: " + TOOLS.map((t) => t.name).join(", ") + ".",
           ].join(" "),
           tags: ["mcp"],

@@ -18,8 +18,8 @@ interface VsPageProps {
 export function generateMetadata({ params }: VsPageProps): Metadata {
 	if (!COMPARISONS_ENABLED) return { title: "Pylon", robots: "noindex" };
 	const c = getComparison(params.slug);
-	if (!c) return { title: "Compare — Pylon" };
-	const title = `${c.keyword}: Pylon — full-stack framework for coding agents`;
+	if (!c) return { title: "Compare · Pylon" };
+	const title = `${c.keyword}: Pylon, the full-stack framework with live sync`;
 	const url = `https://www.pylonsync.com/vs/${c.slug}`;
 	return {
 		title,

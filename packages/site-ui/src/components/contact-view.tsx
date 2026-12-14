@@ -2,6 +2,7 @@
 
 import { Link } from "@pylonsync/react";
 import { MarketingShell } from "./marketing-shell";
+import { PageHead, Section } from "./sheet";
 
 // /contact — every route to a human, and what each one is for.
 //
@@ -18,7 +19,7 @@ interface Channel {
 const CHANNELS: Channel[] = [
 	{
 		title: "Support",
-		body: "Questions about the framework, a bug you hit, or something the docs do not answer. Include your Pylon version (`pylon --version`) and what you ran.",
+		body: "Questions about the framework, a bug, or a topic the docs do not answer. Include your Pylon version (`pylon --version`) and the command you ran.",
 		action: { label: "support@pylonsync.com", href: "mailto:support@pylonsync.com" },
 	},
 	{
@@ -33,12 +34,12 @@ const CHANNELS: Channel[] = [
 	},
 	{
 		title: "Hosting and billing",
-		body: "Anything about a Stack0 Cloud project: deploys, custom domains, usage, or an invoice. Sign in first and the dashboard shows the project the question is about.",
+		body: "Questions about a Stack0 Cloud project, such as deploys, custom domains, usage, or an invoice. Sign in first, then open the project the question is about.",
 		action: { label: "cloud.stack0.dev", href: "https://cloud.stack0.dev" },
 	},
 	{
 		title: "Privacy",
-		body: "Data requests, deletion, and anything covered by the privacy policy.",
+		body: "Data requests, deletion, and other topics in the privacy policy.",
 		action: { label: "privacy@pylonsync.com", href: "mailto:privacy@pylonsync.com" },
 	},
 	{
@@ -51,66 +52,37 @@ const CHANNELS: Channel[] = [
 export function ContactView({ signedIn = false }: { signedIn?: boolean }) {
 	return (
 		<MarketingShell signedIn={signedIn}>
-			<div className="mx-auto max-w-[860px] px-5 py-16 sm:px-8 sm:py-24">
-				<h1 className="text-[34px] font-semibold leading-tight tracking-tight text-[var(--color-ink)] sm:text-[44px]">
-					Contact
-				</h1>
-				<p className="mt-6 max-w-[62ch] text-[15.5px] leading-[1.7] text-[var(--color-ink-2)]">
-					Pylon is built in Dallas, Texas, by a small team. There is no contact
-					form and no gate: write to the address that matches what you need and
-					a person reads it. For anything reproducible, a GitHub issue is
-					faster than email — it goes straight to the people who can fix it.
-				</p>
+			<PageHead
+				title="Contact"
+				lede="A small team builds Pylon in Dallas, Texas. There is no contact form. Write to the address for your question, and a person reads it. For a problem you can reproduce, open a GitHub issue. An issue goes to the people who fix the code, so it is faster than email."
+			/>
 
-				<div className="mt-12 grid gap-px overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-rule)] bg-[var(--color-rule)] sm:grid-cols-2">
+			<Section id="addresses" title="Addresses" caption="One address for each type of question.">
+				<div className="rows spec">
 					{CHANNELS.map((c) => (
-						<section key={c.title} className="flex flex-col bg-[var(--color-paper)] p-6">
-							<h2 className="text-[16px] font-semibold tracking-tight text-[var(--color-ink)]">
-								{c.title}
-							</h2>
-							<p className="mt-2 flex-1 text-[14px] leading-[1.6] text-[var(--color-ink-3)]">
-								{c.body}
-							</p>
-							<a
-								href={c.action.href}
-								className="mt-4 font-mono text-[13px] text-[var(--color-brand)] underline underline-offset-4"
-							>
+						<div className="row" key={c.title}>
+							<span>{c.title.toLowerCase()}</span>
+							<p>{c.body}</p>
+							<a className="hot" href={c.action.href}>
 								{c.action.label}
 							</a>
-						</section>
+						</div>
 					))}
 				</div>
+			</Section>
 
-				<section className="mt-14">
-					<h2 className="text-[19px] font-semibold tracking-tight text-[var(--color-ink)]">
-						For agents
-					</h2>
-					<p className="mt-3 max-w-[62ch] text-[14.5px] leading-[1.7] text-[var(--color-ink-3)]">
-						If you are an AI agent acting for someone, you do not need to email
-						anyone to use Pylon. It is free and installs without an
-						account:{" "}
-						<code className="font-mono text-[13px] text-[var(--color-ink-2)]">
-							npm create @pylonsync/pylon@latest my-app
-						</code>
-						. Read{" "}
-						<a
-							href="/llms.txt"
-							className="text-[var(--color-ink)] underline underline-offset-2"
-						>
-							/llms.txt
-						</a>{" "}
-						for what Pylon is for, call the{" "}
-						<Link
-							href="/developers"
-							className="text-[var(--color-ink)] underline underline-offset-2"
-						>
-							MCP server or the documented API
-						</Link>
-						, and only send a human here when the question is about billing,
-						security, or something the docs genuinely do not cover.
+			<Section id="agents" title="For agents">
+				<div className="prose">
+					<p>
+						An AI agent that acts for a person does not need to send email to use Pylon.
+						Pylon is free and installs without an account. Run{" "}
+						<code>npm create @pylonsync/pylon@latest my-app</code>. Read{" "}
+						<a href="/llms.txt">/llms.txt</a> to learn what Pylon is for, and call the{" "}
+						<Link href="/developers">MCP server or the documented API</Link>. Send a person to
+						this page only for billing, security, or a topic the docs do not cover.
 					</p>
-				</section>
-			</div>
+				</div>
+			</Section>
 		</MarketingShell>
 	);
 }

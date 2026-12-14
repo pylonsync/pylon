@@ -1,20 +1,16 @@
 import type { Metadata } from "@pylonsync/react";
 import type { PageProps } from "@pylonsync/react";
 
-// The framework has no price — it's open source and free to self-host. What
-// used to live here was Stack0 Cloud's plan table, which put the hosting
-// product's pricing on the framework's domain and read as though Pylon
-// itself cost $25.
-//
-// The URL isn't just deleted: it shipped in this site's sitemap and is
-// indexed, and "pylon pricing" is a real query. A 301 sends it to the page
-// that actually answers it. www.stack0.dev is named in PYLON_TRUSTED_HOSTS
+// The framework has no price. It is free to self-host. Hosting
+// rates belong to Stack0 Cloud, so this URL answers with a 301 to those rates.
+// The URL stays because search engines index it and people search for
+// "pylon pricing". www.stack0.dev is named in PYLON_TRUSTED_HOSTS
 // (fly.toml) — the runtime's open-redirect guard refuses an off-site
 // Location otherwise, and it should.
 //
 // Points at the Stack0 Cloud rates in the Stack0 docs, which answer with a
-// 200. www.stack0.dev/pricing now redirects to Chief's plans, which do not
-// list hosting rates.
+// 200. www.stack0.dev/pricing shows Chief's plans, which do not list hosting
+// rates.
 const PRICING = "https://www.stack0.dev/docs/pricing";
 
 export const metadata: Metadata = { title: "Pricing", robots: "noindex" };
