@@ -545,6 +545,14 @@ final class SyncEngineParityP1Tests: XCTestCase {
         lowDelete.queuedAt = -4_503_599_627_370_496
         low.applyPendingWrites([lowInsert, lowDelete], restored: true)
         XCTAssertNil(low.get("Note", id: "n1"))
+
+        // Parity with "untimed writes keep first-apply order after the
+        // largest finite time".
+        let top = LocalStore()
+        top.applyPendingWrite(opId: "op_max", change: ClientChange(entity: "Note", row_id: "o", kind: .insert, data: [:]), queuedAt: .greatestFiniteMagnitude, restored: true)
+        top.applyPendingWrite(opId: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]), restored: true)
+        top.applyPendingWrite(opId: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete), restored: true)
+        XCTAssertNil(top.get("Note", id: "n1"))
     }
 
     /// Parity with "a restored batch applied twice keeps the times it gave

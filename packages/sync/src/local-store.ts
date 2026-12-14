@@ -13,7 +13,7 @@
 // so a rollback keeps every server change that arrived meanwhile.
 // ---------------------------------------------------------------------------
 
-import { advance, queueOrder } from "./queue-order";
+import { advance, queueOrder, validTime } from "./queue-order";
 import type { ChangeEvent, ClientChange, Row } from "./types";
 
 /**
@@ -260,7 +260,9 @@ export class LocalStore {
     write: Omit<LocalWrite, "seq" | "restored">,
     restored = false,
   ): void {
-    if (write.queued) this.lastAt = Math.max(this.lastAt, write.at);
+    // The fallback clock follows times within ±2^52 ms, where it can
+    // always advance.
+    if (write.queued && validTime(write.at) !== undefined) this.lastAt = Math.max(this.lastAt, write.at);
     const ws = [...(this.writesOn(entity, id) ?? [])];
     const same = ws.findIndex((w) => w.opId === write.opId);
     const entry: LocalWrite =

@@ -207,7 +207,9 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addWriteLocked(entity: String, id: String, _ write: LocalWrite) {
-        if write.queued { lastAt = max(lastAt, write.at) }
+        // The fallback clock follows times within ±2^52 ms, where it can
+        // always advance.
+        if write.queued, MutationQueue.validTime(write.at) != nil { lastAt = max(lastAt, write.at) }
         var ws = writes[entity]?[id] ?? []
         var entry = write
         if let same = ws.firstIndex(where: { $0.opId == write.opId }) {

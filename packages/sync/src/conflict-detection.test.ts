@@ -1019,6 +1019,14 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("untimed writes keep first-apply order after the largest finite time", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_max", change: { entity: "Note", row_id: "o", kind: "insert", data: { id: "o" } }, queuedAt: Number.MAX_VALUE }, true);
+    store.applyPendingWrite({ id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" } } }, true);
+    store.applyPendingWrite({ id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" } }, true);
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("the store orders any finite queue time", () => {
     const store = new LocalStore();
     store.applyPendingWrites(
