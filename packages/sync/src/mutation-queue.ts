@@ -1414,7 +1414,11 @@ class TieIndex {
       const t = this.next(previous, previousId, ids[k]!, undefined, floors[k], undefined, nextUp, LOWEST_TIME);
       if (t === null) return null;
       lowest[k] = t;
-      bounds[k] = boundOf(k, t);
+      // At its lowest time it goes after the stored entries from `from`
+      // on with lower op ids: when that is all of them, they do not bound
+      // it.
+      const high = this.highestFrom(t, this.from);
+      bounds[k] = high !== undefined && !(ids[k]! < high) ? boundOf(k, nextUp(t)) : boundOf(k, t);
       previous = t;
       previousId = ids[k];
     }

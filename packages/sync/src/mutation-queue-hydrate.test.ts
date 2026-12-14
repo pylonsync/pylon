@@ -1954,6 +1954,23 @@ test("a legacy entry keeps a creation time just after the entry before it", asyn
   expect(queue.pending().map((m) => m.id)).toEqual(["z", "a", "x"]);
 });
 
+test("stored entries a legacy entry goes after at its lowest time do not bound it", async () => {
+  const queue = new MutationQueue(
+    fixedStore([
+      { id: "b", change: change("b"), status: "pending", createdAt: 1000 },
+      { id: "c", change: change("c"), status: "pending", createdAt: 10 },
+      { id: "a", change: change("a"), status: "pending", queuedAt: 20 },
+    ]),
+  );
+  const reading = queue.hydrate();
+  // Made during the read: held here, not in the stored queue.
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, 500, undefined, 500);
+  await reading;
+  // `b` was created after `a` was queued, so `b` and `c` go after `a`;
+  // nothing then keeps them below 1000.
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "b", "c"]);
+});
+
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {
   const stored = (): PendingMutation[] => [
     { id: "a", change: change("a"), status: "pending", createdAt: 12 },
