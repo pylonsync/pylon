@@ -1305,14 +1305,29 @@ test("queue times advance after a very large stored time", async () => {
   expect(queue.pending().map((m) => m.id)).toEqual(["big", added]);
 });
 
-test("a stored time out of range counts as missing", async () => {
+test("queue times stay finite after the largest stored time", async () => {
   const disk = mapStore();
   disk.stored.set("huge", { id: "huge", change: change("huge"), status: "pending", queuedAt: Number.MAX_VALUE });
   const queue = new MutationQueue(disk.store);
   await queue.hydrate();
-  const a = queue.add({ ...change("a"), op_id: "a" });
-  const b = queue.add({ ...change("b"), op_id: "b" });
+  queue.add({ ...change("a"), op_id: "mut_a" });
+  queue.add({ ...change("b"), op_id: "mut_b" });
   const times = queue.pending().map((m) => m.queuedAt!);
   expect(times.every((t) => Number.isFinite(t))).toBe(true);
-  expect(queue.pending().map((m) => m.id)).toEqual(["huge", a, b]);
+  expect(queue.pending().map((m) => m.id).slice(-2)).toEqual(["mut_a", "mut_b"]);
+});
+
+test("a write after a stored time near 2^53 reads back in order", async () => {
+  const disk = mapStore();
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: Number.MAX_SAFE_INTEGER });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  queue.add({ ...change("a"), op_id: "a" });
+  await queue.saved();
+  // Read back by key, as IndexedDB returns them.
+  const byKey = mapStore();
+  for (const m of [...disk.stored.values()].sort((x, y) => (x.id < y.id ? -1 : 1))) byKey.stored.set(m.id, m);
+  const reloaded = new MutationQueue(byKey.store);
+  await reloaded.hydrate();
+  expect(reloaded.pending().map((m) => m.id)).toEqual(["z", "a"]);
 });

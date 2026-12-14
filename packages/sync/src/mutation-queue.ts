@@ -1210,12 +1210,10 @@ function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation;
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
 }
 
-/**
- * A stored time the queue can order and advance: finite and within ±2^53
- * ms. Any other value counts as missing.
- */
+/** A stored time the queue can order: a finite number. Any other value
+ *  counts as missing. */
 function validTime(at: number | undefined): number | undefined {
-  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= Number.MAX_SAFE_INTEGER ? at : undefined;
+  return at !== undefined && Number.isFinite(at) ? at : undefined;
 }
 
 /**

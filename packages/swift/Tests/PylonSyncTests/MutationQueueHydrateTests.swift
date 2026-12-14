@@ -803,10 +803,13 @@ final class MutationQueueHydrateTests: XCTestCase {
             XCTAssertTrue(at.allSatisfy(\.isFinite))
             XCTAssertEqual(Set(at).count, at.count, "distinct for \(times)")
         }
+        // Timed entries go in time order; an untimed first entry stays first.
+        let mixed = await readBack([nil, 100, 50])
+        XCTAssertEqual(mixed.map(\.id), ["mut_zzz", "mut_z", "mut_zz"])
     }
 
-    /// Parity with "a stored time out of range counts as missing".
-    func testAStoredTimeOutOfRangeCountsAsMissing() async throws {
+    /// Parity with "queue times stay finite after the largest stored time".
+    func testQueueTimesStayFiniteAfterTheLargestStoredTime() async throws {
         var huge = stored("huge")
         huge.queuedAt = .greatestFiniteMagnitude
         let disk = GatedSnapshotStore([huge])
@@ -817,8 +820,34 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let pending = await queue.pending()
-        XCTAssertEqual(pending.map(\.id), ["huge", a, b])
+        XCTAssertEqual(Array(pending.map(\.id).suffix(2)), [a, b])
         XCTAssertTrue(pending.allSatisfy { $0.queuedAt!.isFinite })
+    }
+
+    /// Ties at the top of the range, made distinct by one read, read back
+    /// in the same order.
+    func testTiesNearTwoToThe53ReadBackInTheSameOrder() async throws {
+        let m = 9_007_199_254_740_991.0
+        var entries: [PendingMutation] = []
+        for (i, at) in [m, m - 1, m - 1].enumerated() {
+            var e = stored("mut_\(i)")
+            e.queuedAt = at
+            entries.append(e)
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let first = MutationQueue()
+        await first.attachPersistence(disk)
+        await first.hydrate()
+        let order = await first.pending().map(\.id)
+        let saved = await disk.stored
+        let again = GatedSnapshotStore(entries.map { e in saved.first { $0.id == e.id } ?? e })
+        await again.release()
+        let second = MutationQueue()
+        await second.attachPersistence(again)
+        await second.hydrate()
+        let reread = await second.pending().map(\.id)
+        XCTAssertEqual(reread, order)
     }
 
     /// Parity with "queue times advance after a very large stored time".

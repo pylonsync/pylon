@@ -10,10 +10,16 @@ export function queueOrder(aAt: number, aId: string, bAt: number, bId: string): 
   return aId < bId ? -1 : 1;
 }
 
-/** 1 µs after `x`, or the next double when that does not change it. */
+/**
+ * 1 µs after `x`, or the next double when that does not change it. At the
+ * largest finite double it stays there, so a queue time is never
+ * infinite (equal times then order by id).
+ */
 export function advance(x: number): number {
   const t = x + 0.001;
-  return t > x ? t : nextUp(x);
+  if (t > x && Number.isFinite(t)) return t;
+  const up = nextUp(x);
+  return Number.isFinite(up) ? up : x;
 }
 
 /** The smallest double above `x` (finite, not NaN). */

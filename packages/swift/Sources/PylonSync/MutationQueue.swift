@@ -164,18 +164,20 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
-    /// A stored time the queue can order and advance: finite and within
-    /// ±2^53 ms. Mirrors the TS `validTime`.
+    /// A stored time the queue can order: a finite number. Mirrors the TS
+    /// `validTime`.
     static func validTime(_ at: Double?) -> Double? {
-        guard let at, at.isFinite, at.magnitude <= 9_007_199_254_740_991 else { return nil }
+        guard let at, at.isFinite else { return nil }
         return at
     }
 
-    /// 1 µs after `x`, or the next double when that does not change it.
-    /// Mirrors the TS `advance`.
+    /// 1 µs after `x`, or the next double when that does not change it. At
+    /// the largest finite double it stays there, so a queue time is never
+    /// infinite. Mirrors the TS `advance`.
     static func advance(_ x: Double) -> Double {
         let t = x + 0.001
-        return t > x ? t : x.nextUp
+        if t > x, t.isFinite { return t }
+        return x.nextUp.isFinite ? x.nextUp : x
     }
 
     /// Queue time for an entry added here: later than every queue time this
@@ -261,11 +263,11 @@ public actor MutationQueue {
         }
         // One writer stores this queue. An entry stored without a valid time
         // (by an older client, or out of range) takes the latest time before
-        // it, or the first stored time when none is before it, so it ties
-        // with a neighbour. Sorting keeps the stored order for equal times,
+        // it, or the earliest stored time when none is before it, so it
+        // ties with a neighbour. Sorting keeps the stored order for equal times,
         // and equal times are then made distinct in that order: the store
         // orders writes by time, then id.
-        var before = older.lazy.compactMap { Self.validTime($0.queuedAt) }.first ?? 0
+        var before = older.compactMap { Self.validTime($0.queuedAt) }.min() ?? 0
         for i in older.indices {
             if let at = Self.validTime(older[i].queuedAt) {
                 before = max(before, at)
