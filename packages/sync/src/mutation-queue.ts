@@ -1270,6 +1270,7 @@ function storedOrder(
       id: m.id,
       at: validTime(m.queuedAt) ?? validTime(liveTime(m.id)),
       createdAt: validTime(m.createdAt),
+      held: liveTime(m.id) !== undefined,
     })),
   );
   return entries
@@ -1280,16 +1281,26 @@ function storedOrder(
 /**
  * Queue times for stored entries, in stored order. An entry with a time
  * keeps it. A run of entries without one (stored by an older client)
- * gets strictly increasing times after every entry before it: each at
- * its `createdAt`, or 1 µs after the one before when that is later (from
- * 0 when none). Before a later entry with a time, the ones that do not
- * fit below it are fitted by `fitBelow`.
+ * gets increasing times after every entry before it: each at its
+ * `createdAt`, or the time before it when op id order allows, else 1 µs
+ * after it (from 0 when none). The run goes before the next entry with a
+ * time and before every later stored entry this queue does not hold (an
+ * entry it holds is ordered by its own time); the ones that do not fit
+ * are fitted by `fitBelow`.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
-function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number }>): number[] {
+function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number; held?: boolean }>): number[] {
   if (entries.every((m) => m.at !== undefined)) return entries.map((m) => m.at!);
   const out: number[] = [];
   const ties = new TieIndex(entries);
+  // The earliest time among the timed entries this queue does not hold,
+  // from each index on.
+  const earliestStored: Array<number | undefined> = new Array(entries.length + 1);
+  for (let k = entries.length - 1; k >= 0; k--) {
+    const { at, held } = entries[k]!;
+    const after = earliestStored[k + 1];
+    earliestStored[k] = at === undefined || held ? after : after === undefined ? at : Math.min(at, after);
+  }
   let latest: number | undefined;
   for (let i = 0; i < entries.length; ) {
     const at = entries[i]!.at;
@@ -1303,13 +1314,17 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     let end = i;
     while (end < entries.length && entries[end]!.at === undefined) end += 1;
     const run = entries.slice(i, end);
-    const next = entries[end]?.at;
+    const later = earliestStored[end + 1];
+    const first = entries[end]?.at;
+    const next = first === undefined ? later : later === undefined ? first : Math.min(first, later);
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
     // Entries that can share the time before them (see `ties.steps`) do,
     // so a later stored entry at that time keeps its place by op id.
     const tied = ties.steps(latest, run, end);
     let times = next === undefined || tied.at(-1)! < next ? tied : stepped;
-    if (next !== undefined && tied.at(-1)! >= next) {
+    const kept = next === undefined ? null : ties.keepTied(run, tied, end, latest, next);
+    if (kept) times = kept;
+    else if (next !== undefined && tied.at(-1)! >= next) {
       // No room below `next` at the creation times. The entries whose
       // creation times fit keep them; the rest share `next` (after live
       // writes queued before it) when op id order keeps the stored order
@@ -1369,6 +1384,35 @@ class TieIndex {
   place(at: number, id: string): void {
     const high = this.highest.get(at);
     if (high === undefined || id > high) this.highest.set(at, id);
+  }
+
+  /**
+   * Times for a legacy run whose `tied` times (from `steps`) reach `next`:
+   * the entries below `next` keep their tied times, the longest suffix
+   * after them that can share `next` takes it, and the entries between go
+   * after the kept ones, fitted below `next` (`fitBelow`). Null when
+   * `tied` is all below `next` or the entries between do not fit.
+   */
+  keepTied(
+    run: Array<{ id: string; createdAt?: number }>,
+    tied: number[],
+    from: number,
+    latest: number | undefined,
+    next: number,
+  ): number[] | null {
+    if (tied.at(-1)! < next || (latest !== undefined && next < latest)) return null;
+    let keep = 0;
+    while (tied[keep]! < next) keep += 1;
+    const ids = run.map((m) => m.id);
+    const shareFrom = this.suffixFrom(ids, keep, from, next);
+    const after = keep > 0 ? tied[keep - 1] : latest;
+    const rest = fitBelow(
+      steps(after, run.slice(keep, shareFrom).map((m) => m.createdAt ?? 0)),
+      after,
+      next,
+    );
+    if (rest.length > 0 && !(rest.at(-1)! < next)) return null;
+    return [...tied.slice(0, keep), ...rest, ...ids.slice(shareFrom).map(() => next)];
   }
 
   /**

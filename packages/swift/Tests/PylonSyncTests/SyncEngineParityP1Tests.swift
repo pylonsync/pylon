@@ -647,6 +647,26 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertEqual(store.get("Note", id: "n1")?["o"], .int(Int64(n - 1)))
     }
 
+    /// Parity with "a stored write kept over an optimistic edit by a local
+    /// write still holds when it leaves". The first application of the
+    /// stored write already shows the right row.
+    func testAStoredWriteKeptByALocalWriteStillHoldsWhenItLeaves() {
+        func update(_ id: String, _ data: Row, _ at: Double) -> PendingMutation {
+            var m = PendingMutation(id: id, change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: data))
+            m.queuedAt = at
+            return m
+        }
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "title": .string("base")]), queuedAt: 1)
+        store.optimisticUpdate("Note", id: "n1", ["title": .string("optimistic")])
+        store.applyPendingWrites([update("op_u", ["flag": .int(1)], 5)])
+        store.applyPendingWrites([update("op_f", ["title": .string("forwarded")], 3)], source: .forwarded)
+        store.applyPendingWrites([update("op_s", ["flag": .int(2)], 9)], source: .stored)
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"))
+        store.dropWrite("Note", id: "n1", opId: "op_s")
+        XCTAssertEqual(store.get("Note", id: "n1")?["title"], .string("optimistic"))
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {

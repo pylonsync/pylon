@@ -73,8 +73,8 @@ public final class LocalStore: @unchecked Sendable {
         /// queued writes applied before it that have left the row. It stays
         /// after the queued writes that sort before that one.
         var departed: OrderKey?
-        /// The same for stored writes that applied before it and have left;
-        /// this holds as the stored writes do (see `arrange`).
+        /// The same for stored writes that have left; this holds as the
+        /// stored writes do (see `arrange`).
         var departedStored: OrderKey?
 
         var key: OrderKey { OrderKey(at: at, opId: opId, seq: seq, untimed: untimed) }
@@ -265,8 +265,9 @@ public final class LocalStore: @unchecked Sendable {
         ws.append(entry)
         let arranged = last ? ws : Self.arrange(ws)
         setWritesLocked(entity: entity, id: id, arranged)
-        if isNew, arranged.last?.opId == entry.opId {
-            // Applies last: the row readers see gets just this write.
+        if last {
+            // Applies last and the rest keep their order: the row readers
+            // see gets just this write.
             showLocked(entity: entity, id: id, Self.apply(entry, to: tables[entity]?[id], id: id))
         } else {
             refreshLocked(entity: entity, id: id)
@@ -285,10 +286,10 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     /// The row's writes (`ws`, in order) without the ones `gone` picks, in
-    /// order. A write outside the queue records the last leaving queued
-    /// write that applies before it, as `departed` when that write was
-    /// applied before it and as `departedStored` when it is a stored one,
-    /// so it keeps its place. Mirrors the TS `leave`.
+    /// order. A write outside the queue records, as `departed`, the last
+    /// leaving queued write applied before it and, as `departedStored`, the
+    /// last leaving stored write, so it keeps its place. Mirrors the TS
+    /// `leave`.
     private static func leave(_ ws: [LocalWrite], _ gone: (LocalWrite) -> Bool) -> [LocalWrite] {
         // The leaving queued writes, in queue order, and by seq with the
         // latest in queue order among the first k. Every write applied
@@ -308,14 +309,13 @@ public final class LocalStore: @unchecked Sendable {
             if let held, writeOrder(q.key, held) { return held }
             return q.key
         }
+        // Stored writes hold for every write outside the queue (see
+        // `arrange`), also where a later local write kept it under them.
+        let lastStored = left.last { $0.source == .stored }
         var kept: [LocalWrite] = []
         kept.reserveCapacity(ws.count)
-        var storedBefore: LocalWrite?
         for w in ws {
-            if gone(w) {
-                if w.queued, w.source == .stored { storedBefore = w }
-                continue
-            }
+            if gone(w) { continue }
             if w.queued {
                 kept.append(w)
                 continue
@@ -328,7 +328,7 @@ public final class LocalStore: @unchecked Sendable {
             }
             var out = w
             out.departed = later(w.departed, lo > 0 ? left[latestUpTo[lo - 1]] : nil)
-            out.departedStored = later(w.departedStored, storedBefore)
+            out.departedStored = later(w.departedStored, lastStored)
             kept.append(out)
         }
         return arrange(kept)

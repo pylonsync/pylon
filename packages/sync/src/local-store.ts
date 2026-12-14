@@ -49,8 +49,8 @@ interface LocalWrite {
    *  writes applied before it that have left the row. It stays after the
    *  queued writes that sort before that one. */
   departed?: OrderKey;
-  /** The same for stored writes that applied before it and have left;
-   *  this holds as the stored writes do (see `arrange`). */
+  /** The same for stored writes that have left; this holds as the
+   *  stored writes do (see `arrange`). */
   departedStored?: OrderKey;
 }
 
@@ -943,10 +943,9 @@ function writeOrder(a: OrderKey, b: OrderKey): number {
 
 /**
  * The row's writes (`ws`, in order) without the ones `gone` picks, in
- * order. A write outside the queue records the last leaving queued write
- * that applies before it, as `departed` when that write was applied
- * before it and as `departedStored` when it is a stored one, so it keeps
- * its place.
+ * order. A write outside the queue records, as `departed`, the last
+ * leaving queued write applied before it and, as `departedStored`, the
+ * last leaving stored write, so it keeps its place.
  */
 function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[] {
   // The leaving queued writes, in queue order, and by seq with the latest
@@ -960,23 +959,27 @@ function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[]
   const bySeq = left.map((w, rank) => ({ seq: w.seq, rank })).sort((a, b) => a.seq - b.seq);
   const latestUpTo: number[] = [];
   bySeq.forEach((q, k) => latestUpTo.push(Math.max(q.rank, k > 0 ? latestUpTo[k - 1]! : -1)));
+  // Stored writes hold for every write outside the queue (see `arrange`),
+  // also where a later local write kept it under them.
+  const lastStored = lastOf(left, (q) => q.source === "stored");
   const kept: LocalWrite[] = [];
-  let storedBefore: LocalWrite | undefined;
   for (const w of ws) {
-    if (gone(w)) {
-      if (w.queued && w.source === "stored") storedBefore = w;
-      continue;
-    }
+    if (gone(w)) continue;
     if (w.queued) {
       kept.push(w);
       continue;
     }
     const c = countBelow(bySeq, w.seq);
     const departed = later(w.departed, c > 0 ? left[latestUpTo[c - 1]!] : undefined);
-    const departedStored = later(w.departedStored, storedBefore);
+    const departedStored = later(w.departedStored, lastStored);
     kept.push(departed === w.departed && departedStored === w.departedStored ? w : { ...w, departed, departedStored });
   }
   return arrange(kept);
+}
+
+function lastOf(ws: LocalWrite[], match: (w: LocalWrite) => boolean): LocalWrite | undefined {
+  for (let i = ws.length - 1; i >= 0; i--) if (match(ws[i]!)) return ws[i];
+  return undefined;
 }
 
 /** The later of `held` and `left` in queue order, as an `OrderKey`. */

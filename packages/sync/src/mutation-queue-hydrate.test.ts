@@ -1817,3 +1817,25 @@ test("legacy entries share a time when op id order keeps them before a later sto
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "d", "c"]);
 });
+
+test("a legacy run keeps its shared times when the rest is fitted below the next entry", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", createdAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", createdAt: 1000 });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", createdAt: 2000 });
+  disk.stored.set("d", { id: "d", change: change("d"), status: "pending", queuedAt: 2000 });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, 1000, undefined, 1000);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "x", "c", "d"]);
+});
+
+test("a legacy entry goes before a later stored entry with an earlier time", async () => {
+  const disk = mapStore();
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 1000 });
+  disk.stored.set("x", { id: "x", change: change("x"), status: "pending", queuedAt: 1001 });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "a", "x"]);
+});
