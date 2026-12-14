@@ -1548,14 +1548,23 @@ test("a stored outcome is not saved over by a repair of the stored copy", async 
 
 test("placing untimed writes between many equal times stays fast", async () => {
   const disk = mapStore();
-  const pad = (i: number) => String(i).padStart(6, "0");
-  for (let i = 0; i < 20_000; i++) {
-    disk.stored.set(`t${pad(i)}`, { id: `t${pad(i)}`, change: change(`t${i}`), status: "pending", queuedAt: 1000 });
-    disk.stored.set(`u${pad(i)}`, { id: `u${pad(i)}`, change: change(`u${i}`), status: "pending" });
+  // Ids increase in stored order, so every untimed entry shares the time
+  // of the entries around it.
+  const id = (k: number) => `e${String(k).padStart(6, "0")}`;
+  for (let k = 0; k <= 40_000; k++) {
+    const timed = k % 2 === 0;
+    disk.stored.set(id(k), {
+      id: id(k),
+      change: change(id(k)),
+      status: "pending",
+      ...(timed ? { queuedAt: 1000 } : {}),
+    });
   }
   const queue = new MutationQueue(disk.store);
   const started = performance.now();
   await queue.hydrate();
   expect(performance.now() - started).toBeLessThan(400);
-  expect(queue.pending().length).toBe(40_000);
+  const pending = queue.pending();
+  expect(pending.map((m) => m.id)).toEqual(Array.from({ length: 40_001 }, (_, k) => id(k)));
+  expect(pending.every((m) => m.queuedAt === 1000)).toBe(true);
 });

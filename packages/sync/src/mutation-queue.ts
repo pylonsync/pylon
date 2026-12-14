@@ -1253,6 +1253,7 @@ function storedOrder(
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
 function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number }>): number[] {
+  if (entries.every((m) => m.at !== undefined)) return entries.map((m) => m.at!);
   const out: number[] = [];
   const ties = new TieIndex(entries);
   let latest: number | undefined;
