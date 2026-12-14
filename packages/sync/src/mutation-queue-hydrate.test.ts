@@ -2078,6 +2078,23 @@ test("legacy entries get no time above the bound", async () => {
   expect(again.pending().map((m) => m.id)).toEqual(["a", w]);
 });
 
+test("legacy entries that reach the bound keep the bounds of the entries before them", async () => {
+  const H = 2 ** 52;
+  const disk = mapStore();
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", createdAt: 1000 });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: H });
+  disk.stored.set("x", { id: "x", change: change("x"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("zz", { id: "zz", change: change("zz"), status: "pending", queuedAt: H - 0.5 });
+  disk.stored.set("xy", { id: "xy", change: change("xy"), status: "pending", queuedAt: H });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  // `z` goes before `c`, queued from its creation time on.
+  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("c"));
+  expect(queue.pending().every((m) => m.queuedAt! <= H)).toBe(true);
+});
+
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {
   const stored = (): PendingMutation[] => [
     { id: "a", change: change("a"), status: "pending", createdAt: 12 },

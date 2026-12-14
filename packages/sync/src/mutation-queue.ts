@@ -1468,7 +1468,7 @@ class TieIndex {
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < run.length; k++) {
-      const t = this.next(previous, previousId, run[k]!.id, undefined, floors[k], undefined, nextUp, LOWEST_TIME, this.from);
+      const t = this.next(previous, previousId, run[k]!.id, undefined, floors[k], undefined, nextUp, LOWEST_TIME, this.from, false);
       if (t === null) return null;
       out[k] = t;
       previous = t;
@@ -1545,7 +1545,7 @@ class TieIndex {
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < run.length; k++) {
-      const at = this.next(previous, previousId, run[k]!.id, run[k]!.createdAt, floors[k], highest[k], advance, 0, from);
+      const at = this.next(previous, previousId, run[k]!.id, run[k]!.createdAt, floors[k], highest[k], advance, 0, from, true);
       if (at === null) return null;
       out[k] = at;
       previous = at;
@@ -1559,8 +1559,9 @@ class TieIndex {
    * `created` time when after `previous`, else `previous` when op id
    * order allows, else `step(previous)`; without `previous`, its
    * `created` time or `start`, whichever is later. Then above `floor`
-   * and no more than `cap` (it leaves room for the rest). Null when that
-   * is not after `previous`. Stored entries from index `from` on at the
+   * and no more than `cap` (it leaves room for the rest), and when
+   * `limited` no more than the highest valid time. Null when that is not
+   * after `previous`. Stored entries from index `from` on at the
    * same time go before or after it by op id.
    */
   private next(
@@ -1573,6 +1574,7 @@ class TieIndex {
     step: (x: number) => number,
     start: number,
     from: number,
+    limited: boolean,
   ): number | null {
     const shares = previous !== undefined && (previousId === undefined || id > previousId);
     let t: number;
@@ -1586,10 +1588,11 @@ class TieIndex {
       t = above === undefined || id > above ? floor : nextUp(floor);
     }
     if (cap !== undefined && t > cap) t = cap;
-    // No time above the highest valid one, which a read keeps: entries
-    // that reach it share it and go in op id order, as the queue's own
-    // writes do (`nextQueuedAt`).
-    if (t > HIGHEST_TIME) return HIGHEST_TIME;
+    // A time given out is no higher than the highest valid one, which a
+    // read keeps: entries that reach it share it and go in op id order,
+    // as the queue's own writes do (`nextQueuedAt`). The lowest times
+    // (`lowestTimes`) are not limited, so they still meet the bounds.
+    if (limited && t > HIGHEST_TIME) return HIGHEST_TIME;
     if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
     return t;
   }
