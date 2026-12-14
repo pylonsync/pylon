@@ -315,8 +315,11 @@ pub struct DeliveryOrder {
     /// arrive.
     through: Option<u64>,
     pending: std::collections::BTreeMap<u64, ChangeEvent>,
-    /// When the missing number below the lowest pending event stops
-    /// holding the events (milliseconds since the epoch).
+    /// A server reported that every number up to this one exists, though
+    /// some of them did not reach the relay (see [`DeliveryOrder::expect`]).
+    expected: u64,
+    /// When the missing number below the lowest pending event, or below
+    /// `expected`, stops holding delivery (milliseconds since the epoch).
     deadline: Option<u64>,
 }
 
@@ -345,19 +348,26 @@ pub struct Released {
 }
 
 impl DeliveryOrder {
-    pub fn hydrate(through: Option<u64>, pending: Vec<ChangeEvent>) -> Self {
-        let pending = match through {
-            Some(through) => pending
+    /// Restore stored state. A held event at or below `through` was
+    /// delivered before the relay stopped, and is discarded.
+    pub fn hydrate(
+        through: Option<u64>,
+        pending: Vec<ChangeEvent>,
+        expected: u64,
+        deadline: Option<u64>,
+    ) -> Self {
+        let Some(through) = through else {
+            return Self::default();
+        };
+        Self {
+            through: Some(through),
+            pending: pending
                 .into_iter()
                 .filter(|e| e.seq > through)
                 .map(|e| (e.seq, e))
                 .collect(),
-            None => Default::default(),
-        };
-        Self {
-            through,
-            pending,
-            deadline: None,
+            expected,
+            deadline,
         }
     }
 
@@ -371,6 +381,10 @@ impl DeliveryOrder {
 
     pub fn deadline(&self) -> Option<u64> {
         self.deadline
+    }
+
+    pub fn expected(&self) -> u64 {
+        self.expected
     }
 
     pub fn pending_len(&self) -> usize {
@@ -389,8 +403,22 @@ impl DeliveryOrder {
     /// disabled). Returns the held numbers, now dropped.
     pub fn stop(&mut self) -> Vec<u64> {
         self.through = None;
+        self.expected = 0;
         self.deadline = None;
         std::mem::take(&mut self.pending).into_keys().collect()
+    }
+
+    /// A server reports that every number up to `head` exists: it dropped
+    /// some of them before they reached the relay (a full queue, or a
+    /// batch that failed). The numbers above `through` that do not arrive
+    /// within the grace end every client connection. Returns true when
+    /// [`DeliveryOrder::expected`] rose: store it.
+    pub fn expect(&mut self, head: u64) -> bool {
+        if self.through.is_none() || head <= self.expected {
+            return false;
+        }
+        self.expected = head;
+        true
     }
 
     pub fn admit(&mut self, event: ChangeEvent) -> Admitted {
@@ -407,7 +435,8 @@ impl DeliveryOrder {
     /// Take the held events that follow `through` without a gap. A gap
     /// gets [`GAP_GRACE_MS`] from when it became the first one; after
     /// that, or past [`PENDING_CAPACITY`], the held events are dropped
-    /// and `through` moves past them.
+    /// and `through` moves past them and past `expected`. A missing event
+    /// that arrives after the grace but before this call is delivered.
     pub fn release(&mut self, now_ms: u64) -> Released {
         let Some(mut through) = self.through else {
             return Released::default();
@@ -421,7 +450,7 @@ impl DeliveryOrder {
             through += 1;
         }
         let mut dropped = None;
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.expected <= through {
             self.deadline = None;
         } else {
             // A gap that just became the first one gets a full grace.
@@ -431,7 +460,8 @@ impl DeliveryOrder {
             let expired = self.deadline.is_some_and(|d| now_ms >= d);
             if expired || self.pending.len() > PENDING_CAPACITY {
                 let held = std::mem::take(&mut self.pending);
-                through = *held.keys().next_back().expect("pending is not empty");
+                let last_held = held.keys().next_back().copied().unwrap_or(0);
+                through = last_held.max(self.expected);
                 dropped = Some(held.into_keys().collect());
                 self.deadline = None;
             }
@@ -989,11 +1019,80 @@ mod tests {
     /// once the missing number arrives.
     #[test]
     fn held_events_survive_a_restart() {
-        let mut order = DeliveryOrder::hydrate(Some(10), vec![numbered(12), numbered(9)]);
+        let mut order = DeliveryOrder::hydrate(Some(10), vec![numbered(12), numbered(9)], 0, None);
         assert_eq!(order.pending_len(), 1, "9 is at or below through");
         assert_eq!(seqs(&push(&mut order, &[11], 0).events), vec![11, 12]);
-        let unordered = DeliveryOrder::hydrate(None, vec![numbered(12)]);
+        let unordered = DeliveryOrder::hydrate(None, vec![numbered(12)], 20, Some(5));
         assert_eq!(unordered.pending_len(), 0);
+        assert_eq!(unordered.expected(), 0);
+        assert_eq!(unordered.deadline(), None);
+    }
+
+    /// A restart keeps the gap's deadline: the grace does not start again.
+    #[test]
+    fn a_restart_keeps_the_gap_deadline() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[1, 3], 100);
+        let deadline = order.deadline().expect("a gap at 2");
+        let mut restored = DeliveryOrder::hydrate(
+            order.through(),
+            vec![numbered(3)],
+            order.expected(),
+            Some(deadline),
+        );
+        let out = restored.release(deadline);
+        assert_eq!(out.dropped, Some(vec![3]));
+        assert_eq!(restored.through(), Some(3));
+    }
+
+    /// A server reports numbers it dropped. With no later event to show
+    /// the gap, they still end the connections after the grace.
+    #[test]
+    fn a_reported_head_with_no_later_event_ends_the_connections() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[1, 2], 0);
+        assert!(order.expect(5));
+        let out = order.release(10);
+        assert!(out.events.is_empty());
+        assert_eq!(out.dropped, None);
+        assert_eq!(order.deadline(), Some(10 + GAP_GRACE_MS));
+        let out = order.release(10 + GAP_GRACE_MS);
+        assert_eq!(out.dropped, Some(vec![]));
+        assert_eq!(order.through(), Some(5));
+        assert_eq!(order.deadline(), None);
+    }
+
+    /// The reported numbers arrive within the grace: nothing is dropped.
+    #[test]
+    fn reported_numbers_that_arrive_in_time_are_delivered() {
+        let mut order = DeliveryOrder::default();
+        order.start(1);
+        push(&mut order, &[1], 0);
+        assert!(order.expect(3));
+        assert!(order.release(0).dropped.is_none());
+        let out = push(&mut order, &[2, 3], 50);
+        assert_eq!(seqs(&out.events), vec![2, 3]);
+        assert_eq!(out.dropped, None);
+        assert_eq!(order.deadline(), None);
+        // A head at or below `through` is not a gap.
+        assert!(!order.expect(2));
+        assert!(order.release(60).dropped.is_none());
+        assert_eq!(order.deadline(), None);
+    }
+
+    /// Without an order, a head is ignored; stopping clears it.
+    #[test]
+    fn a_head_needs_an_order() {
+        let mut order = DeliveryOrder::default();
+        assert!(!order.expect(9));
+        assert_eq!(order.expected(), 0);
+        order.start(1);
+        push(&mut order, &[1], 0);
+        assert!(order.expect(9));
+        order.stop();
+        assert_eq!(order.expected(), 0);
     }
 
     #[test]

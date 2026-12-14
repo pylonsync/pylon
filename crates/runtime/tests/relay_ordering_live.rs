@@ -102,6 +102,12 @@ impl Relay {
     }
 
     fn push(&self, digest: &str, seqs: &[u64]) -> u16 {
+        self.push_from(digest, seqs, 0, None)
+    }
+
+    /// A push from a server that dropped every number up to `head`, with
+    /// change-log epoch `epoch`.
+    fn push_from(&self, digest: &str, seqs: &[u64], head: u64, epoch: Option<&str>) -> u16 {
         let events: Vec<_> = seqs
             .iter()
             .map(|seq| {
@@ -115,6 +121,7 @@ impl Relay {
             .collect();
         let body = serde_json::json!({
             "app": self.app, "manifest_digest": digest, "events": events,
+            "head": head, "log_epoch": epoch,
         })
         .to_string();
         self.post("push", &body)
@@ -208,6 +215,9 @@ const SHORT: Duration = Duration::from_millis(400);
 /// Past the relay's one-second grace.
 const PAST_GRACE: Duration = Duration::from_millis(2_500);
 const RESYNC: u16 = 4410;
+/// How long to wait for a close the relay sends at once. A read ends at
+/// the close.
+const CLOSE_WAIT: Duration = Duration::from_millis(2_000);
 
 #[test]
 fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
@@ -223,7 +233,7 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     let r = early.read_for(SHORT);
     assert!(!ordered(&r), "{r:?}");
     assert_eq!(relay.push(&digest, &[1]), 200);
-    let r = early.read_for(SHORT);
+    let r = early.read_for(CLOSE_WAIT);
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
 
     // Two servers interleaved: 3 before 2.
@@ -259,7 +269,7 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     // and 9, sent under the old rules, never reaches a client.
     assert_eq!(relay.push(&digest, &[9]), 200);
     let new_digest = relay.send_manifest("2");
-    let r = client.read_for(SHORT);
+    let r = client.read_for(CLOSE_WAIT);
     assert!(r.seqs.is_empty(), "{r:?}");
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
     assert_eq!(relay.push(&digest, &[8]), 409, "the old rules are refused");
@@ -267,10 +277,64 @@ fn the_relay_delivers_in_number_order_and_ends_connections_on_a_lost_number() {
     let r = client.read_for(SHORT);
     assert!(!ordered(&r), "the order restarts with the next batch");
     assert_eq!(relay.push(&new_digest, &[10]), 200);
-    let r = client.read_for(SHORT);
+    let r = client.read_for(CLOSE_WAIT);
     assert_eq!(r.close, Some(RESYNC), "{r:?}");
     let mut client = relay.connect();
     assert!(ordered(&client.read_for(SHORT)));
     assert_eq!(relay.push(&new_digest, &[11]), 200);
     assert_eq!(client.read_for(SHORT).seqs, vec![11]);
+}
+
+/// A server reports numbers it dropped, with no later change to show the
+/// gap: the connection ends after the grace. Numbers that arrive within
+/// the grace are delivered.
+#[test]
+fn the_relay_ends_connections_on_numbers_a_server_reports_dropped() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    assert_eq!(relay.push(&digest, &[1]), 200);
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+
+    // 2 and 3 were dropped on the server.
+    assert_eq!(relay.push_from(&digest, &[], 3, None), 200);
+    let r = client.read_for(PAST_GRACE);
+    assert!(r.seqs.is_empty(), "{r:?}");
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+
+    // Reported, then sent within the grace: delivered, the connection stays.
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+    assert_eq!(relay.push_from(&digest, &[], 5, None), 200);
+    assert_eq!(relay.push(&digest, &[4, 5]), 200);
+    let r = client.read_for(PAST_GRACE);
+    assert_eq!(r.seqs, vec![4, 5], "{r:?}");
+    assert_eq!(r.close, None, "{r:?}");
+}
+
+/// A server whose change log restarted its numbers (an in-memory log):
+/// the relay ends the connections and delivers the new numbers.
+#[test]
+fn the_relay_restarts_the_order_when_the_change_log_restarts() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    assert_eq!(relay.push_from(&digest, &[1, 2, 3], 0, Some("boot-a")), 200);
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+    assert_eq!(relay.push_from(&digest, &[4], 0, Some("boot-a")), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![4]);
+
+    assert_eq!(relay.push_from(&digest, &[1], 0, Some("boot-b")), 200);
+    let r = client.read_for(CLOSE_WAIT);
+    assert_eq!(r.close, Some(RESYNC), "{r:?}");
+    let mut client = relay.connect();
+    assert!(ordered(&client.read_for(SHORT)));
+    assert_eq!(relay.push_from(&digest, &[2], 0, Some("boot-b")), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![2]);
 }

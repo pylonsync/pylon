@@ -28,7 +28,8 @@
 //! POST {url}/sync/push?app={app}
 //!   X-Pylon-Relay-Timestamp: <unix secs>
 //!   X-Pylon-Relay-Signature: <hex(HMAC_SHA256(secret, ts + "." + body))>
-//!   {"events":[ChangeEvent, ...]}
+//!   {"app":..., "manifest_digest":..., "log_epoch":..., "head":N,
+//!    "events":[ChangeEvent, ...]}
 //!
 //! POST {url}/sync/manifest?app={app}     (once at boot)
 //!   {"manifest":AppManifest, "auth_user":ManifestAuthUserConfig}
@@ -81,6 +82,14 @@ const REASSERT_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {
     Duration::from_secs(60)
+};
+
+/// How often the shipper sends a `head` the relay has not accepted when no
+/// batch carries it.
+const HEAD_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
 };
 
 /// Tells the relay this app's changes are not sent to it: the relay drops
@@ -204,6 +213,13 @@ pub struct SyncRelaySink {
     /// Prepares an event for the relay, which stores it: encrypted fields
     /// are sealed. An error drops the event.
     seal: Box<Seal>,
+    /// The highest number this server dropped before the relay accepted
+    /// it. Sent as `head`: the relay ends its client connections when the
+    /// numbers up to it do not arrive.
+    lost_head: Arc<AtomicU64>,
+    /// The change log's epoch, sent with each push. Set by
+    /// [`SyncRelaySink::set_log_epoch`] once the log is built.
+    log_epoch: Arc<std::sync::OnceLock<Option<String>>>,
     pub dropped: Arc<AtomicU64>,
     pub pushed: Arc<AtomicU64>,
     pub failed: Arc<AtomicU64>,
@@ -230,6 +246,7 @@ impl ChangeLogSink for SyncRelaySink {
                 e.message
             );
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.lost_head.fetch_max(event.seq, Ordering::SeqCst);
             return;
         }
         // A read lock: producers never wait on each other, only on the one
@@ -238,12 +255,14 @@ impl ChangeLogSink for SyncRelaySink {
             .sender
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = event.seq;
         let sent = match sender.as_ref() {
             Some(sender) => sender.try_send(event).is_ok(),
             None => false,
         };
         if !sent {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.lost_head.fetch_max(seq, Ordering::SeqCst);
         }
     }
 
@@ -258,6 +277,13 @@ impl ChangeLogSink for SyncRelaySink {
 }
 
 impl SyncRelaySink {
+    /// Record the change log's epoch (`None` for a durable log). Call once,
+    /// after the log is built and before it takes events. The relay resets
+    /// its delivery order when the epoch changes.
+    pub fn set_log_epoch(&self, epoch: Option<&str>) {
+        let _ = self.log_epoch.set(epoch.map(str::to_owned));
+    }
+
     /// Spin up the shipper thread and return the sink, or `None` when
     /// the env doesn't configure a relay. `manifest_json` is the
     /// serialized `{"manifest":..., "auth_user":...}` payload pushed
@@ -271,23 +297,20 @@ impl SyncRelaySink {
         let dropped = Arc::new(AtomicU64::new(0));
         let pushed = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicU64::new(0));
-        let pushed_clone = Arc::clone(&pushed);
-        let failed_clone = Arc::clone(&failed);
         let closed = Arc::new(AtomicBool::new(false));
-        let closed_clone = Arc::clone(&closed);
+        let lost_head = Arc::new(AtomicU64::new(0));
+        let log_epoch = Arc::new(std::sync::OnceLock::new());
+        let shipper_state = ShipperState {
+            pushed: Arc::clone(&pushed),
+            failed: Arc::clone(&failed),
+            closed: Arc::clone(&closed),
+            lost_head: Arc::clone(&lost_head),
+            log_epoch: Arc::clone(&log_epoch),
+        };
         let cfg_for_log = cfg.clone();
         thread::Builder::new()
             .name("pylon-sync-relay".into())
-            .spawn(move || {
-                run_shipper(
-                    rx,
-                    cfg,
-                    manifest_json,
-                    pushed_clone,
-                    failed_clone,
-                    closed_clone,
-                )
-            })
+            .spawn(move || run_shipper(rx, cfg, manifest_json, shipper_state))
             .expect("spawn pylon-sync-relay thread");
         tracing::warn!(
             "[sync-relay] pushing change events to {} (app {})",
@@ -298,6 +321,8 @@ impl SyncRelaySink {
             sender: std::sync::RwLock::new(Some(tx)),
             closed,
             seal: Box::new(seal),
+            lost_head,
+            log_epoch,
             dropped,
             pushed,
             failed,
@@ -371,14 +396,28 @@ fn urlencoding_encode(s: &str) -> String {
     out
 }
 
+/// The state the shipper thread shares with its [`SyncRelaySink`].
+struct ShipperState {
+    pushed: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    lost_head: Arc<AtomicU64>,
+    log_epoch: Arc<std::sync::OnceLock<Option<String>>>,
+}
+
 fn run_shipper(
     rx: Receiver<ChangeEvent>,
     cfg: RelayConfig,
     manifest_json: String,
-    pushed: Arc<AtomicU64>,
-    failed: Arc<AtomicU64>,
-    closed: Arc<AtomicBool>,
+    state: ShipperState,
 ) {
+    let ShipperState {
+        pushed,
+        failed,
+        closed,
+        lost_head,
+        log_epoch,
+    } = state;
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
         .build();
@@ -421,6 +460,20 @@ fn run_shipper(
         );
     }
 
+    // The `head` the relay last accepted, and when one was last sent.
+    let mut head_sent = 0u64;
+    let mut head_sent_at: Option<Instant> = None;
+    let push_body = |events: &[ChangeEvent], head: u64| {
+        serde_json::json!({
+            "app": cfg.app,
+            "manifest_digest": manifest_digest,
+            "log_epoch": log_epoch.get().cloned().flatten(),
+            "head": head,
+            "events": events,
+        })
+        .to_string()
+    };
+
     let mut batch: Vec<ChangeEvent> = Vec::with_capacity(BATCH_MAX);
     loop {
         // Block for the first event, then drain up to BATCH_MAX or
@@ -456,7 +509,18 @@ fn run_shipper(
             manifest_ok = push_manifest(MANIFEST_ATTEMPTS) == ManifestPush::Accepted;
             manifest_sent_at = Instant::now();
         }
+        let head = lost_head.load(Ordering::SeqCst);
         if batch.is_empty() {
+            // Numbers were dropped and no batch has told the relay: send
+            // the head alone. A relay that never learns of them keeps its
+            // connections open without the changes.
+            let due = head_sent_at.is_none_or(|at| at.elapsed() >= HEAD_RETRY);
+            if manifest_ok && head > head_sent && due {
+                head_sent_at = Some(Instant::now());
+                if signed_post(&agent, &cfg, "push", &push_body(&[], head)).is_ok() {
+                    head_sent = head;
+                }
+            }
             continue;
         }
         if !manifest_ok {
@@ -465,18 +529,14 @@ fn run_shipper(
                 batch.len()
             );
             failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            lost_head.fetch_max(max_seq(&batch), Ordering::SeqCst);
             batch.clear();
             continue;
         }
         // `app` inside the signed body binds this push to its target
         // app: the DO rejects it if the routed `?app=` differs, so a
         // captured signed push can't be replayed to another app's DO.
-        let body = serde_json::json!({
-            "app": cfg.app,
-            "manifest_digest": manifest_digest,
-            "events": batch,
-        })
-        .to_string();
+        let body = push_body(&batch, head);
         let mut ok = false;
         for attempt in 0..2u32 {
             match signed_post(&agent, &cfg, "push", &body) {
@@ -508,11 +568,17 @@ fn run_shipper(
         }
         if ok {
             pushed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            head_sent = head_sent.max(head);
         } else {
             failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            lost_head.fetch_max(max_seq(&batch), Ordering::SeqCst);
         }
         batch.clear();
     }
+}
+
+fn max_seq(events: &[ChangeEvent]) -> u64 {
+    events.iter().map(|e| e.seq).max().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -811,6 +877,99 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
+    }
+
+    fn numbered_event(seq: u64) -> ChangeEvent {
+        ChangeEvent {
+            seq,
+            ..customer_event("123-45-6789")
+        }
+    }
+
+    /// The next push request's body, skipping manifest refreshes. Fails
+    /// after 5 seconds.
+    fn next_push(rx: &std::sync::mpsc::Receiver<(String, String)>) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (line, body) = rx.recv_timeout(left).expect("the relay received no push");
+            if line.contains("/sync/push") {
+                return serde_json::from_str(&body).unwrap();
+            }
+        }
+    }
+
+    /// A batch the relay refuses twice is reported as `head` with no later
+    /// change to carry it: the relay can end its connections.
+    #[test]
+    fn a_dropped_last_batch_is_reported_to_the_relay() {
+        static PUSHES: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/push") && PUSHES.fetch_add(1, Ordering::SeqCst) < 2 {
+                503
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "lost-batch".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"lost-batch"}}"#.into(), |_| {
+                Ok(())
+            });
+        sink.set_log_epoch(None);
+        sink.push(&numbered_event(7));
+        for _ in 0..2 {
+            let body = next_push(&captured);
+            assert_eq!(body["events"][0]["seq"], 7);
+            assert_eq!(body["head"], 0);
+        }
+        let body = next_push(&captured);
+        assert_eq!(body["events"], serde_json::json!([]));
+        assert_eq!(body["head"], 7);
+        // Accepted: not sent again.
+        assert!(captured
+            .recv_timeout(Duration::from_millis(400))
+            .map_or(true, |(line, _)| !line.contains("/sync/push")));
+    }
+
+    /// An event the full queue refused is reported in the next batch.
+    #[test]
+    fn a_dropped_event_is_reported_in_the_next_batch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |_| 200);
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "dropped-event".into(),
+        };
+        let sink = SyncRelaySink::start(
+            cfg,
+            r#"{"manifest":{"name":"dropped-event"}}"#.into(),
+            |e| {
+                if e.seq == 4 {
+                    Err(pylon_http::DataError {
+                        code: "SEAL".into(),
+                        message: "no key".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        sink.set_log_epoch(Some("epoch-1"));
+        sink.push(&numbered_event(4));
+        sink.push(&numbered_event(5));
+        let body = next_push(&captured);
+        assert_eq!(body["events"][0]["seq"], 5);
+        assert_eq!(body["head"], 4);
+        assert_eq!(body["log_epoch"], "epoch-1");
     }
 
     /// An event that cannot be sealed is not sent.

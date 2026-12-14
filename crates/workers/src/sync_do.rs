@@ -81,6 +81,13 @@ const DISABLED_KEY: &str = "off";
 const RING_FLOOR_KEY: &str = "ring_floor";
 /// [`DeliveryOrder::through`]. Absent: events go out as they arrive.
 const THROUGH_KEY: &str = "through";
+/// [`DeliveryOrder::expected`].
+const EXPECTED_KEY: &str = "expected";
+/// [`DeliveryOrder::deadline`], in milliseconds since the epoch.
+const DEADLINE_KEY: &str = "deadline";
+/// The `log_epoch` of the last push: the server's change log restarted its
+/// numbers when it changes. Absent for a durable log.
+const LOG_EPOCH_KEY: &str = "log_epoch";
 
 #[durable_object]
 pub struct PylonSync {
@@ -93,6 +100,8 @@ pub struct PylonSync {
     ring: RefCell<EventRing>,
     /// Live delivery order. Its held events are stored under `p:{seq}`.
     order: RefCell<DeliveryOrder>,
+    /// See [`LOG_EPOCH_KEY`].
+    log_epoch: RefCell<Option<String>>,
     cluster_ring: RefCell<ClusterRing>,
     /// Per-connection verified claims, keyed by the connection id
     /// carried in the socket's hibernation tag (`c:<id>`). Mirrored in
@@ -116,6 +125,7 @@ impl DurableObject for PylonSync {
             filter: RefCell::new(None),
             ring: RefCell::new(EventRing::default()),
             order: RefCell::new(DeliveryOrder::default()),
+            log_epoch: RefCell::new(None),
             cluster_ring: RefCell::new(ClusterRing::default()),
             conns: RefCell::new(HashMap::new()),
             conn_counter: RefCell::new(0),
@@ -270,6 +280,9 @@ impl PylonSync {
         let map = storage.list().await?;
         let ring_floor: RefCell<u64> = RefCell::new(0);
         let through: RefCell<Option<u64>> = RefCell::new(None);
+        let expected: RefCell<u64> = RefCell::new(0);
+        let deadline: RefCell<Option<u64>> = RefCell::new(None);
+        let log_epoch: RefCell<Option<String>> = RefCell::new(None);
         let held: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let events: RefCell<Vec<ChangeEvent>> = RefCell::new(Vec::new());
         let cluster_frames: RefCell<Vec<RelayFrame>> = RefCell::new(Vec::new());
@@ -285,6 +298,18 @@ impl PylonSync {
             } else if key_str == THROUGH_KEY {
                 if let Ok(seq) = serde_wasm_bindgen::from_value::<u64>(value) {
                     *through.borrow_mut() = Some(seq);
+                }
+            } else if key_str == EXPECTED_KEY {
+                if let Ok(seq) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *expected.borrow_mut() = seq;
+                }
+            } else if key_str == DEADLINE_KEY {
+                if let Ok(ms) = serde_wasm_bindgen::from_value::<u64>(value) {
+                    *deadline.borrow_mut() = Some(ms);
+                }
+            } else if key_str == LOG_EPOCH_KEY {
+                if let Ok(epoch) = serde_wasm_bindgen::from_value::<String>(value) {
+                    *log_epoch.borrow_mut() = Some(epoch);
                 }
             } else if parse_pending_key(&key_str).is_some() {
                 if let Ok(s) = serde_wasm_bindgen::from_value::<String>(value) {
@@ -313,7 +338,13 @@ impl PylonSync {
             }
         });
         *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
-        *self.order.borrow_mut() = DeliveryOrder::hydrate(through.into_inner(), held.into_inner());
+        *self.order.borrow_mut() = DeliveryOrder::hydrate(
+            through.into_inner(),
+            held.into_inner(),
+            expected.into_inner(),
+            deadline.into_inner(),
+        );
+        *self.log_epoch.borrow_mut() = log_epoch.into_inner();
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
             let mut conn_map = self.conns.borrow_mut();
@@ -553,6 +584,13 @@ impl PylonSync {
             /// on releases before it was added send none.
             #[serde(default)]
             manifest_digest: Option<String>,
+            /// The sender's change-log epoch; `None` for a durable log.
+            #[serde(default)]
+            log_epoch: Option<String>,
+            /// Every number up to this one exists; the sender dropped some
+            /// of them. 0: none dropped.
+            #[serde(default)]
+            head: u64,
             events: Vec<ChangeEvent>,
         }
         let push: Push = match serde_json::from_str(&body) {
@@ -576,11 +614,27 @@ impl PylonSync {
             }
         }
 
+        let mut storage = self.state.storage();
+        // The server's log restarted its numbers: the order, the ring and
+        // the connections are all for the old numbers.
+        if push.log_epoch != *self.log_epoch.borrow() {
+            self.stop_order().await?;
+            self.end_client_sockets("the server's change log restarted its numbers");
+            if let Some(epoch) = push.log_epoch.as_deref() {
+                storage.put(LOG_EPOCH_KEY, epoch).await?;
+            } else {
+                storage.delete(LOG_EPOCH_KEY).await?;
+            }
+            *self.log_epoch.borrow_mut() = push.log_epoch.clone();
+        }
+
         let events: Vec<ChangeEvent> = push.events.into_iter().filter(|e| e.seq > 0).collect();
         // The first batch starts ordered delivery. The connections opened
         // before it were told the order is not kept: end them.
         if !self.order.borrow().is_ordered() {
-            if let Some(first) = events.iter().map(|e| e.seq).min() {
+            let first = events.iter().map(|e| e.seq).min();
+            let first = first.or((push.head > 0).then(|| push.head + 1));
+            if let Some(first) = first {
                 self.start_order(first).await?;
             }
         }
@@ -588,7 +642,6 @@ impl PylonSync {
             return Response::from_json(&serde_json::json!({ "accepted": 0, "delivered": 0 }));
         }
         let mut accepted = 0usize;
-        let mut storage = self.state.storage();
         for ev in events {
             let seq = ev.seq;
             let json = serde_json::to_string(&ev).ok();
@@ -602,7 +655,11 @@ impl PylonSync {
                 storage.put(&pending_key(seq), json).await?;
             }
         }
-        if accepted > 0 {
+        let raised = self.order.borrow_mut().expect(push.head);
+        if raised {
+            storage.put(EXPECTED_KEY, push.head).await?;
+        }
+        if accepted > 0 || raised {
             // Fires if this request ends before `release_held` sets it.
             storage
                 .set_alarm(crate::relay_core::GAP_GRACE_MS as i64)
@@ -646,6 +703,8 @@ impl PylonSync {
         let dropped = self.order.borrow_mut().stop();
         let mut storage = self.state.storage();
         storage.delete(THROUGH_KEY).await?;
+        storage.delete(EXPECTED_KEY).await?;
+        storage.delete(DEADLINE_KEY).await?;
         for seq in dropped {
             storage.delete(&pending_key(seq)).await?;
         }
@@ -672,13 +731,12 @@ impl PylonSync {
                     storage.put(&event_key(ev.seq), json).await?;
                 }
             }
-            storage.delete(&pending_key(ev.seq)).await?;
         }
         for seq in evicted {
             storage.delete(&event_key(seq)).await?;
         }
         let through = self.order.borrow().through();
-        if let Some(dropped) = released.dropped {
+        if released.dropped.is_some() {
             self.end_client_sockets("a change did not reach the relay");
             let through = through.unwrap_or_default();
             let cleared = self.ring.borrow_mut().reset(through);
@@ -686,14 +744,23 @@ impl PylonSync {
             for seq in cleared {
                 storage.delete(&event_key(seq)).await?;
             }
-            for seq in dropped {
-                storage.delete(&pending_key(seq)).await?;
-            }
         }
+        // `through` and the deadline are stored before the held events
+        // are deleted. A restart in between restores `through`, and
+        // `hydrate` discards the held events at or below it.
         if let Some(through) = through {
             storage.put(THROUGH_KEY, through).await?;
         }
         let deadline = self.order.borrow().deadline();
+        if let Some(deadline) = deadline {
+            storage.put(DEADLINE_KEY, deadline).await?;
+        } else {
+            storage.delete(DEADLINE_KEY).await?;
+        }
+        let done = released.events.iter().map(|e| e.seq);
+        for seq in done.chain(released.dropped.into_iter().flatten()) {
+            storage.delete(&pending_key(seq)).await?;
+        }
         match deadline {
             Some(deadline) => {
                 let wait = deadline.saturating_sub(now_ms).max(1);

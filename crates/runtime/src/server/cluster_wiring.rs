@@ -85,15 +85,22 @@ pub(crate) fn build_persistent_change_log(
     // when PYLON_SYNC_RELAY_URL + _SECRET are set, every
     // locally-committed event also ships to the relay. Dual-write —
     // the machine's own WS/SSE fan-out is untouched.
+    let mut shipping = None;
     if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&runtime.manifest().name) {
         let sink: Arc<dyn pylon_sync::ChangeLogSink> = match start_relay(runtime, cfg) {
-            RelayStart::Shipping(sink) => sink,
+            RelayStart::Shipping(sink) => {
+                shipping = Some(Arc::clone(&sink));
+                sink
+            }
             RelayStart::Disabled(disabler) => disabler,
         };
         change_log_builder = change_log_builder.with_sink(sink);
     }
 
     let change_log = Arc::new(change_log_builder);
+    if let Some(sink) = shipping {
+        sink.set_log_epoch(change_log.log_epoch());
+    }
 
     // One insert event per row of every entity the log has never seen, so
     // a pull from 0 reconstructs current state: a new entity in the
