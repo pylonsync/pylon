@@ -413,23 +413,29 @@ fn a_new_epoch_with_no_changes_clears_the_old_events() {
     assert!(r.seqs.is_empty(), "{r:?}");
 }
 
-/// A run the relay never saw, but older than the current one (its first
-/// push failed and was retried late), is refused: it cannot replace the
-/// newer run.
+/// A clock moved back at boot gives the new run an epoch that sorts
+/// before the old one. The new run is still accepted.
 #[test]
-fn the_relay_refuses_an_older_run_it_never_saw() {
+fn a_new_run_with_an_earlier_boot_time_is_accepted() {
     let Some(relay) = relay() else {
         eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
         return;
     };
     let digest = relay.send_manifest("1");
-    let newer = "ep_0000000000000200_1";
-    let older = "ep_0000000000000100_1";
-    assert_eq!(relay.push_from(&digest, &[1], 0, Some(newer)), 200);
-    assert_eq!(relay.push_from(&digest, &[1], 0, Some(older)), 410);
+    assert_eq!(
+        relay.push_from(&digest, &[1], 0, Some("ep_0000000000000200_1")),
+        200
+    );
+    assert_eq!(
+        relay.push_from(&digest, &[1], 0, Some("ep_0000000000000100_1")),
+        200
+    );
     let mut client = relay.connect();
     assert!(ordered(&client.ready()));
-    assert_eq!(relay.push_from(&digest, &[2], 0, Some(newer)), 200);
+    assert_eq!(
+        relay.push_from(&digest, &[2], 0, Some("ep_0000000000000100_1")),
+        200
+    );
     assert_eq!(client.read_for(SHORT).seqs, vec![2]);
 }
 

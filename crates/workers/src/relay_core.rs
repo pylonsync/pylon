@@ -476,27 +476,6 @@ impl DeliveryOrder {
     }
 }
 
-/// When the change-log epoch `epoch` started, in nanoseconds since the Unix
-/// epoch: the native format is `ep_{nanos:016x}_{counter:x}`. `None` for
-/// another format.
-pub fn epoch_started(epoch: &str) -> Option<u64> {
-    let rest = epoch.strip_prefix("ep_")?;
-    let (nanos, counter) = rest.split_once('_')?;
-    if nanos.len() != 16 || counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u64::from_str_radix(nanos, 16).ok()
-}
-
-/// Whether a push from `pushed` comes from a run older than `current`: both
-/// carry a start time and `pushed` started first.
-pub fn epoch_is_older(pushed: &str, current: &str) -> bool {
-    match (epoch_started(pushed), epoch_started(current)) {
-        (Some(pushed), Some(current)) => pushed < current,
-        _ => false,
-    }
-}
-
 /// Storage key for an event held behind a missing number.
 pub fn pending_key(seq: u64) -> String {
     format!("p:{seq:020}")
@@ -1119,26 +1098,6 @@ mod tests {
         assert!(order.expect(9));
         order.stop();
         assert_eq!(order.expected(), 0);
-    }
-
-    #[test]
-    fn epochs_order_by_their_start_time() {
-        assert_eq!(epoch_started("ep_00000000000000ff_1"), Some(255));
-        assert_eq!(epoch_started("ep_ff_1"), None, "16 digits");
-        assert_eq!(epoch_started("ep_00000000000000ff_"), None);
-        assert_eq!(epoch_started("boot-a"), None);
-        assert!(epoch_is_older(
-            "ep_0000000000000001_9",
-            "ep_0000000000000002_1"
-        ));
-        assert!(!epoch_is_older(
-            "ep_0000000000000002_1",
-            "ep_0000000000000001_9"
-        ));
-        assert!(
-            !epoch_is_older("boot-a", "ep_0000000000000002_1"),
-            "unknown format"
-        );
     }
 
     #[test]

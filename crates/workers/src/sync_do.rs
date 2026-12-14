@@ -59,8 +59,8 @@ use worker::{
 };
 
 use crate::relay_core::{
-    cluster_event_key, epoch_is_older, event_key, parse_cluster_event_key, parse_event_key,
-    parse_pending_key, pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
+    cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, parse_pending_key,
+    pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
     CLUSTER_RING_CAPACITY, RING_CAPACITY,
 };
 use pylon_auth::relay_blob::RelayAuthClaims;
@@ -632,15 +632,13 @@ impl PylonSync {
         if push.app != app {
             return Response::error("push app mismatch", 403);
         }
-        // A run older than the current one: a stopped server's last
-        // batches, or a retry that a newer run overtook. Refused before the
-        // manifest checks, so its server does not send its manifest again.
+        // A run that a newer one replaced: a stopped server's last batches.
+        // Refused before the manifest checks, so its server does not send
+        // its manifest again. Only replacements the DO saw count: epoch
+        // strings carry a boot time, but a clock moved back at boot would
+        // make a new run look older and refuse it for good.
         if let Some(epoch) = push.log_epoch.as_deref() {
-            let current = self.log_epoch.borrow();
-            let older = current
-                .as_deref()
-                .is_some_and(|current| epoch_is_older(epoch, current));
-            if older || self.retired_epochs.borrow().iter().any(|e| e == epoch) {
+            if self.retired_epochs.borrow().iter().any(|e| e == epoch) {
                 return Response::error("a newer change-log epoch replaced this one", 410);
             }
         }
