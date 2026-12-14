@@ -367,7 +367,7 @@ Queue times are valid within ±2^52 ms (about 142,000 years from 1970). A read g
 
 ## Live delivery
 
-The Swift engine reads `sync-ready` the same way as the TypeScript engine (see [Sync engine](/clients/sync)). On a connection whose `sync-ready` carries `ordered: 1`, a change that skips numbers applies at once. Without it, the engine pulls once. While connected, the engine pulls every `liveCatchUpInterval` to 1.5 times that, in seconds (default 60). A reconcile read that fails with no response, 408, 429 or a 5xx is retried with backoff; another failure is not.
+The Swift engine reads `sync-ready` the same way as the TypeScript engine (see [Sync engine](/clients/sync)). On a connection whose `sync-ready` carries `ordered: 1`, a change that skips numbers applies at once. Without it, the engine pulls once. While connected, the engine pulls every `liveCatchUpInterval` to 1.5 times that, in seconds (default 60; 0 turns it off). A reconcile read that fails with no response, 408, 429 or a 5xx is retried with backoff; another failure is not.
 
 ## Background and foreground
 

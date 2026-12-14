@@ -169,3 +169,91 @@ test("a reconcile that failed waits in the background and retries in the foregro
   expect(reads()).toBe(2);
   expect(env.engine.store.get("Doc", "d1")).toBeTruthy();
 });
+
+/** Hold the engine's operation queue until the returned function runs. */
+function blockQueue(e: TestEnv): () => void {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const queue = (e.engine as unknown as { opQueue: { enqueue(key: string, fn: () => Promise<unknown>): Promise<unknown> } })
+    .opQueue;
+  void queue.enqueue(`test-block:${Math.random()}`, () => gate);
+  return release;
+}
+
+test("a reconcile whose response does not parse is not retried", async () => {
+  env = await connected({ ordered: true });
+  let reads = 0;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/entities/Doc/cursor")) {
+      reads += 1;
+      return Promise.resolve(new Response("not json", { status: 200 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  restoreFetch = () => {
+    globalThis.fetch = inner;
+  };
+  await env.engine.reconcile(["Doc"]);
+  await env.flush(1_400);
+  expect(reads).toBe(1);
+});
+
+test("a 400 clears a pending retry, and a sweep with a 400 does not match the server", async () => {
+  env = await connected({ ordered: true });
+  const internals = env.engine as unknown as { matchedServerAt: number };
+  // 503, then 400 from the explicit reconcile: the retry of the 503 does
+  // not run.
+  const reads = failListReads("Note", 503, 1);
+  await env.engine.reconcile(["Note"]);
+  restoreFetch?.();
+  const after400 = failListReads("Note", 400, 5);
+  await env.engine.reconcile(["Note"]);
+  await env.flush(1_400);
+  expect(reads()).toBe(1);
+  expect(after400()).toBe(1);
+  // A Note row, so the full sweep reads Note (and gets a 400).
+  env.server.insert("Note", { id: "n1", ownerId: "u1" });
+  await env.flush(50);
+  expect(env.engine.store.get("Note", "n1")).toBeTruthy();
+  const matchedBefore = internals.matchedServerAt;
+  await env.engine.reconcile();
+  expect(after400()).toBe(2);
+  expect(internals.matchedServerAt).toBe(matchedBefore);
+});
+
+test("a reconcile retry that waited in the queue does not run in the background", async () => {
+  env = await connected({ ordered: true });
+  const reads = failListReads("Doc", 503, 1);
+  await env.engine.reconcile(["Doc"]);
+  const release = blockQueue(env);
+  // The retry (250 ms) queues behind the block.
+  await env.flush(400);
+  const background = env.engine.enterBackground();
+  release();
+  await background;
+  await env.flush(600);
+  expect(reads()).toBe(1);
+  await env.engine.enterForeground();
+  await env.flush(600);
+  expect(reads()).toBe(2);
+});
+
+test("a periodic pull that waited in the queue does not run after stop", async () => {
+  env = await connected({ ordered: true, liveCatchUpIntervalMs: 30 });
+  const pulls = countPulls();
+  const release = blockQueue(env);
+  await env.flush(80);
+  env.engine.stop();
+  release();
+  await env.flush(100);
+  expect(pulls()).toBe(0);
+});
+
+test("an interval of 0 turns the periodic pull off", async () => {
+  env = await connected({ ordered: true, liveCatchUpIntervalMs: 0 });
+  const pulls = countPulls();
+  await env.flush(150);
+  expect(pulls()).toBe(0);
+});

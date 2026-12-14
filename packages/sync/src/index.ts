@@ -250,7 +250,8 @@ export interface SyncEngineConfig {
    * While a WebSocket or SSE connection is open, the leader pulls once
    * every interval to 1.5 times the interval (random). A pull catches a
    * change that never reached the connection and had no later change
-   * after it. Default 60000 (60 to 90 seconds).
+   * after it. Default 60000 (60 to 90 seconds). 0, a negative number or
+   * `Infinity` turns it off; values above about 16 days are capped.
    */
   liveCatchUpIntervalMs?: number;
   /**
@@ -362,15 +363,33 @@ export interface SyncEngineConfig {
 interface ReconcileOutcome {
   /** Reconciled: the replica matches the server for these. */
   done: string[];
-  /** Not reconciled: the fetch failed, or a newer change raced it. */
+  /** Not reconciled, and retried: the fetch failed with no response, 408,
+   *  429 or a 5xx, or a newer change raced it. */
   skipped: string[];
+  /** Not reconciled, and not retried: the fetch failed in a way it would
+   *  fail again (a 400, a response that does not parse). */
+  failed: string[];
   /** The pending-request sequence when the pass began fetching. Callers
    *  that share the pass clear only requests at or below it. */
   startedAt: number;
 }
 
-/** No response, 408, 429 or a 5xx. Parity with the Swift engine. */
-function isRetryableFetchStatus(status: number | undefined): boolean {
+/** The largest delay `setTimeout` takes, divided by the 1.5 jitter factor. */
+const LIVE_CATCH_UP_MAX_MS = Math.floor(2_147_483_647 / 1.5);
+
+/** `liveCatchUpIntervalMs`, defaulted and capped. `null`: off (zero, a
+ *  negative number, or not a finite number). */
+function liveCatchUpBaseMs(configured: number | undefined): number | null {
+  const base = configured ?? 60_000;
+  if (!Number.isFinite(base) || base <= 0) return null;
+  return Math.min(base, LIVE_CATCH_UP_MAX_MS);
+}
+
+/** No response, 408, 429 or a 5xx. A response that does not parse is not
+ *  retried. Parity with the Swift engine. */
+function isRetryableFetchError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return false;
+  const status = (err as { status?: number } | null)?.status;
   return status === undefined || status === 408 || status === 429 || status >= 500;
 }
 
@@ -2921,12 +2940,20 @@ export class SyncEngine {
    *  connection `generation` is open. */
   private scheduleLiveCatchUp(generation: number): void {
     if (this.liveCatchUpTimer !== null) clearTimeout(this.liveCatchUpTimer);
-    const base = this.config.liveCatchUpIntervalMs ?? 60_000;
+    this.liveCatchUpTimer = null;
+    const base = liveCatchUpBaseMs(this.config.liveCatchUpIntervalMs);
+    if (base === null) return;
+    const current = () => generation === this.connectionGeneration && this.running && !this.suspended;
     this.liveCatchUpTimer = setTimeout(() => {
       this.liveCatchUpTimer = null;
-      if (generation !== this.connectionGeneration || !this.running || this.suspended) return;
-      // pull() joins a pull in flight; a follower's pull is the leader's.
-      void this.pull().catch(() => {});
+      if (!current()) return;
+      // Its own queue entry: a caller's `pull()` does not join it, so the
+      // check below can skip it. A follower's pullInner is a no-op.
+      void this.opQueue
+        .enqueue("live-catch-up", async () => {
+          if (current()) await this.pullInner();
+        })
+        .catch(() => {});
       this.scheduleLiveCatchUp(generation);
     }, base + Math.random() * base * 0.5);
   }
@@ -3896,7 +3923,7 @@ export class SyncEngine {
    *  the last one. */
   private async reconcileAndRetrySkips(entities: string[] | undefined, force: boolean): Promise<void> {
     const epoch = this.pendingReconcileEpoch;
-    const { done, skipped, startedAt } = await this.reconcileReportingSkips(entities, force);
+    const { done, skipped, failed, startedAt } = await this.reconcileReportingSkips(entities, force);
     // stop() or resetReplica() ran meanwhile: leave pending work alone.
     if (epoch !== this.pendingReconcileEpoch) return;
     // An entity skipped because its fetch failed or raced a newer change
@@ -3905,7 +3932,8 @@ export class SyncEngine {
     // stays missing until the next focus or reconnect.
     // Clear only requests this pass covers: one made after it started (a
     // hint during the fetch) may name rows its response does not hold.
-    for (const e of done) {
+    // A permanent failure clears them too: a retry would fail again.
+    for (const e of [...done, ...failed]) {
       const requestedAt = this.pendingReconcile.get(e);
       if (requestedAt !== undefined && requestedAt <= startedAt) this.pendingReconcile.delete(e);
     }
@@ -3972,9 +4000,18 @@ export class SyncEngine {
       // ran while it waited.
       const result = await this.opQueue.enqueue(`reconcile-pending:${epoch}:${Date.now()}`, async () => {
         if (epoch !== this.pendingReconcileEpoch || !this.running) return null;
+        // The app went to the background while this waited.
+        if (this.suspended) return "suspended" as const;
         return this.reconcileInner(entities);
       });
       if (result === null) return;
+      if (result === "suspended") {
+        // `enterForeground` runs them.
+        for (const e of entities) {
+          if (!this.pendingReconcile.has(e)) this.pendingReconcile.set(e, ++this.pendingReconcileSeq);
+        }
+        return;
+      }
       skipped = result.skipped;
     } catch {
       skipped = entities;
@@ -4013,7 +4050,7 @@ export class SyncEngine {
     const minIntervalMs = this.config.reconcileMinIntervalMs ?? 2_000;
     const now = Date.now();
     if (entities === undefined && !force && now - this.lastReconcileAt < minIntervalMs) {
-      return { done: [], skipped: [], startedAt: this.pendingReconcileSeq };
+      return { done: [], skipped: [], failed: [], startedAt: this.pendingReconcileSeq };
     }
     // Reconcile waits behind any in-flight pull / refresh / push so it
     // can't apply rows captured under a stale session.
@@ -4039,7 +4076,7 @@ export class SyncEngine {
     }
     const batch: { entities: Set<string>; promise: Promise<ReconcileOutcome> } = {
       entities: new Set(entities),
-      promise: Promise.resolve({ done: [], skipped: [], startedAt: this.pendingReconcileSeq }),
+      promise: Promise.resolve({ done: [], skipped: [], failed: [], startedAt: this.pendingReconcileSeq }),
     };
     this.scopedReconcileBatch = batch;
     this.scopedReconcileSeq += 1;
@@ -4077,7 +4114,7 @@ export class SyncEngine {
     const startedAt = this.pendingReconcileSeq;
     // Same reasoning as pullInner: the leader reconciles, broadcasts
     // results, and follower replicas converge via the channel.
-    if (!this.isMultiTabLeader) return { done: [], skipped: [], startedAt };
+    if (!this.isMultiTabLeader) return { done: [], skipped: [], failed: [], startedAt };
     // Sweep entities with local rows PLUS entities the app has observed
     // via useQuery (even when empty locally). Without the observed set,
     // a server row in a never-cached entity is never reconciled and
@@ -4085,8 +4122,9 @@ export class SyncEngine {
     const names =
       entities ??
       [...new Set([...this.store.entityNames(), ...this.observedEntities])];
-    if (names.length === 0) return { done: [], skipped: [], startedAt };
+    if (names.length === 0) return { done: [], skipped: [], failed: [], startedAt };
     const skipped: string[] = [];
+    const failed: string[] = [];
     const done: string[] = [];
     // Tombstone seq for any local row the server doesn't return. Using
     // the current cursor means future inserts (which have higher seqs)
@@ -4144,7 +4182,8 @@ export class SyncEngine {
         }
         // Not reconciled (offline, 408, 429, a 5xx): reported, so a server
         // hint stays pending and retries. Another failure would fail again.
-        if (isRetryableFetchStatus(status)) skipped.push(entity);
+        if (isRetryableFetchError(err)) skipped.push(entity);
+        else failed.push(entity);
         return;
       }
       // Successful fetch — the entity is readable, so any prior 403 streak
@@ -4213,8 +4252,8 @@ export class SyncEngine {
     );
     // A full sweep that reconciled every entity matched the replica to the
     // server (see autoReconcileDue).
-    if (entities === undefined && skipped.length === 0) this.markMatchedServer();
-    return { done, skipped, startedAt };
+    if (entities === undefined && skipped.length === 0 && failed.length === 0) this.markMatchedServer();
+    return { done, skipped, failed, startedAt };
   }
 
   /** Fetch every row for an entity. Uses cursor pagination so big tables

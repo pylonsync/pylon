@@ -47,7 +47,9 @@ public struct SyncEngineConfig: Sendable {
     /// While a live connection is open, pull every `liveCatchUpInterval`
     /// to 1.5 times that, in seconds. The pull reads a change the server
     /// committed but the connection lost, when no later change shows the
-    /// gap. Default 60. Parity with the TS engine's `liveCatchUpIntervalMs`.
+    /// gap. Default 60. 0, a negative number or `.infinity` turns it off;
+    /// values above about 16 days are capped. Parity with the TS engine's
+    /// `liveCatchUpIntervalMs`.
     public var liveCatchUpInterval: TimeInterval
 
     public enum TransportType: String, Sendable {
@@ -996,7 +998,9 @@ public actor SyncEngine {
 
     private func retryFailedReconcile() async {
         reconcileRetryTask = nil
-        guard isLive, !failedReconcile.isEmpty else { return }
+        // A sweep in flight schedules the retry when it ends; joining it
+        // would fetch after it even if the app went to the background.
+        guard isLive, !failedReconcile.isEmpty, !reconcileInFlight else { return }
         await reconcile(Array(failedReconcile))
     }
 
@@ -1818,20 +1822,36 @@ public actor SyncEngine {
     /// connection `generation` is open.
     private func scheduleLiveCatchUp(generation: UInt64) {
         liveCatchUpTask?.cancel()
-        let base = config.liveCatchUpInterval
+        liveCatchUpTask = nil
+        guard let base = Self.liveCatchUpBase(config.liveCatchUpInterval) else { return }
         liveCatchUpTask = Task { [weak self] in
             while true {
                 let wait = base + Double.random(in: 0...(base * 0.5))
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 guard !Task.isCancelled, let self,
-                      await self.liveCatchUpIsCurrent(generation) else { return }
-                await self.pull()
+                      await self.runLiveCatchUp(generation) else { return }
             }
         }
     }
 
-    private func liveCatchUpIsCurrent(_ generation: UInt64) -> Bool {
-        connectionIsCurrent(generation) && !suspended
+    /// Pull if the connection `generation` is still open and the app is in
+    /// the foreground. The check and the pull's start run in one actor
+    /// turn. Returns false when the connection is gone.
+    private func runLiveCatchUp(_ generation: UInt64) async -> Bool {
+        guard connectionIsCurrent(generation), !suspended else { return false }
+        await pull()
+        return true
+    }
+
+    /// The largest `liveCatchUpInterval`, in seconds (about 16 days), so
+    /// the delay with jitter fits in nanoseconds. Parity with the TS cap.
+    private static let liveCatchUpMaxSeconds: TimeInterval = 1_431_655
+
+    /// `liveCatchUpInterval`, capped. `nil`: off (zero, negative, or not a
+    /// finite number). Parity with the TS engine.
+    private static func liveCatchUpBase(_ configured: TimeInterval) -> TimeInterval? {
+        guard configured.isFinite, configured > 0 else { return nil }
+        return min(configured, liveCatchUpMaxSeconds)
     }
 
     /// A live change skipped a number on a connection that does not keep

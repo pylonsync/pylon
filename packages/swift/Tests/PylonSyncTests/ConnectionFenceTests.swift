@@ -472,6 +472,44 @@ final class ConnectionFenceTests: XCTestCase {
         XCTAssertEqual(after, before)
     }
 
+    /// 0 and a negative interval turn the periodic pull off (a negative
+    /// one used to crash on the jitter range).
+    func testAnIntervalOfZeroOrLessTurnsThePeriodicPullOff() async throws {
+        for interval in [0.0, -1.0] {
+            let server = LogServer()
+            let sockets = Sockets()
+            let engine = try await connected(
+                server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#, liveCatchUp: interval)
+            let before = await server.pulls
+            try await settle(150)
+            let after = await server.pulls
+            XCTAssertEqual(after, before, "interval \(interval)")
+            await engine.stop()
+        }
+    }
+
+    /// A retry that comes due while another sweep runs does not join it:
+    /// joined, it would fetch after that sweep, in the background.
+    func testARetryDoesNotJoinASweepInFlight() async throws {
+        let server = LogServer()
+        let engine = try await startedEngine(server, Sockets())
+        await server.setFailNextList()
+        let before = await server.listReads
+        await engine.reconcile(["Todo"])
+        await server.gateList()
+        let sweep = Task { await engine.reconcile(["Todo"]) }
+        try await waitUntil("the gated read") { await server.listReads == before + 2 }
+        // The retry (250 ms) comes due while the sweep waits.
+        try await settle(400)
+        await engine.enterBackground()
+        await server.openList()
+        await sweep.value
+        try await settle(400)
+        let after = await server.listReads
+        XCTAssertEqual(after, before + 2)
+        await engine.stop()
+    }
+
     func testAServerWithoutSyncReadyStillSyncsAfterTheWait() async throws {
         let server = LogServer()
         let sockets = Sockets()
