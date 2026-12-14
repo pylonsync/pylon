@@ -1131,6 +1131,18 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("a restored write without a queue time keeps its place in the batch", () => {
+    const store = new LocalStore();
+    store.applyPendingWrites(
+      [
+        { id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" } } },
+        { id: "op_d", change: { entity: "Note", row_id: "n1", kind: "delete" }, queuedAt: Date.now() - 60_000 },
+      ],
+      true,
+    );
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });

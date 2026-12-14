@@ -795,6 +795,13 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(kept.first, 100)
         XCTAssertEqual(kept, kept.sorted())
         XCTAssertLessThan(kept.last!, t.nextUp)
+        // Parity with "a long legacy run fitted below a timed entry keeps its
+        // place": 5,000 values do not fit in 1 ms at this magnitude.
+        let long = MutationQueue.fitBelow(
+            Array(repeating: t, count: 5000).enumerated().map { t + Double($0.offset) * 0.001 }, latest: nil, next: t)
+        XCTAssertLessThan(long.last!, t)
+        XCTAssertEqual(long, long.sorted())
+        XCTAssertEqual(Set(long).count, 5000)
     }
 
     /// Stored entries with equal times (saved that way by a build of this

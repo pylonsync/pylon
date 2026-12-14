@@ -225,13 +225,27 @@ public actor MutationQueue {
 
     /// The first `keep` of `stepped`, then the rest spread evenly below
     /// `next`; `nil` when the gap does not hold strictly increasing values.
+    /// With nothing before the run (no prefix, nothing stored before it),
+    /// the gap starts 1 ms below `next` and doubles until the run fits.
+    /// Mirrors the TS `spread`.
     private static func spread(_ stepped: [Double], keep: Int, latest: Double?, next: Double) -> [Double]? {
-        // With nothing stored before the run, the spread starts 1 ms below
-        // `next`.
-        let from = keep > 0 ? stepped[keep - 1] : (latest ?? next - 1)
+        if keep == 0, latest == nil {
+            var width = 1.0
+            while true {
+                let from = max(0, next - width)
+                let out = spreadFrom(stepped, keep: 0, from: from, above: -.infinity, next: next)
+                if out != nil || from == 0 { return out }
+                width *= 2
+            }
+        }
+        let from = keep > 0 ? stepped[keep - 1] : latest!
+        return spreadFrom(stepped, keep: keep, from: from, above: from, next: next)
+    }
+
+    private static func spreadFrom(_ stepped: [Double], keep: Int, from: Double, above: Double, next: Double) -> [Double]? {
         let rest = stepped.count - keep
         var out = Array(stepped[..<keep])
-        var previous = keep > 0 ? from : (latest ?? -.infinity)
+        var previous = above
         for k in 1...rest {
             let t = from + (next - from) * Double(k) / Double(rest + 1)
             guard t > previous, t < next else { return nil }

@@ -1207,3 +1207,18 @@ test("a legacy entry fitted below a timed entry stays after an earlier live writ
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["live", "legacy", "timed"]);
 });
+
+test("a long legacy run fitted below a timed entry keeps its place", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  for (let i = 0; i < 5000; i++) {
+    const id = `l${String(i).padStart(5, "0")}`;
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: t });
+  }
+  disk.stored.set("timed", { id: "timed", change: change("timed"), status: "pending", queuedAt: t });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.at(-1)).toBe("timed");
+  expect(ids.slice(0, -1)).toEqual([...ids.slice(0, -1)].sort());
+});

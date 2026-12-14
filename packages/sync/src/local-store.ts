@@ -286,8 +286,8 @@ export class LocalStore {
 
   /**
    * Show a queued write over its row, in queue order (`queuedAt`, then
-   * the op id; without a queue time, now or after every queued write so
-   * far, whichever is later).
+   * the op id). Without a queue time it goes after every queued write so
+   * far, and a write that is not restored no earlier than now.
    * Applying the same op id again replaces the earlier copy.
    * `restored`: the write comes from the stored queue, so it was made
    * before the writes this store holds; it has no effect on a write
@@ -316,7 +316,7 @@ export class LocalStore {
       id,
       {
         opId: m.id,
-        at: m.queuedAt ?? Math.max(Date.now(), this.lastAt + 0.001),
+        at: m.queuedAt ?? (restored ? this.lastAt + 0.001 : Math.max(Date.now(), this.lastAt + 0.001)),
         kind,
         ...(data ? { data } : {}),
         queued: true,

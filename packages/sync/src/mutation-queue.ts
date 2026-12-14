@@ -1267,15 +1267,35 @@ function fitBelow(stepped: number[], latest: number | undefined, next: number): 
   return spread(stepped, lo, latest, next)!;
 }
 
-/** The first `keep` of `stepped`, then the rest spread evenly below
- *  `next`; null when the gap does not hold strictly increasing values. */
+/**
+ * The first `keep` of `stepped`, then the rest spread evenly below `next`;
+ * null when the gap does not hold strictly increasing values. With
+ * nothing before the run (no prefix, nothing stored before it), the gap
+ * starts 1 ms below `next` and doubles until the run fits, so the run
+ * stays after writes queued just before it.
+ */
 function spread(stepped: number[], keep: number, latest: number | undefined, next: number): number[] | null {
-  // With nothing stored before the run, the spread starts 1 ms below `next`,
-  // so the run stays after writes queued before it.
-  const from = keep > 0 ? stepped[keep - 1]! : (latest ?? next - 1);
+  if (keep === 0 && latest === undefined) {
+    for (let width = 1; ; width *= 2) {
+      const from = Math.max(0, next - width);
+      const out = spreadFrom(stepped, 0, from, -Infinity, next);
+      if (out || from === 0) return out;
+    }
+  }
+  const from = keep > 0 ? stepped[keep - 1]! : latest!;
+  return spreadFrom(stepped, keep, from, from, next);
+}
+
+function spreadFrom(
+  stepped: number[],
+  keep: number,
+  from: number,
+  above: number,
+  next: number,
+): number[] | null {
   const rest = stepped.length - keep;
   const out = stepped.slice(0, keep);
-  let previous = keep > 0 ? from : (latest ?? -Infinity);
+  let previous = above;
   for (let k = 1; k <= rest; k++) {
     const t = from + ((next - from) * k) / (rest + 1);
     if (!(t > previous) || !(t < next)) return null;
