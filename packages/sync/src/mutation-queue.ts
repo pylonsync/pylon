@@ -1202,16 +1202,20 @@ function newOpId(): string {
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
   const seen = new Set<string>();
   const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
-  // A stored time that is not a finite number counts as missing.
   const times = legacyTimes(
-    entries.map((m) => ({
-      at: Number.isFinite(m.queuedAt) ? m.queuedAt : undefined,
-      createdAt: Number.isFinite(m.createdAt) ? m.createdAt : undefined,
-    })),
+    entries.map((m) => ({ at: validTime(m.queuedAt), createdAt: validTime(m.createdAt) })),
   );
   return entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
+}
+
+/**
+ * A stored time the queue can order and advance: finite and within ±2^53
+ * ms. Any other value counts as missing.
+ */
+function validTime(at: number | undefined): number | undefined {
+  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= Number.MAX_SAFE_INTEGER ? at : undefined;
 }
 
 /**

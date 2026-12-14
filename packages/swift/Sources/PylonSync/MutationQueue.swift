@@ -164,6 +164,13 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
+    /// A stored time the queue can order and advance: finite and within
+    /// ±2^53 ms. Mirrors the TS `validTime`.
+    static func validTime(_ at: Double?) -> Double? {
+        guard let at, at.isFinite, at.magnitude <= 9_007_199_254_740_991 else { return nil }
+        return at
+    }
+
     /// 1 µs after `x`, or the next double when that does not change it.
     /// Mirrors the TS `advance`.
     static func advance(_ x: Double) -> Double {
@@ -252,14 +259,15 @@ public actor MutationQueue {
             if current == nil, dirty[m.id] != nil { continue }
             older.append(current ?? m)
         }
-        // One writer stores this queue. An entry stored without a finite
-        // time (by an older client) takes the latest time before it, so it
-        // ties with that entry. Sorting keeps the stored order for equal
-        // times, and equal times are then made distinct in that order: the
-        // store orders writes by time, then id.
-        var before: Double = 0
+        // One writer stores this queue. An entry stored without a valid time
+        // (by an older client, or out of range) takes the latest time before
+        // it, or the first stored time when none is before it, so it ties
+        // with a neighbour. Sorting keeps the stored order for equal times,
+        // and equal times are then made distinct in that order: the store
+        // orders writes by time, then id.
+        var before = older.lazy.compactMap { Self.validTime($0.queuedAt) }.first ?? 0
         for i in older.indices {
-            if let at = older[i].queuedAt, at.isFinite {
+            if let at = Self.validTime(older[i].queuedAt) {
                 before = max(before, at)
             } else {
                 older[i].queuedAt = before

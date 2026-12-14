@@ -1304,3 +1304,15 @@ test("queue times advance after a very large stored time", async () => {
   expect(queue.get(added)!.queuedAt!).toBeGreaterThan(2 ** 45);
   expect(queue.pending().map((m) => m.id)).toEqual(["big", added]);
 });
+
+test("a stored time out of range counts as missing", async () => {
+  const disk = mapStore();
+  disk.stored.set("huge", { id: "huge", change: change("huge"), status: "pending", queuedAt: Number.MAX_VALUE });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const a = queue.add({ ...change("a"), op_id: "a" });
+  const b = queue.add({ ...change("b"), op_id: "b" });
+  const times = queue.pending().map((m) => m.queuedAt!);
+  expect(times.every((t) => Number.isFinite(t))).toBe(true);
+  expect(queue.pending().map((m) => m.id)).toEqual(["huge", a, b]);
+});

@@ -551,8 +551,8 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(seen.ids, [id])
     }
 
-    /// Writes get increasing queue times; a stored entry without one gets
-    /// the latest time before it, made distinct after it.
+    /// Writes get increasing queue times; stored entries without one keep
+    /// their stored place with distinct times.
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -563,9 +563,11 @@ final class MutationQueueHydrateTests: XCTestCase {
         await queue.hydrate()
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
-        let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
-        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.001"])
         let all = await queue.pending()
+        XCTAssertEqual(all.map(\.id), ["legacy0", "timed", "legacy", a, b])
+        let times = all.map { $0.queuedAt! }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(times).count, times.count)
         let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
         XCTAssertGreaterThan(ta, 100)
         XCTAssertGreaterThan(tb, ta)
@@ -793,7 +795,7 @@ final class MutationQueueHydrateTests: XCTestCase {
     /// times, and get distinct, finite times in that order. Ids sort
     /// against stored order.
     func testStoredOrderSurvivesTiesAndMissingTimes() async throws {
-        for times: [Double?] in [[7, nil, 7], [nil, nil, 0], [nil, .nan, 5], [1_800_000_000_000, nil, nil, 1_800_000_000_000.001]] {
+        for times: [Double?] in [[7, nil, 7], [nil, nil, 0], [nil, .nan, 5], [nil, -1], [1_800_000_000_000, nil, nil, 1_800_000_000_000.001]] {
             let read = await readBack(times)
             let ids = read.map(\.id)
             XCTAssertEqual(ids, ids.sorted(by: >), "stored order for \(times)")
@@ -801,6 +803,22 @@ final class MutationQueueHydrateTests: XCTestCase {
             XCTAssertTrue(at.allSatisfy(\.isFinite))
             XCTAssertEqual(Set(at).count, at.count, "distinct for \(times)")
         }
+    }
+
+    /// Parity with "a stored time out of range counts as missing".
+    func testAStoredTimeOutOfRangeCountsAsMissing() async throws {
+        var huge = stored("huge")
+        huge.queuedAt = .greatestFiniteMagnitude
+        let disk = GatedSnapshotStore([huge])
+        await disk.release()
+        let queue = MutationQueue()
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        let a = await queue.add(change("a"))
+        let b = await queue.add(change("b"))
+        let pending = await queue.pending()
+        XCTAssertEqual(pending.map(\.id), ["huge", a, b])
+        XCTAssertTrue(pending.allSatisfy { $0.queuedAt!.isFinite })
     }
 
     /// Parity with "queue times advance after a very large stored time".
