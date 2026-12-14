@@ -357,6 +357,8 @@ mod tests {
         events: Mutex<Vec<ChangeEvent>>,
         reads: std::sync::atomic::AtomicUsize,
         failure: Mutex<Option<StoreReadError>>,
+        /// Reads its head, as Postgres does. SQLite has no head read.
+        shared: bool,
     }
 
     impl Store {
@@ -391,6 +393,13 @@ mod tests {
             events.sort_by_key(|e| e.seq);
             events.truncate(limit);
             Ok(events)
+        }
+        fn head(&self) -> pylon_sync::StoreHead {
+            if !self.shared {
+                return pylon_sync::StoreHead::Unsupported;
+            }
+            let events = self.events.lock().unwrap();
+            pylon_sync::StoreHead::At(events.iter().map(|e| e.seq).max().unwrap_or(0))
         }
     }
 
@@ -640,6 +649,29 @@ mod tests {
         log.append_committed(vec![event(4)]);
         seen.wait_for(|s| s.len() == 4);
         assert_eq!(seen.events(), vec![1, 2, 3, 4]);
+        assert!(!seen.seen().contains(&Seen::Invalidated));
+        dispatcher.stop();
+    }
+
+    #[test]
+    fn a_fill_from_a_shared_log_goes_up_to_its_head() {
+        let store = Arc::new(Store {
+            shared: true,
+            ..Default::default()
+        });
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1));
+        commit(&log, &store, 1);
+        // Another server committed 2 and 4; the bus delivered only 3.
+        store.write(2);
+        commit(&log, &store, 3);
+        store.write(4);
+        seen.wait_for(|s| s.len() >= 4);
+        assert_eq!(seen.events(), vec![1, 2, 3, 4]);
+        assert!(log
+            .pull(&pylon_sync::SyncCursor { last_seq: 4 }, 10)
+            .is_ok());
         assert!(!seen.seen().contains(&Seen::Invalidated));
         dispatcher.stop();
     }

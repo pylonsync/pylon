@@ -1572,9 +1572,14 @@ impl ChangeLog {
             Ok(stored) => stored,
             Err(e) => return Fill::Failed(e),
         };
-        // Numbers above the ring's head are not delivered yet: a client
-        // holding one as its cursor could not pull from it. They are
-        // committed, and their publication raises the head.
+        // Deliver no number a client could not pull from as its cursor.
+        // A store with a head read (Postgres) serves cursors up to its
+        // head, read after the range so it covers every event read; the
+        // read also raises this log's number to it. Otherwise (SQLite)
+        // the limit is this log's number, which publication raises.
+        if let StoreHead::Unavailable = self.read_head() {
+            return Fill::Failed(StoreReadError::Unavailable);
+        }
         let head = self.current_seq();
         let mut run = Vec::new();
         let mut prev = through;
