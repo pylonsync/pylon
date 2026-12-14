@@ -1029,6 +1029,18 @@ fn start_server(
         Some(Arc::clone(&reactive_registry)),
         Some(Arc::clone(&policy_engine)),
     );
+    // Live delivery: one dispatcher hands numbered changes, local and from
+    // peers, to the hubs in number order. Started before the WS and SSE
+    // listeners open, so every client's catch-up pull starts at or after
+    // its starting head. See `crate::live_dispatch`.
+    let live_dispatcher = crate::live_dispatch::LiveDispatcher::start(
+        &change_log,
+        Arc::new(crate::live_dispatch::Hubs {
+            ws: Arc::downgrade(&ws_hub),
+            sse: Arc::downgrade(&sse_hub),
+        }),
+    )
+    .map_err(|e| format!("could not start live delivery: {e}"))?;
     // All startup subscribers (shard host + datastore fanout) are now wired;
     // release any startup peer notifications buffered by PgBus in FIFO order.
     if let Some(pg) = &pg_cluster_bus {
@@ -2206,6 +2218,7 @@ fn start_server(
     // Stop the sync relay threads. Function runners can hold the change
     // log after this server stops, and its relay state must not outlive it.
     server_ctx.change_log.close_sinks();
+    live_dispatcher.stop();
 
     // Force-checkpoint the WAL so the next boot doesn't have to recover
     // any uncommitted journal pages. The wedge we hit on dev.db.jobs.db

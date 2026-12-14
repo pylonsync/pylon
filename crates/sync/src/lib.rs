@@ -552,6 +552,37 @@ pub struct ChangeLog {
     /// concurrency (`base_seq`). False on stateless per-request backends such
     /// as Cloudflare Workers D1 where a fresh empty log is built per request.
     conflict_history_supported: bool,
+    /// Called after events are added to the ring, outside its locks: the
+    /// live dispatcher's wake (see [`ChangeLog::set_wake`]).
+    wake: std::sync::RwLock<Option<WakeHook>>,
+}
+
+/// See [`ChangeLog::set_wake`].
+pub type WakeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// The unbroken run of ring events after a number, for the live
+/// dispatcher. See [`ChangeLog::ring_run_after`].
+#[derive(Debug, Default)]
+pub struct RingRun {
+    /// The events, each following the one before it.
+    pub events: Vec<ChangeEvent>,
+    /// The first number the ring holds after the run when it does not
+    /// follow it: the ring is missing the numbers between.
+    pub next: Option<u64>,
+}
+
+/// What the durable log holds after a number the ring does not cover.
+/// See [`ChangeLog::fill_after`].
+#[derive(Debug)]
+pub enum Fill {
+    /// The events after the number, each following the one before it.
+    Run(Vec<ChangeEvent>),
+    /// The log has no event after the number, or a hole after it: the
+    /// events were pruned or lost. `head` is the last committed number,
+    /// read before this result was returned.
+    Missing { head: u64 },
+    /// The log could not be read. Nothing is known past the number.
+    Failed(StoreReadError),
 }
 
 /// A post-commit destination for locally-committed change events.
@@ -727,6 +758,7 @@ impl ChangeLog {
             row_push_locks: std::array::from_fn(|_| Mutex::new(())),
             log_epoch: Some(new_log_epoch()),
             conflict_history_supported: true,
+            wake: std::sync::RwLock::new(None),
         }
     }
 
@@ -1359,6 +1391,7 @@ impl ChangeLog {
                 sink.push(event);
             }
         }
+        self.wake();
         pending
     }
 
@@ -1411,6 +1444,7 @@ impl ChangeLog {
                 sink.push(event);
             }
         }
+        self.wake();
     }
 
     /// Append a change event RECEIVED FROM A PEER over the cluster bus,
@@ -1458,6 +1492,87 @@ impl ChangeLog {
             }
         }
         self.evict(&mut events);
+        drop(seq);
+        drop(events);
+        self.wake();
+    }
+
+    /// Install the hook called after events are added to the ring
+    /// (`append_committed`, `append_all`, `append_peer`), after the
+    /// ring's locks are released. It must not block. One hook; a second
+    /// call replaces the first.
+    pub fn set_wake(&self, hook: WakeHook) {
+        *self.wake.write().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    fn wake(&self) {
+        let hook = self
+            .wake
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(std::sync::Arc::clone);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The ring's events after `through`, up to `max`, while each follows
+    /// the one before it (holes at or below the gap floor allowed). When
+    /// the ring holds a later number that does not follow, `next` is it.
+    /// Unlike [`ChangeLog::pull`], a `through` of 0 needs number 1.
+    pub fn ring_run_after(&self, through: u64, max: usize) -> RingRun {
+        let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
+        let events = self.events.lock().unwrap();
+        let start = events.partition_point(|e| e.seq <= through);
+        let mut run = RingRun::default();
+        let mut prev = through;
+        for event in events.range(start..) {
+            if run.events.len() == max {
+                break;
+            }
+            if !follows(prev, event.seq, floor) {
+                run.next = Some(event.seq);
+                break;
+            }
+            prev = event.seq;
+            run.events.push(event.clone());
+        }
+        run
+    }
+
+    /// The durable log's events after `through`, up to `limit`, for a
+    /// range the ring does not hold. Reads outside the ring's locks.
+    /// Without a durable log, the events are missing.
+    pub fn fill_after(&self, through: u64, limit: usize) -> Fill {
+        let Some(store) = self.store.as_ref() else {
+            return Fill::Missing {
+                head: self.current_seq(),
+            };
+        };
+        let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
+        let stored = match store.pull_range(through, limit) {
+            Ok(stored) => stored,
+            Err(e) => return Fill::Failed(e),
+        };
+        let mut run = Vec::new();
+        let mut prev = through;
+        for event in stored {
+            if !follows(prev, event.seq, floor) {
+                break;
+            }
+            prev = event.seq;
+            run.push(event);
+        }
+        if !run.is_empty() {
+            return Fill::Run(run);
+        }
+        match self.read_head() {
+            StoreHead::Unavailable => Fill::Failed(StoreReadError::Unavailable),
+            _ => Fill::Missing {
+                head: self.current_seq(),
+            },
+        }
     }
 
     /// Pull changes since a cursor, up to a limit.
@@ -2596,6 +2711,124 @@ mod tests {
                 .cloned()
                 .collect())
         }
+    }
+
+    fn numbered(seq: u64) -> ChangeEvent {
+        ChangeEvent {
+            seq,
+            entity: "Message".into(),
+            row_id: format!("m{seq}"),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "n": seq })),
+            prev_data: None,
+            timestamp: String::new(),
+        }
+    }
+
+    fn run_seqs(events: &[ChangeEvent]) -> Vec<u64> {
+        events.iter().map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn ring_run_after_stops_at_a_missing_number() {
+        let log = ChangeLog::new();
+        log.append_committed(vec![numbered(1), numbered(2), numbered(4)]);
+        let run = log.ring_run_after(0, 10);
+        assert_eq!(run_seqs(&run.events), vec![1, 2]);
+        assert_eq!(run.next, Some(4));
+        let run = log.ring_run_after(2, 10);
+        assert!(run.events.is_empty());
+        assert_eq!(run.next, Some(4));
+        log.append_committed(vec![numbered(3)]);
+        let run = log.ring_run_after(2, 10);
+        assert_eq!(run_seqs(&run.events), vec![3, 4]);
+        assert_eq!(run.next, None);
+        // A page stops at `max`; nothing after the ring's end.
+        assert_eq!(run_seqs(&log.ring_run_after(0, 3).events), vec![1, 2, 3]);
+        assert!(log.ring_run_after(4, 10).events.is_empty());
+    }
+
+    #[test]
+    fn ring_run_after_zero_needs_number_one() {
+        let log = ChangeLog::new();
+        log.append_committed(vec![numbered(5), numbered(6)]);
+        let run = log.ring_run_after(0, 10);
+        assert!(run.events.is_empty());
+        assert_eq!(run.next, Some(5));
+    }
+
+    #[test]
+    fn ring_run_after_crosses_holes_at_or_below_the_gap_floor() {
+        let log = ChangeLog::new().with_gap_floor(10);
+        log.append_committed(vec![numbered(3), numbered(7), numbered(11), numbered(13)]);
+        let run = log.ring_run_after(2, 10);
+        assert_eq!(run_seqs(&run.events), vec![3, 7, 11]);
+        assert_eq!(run.next, Some(13));
+    }
+
+    #[test]
+    fn fill_after_reads_the_unbroken_durable_run() {
+        let store = std::sync::Arc::new(MemStore::default());
+        for seq in [1, 2, 3, 5] {
+            store.write(&numbered(seq));
+        }
+        let log = ChangeLog::with_capacity(1).with_store(store.clone());
+        match log.fill_after(0, 10) {
+            Fill::Run(events) => assert_eq!(run_seqs(&events), vec![1, 2, 3]),
+            other => panic!("expected a run, got {other:?}"),
+        }
+        // After 3 the log has a hole (4): the event is missing.
+        match log.fill_after(3, 10) {
+            Fill::Missing { head } => assert!(head >= 5),
+            other => panic!("expected missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fill_after_without_a_store_or_with_a_failed_read() {
+        let log = ChangeLog::new();
+        log.append_committed(vec![numbered(1), numbered(3)]);
+        match log.fill_after(1, 10) {
+            Fill::Missing { head } => assert_eq!(head, 3),
+            other => panic!("expected missing, got {other:?}"),
+        }
+        let failing = ChangeLog::new().with_store(std::sync::Arc::new(FailingStore));
+        assert!(matches!(
+            failing.fill_after(0, 10),
+            Fill::Failed(StoreReadError::Unavailable)
+        ));
+        let pruned = ChangeLog::new().with_store(std::sync::Arc::new(PrunedStore));
+        assert!(matches!(pruned.fill_after(0, 10), Fill::Missing { .. }));
+    }
+
+    #[test]
+    fn the_wake_hook_runs_after_each_append_outside_the_locks() {
+        let log = std::sync::Arc::new(ChangeLog::new());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        {
+            let weak = std::sync::Arc::downgrade(&log);
+            let seen = std::sync::Arc::clone(&seen);
+            log.set_wake(std::sync::Arc::new(move || {
+                // Reads the ring: the hook runs after its locks are released.
+                let log = weak.upgrade().unwrap();
+                let last = log.ring_run_after(0, 100).events.last().map(|e| e.seq);
+                seen.lock().unwrap().push(last);
+            }));
+        }
+        log.append_committed(vec![numbered(1)]);
+        log.append_peer(numbered(2));
+        log.append_committed(vec![numbered(3)]);
+        assert_eq!(*seen.lock().unwrap(), vec![Some(1), Some(2), Some(3)]);
+        let memory = std::sync::Arc::new(ChangeLog::new());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let count = std::sync::Arc::clone(&count);
+            memory.set_wake(std::sync::Arc::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        memory.append_all(vec![numbered(0)]);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Persisted events are visible after a fresh ChangeLog is rebuilt

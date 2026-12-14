@@ -33,6 +33,7 @@ pub mod job_store;
 pub mod jobs;
 pub mod leader;
 pub mod listen;
+pub mod live_dispatch;
 pub mod llm;
 pub mod log;
 pub mod log_ring;

@@ -684,6 +684,29 @@ impl SseHub {
     pub fn client_count(&self) -> usize {
         self.shards.iter().map(|s| s.count()).sum()
     }
+
+    /// End every stream: live delivery skipped changes they may need.
+    /// Each is out of the fan-out before this returns and its writer is
+    /// stopped, so the client sees the stream end, reconnects and pulls.
+    /// Returns how many were ended.
+    pub fn invalidate_all(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let ended: Vec<SseClient> = shard
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .drain()
+                    .map(|(_, c)| c)
+                    .collect();
+                // Dropping a client aborts its writer.
+                let n = ended.len();
+                drop(ended);
+                n
+            })
+            .sum()
+    }
 }
 
 /// Start the SSE server on the given port.

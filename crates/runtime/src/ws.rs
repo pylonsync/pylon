@@ -390,6 +390,11 @@ const BROADCAST_QUEUE_DEPTH: usize = 1024;
 /// one quiet client could wedge the shard's writer for up to two minutes.
 const WS_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// The close code for "resync required": live delivery skipped changes
+/// this connection may need. The client reconnects and pulls. The relay
+/// uses the same code.
+pub const RESYNC_REQUIRED_CLOSE: u16 = 4410;
+
 /// One entry per connected client. The socket lives behind its OWN
 /// `Mutex`, not a shard-wide one, so the reader thread's blocking
 /// `socket.read()` doesn't hold a lock that covers every client in the
@@ -2021,6 +2026,44 @@ impl WsHub {
     /// Drop a connection whose credentials ended: out of the hub and every
     /// subscription registry, marked revoked, and sent a Policy close.
     fn end_client(&self, id: u64, handle: &ClientSocket) {
+        self.close_client(
+            id,
+            handle,
+            tungstenite::protocol::frame::coding::CloseCode::Policy,
+            "session ended",
+        );
+    }
+
+    /// Close every connection with 4410 (`resync required`): live delivery
+    /// skipped changes they may need. Each is out of the fan-out before
+    /// this returns; its client reconnects and pulls. Returns how many
+    /// were closed.
+    pub fn invalidate_all(&self) -> usize {
+        let mut closed = 0;
+        for shard in &self.shards {
+            for (id, handle) in shard.all_clients() {
+                self.close_client(
+                    id,
+                    &handle,
+                    tungstenite::protocol::frame::coding::CloseCode::Library(RESYNC_REQUIRED_CLOSE),
+                    "resync required",
+                );
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Take a connection out of the hub and every subscription registry,
+    /// mark it ended (its reader stops at the next read), and queue a
+    /// close frame after what it already has queued.
+    fn close_client(
+        &self,
+        id: u64,
+        handle: &ClientSocket,
+        code: tungstenite::protocol::frame::coding::CloseCode,
+        reason: &'static str,
+    ) {
         handle
             .revoked
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2032,8 +2075,8 @@ impl WsHub {
             .outbound_tx
             .try_send(OutboundMessage::Control(Message::Close(Some(
                 tungstenite::protocol::CloseFrame {
-                    code: tungstenite::protocol::frame::coding::CloseCode::Policy,
-                    reason: "session ended".into(),
+                    code,
+                    reason: reason.into(),
                 },
             ))));
     }

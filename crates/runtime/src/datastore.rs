@@ -1854,17 +1854,15 @@ use crate::sse::SseHub;
 use crate::ws::WsHub;
 use std::sync::Arc;
 
-/// Bridges WebSocket + SSE hubs to the router's [`ChangeNotifier`] trait.
+/// The router's [`ChangeNotifier`] for a server: reactive queries, the
+/// cluster bus, presence, and CRDT frames. Row change frames reach WS
+/// and SSE clients through the live dispatcher (`crate::live_dispatch`),
+/// in number order.
 ///
-/// Holds the manifest's `auth.user` config so every `User` change event
-/// gets the same field-level redaction the `/api/sync/pull` route
-/// applies — `passwordHash`, underscore-prefixed secrets, and anything
-/// outside the configured `expose` list get stripped before the JSON is
-/// fanned out to WS / SSE subscribers. Without this projection, the
-/// full-row broadcasts that the action / mutation / entity-API paths
-/// now emit would leak credential material to any client whose User
-/// `allowRead` policy permitted the row at all (e.g. apps that let
-/// users look up displayNames across the org).
+/// Holds the manifest's `auth.user` config so every `User` row a frame
+/// sent from here carries gets the same field-level redaction the
+/// `/api/sync/pull` route applies: `passwordHash`, underscore-prefixed
+/// secrets, and anything outside the configured `expose` list.
 ///
 /// Also publishes every fanout to the [`pylon_cluster::ClusterBus`] so
 /// horizontally-scaled deploys propagate mutations across machines —
@@ -1950,21 +1948,12 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
         if let Some(reactive) = &self.reactive {
             reactive.on_change(event);
         }
-        // Pass the RAW event through to WS / SSE / cluster bus.
+        // The event is in the change log's ring: the live dispatcher
+        // (`crate::live_dispatch`) hands it to the WS and SSE hubs in
+        // number order. Peers get the RAW event: each hub checks the raw
+        // row against each client's policy before it sends the projected
+        // frame, and peers append the raw row to their change log.
         //
-        // Each hub prepares a projected frame. Its worker checks the
-        // raw row against each client's policy before sending that frame.
-        // Pre-fix this method
-        // projected upfront and the projected event was what the
-        // policy check saw — a read policy that referenced a
-        // `serverOnly` field (e.g. `auth.userId == data.ownerId`
-        // with ownerId serverOnly) would false-deny because the
-        // field was already stripped. Similarly cluster peers
-        // appended the projected row to their change log, so
-        // /api/sync/pull on the peer saw stripped data even for
-        // server-side callers.
-        self.ws.broadcast(event);
-        self.sse.broadcast(event);
         // Building the change envelope serializes the whole row (data +
         // prev_data) to JSON; skip it entirely when no cross-machine transport
         // is configured (single-machine deploy → NoopBus).
@@ -2185,14 +2174,14 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
     }
 }
 
-/// Install the cluster-bus subscriber that fans inbound peer events
-/// to the local WS/SSE hubs. Call once at server startup AFTER the
-/// notifier is constructed.
+/// Install the cluster-bus subscriber for inbound peer messages. Call
+/// once at server startup AFTER the notifier is constructed.
 ///
-/// Subscriber path mirrors [`WsSseNotifier::notify`] but skips the
-/// cluster publish (no re-broadcast — that's how feedback loops
-/// happen). The handler is the only place inbound peer events touch
-/// the hubs; the local mutation path goes through `notify` directly.
+/// A peer change event goes into the change log's ring, where the live
+/// dispatcher (`crate::live_dispatch`) takes it to the local WS/SSE hubs
+/// in number order with this machine's own events. Presence and CRDT
+/// frames go to the hubs directly. Nothing is published back to the bus
+/// (that is how feedback loops happen).
 ///
 /// Reactive registry receives peer events too: a mutation on machine
 /// A that triggers a subscription on machine B's `useReactiveQuery`
@@ -2229,18 +2218,12 @@ pub fn install_cluster_bus_subscriber(
             // that observes a peer-issued seq via WS and then pulls
             // from this instance trips the `cursor > current_seq`
             // RESYNC branch.
+            // The live dispatcher takes it from the ring to the local
+            // hubs, in number order with this machine's own events.
             change_log_handler.append_peer(event.clone());
             if let Some(r) = &reactive_handler {
                 r.on_change(&event);
             }
-            // Forward the RAW event to local hubs — they project at
-            // the wire-serialization step, after the per-client
-            // policy check has evaluated against the raw row.
-            // The peer's change log retention also keeps the raw
-            // event (append_peer above) so /api/sync/pull serves
-            // server-side callers with full rows.
-            ws_handler.broadcast(&event);
-            sse_handler.broadcast(&event);
             // Suppress the now-unused manifest/auth_user warnings —
             // they remain in scope so a future projection-shifting
             // change can use them without re-threading.
@@ -5502,8 +5485,10 @@ impl FnOpsImpl {
     }
 
     /// Add a committed mutation's logged events to the change log's
-    /// memory, then broadcast each. Adding first means a
-    /// `/api/sync/pull` that races the broadcast sees the rows.
+    /// memory, then notify for each (reactive queries, peers, CRDT
+    /// frames). The live dispatcher sends them to WS and SSE clients
+    /// from the ring, so a `/api/sync/pull` that races that delivery
+    /// sees the rows.
     fn publish_committed(&self, logged: Vec<pylon_sync::ChangeEvent>) {
         for ev in self.change_log.publish(logged) {
             pylon_router::broadcast_change_with_crdt(
