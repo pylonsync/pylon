@@ -1276,11 +1276,12 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
     let times = next === undefined ? stepped : fitBelow(stepped, latest, next);
-    // No room below `next`: the run shares the time before it or the
-    // next one when op id order keeps the stored order (equal times order
-    // by op id).
+    // No room below `next`: the run shares the next time, or else the
+    // time before it, when op id order keeps the stored order (equal times
+    // order by op id). The next time keeps it after live writes queued
+    // before that time.
     if (next !== undefined && times.at(-1)! >= next && (latest === undefined || next >= latest)) {
-      const shared = [latest, next].find((t) => t !== undefined && ties.keepsOrder(run, end, t));
+      const shared = [next, latest].find((t) => t !== undefined && ties.keepsOrder(run, end, t));
       if (shared !== undefined) times = run.map(() => shared);
     }
     run.forEach((m, k) => {

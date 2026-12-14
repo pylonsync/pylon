@@ -1590,3 +1590,22 @@ test("a time repair does not save a pending copy over a stored outcome", async (
   expect(settled.map((m) => m.id)).toEqual(["s"]);
   expect(disk.stored.get("s")!.status).toBe("failed");
 });
+
+test("untimed writes share the next time before the earlier one", async () => {
+  const t = 1_800_000_000_000;
+  const u = 2 ** -12;
+  const store: MutationQueuePersistence = {
+    loadAll: async () => [
+      { id: "a", change: change("a"), status: "pending", queuedAt: t - 2 * u },
+      { id: "b", change: change("b"), status: "pending", createdAt: t },
+      { id: "c", change: change("c"), status: "pending", createdAt: t },
+      { id: "d", change: change("d"), status: "pending", queuedAt: t },
+    ],
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, t, undefined, t - u);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "x", "b", "c", "d"]);
+});
