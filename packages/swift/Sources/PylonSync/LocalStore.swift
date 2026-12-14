@@ -295,7 +295,8 @@ public final class LocalStore: @unchecked Sendable {
     }
 
     private func addQueuedLocked(opId: String, change: ClientChange, queuedAt: Double?, restored: Bool) {
-        // Applied again without a time: it keeps the time it got.
+        // Applied again without a valid time: it keeps the time it got.
+        let queuedAt = MutationQueue.validTime(queuedAt)
         let held = queuedAt == nil ? writes[change.entity]?[change.row_id]?.first { $0.opId == opId }?.at : nil
         let fallback = restored
             ? MutationQueue.advance(lastAt)

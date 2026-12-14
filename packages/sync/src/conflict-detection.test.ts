@@ -1143,6 +1143,17 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("an invalid queue time does not move the store's clock", () => {
+    const store = new LocalStore();
+    store.applyPendingWrites(
+      [{ id: "op_inf", change: { entity: "Note", row_id: "other", kind: "insert", data: { id: "other" } }, queuedAt: Infinity }],
+      true,
+    );
+    store.applyPendingWrite({ id: "z_insert", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" } } });
+    store.applyPendingWrite({ id: "a_delete", change: { entity: "Note", row_id: "n1", kind: "delete" } });
+    expect(store.get("Note", "n1")).toBeNull();
+  });
+
   test("a restored batch applied twice keeps the times it gave untimed writes", () => {
     const store = new LocalStore();
     const batch = [

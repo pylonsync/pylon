@@ -475,6 +475,21 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "an invalid queue time does not move the store's clock".
+    func testAnInvalidQueueTimeDoesNotMoveTheStoreClock() {
+        let store = LocalStore()
+        var other = PendingMutation(id: "op_inf", change: ClientChange(entity: "Note", row_id: "other", kind: .insert, data: [:]))
+        other.queuedAt = .infinity
+        store.applyPendingWrites([other], restored: true)
+        var insert = PendingMutation(id: "z_insert", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: [:]))
+        insert.queuedAt = nil
+        var delete = PendingMutation(id: "a_delete", change: ClientChange(entity: "Note", row_id: "n1", kind: .delete))
+        delete.queuedAt = nil
+        store.applyPendingWrites([insert], restored: false)
+        store.applyPendingWrites([delete], restored: false)
+        XCTAssertNil(store.get("Note", id: "n1"))
+    }
+
     /// Parity with "a restored batch applied twice keeps the times it gave
     /// untimed writes".
     func testARestoredBatchAppliedTwiceKeepsItsTimes() {

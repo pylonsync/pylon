@@ -10,7 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
-import { advance, nextDown, queueOrder } from "./queue-order";
+import { advance, nextDown, queueOrder, validTime } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -505,7 +505,7 @@ export class MutationQueue {
         // Only another writer can have settled a write pending here.
         if (current?.status === "pending" && m.status !== "pending") settled.push(m);
         const entry = current ?? m;
-        if (m.queuedAt !== at) this.dirty.set(m.id, ++this.changeCount);
+        if (m.queuedAt !== at || dropInvalidCreatedAt(m)) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -571,7 +571,7 @@ export class MutationQueue {
       change: changeWithOp,
       status: "pending",
       prevRow,
-      createdAt: createdAt ?? Date.now(),
+      createdAt: validTime(createdAt) ?? Date.now(),
       queuedAt: validTime(queuedAt) ?? this.nextQueuedAt(),
     };
     if (owner !== undefined) entry.owner = owner;
@@ -606,7 +606,9 @@ export class MutationQueue {
         }
         continue;
       }
-      this.enqueue({ ...entry, queuedAt: at });
+      const copy = { ...entry, queuedAt: at };
+      dropInvalidCreatedAt(copy);
+      this.enqueue(copy);
       this.mirrored.add(entry.id);
       added = true;
     }
@@ -1228,6 +1230,7 @@ function storedOrder(
   // here takes the time it has here.
   const times = legacyTimes(
     entries.map((m) => ({
+      id: m.id,
       at: validTime(m.queuedAt) ?? validTime(liveTime(m.id)),
       createdAt: validTime(m.createdAt),
     })),
@@ -1235,20 +1238,6 @@ function storedOrder(
   return entries
     .map((entry, i) => ({ entry, at: times[i]! }))
     .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
-}
-
-/**
- * Queue times are valid within ±2^52 ms (about 142,000 years from 1970).
- * Larger ones come from a clock far off or from bad data: near the
- * largest double, later times cannot be told apart. A stored time within
- * 1 ms of the bound can put the writes queued after it out of order.
- */
-const VALID_WITHIN = 2 ** 52;
-
-/** `at` when it is a finite time within ±2^52 ms; any other value counts
- *  as missing. */
-function validTime(at: number | undefined): number | undefined {
-  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= VALID_WITHIN ? at : undefined;
 }
 
 /**
@@ -1260,7 +1249,7 @@ function validTime(at: number | undefined): number | undefined {
  * fit below it are fitted by `fitBelow`.
  * Mirrors the Swift `MutationQueue.legacyTimes`.
  */
-function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): number[] {
+function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: number }>): number[] {
   const out: number[] = [];
   let latest: number | undefined;
   for (let i = 0; i < entries.length; ) {
@@ -1276,12 +1265,43 @@ function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): numbe
     const run = entries.slice(i, end);
     const next = entries[end]?.at;
     const stepped = steps(latest, run.map((m) => m.createdAt ?? 0));
-    const times = next === undefined ? stepped : fitBelow(stepped, latest, next);
+    let times = next === undefined ? stepped : fitBelow(stepped, latest, next);
+    if (next !== undefined && times.at(-1)! >= next && tiesKeepOrder(entries, out, i, end, next)) {
+      times = run.map(() => next);
+    }
     for (const t of times) out.push(t);
     latest = Math.max(latest ?? times.at(-1)!, times.at(-1)!);
     i = end;
   }
   return out;
+}
+
+/**
+ * Whether the untimed run `entries[start..end)` can share the time `next`
+ * of the entry after it and keep its stored place: equal times order by
+ * op id, so every entry with that time before the run must have a lower
+ * id, the run's ids must increase, and every later entry with that time
+ * must have a higher id. `placed` holds the times given so far.
+ */
+function tiesKeepOrder(
+  entries: Array<{ id: string; at?: number }>,
+  placed: number[],
+  start: number,
+  end: number,
+  next: number,
+): boolean {
+  let previous = "";
+  for (let i = 0; i < start; i++) {
+    if (placed[i] === next && entries[i]!.id > previous) previous = entries[i]!.id;
+  }
+  for (let i = start; i < end; i++) {
+    if (entries[i]!.id <= previous) return false;
+    previous = entries[i]!.id;
+  }
+  for (let i = end; i < entries.length; i++) {
+    if (entries[i]!.at === next && entries[i]!.id <= previous) return false;
+  }
+  return true;
 }
 
 /**
@@ -1359,6 +1379,14 @@ function steps(after: number | undefined, floors: number[]): number[] {
 interface QueuePlace {
   at: number;
   id: string;
+}
+
+/** Remove a `createdAt` that is not a valid time (`validTime`), so the
+ *  fallbacks for a missing one apply. Returns whether it removed one. */
+function dropInvalidCreatedAt(m: PendingMutation): boolean {
+  if (m.createdAt === undefined || validTime(m.createdAt) !== undefined) return false;
+  delete m.createdAt;
+  return true;
 }
 
 /** When an entry entered the queue (see `queuedAt`). */

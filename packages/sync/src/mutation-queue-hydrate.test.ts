@@ -1489,3 +1489,28 @@ test("a write stored without a time keeps the time it has here", async () => {
     ["retry", 10],
   ]);
 });
+
+test("an untimed write between two writes at the same time keeps its place", async () => {
+  const disk = mapStore();
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending", queuedAt: 1000 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending" });
+  disk.stored.set("c", { id: "c", change: change("c"), status: "pending", queuedAt: 1000 });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "c"]);
+});
+
+test("an invalid creation time counts as missing", async () => {
+  const disk = mapStore();
+  disk.stored.set("s", { id: "s", change: change("s"), status: "pending", queuedAt: 5, createdAt: Number.NaN });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  await queue.saved();
+  expect(queue.get("s")!.createdAt).toBeUndefined();
+  expect("createdAt" in disk.stored.get("s")!).toBe(false);
+  queue.add({ ...change("f"), op_id: "f" }, undefined, undefined, undefined, Number.POSITIVE_INFINITY);
+  expect(Number.isFinite(queue.get("f")!.createdAt)).toBe(true);
+  const follower = new MutationQueue();
+  follower.mirror([{ id: "m", change: change("m"), status: "pending", queuedAt: 1, createdAt: Number.NaN }]);
+  expect(follower.get("m")!.createdAt).toBeUndefined();
+});

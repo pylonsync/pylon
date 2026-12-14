@@ -36,3 +36,17 @@ export function nextDown(x: number): number {
   bits[0] = x > 0 ? bits[0]! - 1n : bits[0]! + 1n;
   return f[0]!;
 }
+
+/**
+ * Queue times are valid within ±2^52 ms (about 142,000 years from 1970).
+ * Larger ones come from a clock far off or from bad data: near the
+ * largest double, later times cannot be told apart. A stored time within
+ * 1 ms of the bound can put the writes queued after it out of order.
+ */
+const VALID_WITHIN = 2 ** 52;
+
+/** `at` when it is a finite time within ±2^52 ms; any other value counts
+ *  as missing. */
+export function validTime(at: number | undefined): number | undefined {
+  return at !== undefined && Number.isFinite(at) && Math.abs(at) <= VALID_WITHIN ? at : undefined;
+}
