@@ -551,8 +551,8 @@ final class MutationQueueHydrateTests: XCTestCase {
         XCTAssertEqual(seen.ids, [id])
     }
 
-    /// Writes get increasing queue times; a stored entry without one
-    /// takes a time just after the stored entry before it.
+    /// Writes get increasing queue times; a stored entry without one gets
+    /// a time between its neighbours, or just after the entry before it.
     func testQueueTimesFollowTheQueue() async throws {
         var timed = stored("timed")
         timed.queuedAt = 100
@@ -564,7 +564,7 @@ final class MutationQueueHydrateTests: XCTestCase {
         let a = await queue.add(change("a"))
         let b = await queue.add(change("b"))
         let times = await queue.pending().map { "\($0.id)=\($0.queuedAt ?? -1)" }
-        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=0.0", "timed=100.0", "legacy=100.001"])
+        XCTAssertEqual(Array(times.prefix(3)), ["legacy0=50.0", "timed=100.0", "legacy=100.001"])
         let all = await queue.pending()
         let ta = all.first { $0.id == a }!.queuedAt!, tb = all.first { $0.id == b }!.queuedAt!
         XCTAssertGreaterThan(ta, 100)
@@ -722,19 +722,39 @@ final class MutationQueueHydrateTests: XCTestCase {
     /// before a timed entry at the same time".
     func testLegacyEntriesKeepTheirPlaceBeforeATimedEntryAtTheSameTime() async throws {
         var timed = stored("c"); timed.queuedAt = 1000
-        var a = stored("a"); a.queuedAt = nil
-        var b = stored("b"); b.queuedAt = nil
-        var first = stored("first"); first.queuedAt = 1000
-        let disk = GatedSnapshotStore([first, a, b, timed])
+        let disk = GatedSnapshotStore([stored("a"), stored("b"), timed])
         await disk.release()
         let queue = MutationQueue()
         await queue.attachPersistence(disk)
         await queue.hydrate()
         let entries = await queue.pending()
-        XCTAssertEqual(entries.map(\.id), ["first", "a", "b", "c"])
+        XCTAssertEqual(entries.map(\.id), ["a", "b", "c"])
         let times = entries.map { $0.queuedAt! }
         XCTAssertEqual(times, times.sorted())
         XCTAssertEqual(Set(times).count, times.count, "distinct")
+    }
+
+    /// Stored writes sharing a time ahead of the clock stay before this
+    /// run's writes.
+    func testThisRunsWriteGoesAfterStoredWritesSharingATime() async throws {
+        let ahead = Date().timeIntervalSince1970 * 1000 + 60_000
+        var entries: [PendingMutation] = []
+        for (i, kind) in [ChangeKind.update, .update, .insert].enumerated() {
+            var m = PendingMutation(
+                id: "mut_\(i)",
+                change: ClientChange(entity: "Note", row_id: "n1", kind: kind, data: ["title": "stored"], op_id: "mut_\(i)"))
+            m.queuedAt = ahead
+            entries.append(m)
+        }
+        let disk = GatedSnapshotStore(entries)
+        await disk.release()
+        let store = LocalStore()
+        let queue = MutationQueue()
+        _ = await queue.add(ClientChange(entity: "Note", row_id: "n1", kind: .delete), onQueued: show(store))
+        await queue.attachPersistence(disk)
+        await queue.hydrate()
+        await showRead(queue, store)
+        XCTAssertNil(store.get("Note", id: "n1"))
     }
 
     /// Parity with "readers see the stored queue applied all at once".

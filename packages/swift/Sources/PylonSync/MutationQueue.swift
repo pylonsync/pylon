@@ -164,6 +164,42 @@ public actor MutationQueue {
         self.persistence = persistence
     }
 
+    /// Queue times for stored entries, in stored order. An entry with a
+    /// time keeps it. A run of entries without one (stored by an older
+    /// client) gets distinct times after every entry before it: spread
+    /// evenly before a later entry with a greater time, so the run keeps its
+    /// place; otherwise 1 µs apart. Mirrors the TS `legacyTimes` (Swift
+    /// entries have no `createdAt`).
+    static func legacyTimes(_ entries: [Double?]) -> [Double] {
+        var out: [Double] = []
+        var latest: Double = 0
+        var i = 0
+        while i < entries.count {
+            if let at = entries[i] {
+                out.append(at)
+                latest = max(latest, at)
+                i += 1
+                continue
+            }
+            var end = i
+            while end < entries.count, entries[end] == nil { end += 1 }
+            let count = end - i
+            if end < entries.count, let next = entries[end], next > latest {
+                for k in 1...count { out.append(latest + (next - latest) * Double(k) / Double(count + 1)) }
+            } else {
+                var previous: Double? = out.isEmpty ? nil : latest
+                for _ in i..<end {
+                    let t = previous.map { $0 + 0.001 } ?? 0
+                    out.append(t)
+                    previous = t
+                }
+            }
+            latest = max(latest, out.last!)
+            i = end
+        }
+        return out
+    }
+
     /// Queue time for an entry added here: later than every queue time this
     /// queue gave out or read, 1 µs apart.
     private func nextQueuedAt() -> Double {
@@ -236,34 +272,24 @@ public actor MutationQueue {
         var live: [String: PendingMutation] = [:]
         for m in queue where live[m.id] == nil { live[m.id] = m }
         // Stored entries come from earlier runs; they go first, in queue
-        // time order. One without a time (from an older client) takes the
-        // latest time of the stored entries before it. A time set or
-        // changed here is saved.
+        // order (time, then id). An entry keeps its stored time; one stored
+        // without a time (by an older client) gets one from `legacyTimes`,
+        // and is saved with it.
         var older: [PendingMutation] = []
         var seen = Set<String>()
-        var latest: Double = 0
         for m in loaded where seen.insert(m.id).inserted {
             let current = live[m.id]
             // Removed here while saves were held: the next save deletes it.
             if current == nil, dirty[m.id] != nil { continue }
-            var entry = current ?? m
-            if let at = entry.queuedAt {
-                latest = max(latest, at)
-            } else {
-                entry.queuedAt = latest
-                mark(entry.id, entry)
-            }
-            older.append(entry)
+            older.append(current ?? m)
         }
-        older = older.enumerated()
-            .sorted { ($0.element.queuedAt!, $0.offset) < ($1.element.queuedAt!, $1.offset) }
-            .map(\.element)
-        // Equal times keep their stored order, then get distinct times in
-        // that order (1 µs apart): the store orders writes by time, then id.
-        for i in older.indices.dropFirst() where older[i].queuedAt! <= older[i - 1].queuedAt! {
-            older[i].queuedAt = older[i - 1].queuedAt! + 0.001
+        let times = Self.legacyTimes(older.map(\.queuedAt))
+        for i in older.indices where older[i].queuedAt == nil {
+            older[i].queuedAt = times[i]
             mark(older[i].id, older[i])
         }
+        older.sort { ($0.queuedAt!, $0.id) < ($1.queuedAt!, $1.id) }
+        let latest = times.max() ?? 0
         // Entries added this run before or during the read follow, in the
         // order they were added. When the clock moved back since the
         // stored entries were made, they all move later by the same amount,

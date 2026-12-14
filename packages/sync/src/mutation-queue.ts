@@ -1195,27 +1195,55 @@ function newOpId(): string {
 }
 
 /**
- * Stored entries in queue order, each with its queue time. An entry
- * stored without one (by an older client) takes the latest time of the
- * stored entries before it. Entries with equal times keep their stored
- * order, then get distinct times in that order (1 µs apart), so the order
- * is the same by `queueOrder`. Duplicate ids keep the first copy.
+ * Stored entries in queue order (`queueOrder`), each with its queue time.
+ * Duplicate ids keep the first copy. An entry has its stored time; one
+ * stored without a time (by an older client) gets one from `legacyTimes`.
  */
 function storedOrder(loaded: PendingMutation[]): Array<{ entry: PendingMutation; at: number }> {
-  const out: Array<{ entry: PendingMutation; at: number }> = [];
   const seen = new Set<string>();
-  let previous = 0;
-  for (const m of loaded) {
-    if (seen.has(m.id)) continue;
-    seen.add(m.id);
-    const at = m.queuedAt ?? Math.max(previous, m.createdAt ?? 0);
-    previous = Math.max(previous, at);
-    out.push({ entry: m, at });
-  }
-  // Stable: equal times keep their stored order.
-  out.sort((x, y) => x.at - y.at);
-  for (let i = 1; i < out.length; i++) {
-    if (out[i]!.at <= out[i - 1]!.at) out[i]!.at = out[i - 1]!.at + 0.001;
+  const entries = loaded.filter((m) => !seen.has(m.id) && seen.add(m.id));
+  const times = legacyTimes(entries.map((m) => ({ at: m.queuedAt, createdAt: m.createdAt })));
+  return entries
+    .map((entry, i) => ({ entry, at: times[i]! }))
+    .sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
+}
+
+/**
+ * Queue times for stored entries, in stored order. An entry with a time
+ * keeps it. A run of entries without one (stored by an older client)
+ * gets distinct times after every entry before it:
+ * - before a later entry with a greater time: spread evenly between, so
+ *   the run keeps its place;
+ * - otherwise 1 µs apart, or the entry's `createdAt` when that is later.
+ * Mirrors the Swift `MutationQueue.legacyTimes`.
+ */
+function legacyTimes(entries: Array<{ at?: number; createdAt?: number }>): number[] {
+  const out: number[] = [];
+  let latest = 0;
+  for (let i = 0; i < entries.length; ) {
+    const at = entries[i]!.at;
+    if (at !== undefined) {
+      out.push(at);
+      latest = Math.max(latest, at);
+      i += 1;
+      continue;
+    }
+    let end = i;
+    while (end < entries.length && entries[end]!.at === undefined) end += 1;
+    const next = entries[end]?.at;
+    const count = end - i;
+    if (next !== undefined && next > latest) {
+      for (let k = 1; k <= count; k++) out.push(latest + ((next - latest) * k) / (count + 1));
+    } else {
+      let previous = out.length > 0 ? latest : undefined;
+      for (let k = i; k < end; k++) {
+        const t = Math.max(previous === undefined ? 0 : previous + 0.001, entries[k]!.createdAt ?? 0);
+        out.push(t);
+        previous = t;
+      }
+    }
+    latest = Math.max(latest, out[out.length - 1]!);
+    i = end;
   }
   return out;
 }

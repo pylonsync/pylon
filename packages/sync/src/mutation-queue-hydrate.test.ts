@@ -1096,3 +1096,19 @@ test("entries an older client stored keep their place before a timed entry at th
   await queue.hydrate();
   expect(queue.pending().map((m) => m.id)).toEqual(["a", "b", "c"]);
 });
+
+test("a read keeps stored times and orders equal times by id", async () => {
+  const disk = mapStore();
+  for (const id of ["mut_b", "mut_a"]) {
+    disk.stored.set(id, { id, change: change(id), status: "pending", createdAt: 1000, queuedAt: 1000 });
+  }
+  const queue = new MutationQueue(disk.store);
+  // Queued in this tab at the same time, before the read.
+  queue.add({ ...change("mut_c"), op_id: "mut_c" }, undefined, undefined, undefined, 1000, undefined, 1000);
+  await queue.hydrate();
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["mut_a", 1000],
+    ["mut_b", 1000],
+    ["mut_c", 1000],
+  ]);
+});
