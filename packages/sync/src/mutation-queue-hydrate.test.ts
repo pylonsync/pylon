@@ -2038,6 +2038,46 @@ test("queue times stop at the highest valid time, and the queue reads back in it
   expect(queue.pending()[0]!.id).toBe("zz");
 });
 
+test("at the bound, writes stay in the order they were made when the clock moves back", async () => {
+  const queue = new MutationQueue(fixedStore([{ id: "x", change: change("x"), status: "pending", queuedAt: KEEP - 1 }]));
+  await queue.hydrate();
+  // Without an op id: the queue makes one.
+  const fresh = (id: string) => ({ entity: "Todo", row_id: id, kind: "update" as const, data: { id } });
+  const now = Date.now();
+  const clock = spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(now);
+    const first = queue.add(fresh("first"));
+    const second = queue.add(fresh("second"));
+    clock.mockReturnValue(now - 1);
+    const third = queue.add(fresh("third"));
+    expect(queue.pending().map((m) => m.queuedAt)).toEqual([KEEP - 1, KEEP - 0.5, KEEP, KEEP]);
+    expect(queue.pending().map((m) => m.id)).toEqual(["x", first, second, third]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("legacy entries get no time above the bound", async () => {
+  const disk = mapStore();
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: KEEP });
+  disk.stored.set("a", { id: "a", change: change("a"), status: "pending" });
+  const queue = new MutationQueue(disk.store);
+  await queue.hydrate();
+  const w = queue.add({ entity: "Todo", row_id: "w", kind: "update", data: { id: "w" } });
+  await queue.saved();
+  // At the bound, entries go in op id order.
+  expect(queue.pending().map((m) => [m.id, m.queuedAt])).toEqual([
+    ["a", KEEP],
+    ["b", KEEP],
+    [w, KEEP],
+  ]);
+  disk.stored.delete("b");
+  const again = new MutationQueue(disk.store);
+  await again.hydrate();
+  expect(again.pending().map((m) => m.id)).toEqual(["a", w]);
+});
+
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {
   const stored = (): PendingMutation[] => [
     { id: "a", change: change("a"), status: "pending", createdAt: 12 },

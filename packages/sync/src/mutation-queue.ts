@@ -1245,14 +1245,18 @@ export class MutationQueue {
 }
 
 let opCounter = 0;
+/** The time in the last op id: it does not go back with the clock. */
+let opTime = 0;
 
 /** A new op id. The server deduplicates pushes by it. Ids sort in the
- *  order they were made (time, then a counter), which is the order
- *  IndexedDB returns the stored queue in. */
+ *  order they were made (time, then a counter), also when the clock
+ *  moves back, which is the order IndexedDB returns the stored queue in
+ *  and the order of writes that share a queue time. */
 function newOpId(): string {
   opCounter = (opCounter + 1) % 36 ** 6;
+  opTime = Math.max(opTime, Date.now());
   const count = opCounter.toString(36).padStart(6, "0");
-  return `mut_${Date.now()}_${count}${Math.random().toString(36).slice(2)}`;
+  return `mut_${opTime}_${count}${Math.random().toString(36).slice(2)}`;
 }
 
 /**
@@ -1582,6 +1586,10 @@ class TieIndex {
       t = above === undefined || id > above ? floor : nextUp(floor);
     }
     if (cap !== undefined && t > cap) t = cap;
+    // No time above the highest valid one, which a read keeps: entries
+    // that reach it share it and go in op id order, as the queue's own
+    // writes do (`nextQueuedAt`).
+    if (t > HIGHEST_TIME) return HIGHEST_TIME;
     if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
     return t;
   }
