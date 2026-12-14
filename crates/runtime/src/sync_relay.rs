@@ -498,6 +498,15 @@ fn run_shipper(
             }
         }
 
+        // The relay refused this run's epoch: a newer run of this app's
+        // log replaced it. Send nothing more, not even a manifest, which
+        // could replace the newer run's.
+        if retired {
+            failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            batch.clear();
+            continue;
+        }
+
         // A batch waiting on a failed manifest retries it in full. The
         // manifest is also sent again every `REASSERT_INTERVAL`, idle or
         // not, since a replica on another release can replace it or disable
@@ -537,14 +546,12 @@ fn run_shipper(
                         announced = true;
                     }
                     Err(PostError::Status(410)) => retired = true,
+                    // The relay lost or replaced the manifest: send it
+                    // before the next report.
+                    Err(PostError::Status(409)) => manifest_ok = false,
                     Err(e) => tracing::warn!("[sync-relay] report of head {head} failed: {e}"),
                 }
             }
-            continue;
-        }
-        if retired {
-            failed.fetch_add(batch.len() as u64, Ordering::Relaxed);
-            batch.clear();
             continue;
         }
         if !manifest_ok {
@@ -1057,7 +1064,8 @@ mod tests {
         assert_eq!(body["log_epoch"], serde_json::Value::Null);
     }
 
-    /// A relay that refused this run's epoch gets nothing more from it.
+    /// A relay that refused this run's epoch gets nothing more from it: no
+    /// push and no manifest, past the manifest refresh.
     #[test]
     fn a_refused_epoch_stops_the_reports() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1079,13 +1087,49 @@ mod tests {
         sink.attach_log(Some("boot-a"), 5);
         next_push(&captured);
         sink.push(&numbered_event(6));
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while let Ok((line, _)) =
-            captured.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            assert!(!line.contains("/sync/push"), "a push after the 410");
+        if let Ok((line, _)) = captured.recv_timeout(REASSERT_INTERVAL * 2) {
+            panic!("a request after the 410: {line}");
         }
         assert_eq!(sink.failed.load(Ordering::Relaxed), 1);
+    }
+
+    /// A report refused with 409 (the relay lost the manifest) sends the
+    /// manifest again before the next report, without waiting for the
+    /// refresh.
+    #[test]
+    fn a_report_refused_for_the_manifest_sends_it_again() {
+        static PUSHES: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = capture_requests(listener, |line| {
+            if line.contains("/sync/push") && PUSHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                409
+            } else {
+                200
+            }
+        });
+        let cfg = RelayConfig {
+            base_url: format!("http://{addr}"),
+            secret: "relay-secret".into(),
+            app: "report-409".into(),
+        };
+        let sink =
+            SyncRelaySink::start(cfg, r#"{"manifest":{"name":"report-409"}}"#.into(), |_| {
+                Ok(())
+            });
+        sink.attach_log(Some("boot-a"), 0);
+        let first = expect_requests(&captured, 2);
+        assert!(first[0].0.contains("/sync/manifest"), "{first:?}");
+        assert!(first[1].0.contains("/sync/push"), "{first:?}");
+        let refused_at = Instant::now();
+        let next = expect_requests(&captured, 2);
+        assert!(next[0].0.contains("/sync/manifest"), "{next:?}");
+        assert!(next[1].0.contains("/sync/push"), "{next:?}");
+        assert!(
+            refused_at.elapsed() < Duration::from_millis(700),
+            "waited {:?}",
+            refused_at.elapsed()
+        );
     }
 
     /// An event the full queue refused is reported in the next batch.

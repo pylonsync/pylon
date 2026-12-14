@@ -412,3 +412,38 @@ fn a_new_epoch_with_no_changes_clears_the_old_events() {
     let r = client.read_for(REPLAY_WAIT);
     assert!(r.seqs.is_empty(), "{r:?}");
 }
+
+/// A run the relay never saw, but older than the current one (its first
+/// push failed and was retried late), is refused: it cannot replace the
+/// newer run.
+#[test]
+fn the_relay_refuses_an_older_run_it_never_saw() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let digest = relay.send_manifest("1");
+    let newer = "ep_0000000000000200_1";
+    let older = "ep_0000000000000100_1";
+    assert_eq!(relay.push_from(&digest, &[1], 0, Some(newer)), 200);
+    assert_eq!(relay.push_from(&digest, &[1], 0, Some(older)), 410);
+    let mut client = relay.connect();
+    assert!(ordered(&client.ready()));
+    assert_eq!(relay.push_from(&digest, &[2], 0, Some(newer)), 200);
+    assert_eq!(client.read_for(SHORT).seqs, vec![2]);
+}
+
+/// A retired run with an old manifest gets 410, not the 409 that would
+/// make its server send its manifest again.
+#[test]
+fn a_retired_run_is_refused_before_the_manifest_check() {
+    let Some(relay) = relay() else {
+        eprintln!("PYLON_TEST_RELAY_URL / PYLON_TEST_RELAY_SECRET not set; skipping");
+        return;
+    };
+    let old_digest = relay.send_manifest("1");
+    assert_eq!(relay.push_from(&old_digest, &[1], 0, Some("boot-a")), 200);
+    let digest = relay.send_manifest("2");
+    assert_eq!(relay.push_from(&digest, &[1], 0, Some("boot-b")), 200);
+    assert_eq!(relay.push_from(&old_digest, &[2], 0, Some("boot-a")), 410);
+}

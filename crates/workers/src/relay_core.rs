@@ -176,18 +176,23 @@ pub struct EventRing {
 }
 
 impl EventRing {
-    pub fn hydrate(events: Vec<ChangeEvent>, floor: u64) -> Self {
+    /// Restore stored events. Returns the ring and the seqs past
+    /// [`RING_CAPACITY`] it left out (a restart cut off their eviction): the
+    /// caller deletes them from storage.
+    pub fn hydrate(events: Vec<ChangeEvent>, floor: u64) -> (Self, Vec<u64>) {
         let mut events = events;
-
         events.sort_by_key(|e| e.seq);
         let mut ring = Self {
             events: events.into(),
             floor,
         };
+        let mut trimmed = Vec::new();
         while ring.events.len() > RING_CAPACITY {
-            ring.events.pop_front();
+            if let Some(old) = ring.events.pop_front() {
+                trimmed.push(old.seq);
+            }
         }
-        ring
+        (ring, trimmed)
     }
 
     pub fn latest_seq(&self) -> u64 {
@@ -468,6 +473,27 @@ impl DeliveryOrder {
         }
         self.through = Some(through);
         Released { events, dropped }
+    }
+}
+
+/// When the change-log epoch `epoch` started, in nanoseconds since the Unix
+/// epoch: the native format is `ep_{nanos:016x}_{counter:x}`. `None` for
+/// another format.
+pub fn epoch_started(epoch: &str) -> Option<u64> {
+    let rest = epoch.strip_prefix("ep_")?;
+    let (nanos, counter) = rest.split_once('_')?;
+    if nanos.len() != 16 || counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(nanos, 16).ok()
+}
+
+/// Whether a push from `pushed` comes from a run older than `current`: both
+/// carry a start time and `pushed` started first.
+pub fn epoch_is_older(pushed: &str, current: &str) -> bool {
+    match (epoch_started(pushed), epoch_started(current)) {
+        (Some(pushed), Some(current)) => pushed < current,
+        _ => false,
     }
 }
 
@@ -1096,6 +1122,34 @@ mod tests {
     }
 
     #[test]
+    fn epochs_order_by_their_start_time() {
+        assert_eq!(epoch_started("ep_00000000000000ff_1"), Some(255));
+        assert_eq!(epoch_started("ep_ff_1"), None, "16 digits");
+        assert_eq!(epoch_started("ep_00000000000000ff_"), None);
+        assert_eq!(epoch_started("boot-a"), None);
+        assert!(epoch_is_older(
+            "ep_0000000000000001_9",
+            "ep_0000000000000002_1"
+        ));
+        assert!(!epoch_is_older(
+            "ep_0000000000000002_1",
+            "ep_0000000000000001_9"
+        ));
+        assert!(
+            !epoch_is_older("boot-a", "ep_0000000000000002_1"),
+            "unknown format"
+        );
+    }
+
+    #[test]
+    fn a_ring_past_capacity_reports_what_it_left_out() {
+        let events: Vec<_> = (1..=(RING_CAPACITY as u64 + 2)).map(numbered).collect();
+        let (ring, trimmed) = EventRing::hydrate(events, 0);
+        assert_eq!(ring.len(), RING_CAPACITY);
+        assert_eq!(trimmed, vec![1, 2]);
+    }
+
+    #[test]
     fn pending_key_round_trips() {
         assert!(pending_key(2) < pending_key(10));
         assert_eq!(parse_pending_key(&pending_key(42)), Some(42));
@@ -1154,7 +1208,8 @@ mod tests {
         assert_eq!(ring.since(5).unwrap()[0].seq, 6);
 
         // The floor survives a restart.
-        let ring = EventRing::hydrate(vec![ev(4), ev(6)], 5);
+        let (ring, trimmed) = EventRing::hydrate(vec![ev(4), ev(6)], 5);
+        assert!(trimmed.is_empty());
         assert!(ring.since(4).is_none());
         assert_eq!(ring.since(5).unwrap().len(), 1);
     }

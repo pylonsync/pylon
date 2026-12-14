@@ -59,8 +59,8 @@ use worker::{
 };
 
 use crate::relay_core::{
-    cluster_event_key, event_key, parse_cluster_event_key, parse_event_key, parse_pending_key,
-    pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
+    cluster_event_key, epoch_is_older, event_key, parse_cluster_event_key, parse_event_key,
+    parse_pending_key, pending_key, Admitted, ClusterRing, DeliveryOrder, EventRing, RelayFilter,
     CLUSTER_RING_CAPACITY, RING_CAPACITY,
 };
 use pylon_auth::relay_blob::RelayAuthClaims;
@@ -352,7 +352,8 @@ impl PylonSync {
                 }
             }
         });
-        *self.ring.borrow_mut() = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
+        let (ring, trimmed) = EventRing::hydrate(events.into_inner(), ring_floor.into_inner());
+        *self.ring.borrow_mut() = ring;
         let through = through.into_inner();
         let held = held.into_inner();
         // A held event at or below `through` was delivered before a restart
@@ -372,6 +373,9 @@ impl PylonSync {
         let mut storage = self.state.storage();
         for seq in obsolete {
             storage.delete(&pending_key(seq)).await?;
+        }
+        for seq in trimmed {
+            storage.delete(&event_key(seq)).await?;
         }
         *self.cluster_ring.borrow_mut() = ClusterRing::hydrate(cluster_frames.into_inner());
         {
@@ -628,6 +632,18 @@ impl PylonSync {
         if push.app != app {
             return Response::error("push app mismatch", 403);
         }
+        // A run older than the current one: a stopped server's last
+        // batches, or a retry that a newer run overtook. Refused before the
+        // manifest checks, so its server does not send its manifest again.
+        if let Some(epoch) = push.log_epoch.as_deref() {
+            let current = self.log_epoch.borrow();
+            let older = current
+                .as_deref()
+                .is_some_and(|current| epoch_is_older(epoch, current));
+            if older || self.retired_epochs.borrow().iter().any(|e| e == epoch) {
+                return Response::error("a newer change-log epoch replaced this one", 410);
+            }
+        }
         // No read rules to filter with (disabled, or the manifest has not
         // arrived): refuse the batch, and the server sends its manifest
         // and the batch again.
@@ -643,12 +659,6 @@ impl PylonSync {
         }
 
         let mut storage = self.state.storage();
-        // A stopped server's last batches, after a newer run replaced it.
-        if let Some(epoch) = push.log_epoch.as_deref() {
-            if self.retired_epochs.borrow().iter().any(|e| e == epoch) {
-                return Response::error("a newer change-log epoch replaced this one", 410);
-            }
-        }
         // The server's log restarted its numbers: the order, the ring and
         // the connections are all for the old numbers.
         if push.log_epoch != *self.log_epoch.borrow() {
