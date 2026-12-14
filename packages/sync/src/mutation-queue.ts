@@ -1353,7 +1353,8 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
   }
   // Pass 3, in stored order: the times.
   const out: number[] = [];
-  const ties = new TieIndex(entries);
+  const ties = scratch;
+  ties.clearPlaced();
   latest = undefined;
   let r = 0;
   for (let i = 0; i < entries.length; ) {
@@ -1366,14 +1367,14 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
       continue;
     }
     const { run, end, floors, highest } = runs[r++]!;
-    ties.moveTo(end);
     const times =
-      ties.placeRun(run, latest, floors, highest) ??
+      ties.placeRun(run, latest, floors, highest, end) ??
       ties.placeRun(
         run,
         latest,
         floors,
         run.map(() => undefined),
+        end,
       )!;
     run.forEach((m, k) => {
       out.push(times[k]!);
@@ -1440,6 +1441,11 @@ class TieIndex {
     if (high === undefined || id > high) this.highest.set(at, id);
   }
 
+  /** Forget the times given so far (`place`). */
+  clearPlaced(): void {
+    this.highest.clear();
+  }
+
   /**
    * The lowest time each entry of a run without times can take, in
    * stored order: after the entries given times so far (the latest at
@@ -1456,7 +1462,7 @@ class TieIndex {
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < run.length; k++) {
-      const t = this.next(previous, previousId, run[k]!.id, undefined, floors[k], undefined, nextUp, LOWEST_TIME);
+      const t = this.next(previous, previousId, run[k]!.id, undefined, floors[k], undefined, nextUp, LOWEST_TIME, this.from);
       if (t === null) return null;
       out[k] = t;
       previous = t;
@@ -1519,19 +1525,21 @@ class TieIndex {
    * `highest` (if any), and before the stored entries from index `from`
    * on at equal times. Each entry takes its `createdAt` when that is
    * after the entry before it, else the time before it when op id order
-   * allows, else 1 µs after it. Null if the run does not fit.
+   * allows, else 1 µs after it. Null if the run does not fit. It reads
+   * no free times, so it does not need `moveTo`.
    */
   placeRun(
     run: Array<{ id: string; createdAt?: number }>,
     latest: number | undefined,
     floors: Array<number | undefined>,
     highest: Array<number | undefined>,
+    from: number,
   ): number[] | null {
     const out: number[] = new Array(run.length);
     let previous = latest;
     let previousId = latest === undefined ? undefined : this.highest.get(latest);
     for (let k = 0; k < run.length; k++) {
-      const at = this.next(previous, previousId, run[k]!.id, run[k]!.createdAt, floors[k], highest[k], advance, 0);
+      const at = this.next(previous, previousId, run[k]!.id, run[k]!.createdAt, floors[k], highest[k], advance, 0, from);
       if (at === null) return null;
       out[k] = at;
       previous = at;
@@ -1546,8 +1554,8 @@ class TieIndex {
    * order allows, else `step(previous)`; without `previous`, its
    * `created` time or `start`, whichever is later. Then above `floor`
    * and no more than `cap` (it leaves room for the rest). Null when that
-   * is not after `previous`. Stored entries after the run at the same
-   * time go before or after it by op id.
+   * is not after `previous`. Stored entries from index `from` on at the
+   * same time go before or after it by op id.
    */
   private next(
     previous: number | undefined,
@@ -1558,6 +1566,7 @@ class TieIndex {
     cap: number | undefined,
     step: (x: number) => number,
     start: number,
+    from: number,
   ): number | null {
     const shares = previous !== undefined && (previousId === undefined || id > previousId);
     let t: number;
@@ -1567,7 +1576,7 @@ class TieIndex {
     // At the floor's time it goes after the stored entries from `from` on
     // with that time, by op id.
     if (floor !== undefined && t <= floor) {
-      const above = this.highestFrom(floor, this.from);
+      const above = this.highestFrom(floor, from);
       t = above === undefined || id > above ? floor : nextUp(floor);
     }
     if (cap !== undefined && t > cap) t = cap;
