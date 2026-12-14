@@ -1322,7 +1322,7 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
     ].filter((b, k) => b !== undefined || k === 2);
     let times: number[] | null = null;
     for (const bound of bounds) {
-      times = ties.placeRun(run, latest, bound, end);
+      times = ties.placeRun(run, latest, bound, end, entries[end]);
       if (times) break;
     }
     run.forEach((m, k) => {
@@ -1337,8 +1337,8 @@ function legacyTimes(entries: Array<{ id: string; at?: number; createdAt?: numbe
 
 /**
  * For `legacyTimes`: the highest op id given each time so far, and the
- * lowest op id among the stored entries with each time from any index on.
- * Equal times order by op id (`queueOrder`).
+ * lowest op id among the stored entries this queue does not hold with
+ * each time from any index on. Equal times order by op id (`queueOrder`).
  */
 class TieIndex {
   private highest = new Map<number, string>();
@@ -1346,9 +1346,9 @@ class TieIndex {
    *  lowest id from each of them to the end. */
   private later = new Map<number, { index: number[]; lowest: string[] }>();
 
-  constructor(entries: Array<{ id: string; at?: number }>) {
+  constructor(entries: Array<{ id: string; at?: number; held?: boolean }>) {
     entries.forEach((m, i) => {
-      if (m.at === undefined) return;
+      if (m.at === undefined || m.held) return;
       const list = this.later.get(m.at) ?? { index: [], lowest: [] };
       list.index.push(i);
       list.lowest.push(m.id);
@@ -1369,35 +1369,43 @@ class TieIndex {
   /**
    * Times for a run of entries without one, in stored order: after the
    * entries given times so far (the latest at `latest`) and, when `bound`
-   * is set, before `bound` and the stored entries from index `from` on.
-   * Each entry takes its `createdAt`, else the time before it when op id
-   * order allows, else 1 µs after it, and no more than the highest time
-   * that leaves room for the rest. Null when the run does not fit.
+   * is set, before `bound`, the entry `next` after the run, and the
+   * stored entries this queue does not hold from index `from` on. Each
+   * entry takes its `createdAt` when that is after the entry before it,
+   * else the time before it when op id order allows, else 1 µs after it,
+   * and no more than the highest time that leaves room for the rest.
+   * Null when the run does not fit.
    */
   placeRun(
     run: Array<{ id: string; createdAt?: number }>,
     latest: number | undefined,
     bound: number | undefined,
     from: number,
+    next: { id: string; at?: number } | undefined,
   ): number[] | null {
     const ids = run.map((m) => m.id);
     const n = ids.length;
-    // An entry can take time `t` when the stored entries from `from` on
-    // with that time sort after it.
+    if (bound !== undefined && latest !== undefined && bound < latest) return null;
+    // An entry can take time `t` when the entries after the run with that
+    // time sort after it.
     const free = (t: number, id: string) => {
+      if (next?.at === t && !(id < next.id)) return false;
       const below = this.lowestFrom(t, from);
       return below === undefined || id < below;
     };
     // The highest time each entry can take with the rest still below
     // `bound`: the time of the entry after it when op id order allows,
-    // else the double below.
+    // else the double below. None below `latest` can be used.
     const highest: number[] = new Array(n);
     if (bound !== undefined) {
       let t = bound;
       for (let k = n - 1; k >= 0; k--) {
         if (k < n - 1 && !(ids[k]! < ids[k + 1]!)) t = nextDown(t);
-        while (Number.isFinite(t) && !free(t, ids[k]!)) t = nextDown(t);
-        if (!Number.isFinite(t)) return null;
+        while (!free(t, ids[k]!)) {
+          t = nextDown(t);
+          if (!Number.isFinite(t) || (latest !== undefined && t < latest)) return null;
+        }
+        if (latest !== undefined && t < latest) return null;
         highest[k] = t;
       }
     }
@@ -1407,12 +1415,17 @@ class TieIndex {
     for (let k = 0; k < n; k++) {
       const id = ids[k]!;
       const shares = previous !== undefined && (previousId === undefined || id > previousId) && free(previous, id);
+      const created = run[k]!.createdAt ?? 0;
       let t: number;
-      if (previous === undefined) t = Math.max(0, run[k]!.createdAt ?? 0);
-      else t = Math.max(run[k]!.createdAt ?? 0, shares ? previous : advance(previous));
-      while (!free(t, id)) t = nextUp(t);
-      // `highest[k]` is free and leaves room for the rest.
-      if (bound !== undefined && t > highest[k]!) t = highest[k]!;
+      if (previous === undefined) t = Math.max(0, created);
+      else if (created > previous) t = created;
+      else t = shares ? previous : advance(previous);
+      if (bound !== undefined) {
+        // `highest[k]` is free and leaves room for the rest.
+        if (t > highest[k]! || !free(t, id)) t = highest[k]!;
+      } else {
+        while (!free(t, id)) t = nextUp(t);
+      }
       if (previous !== undefined && (t < previous || (t === previous && !shares))) return null;
       out[k] = t;
       previous = t;

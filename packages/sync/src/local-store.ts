@@ -948,31 +948,39 @@ function writeOrder(a: OrderKey, b: OrderKey): number {
  * last leaving stored write, so it keeps its place.
  */
 function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[] {
-  // The leaving queued writes, in queue order, and by seq with the latest
-  // in queue order among the first k. Every write applied before a write
-  // outside the queue applies before it, so `departed` is the latest of
-  // the leaving writes with a lower seq.
-  const left = ws.filter((w) => w.queued && gone(w));
+  const left: LocalWrite[] = [];
+  const kept: LocalWrite[] = [];
+  let outside = false;
+  for (const w of ws) {
+    if (!gone(w)) {
+      kept.push(w);
+      outside ||= !w.queued;
+    } else if (w.queued) {
+      left.push(w);
+    }
+  }
   // Without queued writes leaving, or without writes outside the queue,
   // the rest stay in order.
-  if (left.length === 0 || ws.every((w) => w.queued)) return ws.filter((w) => !gone(w));
+  if (left.length === 0 || !outside) return kept;
+  // The leaving queued writes by seq, with the latest in queue order
+  // among the first k. Every write applied before a write outside the
+  // queue applies before it, so `departed` is the latest of the leaving
+  // writes with a lower seq.
   const bySeq = left.map((w, rank) => ({ seq: w.seq, rank })).sort((a, b) => a.seq - b.seq);
   const latestUpTo: number[] = [];
   bySeq.forEach((q, k) => latestUpTo.push(Math.max(q.rank, k > 0 ? latestUpTo[k - 1]! : -1)));
   // Stored writes hold for every write outside the queue (see `arrange`),
   // also where a later local write kept it under them.
   const lastStored = lastOf(left, (q) => q.source === "stored");
-  const kept: LocalWrite[] = [];
-  for (const w of ws) {
-    if (gone(w)) continue;
-    if (w.queued) {
-      kept.push(w);
-      continue;
-    }
+  // Writes outside the queue mostly share anchors: reuse the last result.
+  const departed = laterOnce();
+  const departedStored = laterOnce();
+  for (const w of kept) {
+    if (w.queued) continue;
+    // The store's writes are its own: the anchors change in place.
     const c = countBelow(bySeq, w.seq);
-    const departed = later(w.departed, c > 0 ? left[latestUpTo[c - 1]!] : undefined);
-    const departedStored = later(w.departedStored, lastStored);
-    kept.push(departed === w.departed && departedStored === w.departedStored ? w : { ...w, departed, departedStored });
+    w.departed = departed(w.departed, c > 0 ? left[latestUpTo[c - 1]!] : undefined);
+    w.departedStored = departedStored(w.departedStored, lastStored);
   }
   return arrange(kept);
 }
@@ -982,11 +990,28 @@ function lastOf(ws: LocalWrite[], match: (w: LocalWrite) => boolean): LocalWrite
   return undefined;
 }
 
-/** The later of `held` and `left` in queue order, as an `OrderKey`. */
+/** `later`, remembering its last answer. */
+function laterOnce(): (held: OrderKey | undefined, left: LocalWrite | undefined) => OrderKey | undefined {
+  let lastHeld: OrderKey | undefined;
+  let lastLeft: LocalWrite | undefined;
+  let answer: OrderKey | undefined;
+  let primed = false;
+  return (held, left) => {
+    if (!primed || held !== lastHeld || left !== lastLeft) {
+      answer = later(held, left);
+      lastHeld = held;
+      lastLeft = left;
+      primed = true;
+    }
+    return answer;
+  };
+}
+
+/** The later of `held` and `left` in queue order. */
 function later(held: OrderKey | undefined, left: LocalWrite | undefined): OrderKey | undefined {
   if (left === undefined || (held !== undefined && writeOrder(left, held) < 0)) return held;
-  const { at, opId, seq, untimed } = left;
-  return { at, opId, seq, untimed };
+  // A write that left is not changed again: it serves as the key.
+  return left;
 }
 
 /**
@@ -1018,12 +1043,26 @@ function arrange(ws: LocalWrite[]): LocalWrite[] {
   for (let k = localLater.length - 1; k >= 0; k--) {
     minFrom[k] = Math.min(localLater[k]!.i, k + 1 < localLater.length ? minFrom[k + 1]! : queued.length);
   }
+  // Writes outside the queue share anchor objects (see `leave`): one
+  // search per anchor.
+  const placeOf = new Map<OrderKey, number>();
+  let lastKey: OrderKey | undefined;
+  let lastPlace = 0;
+  const sortedBefore = (key: OrderKey | undefined) => {
+    if (key === undefined) return 0;
+    if (key === lastKey) return lastPlace;
+    let at = placeOf.get(key);
+    if (at === undefined) placeOf.set(key, (at = sortBefore(queued, key)));
+    lastKey = key;
+    lastPlace = at;
+    return at;
+  };
   const before = unqueued.map((u) => {
     const applied = countBelow(bySeq, u.seq);
     const later = countBelow(localLater, u.seq);
-    const appliedBefore = Math.max(applied > 0 ? maxUpTo[applied - 1]! + 1 : 0, u.departed ? sortBefore(queued, u.departed) : 0);
+    const appliedBefore = Math.max(applied > 0 ? maxUpTo[applied - 1]! + 1 : 0, sortedBefore(u.departed));
     const bound = later < localLater.length ? minFrom[later]! : queued.length;
-    const afterStored = Math.max(afterRestored, u.departedStored ? sortBefore(queued, u.departedStored) : 0);
+    const afterStored = Math.max(afterRestored, sortedBefore(u.departedStored));
     return Math.max(appliedBefore, Math.min(afterStored, bound));
   });
   const out: LocalWrite[] = [];

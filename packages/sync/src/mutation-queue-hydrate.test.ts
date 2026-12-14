@@ -4,6 +4,7 @@ import "fake-indexeddb/auto";
 
 import { expect, spyOn, test } from "bun:test";
 import { MutationQueue, type MutationQueuePersistence, type PendingMutation } from "./mutation-queue";
+import { nextDown as nextDownOf } from "./queue-order";
 
 function change(id: string) {
   return { op_id: id, entity: "A", row_id: id, kind: "delete" as const };
@@ -1912,5 +1913,74 @@ test("legacy placement keeps its rules on random stored queues", async () => {
     const again = new MutationQueue(disk.store);
     await again.hydrate();
     expect(again.pending().map((m) => [m.id, m.queuedAt])).toEqual(queue.pending().map((m) => [m.id, m.queuedAt]));
+  }
+});
+
+test("a legacy entry keeps a creation time just after the entry before it", async () => {
+  const t = 1_800_000_000_000;
+  const u = 2 ** -12;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const store: MutationQueuePersistence = {
+    loadAll: async () => {
+      await gate;
+      return [
+        { id: "z", change: change("z"), status: "pending", queuedAt: t - u },
+        { id: "a", change: change("a"), status: "pending", createdAt: t },
+      ];
+    },
+    saveAll: async () => {},
+    saveChanges: async () => {},
+  };
+  const queue = new MutationQueue(store);
+  const reading = queue.hydrate();
+  // Made during the read: held here, not in the stored queue.
+  queue.add({ ...change("x"), op_id: "x" }, undefined, undefined, undefined, t + u, undefined, t + u);
+  release();
+  await reading;
+  expect(queue.pending().map((m) => m.id)).toEqual(["z", "a", "x"]);
+});
+
+test("entries the queue holds do not push a legacy entry past the next stored entry", async () => {
+  const disk = mapStore();
+  const t = 1_800_000_000_000;
+  const u = 2 ** -12;
+  disk.stored.set("z", { id: "z", change: change("z"), status: "pending", queuedAt: t - u });
+  disk.stored.set("y", { id: "y", change: change("y"), status: "pending", createdAt: t + 1 });
+  disk.stored.set("b", { id: "b", change: change("b"), status: "pending", queuedAt: t + u });
+  const queue = new MutationQueue(disk.store);
+  queue.add({ ...change("a"), op_id: "a" }, undefined, undefined, undefined, t, undefined, t);
+  await queue.hydrate();
+  const ids = queue.pending().map((m) => m.id);
+  expect(ids.indexOf("y")).toBeLessThan(ids.indexOf("b"));
+  expect(ids.indexOf("z")).toBeLessThan(ids.indexOf("y"));
+});
+
+test("legacy placement stays fast next to long runs of taken times", async () => {
+  const t = 1_800_000_000_000;
+  const pad = (k: number) => String(k).padStart(5, "0");
+  // Untimed entries created at t, then stored entries on the doubles from t up.
+  const above = mapStore();
+  for (let k = 0; k < 2000; k++) above.stored.set(`z${pad(k)}`, { id: `z${pad(k)}`, change: change(`z${k}`), status: "pending", createdAt: t });
+  let up = t;
+  for (let k = 0; k < 2000; k++) {
+    above.stored.set(`a${pad(k)}`, { id: `a${pad(k)}`, change: change(`a${k}`), status: "pending", queuedAt: up });
+    up = -nextDownOf(-up);
+  }
+  // Untimed and timed entries alternating at t, then stored entries on the doubles below t.
+  const below = mapStore();
+  for (let k = 0; k < 2000; k++) {
+    below.stored.set(`z${pad(k)}`, { id: `z${pad(k)}`, change: change(`z${k}`), status: "pending" });
+    below.stored.set(`a${pad(k)}`, { id: `a${pad(k)}`, change: change(`a${k}`), status: "pending", queuedAt: t });
+  }
+  let down = t;
+  for (let k = 0; k < 2000; k++) {
+    down = nextDownOf(down);
+    below.stored.set(`b${pad(k)}`, { id: `b${pad(k)}`, change: change(`b${k}`), status: "pending", queuedAt: down });
+  }
+  for (const disk of [above, below]) {
+    const started = performance.now();
+    await new MutationQueue(disk.store).hydrate();
+    expect(performance.now() - started).toBeLessThan(200);
   }
 });

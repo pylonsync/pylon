@@ -295,10 +295,21 @@ public final class LocalStore: @unchecked Sendable {
         // latest in queue order among the first k. Every write applied
         // before a write outside the queue applies before it, so `departed`
         // is the latest of the leaving writes with a lower seq.
-        let left = ws.filter { $0.queued && gone($0) }
+        var left: [LocalWrite] = []
+        var kept: [LocalWrite] = []
+        kept.reserveCapacity(ws.count)
+        var outside = false
+        for w in ws {
+            if !gone(w) {
+                kept.append(w)
+                outside = outside || !w.queued
+            } else if w.queued {
+                left.append(w)
+            }
+        }
         // Without queued writes leaving, or without writes outside the
         // queue, the rest stay in order.
-        if left.isEmpty || ws.allSatisfy(\.queued) { return ws.filter { !gone($0) } }
+        if left.isEmpty || !outside { return kept }
         let bySeq = left.enumerated().map { (seq: $0.element.seq, rank: $0.offset) }.sorted { $0.seq < $1.seq }
         var latestUpTo: [Int] = []
         latestUpTo.reserveCapacity(bySeq.count)
@@ -312,24 +323,16 @@ public final class LocalStore: @unchecked Sendable {
         // Stored writes hold for every write outside the queue (see
         // `arrange`), also where a later local write kept it under them.
         let lastStored = left.last { $0.source == .stored }
-        var kept: [LocalWrite] = []
-        kept.reserveCapacity(ws.count)
-        for w in ws {
-            if gone(w) { continue }
-            if w.queued {
-                kept.append(w)
-                continue
-            }
+        for i in kept.indices where !kept[i].queued {
+            let w = kept[i]
             var lo = 0
             var hi = bySeq.count
             while lo < hi {
                 let mid = (lo + hi) / 2
                 if bySeq[mid].seq < w.seq { lo = mid + 1 } else { hi = mid }
             }
-            var out = w
-            out.departed = later(w.departed, lo > 0 ? left[latestUpTo[lo - 1]] : nil)
-            out.departedStored = later(w.departedStored, lastStored)
-            kept.append(out)
+            kept[i].departed = later(w.departed, lo > 0 ? left[latestUpTo[lo - 1]] : nil)
+            kept[i].departedStored = later(w.departedStored, lastStored)
         }
         return arrange(kept)
     }
@@ -362,8 +365,18 @@ public final class LocalStore: @unchecked Sendable {
         for k in stride(from: localLater.count - 1, through: 0, by: -1) {
             minFrom[k] = min(localLater[k].i, k + 1 < localLater.count ? minFrom[k + 1] : queued.count)
         }
-        // How many of `queued` sort before `key`.
+        // How many of `queued` sort before `key`. Writes outside the queue
+        // mostly share anchors: the last answer is kept.
+        var lastKey: OrderKey?
+        var lastPlace = 0
         func sortBefore(_ key: OrderKey) -> Int {
+            if let lastKey, lastKey.opId == key.opId, lastKey.seq == key.seq { return lastPlace }
+            let place = searchBefore(key)
+            lastKey = key
+            lastPlace = place
+            return place
+        }
+        func searchBefore(_ key: OrderKey) -> Int {
             var lo = 0
             var hi = queued.count
             while lo < hi {
