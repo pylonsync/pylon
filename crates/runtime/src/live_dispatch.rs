@@ -81,7 +81,9 @@ impl LiveTarget for Hubs {
 /// its thread; so does dropping the change log.
 pub struct LiveDispatcher {
     stopped: Arc<AtomicBool>,
-    wake: mpsc::SyncSender<()>,
+    /// The log's hook holds the only strong sender, so dropping the log
+    /// disconnects the channel and the thread ends.
+    wake: Weak<mpsc::SyncSender<()>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -101,8 +103,9 @@ impl LiveDispatcher {
         let through = log.durable_seq();
         // One slot: several wakes before the thread runs share one.
         let (wake, woken) = mpsc::sync_channel::<()>(1);
+        let wake = Arc::new(wake);
         {
-            let wake = wake.clone();
+            let wake = Arc::clone(&wake);
             log.set_wake(Arc::new(move || {
                 let _ = wake.try_send(());
             }));
@@ -131,7 +134,7 @@ impl LiveDispatcher {
         let _ = wake.try_send(());
         Ok(Self {
             stopped,
-            wake,
+            wake: Arc::downgrade(&wake),
             thread: std::sync::Mutex::new(Some(thread)),
         })
     }
@@ -139,7 +142,10 @@ impl LiveDispatcher {
     /// Stop the thread and wait for it.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let _ = self.wake.try_send(());
+        // Without a sender the channel is closed and the thread is ending.
+        if let Some(wake) = self.wake.upgrade() {
+            let _ = wake.try_send(());
+        }
         let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(thread) = thread {
             if thread.thread().id() != std::thread::current().id() {
@@ -213,6 +219,11 @@ impl Run {
         loop {
             let run = log.ring_run_after(self.through, PAGE);
             let full = run.events.len() == PAGE;
+            if !run.events.is_empty() {
+                // Past the number that was missing: a later one gets a
+                // full grace and a fresh retry delay.
+                self.gap_closed();
+            }
             self.deliver(&run.events);
             if full {
                 continue;
@@ -247,7 +258,9 @@ impl Run {
                 Fill::Missing { head } => {
                     // `head` was read before the connections close, so a
                     // client that connects after reads at least that far
-                    // in its catch-up pull.
+                    // in its catch-up pull. A client whose cursor is below
+                    // it resyncs: it may not have the skipped events.
+                    log.require_resync_below(head);
                     self.target.invalidate_all();
                     self.through = self.through.max(head);
                     self.gap_closed();
@@ -560,12 +573,91 @@ mod tests {
         let (seen, dispatcher) = start(&log, Duration::from_millis(5));
         log.append_committed(vec![event(1), event(3)]);
         seen.wait_for(|s| s.contains(&Seen::Invalidated));
+        // 2 arrives late; it is not delivered, and a client whose cursor
+        // is below the head resyncs instead of pulling across the hole.
+        log.append_committed(vec![event(2)]);
         log.append_committed(vec![event(4)]);
         seen.wait_for(|s| s.last() == Some(&Seen::Event(4)));
         assert_eq!(
             seen.seen(),
             vec![Seen::Event(1), Seen::Invalidated, Seen::Event(4)]
         );
+        for cursor in [1, 2] {
+            assert!(
+                matches!(
+                    log.pull(&pylon_sync::SyncCursor { last_seq: cursor }, 10),
+                    Err(pylon_sync::PullError::ResyncRequired { .. })
+                ),
+                "cursor {cursor}"
+            );
+        }
+        let page = log
+            .pull(&pylon_sync::SyncCursor { last_seq: 3 }, 10)
+            .unwrap();
+        assert_eq!(
+            page.changes.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![4]
+        );
+        dispatcher.stop();
+    }
+
+    #[test]
+    fn repeated_peer_events_are_not_a_gap() {
+        let store = Arc::new(Store::default());
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1));
+        store.write(1);
+        store.write(2);
+        for seq in [1, 1, 2, 2] {
+            log.append_peer(event(seq));
+        }
+        seen.wait_for(|s| s.len() >= 2);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(seen.seen(), vec![Seen::Event(1), Seen::Event(2)]);
+        assert_eq!(store.reads(), 0);
+        dispatcher.stop();
+    }
+
+    #[test]
+    fn a_fill_stops_at_the_head_the_ring_has_seen() {
+        let store = Arc::new(Store::default());
+        let log =
+            Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1));
+        commit(&log, &store, 1);
+        // 2 never reaches the ring; 4 is committed and not published yet.
+        store.write(2);
+        commit(&log, &store, 3);
+        store.write(4);
+        seen.wait_for(|s| s.len() >= 3);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(seen.events(), vec![1, 2, 3]);
+        // Every delivered number is a cursor the client can pull from.
+        assert!(log
+            .pull(&pylon_sync::SyncCursor { last_seq: 3 }, 10)
+            .is_ok());
+        log.append_committed(vec![event(4)]);
+        seen.wait_for(|s| s.len() == 4);
+        assert_eq!(seen.events(), vec![1, 2, 3, 4]);
+        assert!(!seen.seen().contains(&Seen::Invalidated));
+        dispatcher.stop();
+    }
+
+    #[test]
+    fn each_missing_number_gets_a_full_grace() {
+        let log = Arc::new(ChangeLog::new());
+        let (seen, dispatcher) = start(&log, Duration::from_millis(300));
+        log.append_committed(vec![event(1), event(3)]);
+        std::thread::sleep(Duration::from_millis(200));
+        // 2 arrives inside its grace; now 4 is missing.
+        log.append_committed(vec![event(2), event(5)]);
+        // Past the end of 2's grace, inside 4's.
+        std::thread::sleep(Duration::from_millis(200));
+        log.append_committed(vec![event(4)]);
+        seen.wait_for(|s| s.len() >= 5);
+        assert_eq!(seen.events(), vec![1, 2, 3, 4, 5]);
+        assert!(!seen.seen().contains(&Seen::Invalidated));
         dispatcher.stop();
     }
 
@@ -783,9 +875,9 @@ mod tests {
     fn dropping_the_log_or_the_dispatcher_ends_the_thread() {
         let log = Arc::new(ChangeLog::new());
         let (_seen, dispatcher) = start(&log, GRACE);
+        // Idle: no event, no wake.
+        std::thread::sleep(Duration::from_millis(20));
         drop(log);
-        // The next wake finds the log gone.
-        let _ = dispatcher.wake.try_send(());
         let thread = dispatcher.thread.lock().unwrap().take().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while !thread.is_finished() && Instant::now() < until {

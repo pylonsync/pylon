@@ -517,6 +517,10 @@ pub struct ChangeLog {
     /// transaction. Holes at or below it are allowed in a delta. See
     /// [`ChangeLog::with_gap_floor`].
     gap_floor: std::sync::atomic::AtomicU64,
+    /// Live delivery skipped numbers at or below this one (see
+    /// [`ChangeLog::require_resync_below`]). A pull from a cursor below
+    /// it resyncs. 0: nothing skipped.
+    resync_below: std::sync::atomic::AtomicU64,
     /// Op-id idempotency tracker. State + FIFO order live behind ONE
     /// mutex — splitting them across two mutexes (as a prior revision
     /// did) created a lock-order deadlock risk: `claim_op_id` held
@@ -751,6 +755,7 @@ impl ChangeLog {
             store: None,
             head_read: SharedHeadRead::default(),
             gap_floor: std::sync::atomic::AtomicU64::new(0),
+            resync_below: std::sync::atomic::AtomicU64::new(0),
             op_tracker: Mutex::new(OpTracker::with_capacity(10_000)),
             sinks: Vec::new(),
             has_peer_events: std::sync::atomic::AtomicBool::new(false),
@@ -1531,6 +1536,10 @@ impl ChangeLog {
             if run.events.len() == max {
                 break;
             }
+            // A peer event can reach the ring twice.
+            if event.seq <= prev {
+                continue;
+            }
             if !follows(prev, event.seq, floor) {
                 run.next = Some(event.seq);
                 break;
@@ -1539,6 +1548,14 @@ impl ChangeLog {
             run.events.push(event.clone());
         }
         run
+    }
+
+    /// Live delivery skipped events at or below `head`: every live
+    /// connection is being closed, and a pull from a cursor below `head`
+    /// now resyncs. A cursor of 0 (a fresh client) is not affected.
+    pub fn require_resync_below(&self, head: u64) {
+        self.resync_below
+            .fetch_max(head, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// The durable log's events after `through`, up to `limit`, for a
@@ -1555,10 +1572,17 @@ impl ChangeLog {
             Ok(stored) => stored,
             Err(e) => return Fill::Failed(e),
         };
+        // Numbers above the ring's head are not delivered yet: a client
+        // holding one as its cursor could not pull from it. They are
+        // committed, and their publication raises the head.
+        let head = self.current_seq();
         let mut run = Vec::new();
         let mut prev = through;
         for event in stored {
-            if !follows(prev, event.seq, floor) {
+            if event.seq <= prev {
+                continue;
+            }
+            if event.seq > head || !follows(prev, event.seq, floor) {
                 break;
             }
             prev = event.seq;
@@ -1585,6 +1609,15 @@ impl ChangeLog {
     /// the evicted events entirely. That's a permanent correctness bug;
     /// clients should instead do a full re-sync from entity list state.
     pub fn pull(&self, cursor: &SyncCursor, limit: usize) -> Result<PullResponse, PullError> {
+        // Live delivery skipped events below this number: a client may
+        // hold any cursor below it without having seen them.
+        let resync_below = self.resync_below.load(std::sync::atomic::Ordering::Acquire);
+        if cursor.last_seq > 0 && cursor.last_seq < resync_below {
+            return Err(PullError::ResyncRequired {
+                oldest_seq: resync_below.saturating_add(1),
+                cursor: cursor.clone(),
+            });
+        }
         let events = self.events.lock().unwrap();
         let current_seq = *self.seq.lock().unwrap();
         let floor = self.gap_floor.load(std::sync::atomic::Ordering::Acquire);
