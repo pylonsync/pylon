@@ -49,8 +49,8 @@ interface LocalWrite {
    *  writes applied before it that have left the row. It stays after the
    *  queued writes that sort before that one. */
   departed?: OrderKey;
-  /** The same for stored writes applied after it that applied before it
-   *  and have left; this holds as the stored writes do (see `arrange`). */
+  /** The same for stored writes that applied before it and have left;
+   *  this holds as the stored writes do (see `arrange`). */
   departedStored?: OrderKey;
 }
 
@@ -945,34 +945,36 @@ function writeOrder(a: OrderKey, b: OrderKey): number {
  * The row's writes (`ws`, in order) without the ones `gone` picks, in
  * order. A write outside the queue records the last leaving queued write
  * that applies before it, as `departed` when that write was applied
- * before it and as `departedStored` when it is a stored one applied
- * after it, so it keeps its place.
+ * before it and as `departedStored` when it is a stored one, so it keeps
+ * its place.
  */
 function leave(ws: LocalWrite[], gone: (w: LocalWrite) => boolean): LocalWrite[] {
-  const left: LocalWrite[] = [];
+  // The leaving queued writes, in queue order, and by seq with the latest
+  // in queue order among the first k. Every write applied before a write
+  // outside the queue applies before it, so `departed` is the latest of
+  // the leaving writes with a lower seq.
+  const left = ws.filter((w) => w.queued && gone(w));
+  if (left.length === 0) return ws.filter((w) => !gone(w));
+  const bySeq = left.map((w, rank) => ({ seq: w.seq, rank })).sort((a, b) => a.seq - b.seq);
+  const latestUpTo: number[] = [];
+  bySeq.forEach((q, k) => latestUpTo.push(Math.max(q.rank, k > 0 ? latestUpTo[k - 1]! : -1)));
   const kept: LocalWrite[] = [];
+  let storedBefore: LocalWrite | undefined;
   for (const w of ws) {
     if (gone(w)) {
-      if (w.queued) left.push(w);
+      if (w.queued && w.source === "stored") storedBefore = w;
       continue;
     }
-    if (w.queued || left.length === 0) {
+    if (w.queued) {
       kept.push(w);
       continue;
     }
-    // `left` is in queue order: the last match is the latest one.
-    const before = lastOf(left, (q) => q.seq < w.seq);
-    const stored = lastOf(left, (q) => q.seq > w.seq && q.source === "stored");
-    const departed = later(w.departed, before);
-    const departedStored = later(w.departedStored, stored);
+    const c = countBelow(bySeq, w.seq);
+    const departed = later(w.departed, c > 0 ? left[latestUpTo[c - 1]!] : undefined);
+    const departedStored = later(w.departedStored, storedBefore);
     kept.push(departed === w.departed && departedStored === w.departedStored ? w : { ...w, departed, departedStored });
   }
   return arrange(kept);
-}
-
-function lastOf(ws: LocalWrite[], match: (w: LocalWrite) => boolean): LocalWrite | undefined {
-  for (let i = ws.length - 1; i >= 0; i--) if (match(ws[i]!)) return ws[i];
-  return undefined;
 }
 
 /** The later of `held` and `left` in queue order, as an `OrderKey`. */

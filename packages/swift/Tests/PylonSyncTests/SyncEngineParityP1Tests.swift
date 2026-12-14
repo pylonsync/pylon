@@ -628,6 +628,25 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNil(store.get("Note", id: "n1"))
     }
 
+    /// Parity with "releasing many acknowledged writes under many
+    /// optimistic writes stays fast".
+    func testReleasingManyAckedWritesUnderManyOptimisticWritesStaysFast() {
+        let store = LocalStore()
+        store.applyPendingWrite(opId: "op_i", change: ClientChange(entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "n": .int(0)]), queuedAt: 1)
+        func opId(_ i: Int) -> String { "op_" + String(repeating: "0", count: 5 - String(i).count) + String(i) }
+        let n = 2000
+        for i in 0..<n {
+            store.applyPendingWrite(opId: opId(i), change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["n": .int(Int64(i))]), queuedAt: Double(2 + i))
+        }
+        for i in 0..<n { store.optimisticUpdate("Note", id: "n1", ["o": .int(Int64(i))]) }
+        for i in 0..<n { store.ackWrite("Note", id: "n1", opId: opId(i), seq: 10) }
+        let started = Date()
+        store.releaseAcked(10)
+        let elapsed = Date().timeIntervalSince(started) * 1000
+        XCTAssertLessThan(elapsed, 50, "release took \(elapsed) ms")
+        XCTAssertEqual(store.get("Note", id: "n1")?["o"], .int(Int64(n - 1)))
+    }
+
     /// Parity with "a timed write applied again without a time keeps its
     /// place".
     func testATimedWriteAppliedAgainWithoutATimeKeepsItsPlace() {

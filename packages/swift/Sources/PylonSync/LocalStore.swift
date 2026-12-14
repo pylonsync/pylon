@@ -73,9 +73,8 @@ public final class LocalStore: @unchecked Sendable {
         /// queued writes applied before it that have left the row. It stays
         /// after the queued writes that sort before that one.
         var departed: OrderKey?
-        /// The same for stored writes applied after it that applied before
-        /// it and have left; this holds as the stored writes do (see
-        /// `arrange`).
+        /// The same for stored writes that applied before it and have left;
+        /// this holds as the stored writes do (see `arrange`).
         var departedStored: OrderKey?
 
         var key: OrderKey { OrderKey(at: at, opId: opId, seq: seq, untimed: untimed) }
@@ -288,30 +287,46 @@ public final class LocalStore: @unchecked Sendable {
     /// The row's writes (`ws`, in order) without the ones `gone` picks, in
     /// order. A write outside the queue records the last leaving queued
     /// write that applies before it, as `departed` when that write was
-    /// applied before it and as `departedStored` when it is a stored one
-    /// applied after it, so it keeps its place. Mirrors the TS `leave`.
+    /// applied before it and as `departedStored` when it is a stored one,
+    /// so it keeps its place. Mirrors the TS `leave`.
     private static func leave(_ ws: [LocalWrite], _ gone: (LocalWrite) -> Bool) -> [LocalWrite] {
-        var left: [LocalWrite] = []
-        var kept: [LocalWrite] = []
+        // The leaving queued writes, in queue order, and by seq with the
+        // latest in queue order among the first k. Every write applied
+        // before a write outside the queue applies before it, so `departed`
+        // is the latest of the leaving writes with a lower seq.
+        let left = ws.filter { $0.queued && gone($0) }
+        if left.isEmpty { return ws.filter { !gone($0) } }
+        let bySeq = left.enumerated().map { (seq: $0.element.seq, rank: $0.offset) }.sorted { $0.seq < $1.seq }
+        var latestUpTo: [Int] = []
+        latestUpTo.reserveCapacity(bySeq.count)
+        for (k, q) in bySeq.enumerated() { latestUpTo.append(max(q.rank, k > 0 ? latestUpTo[k - 1] : -1)) }
         // The later of `held` and `q` in queue order.
         func later(_ held: OrderKey?, _ q: LocalWrite?) -> OrderKey? {
             guard let q else { return held }
             if let held, writeOrder(q.key, held) { return held }
             return q.key
         }
+        var kept: [LocalWrite] = []
+        kept.reserveCapacity(ws.count)
+        var storedBefore: LocalWrite?
         for w in ws {
             if gone(w) {
-                if w.queued { left.append(w) }
+                if w.queued, w.source == .stored { storedBefore = w }
                 continue
             }
-            if w.queued || left.isEmpty {
+            if w.queued {
                 kept.append(w)
                 continue
             }
-            // `left` is in queue order: the last match is the latest one.
+            var lo = 0
+            var hi = bySeq.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if bySeq[mid].seq < w.seq { lo = mid + 1 } else { hi = mid }
+            }
             var out = w
-            out.departed = later(w.departed, left.last { $0.seq < w.seq })
-            out.departedStored = later(w.departedStored, left.last { $0.seq > w.seq && $0.source == .stored })
+            out.departed = later(w.departed, lo > 0 ? left[latestUpTo[lo - 1]] : nil)
+            out.departedStored = later(w.departedStored, storedBefore)
             kept.append(out)
         }
         return arrange(kept)

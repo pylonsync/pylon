@@ -1352,6 +1352,20 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(store.get("Note", "n1")).toBeNull();
   });
 
+  test("releasing many acknowledged writes under many optimistic writes stays fast", () => {
+    const store = new LocalStore();
+    store.applyPendingWrite({ id: "op_i", change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", n: 0 } }, queuedAt: 1 });
+    for (let i = 0; i < 5000; i++) {
+      store.applyPendingWrite({ id: `op_${String(i).padStart(5, "0")}`, change: { entity: "Note", row_id: "n1", kind: "update", data: { n: i } }, queuedAt: 2 + i });
+    }
+    for (let i = 0; i < 5000; i++) store.optimisticUpdate("Note", "n1", { o: i });
+    for (let i = 0; i < 5000; i++) store.ackWrite("Note", "n1", `op_${String(i).padStart(5, "0")}`, 10);
+    const started = performance.now();
+    store.releaseAcked(10);
+    expect(performance.now() - started).toBeLessThan(20);
+    expect(store.get("Note", "n1")).toEqual({ id: "n1", n: 0, o: 4999 });
+  });
+
   test("many optimistic updates to one row stay fast", () => {
     const store = new LocalStore();
     store.optimisticInsertWithId("Note", "n1", { n: 0 });
