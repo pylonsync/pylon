@@ -73,6 +73,8 @@ export interface CreateTestEnvOptions {
   reconnectDelay?: number;
   /** Passed through to the engine config (SyncEngineConfig). */
   autoReconcileIntervalMs?: number;
+  /** Passed through to the engine config. Default 0: no debounce. */
+  reconcileMinIntervalMs?: number;
   /** Run the leader election. Default false: the engine leads at once. */
   multiTab?: boolean;
   /** A replica adapter. Without one the engine keeps nothing on disk. */
@@ -138,7 +140,7 @@ export function createTestEnv(opts: CreateTestEnvOptions = {}): TestEnv {
     // Tight timings so scenarios don't have to sleep seconds. The
     // engine's reconcile debounce is also relaxed so back-to-back
     // visibility-change triggers don't get coalesced away in tests.
-    reconcileMinIntervalMs: 0,
+    reconcileMinIntervalMs: opts.reconcileMinIntervalMs ?? 0,
     // Disable multi-tab coordination by default — each scenario is a
     // single isolated engine, and the broker's 400ms settle window
     // would add seconds of wait across the suite. Scenarios that need

@@ -2859,7 +2859,16 @@ export class SyncEngine {
       }
     }
     this.lastPullStartedFromZero = false;
-    await this.reconcile();
+    // A lost hint may name an entity the last snapshot found empty and no
+    // screen observes yet: its first observation fetches it.
+    this.snapshotEpoch = -1;
+    await this.reconcileAndRetrySkips(undefined, true);
+  }
+
+  /** The connection's first pull landed, now or after a retry. */
+  private connectionSynced(): Promise<void> | void {
+    if (this.resyncAfterReconnect) return this.recoverLostFrames();
+    return this.afterConnectionSynced();
   }
 
   /** The socket closed or the engine stopped: drop the fence. Held
@@ -3487,7 +3496,7 @@ export class SyncEngine {
         }
         if (this.reconcileAfterCatchUp === this.connectionGeneration) {
           this.reconcileAfterCatchUp = null;
-          if (this.running && !this.suspended) void this.afterConnectionSynced();
+          if (this.running && !this.suspended) void this.connectionSynced();
         }
       } else {
         // This pull started before the frame that set the fence, so it
@@ -3818,8 +3827,14 @@ export class SyncEngine {
   }
 
   async reconcile(entities?: string[]): Promise<void> {
+    return this.reconcileAndRetrySkips(entities, false);
+  }
+
+  /** `force`: a full sweep runs even within `reconcileMinIntervalMs` of
+   *  the last one. */
+  private async reconcileAndRetrySkips(entities: string[] | undefined, force: boolean): Promise<void> {
     const epoch = this.pendingReconcileEpoch;
-    const { done, skipped, startedAt } = await this.reconcileReportingSkips(entities);
+    const { done, skipped, startedAt } = await this.reconcileReportingSkips(entities, force);
     // stop() or resetReplica() ran meanwhile: leave pending work alone.
     if (epoch !== this.pendingReconcileEpoch) return;
     // An entity skipped because its fetch failed or raced a newer change
@@ -3931,10 +3946,10 @@ export class SyncEngine {
 
   /** `reconcile`, resolving with the entities it reconciled and the ones
    *  it skipped (the fetch failed, or the cursor moved during it). */
-  private async reconcileReportingSkips(entities?: string[]): Promise<ReconcileOutcome> {
+  private async reconcileReportingSkips(entities?: string[], force = false): Promise<ReconcileOutcome> {
     const minIntervalMs = this.config.reconcileMinIntervalMs ?? 2_000;
     const now = Date.now();
-    if (entities === undefined && now - this.lastReconcileAt < minIntervalMs) {
+    if (entities === undefined && !force && now - this.lastReconcileAt < minIntervalMs) {
       return { done: [], skipped: [], startedAt: this.pendingReconcileSeq };
     }
     // Reconcile waits behind any in-flight pull / refresh / push so it
@@ -6092,9 +6107,7 @@ export class SyncEngine {
         // reconnect-after-disconnect paths invoke reconcile() directly
         // (not gated by this flag) so the safety net still triggers.
         void this.openConnection().then((ok) => {
-          if (!ok) return;
-          if (this.resyncAfterReconnect) return this.recoverLostFrames();
-          return this.afterConnectionSynced();
+          if (ok) return this.connectionSynced();
         });
       },
       onDisconnected: (info) => {

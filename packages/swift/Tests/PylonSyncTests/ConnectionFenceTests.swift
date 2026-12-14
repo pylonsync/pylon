@@ -54,6 +54,13 @@ final class ConnectionFenceTests: XCTestCase {
 
         /// The path of every request, in order.
         private(set) var paths: [String] = []
+        /// Rows a reconcile reads that no change in the log delivers: a
+        /// share made while the client was away.
+        private var shared: [[String: Any]] = []
+        func share(_ id: String) { shared.append(["id": id]) }
+        /// The next reconcile read answers 503.
+        private var failNextList = false
+        func setFailNextList() { failNextList = true }
 
         func handle(_ req: URLRequest) async throws -> (Int, Data) {
             paths.append(req.url?.path ?? "")
@@ -92,6 +99,14 @@ final class ConnectionFenceTests: XCTestCase {
                     await hook()
                 }
                 return (200, data)
+            case "/api/entities/Todo/cursor":
+                if failNextList {
+                    failNextList = false
+                    return (503, unavailable)
+                }
+                let rows = log.compactMap { $0["data"] as? [String: Any] } + shared
+                let body: [String: Any] = ["data": rows, "next_cursor": NSNull(), "has_more": false]
+                return (200, try JSONSerialization.data(withJSONObject: body))
             default:
                 if meGated { await withCheckedContinuation { meWaiters.append($0) } }
                 return (200, Data(#"{"user_id":"u1","tenant_id":null,"is_admin":false,"roles":[]}"#.utf8))
@@ -243,6 +258,26 @@ final class ConnectionFenceTests: XCTestCase {
         try await settle(300)
         let afterResync = await sweeps()
         XCTAssertEqual(afterResync, afterDrop + 1)
+        await engine.stop()
+    }
+
+    /// The sweep after a 4410 close fails with a 503: the entity is fetched
+    /// again, so the row a lost `sync-reconcile` frame named still arrives.
+    func testAFailedRecoverySweepIsRetried() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        _ = await server.insert("t1")
+        let engine = await makeEngine(server, sockets, retryBase: 0.01)
+        await engine.start()
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await settle(300)
+
+        await server.share("shared")
+        await server.setFailNextList()
+        sockets.last!.serverClose(resync: true)
+        try await waitUntil("the second socket") { sockets.count == 2 }
+        sockets.last!.deliver(#"{"type":"sync-ready","ordered":1}"#)
+        try await waitUntil("the shared row") { await self.row(engine, "shared") }
         await engine.stop()
     }
 

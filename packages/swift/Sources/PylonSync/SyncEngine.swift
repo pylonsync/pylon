@@ -271,6 +271,14 @@ public actor SyncEngine {
     /// connection runs a full reconcile. Parity with TS `resyncAfterReconnect`.
     private var resyncAfterReconnect = false
     private var reconcileInFlight = false
+    /// Entities whose last reconcile fetch failed (offline, a 5xx). They
+    /// are fetched again with backoff until one succeeds. Parity with the
+    /// TS `pendingReconcile` retry.
+    private var failedReconcile: Set<String> = []
+    private var reconcileRetryTask: Task<Void, Never>?
+    private var reconcileRetries = 0
+    private static let reconcileRetryBaseMs: UInt64 = 250
+    private static let reconcileRetryMaxMs: UInt64 = 300_000
     /// Requests that arrived while a reconcile was running. Drained by the
     /// running call before it returns, so no requested entity is dropped.
     private var pendingScopedReconcile: Set<String> = []
@@ -458,6 +466,7 @@ public actor SyncEngine {
         closeTransport()
         initialSyncFallback?.cancel()
         initialSyncFallback = nil
+        cancelReconcileRetry()
         // No save retries from a stopped engine. `start()` waits for this.
         let queue = mutations
         queueStop = Task { await queue.stop() }
@@ -944,9 +953,42 @@ public actor SyncEngine {
         }
         reconcileInFlight = false
         if ranFull { lastReconcileAt = Date() }
+        scheduleReconcileRetry()
         let waiters = reconcileWaiters
         reconcileWaiters = []
         for w in waiters { w.resume() }
+    }
+
+    /// Fetch the entities whose reconcile failed again, after a delay that
+    /// doubles with each failed round (250 ms up to 5 minutes).
+    private func scheduleReconcileRetry() {
+        if failedReconcile.isEmpty {
+            reconcileRetries = 0
+            return
+        }
+        guard running, reconcileRetryTask == nil else { return }
+        reconcileRetries += 1
+        let exponent = UInt64(min(reconcileRetries - 1, 20))
+        let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
+        reconcileRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.retryFailedReconcile()
+        }
+    }
+
+    private func retryFailedReconcile() async {
+        reconcileRetryTask = nil
+        guard running, !failedReconcile.isEmpty else { return }
+        await reconcile(Array(failedReconcile))
+    }
+
+    /// Drop the retry (stop, replica reset).
+    private func cancelReconcileRetry() {
+        reconcileRetryTask?.cancel()
+        reconcileRetryTask = nil
+        failedReconcile = []
+        reconcileRetries = 0
     }
 
     /// One per reconcile fetch in flight: the ids of the entity's rows that
@@ -989,14 +1031,16 @@ public actor SyncEngine {
             defer { reconcileWatches[watch] = nil }
             do {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
-            } catch let err as PylonError {
-                if err.httpStatus == 403 || err.httpStatus == 404 {
-                    dropEntity(entity, tombstoneSeq: tombstoneSeq)
-                }
+            } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
+                failedReconcile.remove(entity)
+                dropEntity(entity, tombstoneSeq: tombstoneSeq)
                 continue
             } catch {
-                continue // transient — next trigger retries
+                // Offline or a 5xx: fetched again by `scheduleReconcileRetry`.
+                failedReconcile.insert(entity)
+                continue
             }
+            failedReconcile.remove(entity)
             // The session flipped during the fetch: the rows were read
             // under the old session and would tombstone rows the new one
             // can see. Fetched again under the new session.
@@ -2214,6 +2258,7 @@ public actor SyncEngine {
         defer { resetDepth -= 1 }
         cursor = SyncCursor()
         store.clearAll()
+        cancelReconcileRetry()
         // Drop writes queued for the old replica and let an in-flight batch
         // finish BEFORE clearing disk, so none of it lands after the wipe.
         pendingWrites = []

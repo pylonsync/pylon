@@ -99,6 +99,73 @@ test("a 4410 close reads the session and sweeps after the reconnect, even within
   expect(urls.filter((u) => u.includes("/cursor"))).toEqual([]);
 });
 
+test("a 4410 close sweeps after the reconnect even within the debounce of the last sweep", async () => {
+  env = await createTestEnv({
+    transport: "websocket",
+    autoReconcileIntervalMs: 60_000,
+    reconcileMinIntervalMs: 60_000,
+    reconnectDelay: 5,
+  });
+  env.server.snapshotMode = true;
+  env.signIn({ userId: "u1" });
+  env.server.seed("Property", [{ id: "p1" }]);
+  await env.engine.start();
+  await env.flush();
+  await env.engine.reconcile();
+  const urls = recordUrls();
+  env.transport.closeLatestWs(4410);
+  await env.flush();
+  await env.flush(100);
+  expect(urls.some((u) => u.includes("/api/entities/Property/cursor"))).toBe(true);
+});
+
+test("a 4410 close recovers when the connection's pulls fail and a later pull succeeds", async () => {
+  env = await createTestEnv({ transport: "websocket", autoReconcileIntervalMs: 60_000, reconnectDelay: 5 });
+  env.server.snapshotMode = true;
+  env.signIn({ userId: "u1" });
+  env.server.seed("Property", [{ id: "p1" }]);
+  await env.engine.start();
+  await env.flush();
+  const urls = recordUrls();
+  // Both pulls the connection's fence makes fail; a later retry succeeds.
+  let failPulls = 2;
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/sync/pull") && failPulls > 0) {
+      failPulls -= 1;
+      urls.push(url);
+      return Promise.resolve(new Response('{"error":{"code":"UNAVAILABLE","message":"retry"}}', { status: 503 }));
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+  env.transport.closeLatestWs(4410);
+  await env.flush();
+  await env.flush(1_500);
+  expect(failPulls).toBe(0);
+  expect(urls.filter((u) => u.includes("/api/sync/pull")).length).toBeGreaterThanOrEqual(2);
+  expect(urls.filter((u) => u.includes("/api/auth/me")).length).toBe(1);
+  expect(urls.some((u) => u.includes("/api/entities/Property/cursor"))).toBe(true);
+});
+
+test("after a 4410 close, an entity the snapshot found empty is fetched when first observed", async () => {
+  env = await createTestEnv({ transport: "websocket", autoReconcileIntervalMs: 60_000, reconnectDelay: 5 });
+  env.server.snapshotMode = true;
+  env.signIn({ userId: "u1" });
+  env.server.seed("Property", [{ id: "p1" }]);
+  await env.engine.start();
+  await env.flush();
+  env.transport.closeLatestWs(4410);
+  await env.flush();
+  await env.flush(100);
+  // A share during the disconnect made a Document readable; its hint was lost.
+  env.server.seed("Document", [{ id: "d1" }]);
+  env.engine.observeEntity("Document");
+  await env.flush();
+  await env.flush(100);
+  expect(env.engine.store.get("Document", "d1")).toBeTruthy();
+});
+
 /** A minimal `document` so the engine attaches its visibility listener. */
 function installDocument() {
   const target = new EventTarget() as EventTarget & { visibilityState: string };
