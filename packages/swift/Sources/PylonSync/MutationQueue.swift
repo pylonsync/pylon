@@ -171,9 +171,10 @@ public actor MutationQueue {
 
     /// Queue times are valid within ±2^52 ms (about 142,000 years from
     /// 1970). Larger ones come from a clock far off or from bad data: near
-    /// the largest double, later times cannot be told apart. A stored time
-    /// within 1 ms of the bound can put the writes queued after it out of
-    /// order. Mirrors the TS `validTime`.
+    /// the largest double, later times cannot be told apart. A read gives
+    /// an entry past the bound the time before it and keeps the stored
+    /// order, so the queue reads back in its order. Mirrors the TS
+    /// `validTime`.
     static let validWithin: Double = 4_503_599_627_370_496 // 2^52
 
     static func validTime(_ at: Double?) -> Double? {

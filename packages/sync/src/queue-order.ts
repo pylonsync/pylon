@@ -40,13 +40,17 @@ export function nextDown(x: number): number {
 /**
  * Queue times are valid within ±2^52 ms (about 142,000 years from 1970).
  * Larger ones come from a clock far off or from bad data: near the
- * largest double, later times cannot be told apart. A stored time within
- * 1 ms of the bound can put the writes queued after it out of order.
+ * largest double, later times cannot be told apart. A queue gives out no
+ * time above the bound: once it reaches it, its writes share the bound
+ * and go in op id order (the order a tab made its own writes in).
  */
 const VALID_WITHIN = 2 ** 52;
 
 /** The lowest valid queue time (`validTime`). */
 export const LOWEST_TIME = -VALID_WITHIN;
+
+/** The highest valid queue time (`validTime`). */
+export const HIGHEST_TIME = VALID_WITHIN;
 
 /** `at` when it is a finite time within ±2^52 ms; any other value counts
  *  as missing. */

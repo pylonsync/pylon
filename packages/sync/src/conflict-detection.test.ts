@@ -1415,6 +1415,19 @@ describe("optimistic-concurrency conflict detection (base_seq)", () => {
     expect(ids(batch)).toEqual(ids(one));
   });
 
+  test("dropping or acking a queued write keeps an optimistic edit with the same op id", () => {
+    for (const end of ["drop", "ack"] as const) {
+      const store = new LocalStore();
+      store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", v: 0 }, timestamp: "2026-01-01T00:00:00Z" });
+      // The store gives its first optimistic edit the op id `local_1`.
+      store.optimisticUpdate("Note", "n1", { edit: 1 });
+      store.applyPendingWrite({ id: "local_1", change: { entity: "Note", row_id: "n1", kind: "update", data: { q: 1 } }, queuedAt: 1 });
+      if (end === "drop") store.dropWrite("Note", "n1", "local_1");
+      else store.ackWrite("Note", "n1", "local_1");
+      expect(store.get("Note", "n1")).toEqual({ id: "n1", v: 0, edit: 1 });
+    }
+  });
+
   test("replaying many stored writes on one row stays fast", () => {
     const store = new LocalStore();
     store.applyChange({ seq: 1, entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, timestamp: "2026-01-01T00:00:00Z" });

@@ -244,6 +244,27 @@ final class MutationQueueHydrateTests: XCTestCase {
         var ids: [String] { stored.map(\.id) }
     }
 
+    /// Parity with "queue times stop at the highest valid time, and the
+    /// queue reads back in its order" (Swift reads in stored order, so a
+    /// time past the bound takes the time before it).
+    func testTheQueueReadsBackInItsOrderNearTheHighestValidTime() async throws {
+        let store = OrderedStore()
+        var old = stored("zz")
+        old.queuedAt = 4_503_599_627_370_496 - 2
+        await store.put(old)
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        for k in 0..<6 { _ = await queue.add(change("w\(k)")) }
+        let ids = await queue.pending().map(\.id)
+        XCTAssertEqual(ids.first, "zz")
+        let again = MutationQueue()
+        await again.attachPersistence(store)
+        await again.hydrate()
+        let reread = await again.pending().map(\.id)
+        XCTAssertEqual(reread, ids)
+    }
+
     func testAFailedDeltaWriteIsWrittenAgainByTheNextSaveInQueueOrder() async throws {
         let store = OrderedStore()
         let queue = MutationQueue()

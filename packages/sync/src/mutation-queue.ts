@@ -10,7 +10,7 @@
 // instead of re-applying.
 // ---------------------------------------------------------------------------
 
-import { advance, LOWEST_TIME, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
+import { advance, HIGHEST_TIME, LOWEST_TIME, nextDown, nextUp, queueOrder, validTime } from "./queue-order";
 import type { ClientChange, Row } from "./types";
 
 /**
@@ -667,9 +667,11 @@ export class MutationQueue {
 
   /** Queue time for an entry added here: later than every queue time
    *  this queue gave out or read, so the stored queue reads back in the
-   *  order it was written, also when the clock moved back. 1 µs apart. */
+   *  order it was written, also when the clock moved back. 1 µs apart.
+   *  No higher than the highest valid time, which a read keeps: entries
+   *  that reach it go in op id order. */
   private nextQueuedAt(): number {
-    this.lastQueuedAt = Math.max(Date.now(), advance(this.lastQueuedAt));
+    this.lastQueuedAt = Math.min(Math.max(Date.now(), advance(this.lastQueuedAt)), HIGHEST_TIME);
     return this.lastQueuedAt;
   }
 

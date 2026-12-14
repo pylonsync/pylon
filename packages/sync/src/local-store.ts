@@ -303,7 +303,7 @@ export class LocalStore {
       return;
     }
     const ws = [...(this.writesOn(entity, id) ?? [])];
-    const same = ws.findIndex((w) => w.opId === write.opId);
+    const same = ws.findIndex(queuedAs(write.opId));
     const entry: LocalWrite =
       same === -1
         ? { ...write, seq: ++this.writeSeq, source }
@@ -380,7 +380,7 @@ export class LocalStore {
         // The first write with each op id, as `addWrite` matches.
         const at = new Map<string, number>();
         ws.forEach((w, k) => {
-          if (!at.has(w.opId)) at.set(w.opId, k);
+          if (w.queued && !at.has(w.opId)) at.set(w.opId, k);
         });
         row = { entity, id, ws, at, added: [] };
         rows.set(key, row);
@@ -416,7 +416,7 @@ export class LocalStore {
 
   /** The write the store holds for `m`, if it applied `m` before. */
   private held(m: QueuedWrite, opId: string): LocalWrite | undefined {
-    return this.writesOn(m.change.entity, m.change.row_id)?.find((w) => w.opId === opId);
+    return this.writesOn(m.change.entity, m.change.row_id)?.find(queuedAs(opId));
   }
 
   /**
@@ -464,8 +464,8 @@ export class LocalStore {
    *  unsent. The row goes back to the server row with the other writes. */
   dropWrite(entity: string, id: string, opId: string): void {
     const ws = this.writesOn(entity, id);
-    if (!ws?.some((w) => w.opId === opId)) return;
-    this.setWrites(entity, id, leave(ws, (w) => w.opId === opId));
+    if (!ws?.some(queuedAs(opId))) return;
+    this.setWrites(entity, id, leave(ws, queuedAs(opId)));
     this.refresh(entity, id);
     this.notify(entity);
   }
@@ -477,7 +477,7 @@ export class LocalStore {
    */
   ackWrite(entity: string, id: string, opId: string, seq?: number): void {
     const ws = this.writesOn(entity, id);
-    const w = ws?.find((x) => x.opId === opId);
+    const w = ws?.find(queuedAs(opId));
     if (!ws || !w) return;
     if (seq === undefined || this.serverSeq(entity, id) >= seq) {
       this.dropWrite(entity, id, opId);
@@ -1024,6 +1024,13 @@ function writeOrder(a: OrderKey, b: OrderKey): number {
   if (a.untimed) return 1;
   if (b.untimed) return -1;
   return queueOrder(a.at, a.opId, b.at, b.opId);
+}
+
+/** Matches the queued write with op id `opId`. A write outside the queue
+ *  has its own op id (`local_N`), which a queued write may also have; the
+ *  queue never acts on it. */
+function queuedAs(opId: string): (w: LocalWrite) => boolean {
+  return (w) => w.queued && w.opId === opId;
 }
 
 /**

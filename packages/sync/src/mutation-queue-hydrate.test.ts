@@ -1428,7 +1428,7 @@ test("a forwarded queue time out of range gets this queue's next time", () => {
   expect(queue.pending().every((m) => Math.abs(m.queuedAt!) <= KEEP)).toBe(true);
 });
 
-test("writes after a stored time at the bound stay in order", async () => {
+test("writes queued at the bound go in op id order, also after a read", async () => {
   let stored: PendingMutation[] = [{ id: "x", change: change("x"), status: "pending", queuedAt: KEEP }];
   const store: MutationQueuePersistence = {
     loadAll: async () => stored.map((m) => ({ ...m })),
@@ -1439,10 +1439,12 @@ test("writes after a stored time at the bound stay in order", async () => {
   await queue.hydrate();
   const b = queue.add({ ...change("b"), op_id: "z_b" });
   const c = queue.add({ ...change("c"), op_id: "a_c" });
+  expect(queue.pending().map((m) => m.queuedAt)).toEqual([KEEP, KEEP, KEEP]);
+  expect(queue.pending().map((m) => m.id)).toEqual([c, "x", b]);
   // `b` was saved; `c` was not.
   stored = [stored[0]!, { ...queue.get(b)! }];
   await queue.hydrate();
-  expect(queue.pending().map((m) => m.id)).toEqual(["x", b, c]);
+  expect(queue.pending().map((m) => m.id)).toEqual([c, "x", b]);
 });
 
 test("a live write before stored times at the bound stays first", async () => {
@@ -2015,6 +2017,25 @@ test("a run of legacy entries leaves room for a later run under the same bound",
   await queue.hydrate();
   // `z` and `y` go after `p` (queued before they were created) and before `b`.
   expect(queue.pending().map((m) => m.id)).toEqual(["p", "z", "y", "b"]);
+});
+
+test("queue times stop at the highest valid time, and the queue reads back in its order", async () => {
+  const disk = mapStore();
+  disk.stored.set("zz", { id: "zz", change: change("zz"), status: "pending", queuedAt: 2 ** 52 - 2 });
+  // Read back in op id order, as IndexedDB does.
+  const byId: MutationQueuePersistence = {
+    ...disk.store,
+    loadAll: async () => [...disk.stored.values()].sort((a, b) => (a.id < b.id ? -1 : 1)).map((m) => ({ ...m })),
+  };
+  const queue = new MutationQueue(byId);
+  await queue.hydrate();
+  for (let k = 0; k < 6; k++) queue.add(change(`w${k}`));
+  await queue.saved();
+  for (const m of queue.pending()) expect(m.queuedAt! <= 2 ** 52).toBe(true);
+  const again = new MutationQueue(byId);
+  await again.hydrate();
+  expect(again.pending().map((m) => m.id)).toEqual(queue.pending().map((m) => m.id));
+  expect(queue.pending()[0]!.id).toBe("zz");
 });
 
 test("a tab that holds a stored entry places legacy entries as a new tab does", async () => {

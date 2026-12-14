@@ -593,6 +593,20 @@ final class SyncEngineParityP1Tests: XCTestCase {
         }
     }
 
+    /// Parity with "dropping or acking a queued write keeps an optimistic
+    /// edit with the same op id".
+    func testDroppingOrAckingAQueuedWriteKeepsAnOptimisticEditWithTheSameOpId() {
+        for drop in [true, false] {
+            let store = LocalStore()
+            store.applyChange(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert, data: ["id": .string("n1"), "v": .int(0)]))
+            store.optimisticUpdate("Note", id: "n1", ["edit": .int(1)])
+            let local = store.writeIds("Note", id: "n1")[0].opId
+            store.applyPendingWrite(opId: local, change: ClientChange(entity: "Note", row_id: "n1", kind: .update, data: ["q": .int(1)]), queuedAt: 1)
+            if drop { store.dropWrite("Note", id: "n1", opId: local) } else { store.ackWrite("Note", id: "n1", opId: local, seq: nil) }
+            XCTAssertEqual(store.get("Note", id: "n1"), ["id": .string("n1"), "v": .int(0), "edit": .int(1)])
+        }
+    }
+
     /// Parity with the TS store: an empty batch notifies no listener.
     func testAnEmptyBatchOfQueuedWritesNotifiesNoListener() {
         let store = LocalStore()

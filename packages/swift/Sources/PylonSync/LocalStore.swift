@@ -254,7 +254,7 @@ public final class LocalStore: @unchecked Sendable {
         lastAt = max(lastAt, write.at)
         var ws = writes[entity]?[id] ?? []
         var entry = write
-        if let same = ws.firstIndex(where: { $0.opId == write.opId }) {
+        if let same = ws.firstIndex(where: Self.queuedAs(write.opId)) {
             entry.seq = ws[same].seq
             entry.source = ws[same].source
             ws.remove(at: same)
@@ -295,6 +295,13 @@ public final class LocalStore: @unchecked Sendable {
         if a.untimed && b.untimed { return a.seq < b.seq }
         if a.untimed != b.untimed { return b.untimed }
         return a.opId < b.opId
+    }
+
+    /// Matches the queued write with op id `opId`. A write outside the
+    /// queue has its own op id, which a queued write may also have; the
+    /// queue never acts on it. Mirrors the TS `queuedAs`.
+    private static func queuedAs(_ opId: String) -> (LocalWrite) -> Bool {
+        { $0.queued && $0.opId == opId }
     }
 
     /// The row's writes (`ws`, in order) without the ones `gone` picks, in
@@ -551,7 +558,7 @@ public final class LocalStore: @unchecked Sendable {
                 } else {
                     let ws = writes[m.change.entity]?[m.change.row_id] ?? []
                     var at: [String: Int] = [:]
-                    for (k, w) in ws.enumerated() where at[w.opId] == nil { at[w.opId] = k }
+                    for (k, w) in ws.enumerated() where w.queued && at[w.opId] == nil { at[w.opId] = k }
                     staged.append(Staged(entity: m.change.entity, id: m.change.row_id, ws: ws, at: at))
                     r = staged.count - 1
                     stagedAt[key] = r
@@ -581,7 +588,14 @@ public final class LocalStore: @unchecked Sendable {
     /// The write the store holds for `opId` on the row, if it applied it
     /// before. Caller holds the lock.
     private func heldLocked(_ entity: String, _ id: String, opId: String) -> LocalWrite? {
-        writes[entity]?[id]?.first { $0.opId == opId }
+        writes[entity]?[id]?.first(where: Self.queuedAs(opId))
+    }
+
+    /// The op ids of the writes held over a row, in order, and whether
+    /// each is queued. Internal: for tests.
+    func writeIds(_ entity: String, id: String) -> [(opId: String, queued: Bool)] {
+        lock.lock(); defer { lock.unlock() }
+        return (writes[entity]?[id] ?? []).map { ($0.opId, $0.queued) }
     }
 
     /// Stop showing a write: the server rejected it, or it left the queue
@@ -595,8 +609,8 @@ public final class LocalStore: @unchecked Sendable {
 
     /// Returns whether the write was there.
     private func dropWriteLocked(entity: String, id: String, opId: String) -> Bool {
-        guard let ws = writes[entity]?[id], ws.contains(where: { $0.opId == opId }) else { return false }
-        setWritesLocked(entity: entity, id: id, Self.leave(ws) { $0.opId == opId })
+        guard let ws = writes[entity]?[id], ws.contains(where: Self.queuedAs(opId)) else { return false }
+        setWritesLocked(entity: entity, id: id, Self.leave(ws, Self.queuedAs(opId)))
         refreshLocked(entity: entity, id: id)
         return true
     }
@@ -606,7 +620,7 @@ public final class LocalStore: @unchecked Sendable {
     /// or past it, or `releaseAcked`). Without a seq it goes at once.
     public func ackWrite(_ entity: String, id: String, opId: String, seq: Int64?) {
         let listeners = withLock { () -> [@Sendable () -> Void] in
-            guard var ws = writes[entity]?[id], let i = ws.firstIndex(where: { $0.opId == opId }) else {
+            guard var ws = writes[entity]?[id], let i = ws.firstIndex(where: Self.queuedAs(opId)) else {
                 return []
             }
             guard let seq, serverSeqLocked(entity: entity, id: id) < seq else {
