@@ -51,21 +51,23 @@ namespace Pylon.Tests
             using var q = client.Live("Todo", new LiveQueryOptions { Where = PylonValue.Object(("userId", me)) });
             var changes = new ConcurrentQueue<LiveQueryChange>();
             q.Changed += changes.Enqueue;
+            // Changed runs on the network thread after the rows change, so a
+            // row can show before its Changed is queued.
             Until(() => q.Synced, "the first pull");
             Assert.Empty(q.Rows);
 
             var created = await client.CreateAsync("Todo", Todo(me, "buy potions"));
             var id = created["id"].AsString();
             Until(() => q.Get(id) != null, "the insert");
-            Assert.Contains(changes, c => c.Added.Contains(id));
+            Until(() => changes.Any(c => c.Added.Contains(id)), "the insert's Changed");
 
             await client.UpdateAsync("Todo", id, PylonValue.Object(("title", "buy elixirs")));
             Until(() => q.Get(id)?["title"].AsStringOr(null) == "buy elixirs", "the update");
-            Assert.Contains(changes, c => c.Updated.Contains(id));
+            Until(() => changes.Any(c => c.Updated.Contains(id)), "the update's Changed");
 
             await client.DeleteAsync("Todo", id);
             Until(() => q.Get(id) == null, "the delete");
-            Assert.Contains(changes, c => c.Removed.Contains(id));
+            Until(() => changes.Any(c => c.Removed.Contains(id)), "the delete's Changed");
         }
 
         [LiveFact(Env)]
