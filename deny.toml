@@ -53,7 +53,7 @@ wildcards = "allow"
 # Prevent a return to the affected heapless releases through loro-delta.
 # Expand this range when postcard no longer requires heapless 0.7.
 deny = [
-    { crate = "heapless@>=0.8, <0.9.4", reason = "RUSTSEC-2026-0574 through RUSTSEC-2026-0582" },
+    { crate = "heapless:>=0.8, <0.9.4", reason = "RUSTSEC-2026-0574 through RUSTSEC-2026-0582" },
 ]
 
 [sources]
