@@ -330,12 +330,7 @@ fn free_port() -> std::io::Result<u16> {
 fn stop(child: &mut Child) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(format!("-{}", child.id()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_group(child, libc::SIGTERM);
         let until = Instant::now() + Duration::from_secs(3);
         while Instant::now() < until {
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -343,15 +338,29 @@ fn stop(child: &mut Child) {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{}", child.id()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_group(child, libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Send a signal to the child's process group. The system call is used
+/// directly: the `kill` program of some systems reads a negative number
+/// after the signal as an option, and can then signal other processes.
+#[cfg(unix)]
+fn signal_group(child: &Child, signal: libc::c_int) {
+    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+        return;
+    };
+    // A group id of 0 or 1 would address this process's own group or every
+    // process. A child's id is never that small; refuse it anyway.
+    if group <= 1 {
+        return;
+    }
+    // SAFETY: kill takes two integers and touches no memory.
+    unsafe {
+        libc::kill(-group, signal);
+    }
 }
 
 impl Backend for LocalBackend {
