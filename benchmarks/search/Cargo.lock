@@ -1333,9 +1333,9 @@ dependencies = [
 
 [[package]]
 name = "generic-btree"
-version = "0.10.7"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0c1bce85c110ab718fd139e0cc89c51b63bd647b14a767e24bdfc77c83df79b"
+checksum = "3fc692835f5ce9d9d92b438641b9620608148bfd3a20551048771c262b8c4df3"
 dependencies = [
  "arref",
  "heapless 0.9.4",
@@ -1520,16 +1520,6 @@ dependencies = [
  "rustc_version",
  "serde",
  "spin",
- "stable_deref_trait",
-]
-
-[[package]]
-name = "heapless"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
-dependencies = [
- "hash32 0.3.1",
  "stable_deref_trait",
 ]
 
@@ -2162,14 +2152,14 @@ dependencies = [
 
 [[package]]
 name = "loro-delta"
-version = "1.9.1"
+version = "1.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eafa788a72c1cbf0b7dc08a862cd7cc31b96d99c2ef749cdc94c2330f9494d3"
+checksum = "f6e24741119033574387c2412a50fe5ce044254407ac888dd97854858f77d67b"
 dependencies = [
  "arrayvec",
  "enum-as-inner 0.5.1",
  "generic-btree",
- "heapless 0.8.0",
+ "heapless 0.9.4",
 ]
 
 [[package]]
@@ -3094,7 +3084,7 @@ checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
 
 [[package]]
 name = "pylon-auth"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "argon2",
  "base64",
@@ -3122,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-cluster"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "base64",
  "pylon-auth",
@@ -3138,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-crdt"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "loro",
  "pylon-kernel",
@@ -3150,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-functions"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "base64",
  "pylon-http",
@@ -3162,15 +3152,16 @@ dependencies = [
 
 [[package]]
 name = "pylon-http"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "pylon-kernel",
+ "pylon-sync",
  "serde_json",
 ]
 
 [[package]]
 name = "pylon-kernel"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "js-sys",
  "serde",
@@ -3180,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-migrate"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "pylon-kernel",
  "serde",
@@ -3189,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-observability"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "serde",
  "serde_json",
@@ -3198,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-plugin"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "argon2",
  "hashlink 0.10.0",
@@ -3214,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-policy"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "chrono",
  "pylon-auth",
@@ -3224,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-realtime"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "base64",
  "hmac 0.12.1",
@@ -3240,11 +3231,11 @@ dependencies = [
 
 [[package]]
 name = "pylon-replication"
-version = "0.22.88"
+version = "0.22.93"
 
 [[package]]
 name = "pylon-router"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "base64",
  "pylon-auth",
@@ -3259,11 +3250,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "pylon-runtime"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "base64",
  "brotli",
@@ -3315,6 +3307,7 @@ dependencies = [
  "tracing",
  "tungstenite",
  "ureq",
+ "url",
  "wasmtime",
  "webp",
  "windows-sys 0.59.0",
@@ -3335,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-storage"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "bytes",
  "chrono",
@@ -3343,6 +3336,7 @@ dependencies = [
  "postgres",
  "pylon-http",
  "pylon-kernel",
+ "pylon-sync",
  "rand 0.8.8",
  "roaring",
  "rusqlite",
@@ -3360,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-studio-api"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "pylon-kernel",
  "serde_json",
@@ -3368,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "pylon-sync"
-version = "0.22.88"
+version = "0.22.93"
 dependencies = [
  "serde",
  "serde_json",
