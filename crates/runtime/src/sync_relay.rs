@@ -770,7 +770,7 @@ mod tests {
             };
             let _ = write!(
                 stream,
-                "HTTP/1.1 {code} X\r\ncontent-length: {}\r\n\r\n{reply}",
+                "HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
                 reply.len()
             );
             if tx

@@ -487,6 +487,8 @@ final class ConnectionFenceTests: XCTestCase {
         let engine = try await connected(
             server, sockets, ready: #"{"type":"sync-ready","ordered":1}"#, liveCatchUp: 0.03)
         await engine.stop()
+        // A pull sent before the stop can still reach the server.
+        try await settle(100)
         let before = await server.pulls
         try await settle(200)
         let after = await server.pulls
