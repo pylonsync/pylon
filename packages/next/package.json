@@ -3,7 +3,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "0.22.88",
+  "version": "0.22.89",
   "type": "module",
   "description": "Next.js helpers for Pylon — cookie-based auth gate, server-side session helpers, and reusable client hooks.",
   "exports": {
@@ -28,7 +28,7 @@
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
-    "next": "^16.0.0",
+    "next": "^16.5.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "typescript": "^5.0.0"

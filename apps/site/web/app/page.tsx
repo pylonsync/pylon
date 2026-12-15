@@ -16,23 +16,23 @@ export const cache = "auth-bucketed";
 export const revalidate = 3600; // 1 hour
 
 export const metadata: Metadata = {
-	title: "Pylon by Stack0: full-stack framework for coding agents",
+	title: "Pylon by Stack0: a full-stack framework with live sync and a Rust core",
 	description:
-		"Pylon is a full-stack framework built for agents to ship high-performance and secure apps quickly. SQLite by default, Postgres when you need it.",
+		"Pylon is a full-stack TypeScript framework with live sync and a Rust core. The database, auth, server functions, live queries, file storage, search, background jobs, and React server rendering come in one binary. SQLite by default, Postgres when you need it.",
 	canonical: "https://www.pylonsync.com",
 	openGraph: {
-		title: "Pylon by Stack0: full-stack framework for coding agents",
+		title: "Pylon by Stack0: a full-stack framework with live sync and a Rust core",
 		description:
-			"Pylon is a full-stack framework built for agents to ship high-performance and secure apps quickly.",
+			"A full-stack framework with live sync and a Rust core. Database, auth, server functions, storage, search, jobs, and React rendering in one binary.",
 		url: "https://www.pylonsync.com",
 		siteName: "Pylon by Stack0",
 		type: "website",
 	},
 	twitter: {
 		card: "summary_large_image",
-		title: "Pylon by Stack0: full-stack framework for coding agents",
+		title: "Pylon by Stack0: a full-stack framework with live sync and a Rust core",
 		description:
-			"Pylon is a full-stack framework built for agents to ship high-performance and secure apps quickly.",
+			"A full-stack framework with live sync and a Rust core. Database, auth, server functions, storage, search, jobs, and React rendering in one binary.",
 	},
 };
 

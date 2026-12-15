@@ -97,6 +97,11 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
 /// Device-authorization sign-in. Prints a login code, opens a bare
 /// `{dashboard}/cli`, and polls `exchangeCliAuthCode({code})` until the user
 /// types that code in the browser and the approval stashes a token under it.
+/// How long `pylon login` waits for the browser approval.
+const LOGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// When `pylon login` reminds a new user to finish signing up.
+const LOGIN_NUDGE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
     use crate::cloud_client::post_json;
     use serde::Deserialize;
@@ -153,8 +158,13 @@ fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
         token: String::new(),
         user_email: None,
     };
-    // The code row's TTL is 5 min; give the user that long to approve.
-    let deadline = Instant::now() + Duration::from_secs(300);
+    // Cloud creates the code row (5-min TTL) when the user approves, and the
+    // next poll redeems it within seconds. The wait here covers what comes
+    // before approval, which for a new user is signup, the email code and
+    // naming a workspace.
+    let started = Instant::now();
+    let deadline = started + LOGIN_WAIT;
+    let mut nudged = false;
 
     if !json_mode {
         print!("  Waiting for approval");
@@ -167,7 +177,10 @@ fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
             if !json_mode {
                 println!();
             }
-            output::print_error("Timed out waiting for approval (5 min). Re-run `pylon login`.");
+            output::print_error(&format!(
+                "Timed out waiting for approval ({} min). Re-run `pylon login`.",
+                LOGIN_WAIT.as_secs() / 60
+            ));
             return ExitCode::Usage;
         }
         match post_json::<_, Out>(
@@ -222,6 +235,12 @@ fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
                 // or a transient network blip → keep polling; the deadline is
                 // enforced at the top of the loop.
                 if !json_mode {
+                    if !nudged && started.elapsed() >= LOGIN_NUDGE_AFTER {
+                        nudged = true;
+                        println!();
+                        println!("  Still waiting. New to Stack0? Finish creating your account in the browser, then enter the code.");
+                        print!("  Waiting for approval");
+                    }
                     print!(".");
                     let _ = io::stdout().flush();
                 }

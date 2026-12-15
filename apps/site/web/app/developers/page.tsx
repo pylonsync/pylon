@@ -8,7 +8,7 @@ export const cache = "auth-bucketed";
 export const revalidate = 3600; // 1 hour
 
 const DESCRIPTION =
-	"Pylon developer resources: the documentation, the Pylon CLI on npm, starter templates, the agent skill, llms.txt, the Pylon MCP server, and the OpenAPI 3.1 spec for the agent API. All public, all free, no account.";
+	"Pylon developer resources: the documentation, the Pylon CLI on npm, starter templates, the agent skill, llms.txt, the Pylon MCP server, and the OpenAPI 3.1 spec for the agent API. All of it is public and free, and you need no account.";
 
 export const metadata: Metadata = {
 	title: "Pylon developer resources: docs, CLI, MCP server, API spec",

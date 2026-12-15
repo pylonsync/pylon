@@ -1,9 +1,8 @@
 import React from "react";
-import { ThemeProvider } from "@pylon-site/ui/components/theme-provider";
 
 // Root layout for pylonsync.com. Pylon compiles Tailwind from
-// web/app/globals.css and injects the <link>; ThemeProvider (next-themes) runs
-// as a client island because the marketing nav carries a theme switcher.
+// web/app/globals.css and injects the <link>. The site has one dark theme, so
+// there is no theme provider and no theme switch.
 //
 // No auth and no Toaster: this app has no session and nothing that toasts.
 //
@@ -22,7 +21,7 @@ interface LayoutProps {
 // <title> in the document. With the fallback present, every page would show
 // the same generic title in the tab and in search results.
 const ROUTE_OWNS_TITLE =
-	/^\/(?:$|product(?:\/|$)|solutions(?:\/|$)|vs(?:\/|$)|skill(?:\/|$)|developers(?:\/|$)|about(?:\/|$)|contact(?:\/|$))/;
+	/^\/(?:$|product(?:\/|$)|solutions(?:\/|$)|vs(?:\/|$)|skill(?:\/|$)|developers(?:\/|$)|about(?:\/|$)|contact(?:\/|$)|privacy(?:\/|$)|terms(?:\/|$))/;
 
 function pathnameOf(url?: string): string {
 	if (!url) return "/";
@@ -37,19 +36,19 @@ function pathnameOf(url?: string): string {
 export default function RootLayout({ children, url }: LayoutProps) {
 	const ownsTitle = ROUTE_OWNS_TITLE.test(pathnameOf(url));
 	return (
-		<html lang="en" suppressHydrationWarning>
+		<html lang="en">
 			<head>
 				<meta charSet="utf-8" />
 				<meta name="viewport" content="width=device-width, initial-scale=1" />
+				<meta name="theme-color" content="#0a0a0a" />
 				{/*
-				  Fallback <title> for pages without their own metadata export
-				  (the legal pages). Suppressed on routes that own their title —
-				  see ROUTE_OWNS_TITLE. The description is deliberately NOT set
+				  Fallback <title> for pages without their own metadata export,
+				  such as the 404 page. Routes in ROUTE_OWNS_TITLE do not get it. The description is deliberately NOT set
 				  here: React doesn't dedupe <meta>, so a layout description plus a
 				  page description would ship as two tags.
 				*/}
 				{!ownsTitle && (
-					<title>Pylon — full-stack framework for coding agents</title>
+					<title>Pylon · full-stack framework with live sync and a Rust core</title>
 				)}
 				<link rel="icon" href="/brand/pylon-icon.svg" type="image/svg+xml" />
 				{/*
@@ -66,16 +65,7 @@ export default function RootLayout({ children, url }: LayoutProps) {
 				*/}
 				<script defer src="/rt/track.js" data-site="ef763fd3c6ef3a79" />
 			</head>
-			<body className="bg-background text-foreground antialiased">
-				<ThemeProvider
-					attribute="class"
-					defaultTheme="light"
-					enableSystem
-					disableTransitionOnChange
-				>
-					{children}
-				</ThemeProvider>
-			</body>
+			<body>{children}</body>
 		</html>
 	);
 }

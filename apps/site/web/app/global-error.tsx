@@ -5,9 +5,9 @@
 // CHILD of the layout it's protecting). Next requires this file to
 // render its own <html> + <body> since the root layout is gone.
 //
-// In practice this fires almost never — only if our root layout's
-// providers / metadata generation explode. The bare HTML keeps the
-// "white screen of nothing" failure mode from happening.
+// In practice this fires almost never. The bare HTML prevents a blank page.
+// The globals.css stylesheet is not available here, so the colors and the
+// font are inline and match the dark theme.
 export default function GlobalError({
 	error,
 	reset,
@@ -24,20 +24,19 @@ export default function GlobalError({
 					display: "flex",
 					alignItems: "center",
 					justifyContent: "center",
-					fontFamily:
-						"-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-					background: "#fff",
-					color: "#0a0a0a",
+					fontFamily: "ui-monospace, 'SF Mono', Menlo, Consolas, monospace",
+					background: "#0a0a0a",
+					color: "#f2f2f2",
 				}}
 			>
 				<div style={{ maxWidth: 420, padding: "0 1.5rem", textAlign: "center" }}>
-					<h1 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>
+					<h1 style={{ fontSize: 16, fontWeight: 500, margin: 0, letterSpacing: "0.08em", textTransform: "uppercase" }}>
 						Something went wrong
 					</h1>
 					<p
 						style={{
 							fontSize: 13,
-							color: "#6b7280",
+							color: "#9a9a9a",
 							marginTop: 8,
 							marginBottom: 16,
 						}}
@@ -48,16 +47,16 @@ export default function GlobalError({
 						type="button"
 						onClick={reset}
 						style={{
-							background: "#0a0a0a",
-							color: "#fff",
+							background: "transparent",
+							color: "#9b7dff",
 							border: 0,
-							borderRadius: 8,
-							padding: "8px 16px",
+							padding: 0,
+							font: "inherit",
 							fontSize: 13,
 							cursor: "pointer",
 						}}
 					>
-						Try again
+						try again
 					</button>
 					{error.digest && (
 						<div
@@ -65,7 +64,7 @@ export default function GlobalError({
 								marginTop: 16,
 								fontSize: 11,
 								fontFamily: "ui-monospace, monospace",
-								color: "#9ca3af",
+								color: "#6e6e6e",
 							}}
 						>
 							{error.digest}

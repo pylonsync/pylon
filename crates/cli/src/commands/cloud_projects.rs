@@ -2,9 +2,10 @@
 //!
 //! `pylon projects list` — every project the user can see, grouped by
 //!   org. Output as a numbered table or JSON.
-//! `pylon projects create <slug>` — create + provision a project on
+//! `pylon projects create [slug]` — create + provision a project on
 //!   Pylon Cloud, wait for it to come up, and pin it as the local
-//!   context. The whole agent path (`pylon login --code` → create →
+//!   context. Without a slug it uses the folder name, with a short
+//!   suffix when that name is taken. The whole agent path (`pylon login --code` → create →
 //!   deploy) runs without touching the dashboard.
 //! `pylon projects use <slug>` — pin a slug to `.pylon/project` so
 //!   subsequent commands (secrets, logs, deploy, ...) auto-target it.
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant};
 use pylon_kernel::ExitCode;
 use serde::Deserialize;
 
-use crate::cloud_client::{post_json, require_credentials};
+use crate::cloud_client::{
+    dashboard_url, post_json, post_json_detailed, require_credentials, CloudError, Credentials,
+};
 use crate::output;
 use crate::project_context::{clear_context_file, write_context_file};
 
@@ -128,7 +131,8 @@ fn run_list(json_mode: bool) -> ExitCode {
 /// "My App" in as a positional).
 #[derive(Debug, PartialEq)]
 struct CreateOpts {
-    slug: String,
+    /// `None`: use the folder name (see `run_create`).
+    slug: Option<String>,
     name: Option<String>,
     org: Option<String>,
     region: Option<String>,
@@ -210,14 +214,13 @@ fn parse_create_opts(args: &[String]) -> Result<CreateOpts, String> {
         i += 1;
     }
 
-    let Some(slug) = slug else {
-        return Err("missing project slug".to_string());
-    };
-    let slug = slug.trim().to_lowercase();
-    if !valid_slug(&slug) {
-        return Err(format!(
-            "invalid slug \"{slug}\" — lowercase letters/numbers/dashes, 2–40 chars, must start with a letter or number"
-        ));
+    let slug = slug.map(|s| s.trim().to_lowercase());
+    if let Some(slug) = &slug {
+        if !valid_slug(slug) {
+            return Err(format!(
+                "invalid slug \"{slug}\" — lowercase letters/numbers/dashes, 2–40 chars, must start with a letter or number"
+            ));
+        }
     }
     if let Some(db) = &database {
         if db != "sqlite" && db != "postgres" {
@@ -275,6 +278,129 @@ fn valid_slug(slug: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// A project slug from a folder name: lowercase letters, digits and dashes,
+/// 2–40 chars, starting with a letter or digit.
+pub(crate) fn slug_from_dir_name(name: &str) -> String {
+    let lowered: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut collapsed = lowered;
+    while collapsed.contains("--") {
+        collapsed = collapsed.replace("--", "-");
+    }
+    let trimmed = collapsed.trim_matches('-');
+    let capped: String = trimmed.chars().take(40).collect();
+    let capped = capped.trim_matches('-').to_string();
+    if capped.len() < 2 {
+        "app".to_string()
+    } else {
+        capped
+    }
+}
+
+/// The slug for the current directory's name.
+pub(crate) fn current_dir_slug() -> String {
+    let dir = std::env::current_dir().ok();
+    let name = dir
+        .as_deref()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("app");
+    slug_from_dir_name(name)
+}
+
+/// `base` plus a dash and four random letters or digits, kept within 40 chars.
+fn slug_with_suffix(base: &str, rng: &mut impl rand::Rng) -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let stem: String = base.chars().take(35).collect();
+    let stem = stem.trim_end_matches('-');
+    let suffix: String = (0..4)
+        .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
+        .collect();
+    format!("{stem}-{suffix}")
+}
+
+/// Slugs are global across Cloud, so a folder name like `my-app` is often
+/// taken. Tries this many suffixed slugs before giving up.
+const SUFFIX_ATTEMPTS: usize = 5;
+
+pub(crate) struct NewProject<'a> {
+    pub org_id: &'a str,
+    pub name: &'a str,
+    pub slug: &'a str,
+    /// The slug came from the folder name, not from the user: when it is
+    /// taken or reserved, add a suffix instead of failing.
+    pub slug_from_folder: bool,
+    pub region: Option<&'a str>,
+    pub database: Option<&'a str>,
+}
+
+/// Create the project through createProject. See `NewProject::slug_from_folder`.
+pub(crate) fn create_project(
+    creds: &Credentials,
+    project: &NewProject,
+) -> Result<CreatedProject, CloudError> {
+    #[derive(serde::Serialize)]
+    struct CreateArgs<'a> {
+        #[serde(rename = "orgId")]
+        org_id: &'a str,
+        name: &'a str,
+        slug: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<&'a str>,
+        #[serde(rename = "databaseKind", skip_serializing_if = "Option::is_none")]
+        database_kind: Option<&'a str>,
+    }
+    let mut rng = rand::thread_rng();
+    let mut slug = project.slug.to_string();
+    let mut attempt = 0;
+    loop {
+        let result = post_json_detailed(
+            creds,
+            "/api/fn/createProject",
+            &CreateArgs {
+                org_id: project.org_id,
+                name: project.name,
+                slug: &slug,
+                region: project.region,
+                database_kind: project.database,
+            },
+        );
+        match result {
+            Err(e)
+                if project.slug_from_folder
+                    && attempt < SUFFIX_ATTEMPTS
+                    && (e.is("SLUG_TAKEN") || e.is("RESERVED_SLUG")) =>
+            {
+                attempt += 1;
+                slug = slug_with_suffix(project.slug, &mut rng);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// A failed create, with the next step for the two errors a new account
+/// meets: no plan yet, and a slug someone else has.
+pub(crate) fn create_failure_text(
+    err: &CloudError,
+    org_slug: &str,
+    slug_from_folder: bool,
+) -> String {
+    let mut text = format!("Create failed: {}", err.message);
+    if err.is("QUOTA_EXCEEDED") {
+        text.push_str(&format!(
+            "\n  Subscribe to deploy: pylon billing upgrade\n  Or open: {}/dashboard/orgs/{org_slug}/billing",
+            dashboard_url()
+        ));
+    } else if err.is("SLUG_TAKEN") && !slug_from_folder {
+        text.push_str("\n  Pick another name, or leave it out to use this folder's name.");
+    }
+    text
+}
+
 #[derive(Deserialize)]
 struct OrgRow {
     id: String,
@@ -286,9 +412,9 @@ struct OrgRow {
 
 #[derive(Deserialize)]
 #[allow(dead_code)]
-struct CreatedProject {
-    id: String,
-    slug: String,
+pub(crate) struct CreatedProject {
+    pub id: String,
+    pub slug: String,
 }
 
 #[derive(Deserialize)]
@@ -304,7 +430,7 @@ fn run_create(args: &[String], json_mode: bool) -> ExitCode {
         Err(e) => {
             output::print_error(&e);
             eprintln!(
-                "Usage: pylon projects create <slug> [--name <name>] [--org <org-slug>] [--region <region>] [--db sqlite|postgres] [--no-wait]"
+                "Usage: pylon projects create [slug] [--name <name>] [--org <org-slug>] [--region <region>] [--db sqlite|postgres] [--no-wait]"
             );
             return ExitCode::Usage;
         }
@@ -364,32 +490,23 @@ fn run_create(args: &[String], json_mode: bool) -> ExitCode {
         }
     };
 
-    #[derive(serde::Serialize)]
-    struct CreateArgs<'a> {
-        #[serde(rename = "orgId")]
-        org_id: &'a str,
-        name: &'a str,
-        slug: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        region: Option<&'a str>,
-        #[serde(rename = "databaseKind", skip_serializing_if = "Option::is_none")]
-        database_kind: Option<&'a str>,
-    }
-    let name = opts.name.clone().unwrap_or_else(|| opts.slug.clone());
-    let created: CreatedProject = match post_json(
+    let slug_from_folder = opts.slug.is_none();
+    let slug = opts.slug.clone().unwrap_or_else(current_dir_slug);
+    let name = opts.name.clone().unwrap_or_else(|| slug.clone());
+    let created = match create_project(
         &creds,
-        "/api/fn/createProject",
-        &CreateArgs {
+        &NewProject {
             org_id: &org.id,
             name: &name,
-            slug: &opts.slug,
+            slug: &slug,
+            slug_from_folder,
             region: opts.region.as_deref(),
-            database_kind: opts.database.as_deref(),
+            database: opts.database.as_deref(),
         },
     ) {
         Ok(c) => c,
         Err(e) => {
-            output::print_error(&format!("Create failed: {e}"));
+            output::print_error(&create_failure_text(&e, &org.slug, slug_from_folder));
             return ExitCode::Error;
         }
     };
@@ -675,7 +792,7 @@ mod tests {
         assert_eq!(
             opts,
             CreateOpts {
-                slug: "my-app".into(),
+                slug: Some("my-app".into()),
                 name: Some("My App".into()),
                 org: Some("acme".into()),
                 region: Some("iad".into()),
@@ -695,7 +812,7 @@ mod tests {
             "--no-wait",
         ]))
         .unwrap();
-        assert_eq!(opts.slug, "app2");
+        assert_eq!(opts.slug.as_deref(), Some("app2"));
         assert_eq!(opts.org.as_deref(), Some("acme"));
         assert!(!opts.wait);
     }
@@ -704,14 +821,19 @@ mod tests {
     fn create_flag_value_never_becomes_slug() {
         // The bug the hand parser exists to prevent: `--name "My App"`
         // leaking "My App" in as the positional slug.
-        let err =
-            parse_create_opts(&argv(&["projects", "create", "--name", "My App"])).unwrap_err();
-        assert!(err.contains("missing project slug"), "{err}");
+        let opts = parse_create_opts(&argv(&["projects", "create", "--name", "My App"])).unwrap();
+        assert_eq!(opts.slug, None);
+        assert_eq!(opts.name.as_deref(), Some("My App"));
     }
 
     #[test]
     fn create_rejects_bad_input() {
-        assert!(parse_create_opts(&argv(&["projects", "create"])).is_err());
+        assert_eq!(
+            parse_create_opts(&argv(&["projects", "create"]))
+                .unwrap()
+                .slug,
+            None
+        );
         assert!(parse_create_opts(&argv(&["projects", "create", "a"])).is_err()); // too short
         assert!(parse_create_opts(&argv(&["projects", "create", "-bad-slug"])).is_err());
         assert!(parse_create_opts(&argv(&["projects", "create", "app", "--db", "mysql"])).is_err());
@@ -729,7 +851,7 @@ mod tests {
         // Only the FIRST `create` token is the subcommand; a project
         // literally named "create" is odd but legal per the slug rule.
         let opts = parse_create_opts(&argv(&["projects", "create", "create"])).unwrap();
-        assert_eq!(opts.slug, "create");
+        assert_eq!(opts.slug.as_deref(), Some("create"));
     }
 
     #[test]
@@ -742,6 +864,27 @@ mod tests {
         assert!(!valid_slug("My-App"));
         assert!(!valid_slug("app_1"));
         assert!(!valid_slug(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn folder_names_become_valid_slugs() {
+        assert_eq!(slug_from_dir_name("my-app"), "my-app");
+        assert_eq!(slug_from_dir_name("My App_2"), "my-app-2");
+        assert_eq!(slug_from_dir_name("--x"), "app");
+        assert_eq!(slug_from_dir_name("_build"), "build");
+        assert!(valid_slug(&slug_from_dir_name(&"long-name".repeat(10))));
+    }
+
+    #[test]
+    fn suffixed_slugs_are_valid_and_differ() {
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
+        let long = "a".repeat(40);
+        for base in ["my-app", long.as_str(), "ab"] {
+            let slug = slug_with_suffix(base, &mut rng);
+            assert!(valid_slug(&slug), "{slug}");
+            assert!(slug.len() <= 40);
+            assert_ne!(slug, base);
+        }
     }
 
     #[test]

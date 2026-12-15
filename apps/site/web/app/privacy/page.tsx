@@ -7,13 +7,13 @@ export const cache = "auth-bucketed";
 export const revalidate = 3600; // 1 hour
 
 export const metadata: Metadata = {
-	title: "Privacy Policy — Pylon",
+	title: "Privacy Policy · Pylon",
 	description:
 		"How Pylon collects, uses, shares, and protects your information when you use pylonsync.com and Stack0 Cloud.",
 	canonical: "/privacy",
 	robots: "index,follow",
 	openGraph: {
-		title: "Privacy Policy — Pylon",
+		title: "Privacy Policy · Pylon",
 		description: "How Pylon handles your data.",
 		url: "https://www.pylonsync.com/privacy",
 		type: "article",
@@ -39,29 +39,29 @@ export default function PrivacyPage({
 				<LegalList
 					items={[
 						<>
-							<strong>Account information</strong> — your name, email address, a
+							<strong>Account information</strong>: your name, email address, a
 							hashed password, and organization/workspace details you provide
 							when you sign up (or the profile your OAuth provider shares if you
 							sign in with Google or GitHub).
 						</>,
 						<>
-							<strong>Billing information</strong> — plan, subscription status,
+							<strong>Billing information</strong>: plan, subscription status,
 							and a customer identifier. Payments are processed by our payment
 							provider (Stripe); we do not receive or store full payment-card
 							numbers.
 						</>,
 						<>
-							<strong>Content and application data</strong> — the projects,
+							<strong>Content and application data</strong>: the projects,
 							code, configuration, and data you create, deploy, or store through
 							the Service.
 						</>,
 						<>
-							<strong>Usage and diagnostic data</strong> — logs, metrics,
+							<strong>Usage and diagnostic data</strong>: logs, metrics,
 							feature usage, and error reports we generate to operate and improve
 							the Service.
 						</>,
 						<>
-							<strong>Technical data</strong> — IP address, browser and device
+							<strong>Technical data</strong>: IP address, browser and device
 							information, and cookies or similar technologies used for
 							authentication and preferences.
 						</>,
@@ -126,7 +126,7 @@ export default function PrivacyPage({
 				<LegalList
 					items={[
 						<>
-							<strong>Service providers (subprocessors)</strong> — trusted
+							<strong>Service providers (subprocessors)</strong>: trusted
 							vendors that help us run the Service, such as cloud
 							infrastructure/hosting, payment processing (Stripe), email
 							delivery, and error monitoring. They may access data only to
@@ -134,12 +134,12 @@ export default function PrivacyPage({
 							obligations.
 						</>,
 						<>
-							<strong>Legal and safety</strong> — when required by law, legal
+							<strong>Legal and safety</strong>: when required by law, legal
 							process, or to protect the rights, property, or safety of Pylon,
 							our users, or the public.
 						</>,
 						<>
-							<strong>Business transfers</strong> — in connection with a merger,
+							<strong>Business transfers</strong>: in connection with a merger,
 							acquisition, or sale of assets, subject to this Policy.
 						</>,
 					]}
@@ -182,8 +182,8 @@ export default function PrivacyPage({
 					correct, delete, port, or restrict processing of your personal data,
 					and to object to certain processing or withdraw consent. If you are in
 					California, you may request to know, delete, or correct your personal
-					information and to opt out of its "sale" or "sharing" — which we do
-					not do. To exercise any of these rights, contact us at the address
+					information and to opt out of its "sale" or "sharing". We do not
+					sell or share it. To exercise any of these rights, contact us at the address
 					below; we will not discriminate against you for doing so.
 				</p>
 			</LegalSection>

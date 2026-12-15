@@ -6,13 +6,13 @@ import { LegalPage, LegalSection, LegalList } from "@pylon-site/ui/components/le
 export const cache = "auth-bucketed";
 export const revalidate = 3600; // 1 hour
 export const metadata: Metadata = {
-	title: "Terms of Service — Pylon",
+	title: "Terms of Service · Pylon",
 	description:
 		"The terms that govern your access to and use of pylonsync.com and Stack0 Cloud.",
 	canonical: "/terms",
 	robots: "index,follow",
 	openGraph: {
-		title: "Terms of Service — Pylon",
+		title: "Terms of Service · Pylon",
 		description: "The terms governing Stack0 Cloud.",
 		url: "https://www.pylonsync.com/terms",
 		type: "article",

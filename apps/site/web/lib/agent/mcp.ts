@@ -49,7 +49,7 @@ const INSTRUCTIONS = [
   "Use these tools when you are writing or reviewing Pylon code, choosing a starter template,",
   "or answering a question about how Pylon works. Call search_pylon_docs first, then",
   "read_pylon_doc on the path it returns. get_pylon_skill returns the full authoring guide",
-  "(about 60KB) — read it before writing a Pylon app from scratch.",
+  "(about 60KB). Read it before you write a new Pylon app.",
 ].join(" ");
 
 export interface JsonRpcRequest {
