@@ -1358,7 +1358,12 @@ fn missing_required_env<'a>(
 fn service_provided_env(services: &[pylon_kernel::ManifestService]) -> Vec<&str> {
     services
         .iter()
-        .flat_map(|s| std::iter::once(s.url_env.as_str()).chain(s.token_env.as_deref()))
+        .flat_map(|s| {
+            s.url_env
+                .as_deref()
+                .into_iter()
+                .chain(s.token_env.as_deref())
+        })
         .collect()
 }
 
@@ -1509,6 +1514,18 @@ fn service_problems(
     problems
 }
 
+/// What stops a deploy of the manifest's services: a `per` rule the manifest
+/// breaks, then what `service_problems` finds.
+fn manifest_service_problems(
+    manifest: &pylon_kernel::AppManifest,
+    app_dir: &Path,
+    present: Option<&[&str]>,
+) -> Vec<String> {
+    let mut problems: Vec<String> = manifest.validate_per_services().err().into_iter().collect();
+    problems.extend(service_problems(&manifest.services, app_dir, present));
+    problems
+}
+
 /// Check the services the app declares before anything is uploaded. No
 /// manifest or no services passes. A cloud call that fails skips the secret
 /// check and keeps the directory check, which needs no network.
@@ -1565,7 +1582,7 @@ fn check_services(
         .as_ref()
         .map(|rows| rows.iter().map(|s| s.key.as_str()).collect());
 
-    let problems = service_problems(&manifest.services, app_dir, present.as_deref());
+    let problems = manifest_service_problems(&manifest, app_dir, present.as_deref());
     if problems.is_empty() {
         if !json_mode {
             let names: Vec<&str> = manifest.services.iter().map(|s| s.name.as_str()).collect();
@@ -1627,10 +1644,92 @@ mod tests {
         assert!(problems[2].contains("no secret named B"));
     }
 
+    fn per_svc(name: &str, dir: &str, entity: &str) -> pylon_kernel::ManifestService {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "dir": dir, "start": "run", "per": entity, "maxInstances": 500,
+            "deleteAfterIdleDays": 30,
+        }))
+        .unwrap()
+    }
+
+    fn manifest_with(
+        entities: &[&str],
+        services: Vec<pylon_kernel::ManifestService>,
+    ) -> pylon_kernel::AppManifest {
+        pylon_kernel::AppManifest {
+            entities: entities
+                .iter()
+                .map(|name| {
+                    serde_json::from_value(
+                        serde_json::json!({ "name": name, "fields": [], "indexes": [] }),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+            services,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_service_per_row_of_an_entity_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("services/editor")).unwrap();
+        std::fs::write(tmp.path().join("services/editor/server.ts"), "x").unwrap();
+        let editor = per_svc("editor", "services/editor", "Film");
+        assert!(editor.url_env.is_none());
+        assert_eq!(editor.max_instances, Some(500));
+        assert_eq!(editor.delete_after_idle_days, Some(30));
+        let manifest = manifest_with(&["Film"], vec![editor]);
+        assert!(super::manifest_service_problems(&manifest, tmp.path(), None).is_empty());
+        // It sets no variable on the app.
+        assert!(super::service_provided_env(&manifest.services).is_empty());
+    }
+
+    #[test]
+    fn a_broken_per_rule_is_reported_before_the_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = manifest_with(&["Doc"], vec![per_svc("editor", "services/editor", "Film")]);
+        let problems = super::manifest_service_problems(&manifest, tmp.path(), None);
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].contains("per names \"Film\", which is not an entity of this app"));
+        assert!(problems[1].contains("no directory at services/editor"));
+
+        let mut with_url = per_svc("editor", "services/editor", "Film");
+        with_url.url_env = Some("EDITOR_URL".into());
+        let problems = super::manifest_service_problems(
+            &manifest_with(&["Film"], vec![with_url]),
+            tmp.path(),
+            None,
+        );
+        assert!(problems[0].contains("cannot have urlEnv, tokenEnv or keepAwake"));
+
+        let mut no_max = per_svc("editor", "services/editor", "Film");
+        no_max.max_instances = None;
+        let problems = super::manifest_service_problems(
+            &manifest_with(&["Film"], vec![no_max]),
+            tmp.path(),
+            None,
+        );
+        assert!(problems[0].contains("needs maxInstances"));
+
+        let mut shared = svc("worker", "services/worker", &[]);
+        shared.max_instances = Some(5);
+        let problems =
+            super::manifest_service_problems(&manifest_with(&[], vec![shared]), tmp.path(), None);
+        assert!(problems[0].contains("maxInstances and deleteAfterIdleDays need per"));
+
+        let mut no_url = svc("worker", "services/worker", &[]);
+        no_url.url_env = None;
+        let problems =
+            super::manifest_service_problems(&manifest_with(&[], vec![no_url]), tmp.path(), None);
+        assert!(problems[0].contains("urlEnv is required"));
+    }
+
     #[test]
     fn required_env_a_service_provides_is_not_missing() {
         let mut worker = svc("worker", "w", &[]);
-        worker.url_env = "WORKER_URL".into();
+        worker.url_env = Some("WORKER_URL".into());
         worker.token_env = Some("WORKER_TOKEN".into());
         let services = [worker, svc("plain", "p", &[])];
         let provided = super::service_provided_env(&services);

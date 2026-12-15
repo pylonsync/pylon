@@ -40,13 +40,16 @@ const manifest = buildManifest({
 | `start` | A shell command that starts the server. It runs in `dir`. |
 | `port` | The port the server listens on. The default is `8080`. |
 | `healthPath` | A path that returns 2xx when the server is ready. The default is `/`. |
-| `urlEnv` | The app environment variable that receives the URL of the service. |
+| `urlEnv` | The app environment variable that receives the URL of the service. Required without `per`. |
 | `tokenEnv` | An environment variable that holds a token. The host sets it on the app and on the service. |
 | `env` | The project secrets the service can read, by name. |
 | `vars` | Plain environment values for the service. |
 | `allowHosts` | The hosts the service can connect to. Without it, the service can connect to any host. |
 | `memoryMb` | The memory limit in MiB. The default is `2048`. |
 | `keepAwake` | `true` keeps the machine running with no requests. The default is `false`. |
+| `per` | An entity of the app. The service gets one instance for each row. See [One instance per row](#one-instance-per-row). |
+| `maxInstances` | The most instances that can exist at once, from 1 to 10000. Required with `per`. |
+| `deleteAfterIdleDays` | Delete an instance that was not used for this many days, from 1 to 3650. Only with `per`. |
 
 An app can declare up to 8 services.
 
@@ -150,15 +153,220 @@ A service sleeps about 30 seconds after its last request. The next request wakes
 
 Set `keepAwake: true` for a service that must hold a connection open or must answer without the wake time. That service runs, and bills, all the time.
 
+## One instance per row
+
+A service with `per` runs one instance for each row of an entity. Each instance has its own machine, its own disk, and its own token. Use it when each row needs a private process and private files: an editor for each film, a workspace for each project, an agent for each customer.
+
+### Declare it
+
+```ts app.ts
+import { buildManifest, entity, field, service } from "@pylonsync/sdk";
+
+const manifest = buildManifest({
+  // ...
+  entities: [entity("Film", { title: field.string() })],
+  services: [
+    service({
+      name: "editor",
+      dir: "services/editor",
+      setup: "bun install",
+      start: "bun run server.ts",
+      healthPath: "/health",
+      per: "Film",
+      maxInstances: 500,
+      deleteAfterIdleDays: 30,
+    }),
+  ],
+});
+```
+
+- `per` must name an entity of the app.
+- `maxInstances` is required.
+- `urlEnv`, `tokenEnv`, and `keepAwake` are refused. The app reaches an instance through `ctx.services`.
+- `port`, `memoryMb`, `env`, `vars`, and `allowHosts` work as they do for a shared service.
+
+A service cannot change between one shared machine and one instance per row under the same name. Give the service another name.
+
+### Call an instance from an action
+
+`ctx.services` is available in actions only.
+
+```ts functions/renderFilm.ts
+import { action, v } from "@pylonsync/functions";
+
+export default action({
+  args: { filmId: v.string(), cut: v.string() },
+  async handler(ctx, args) {
+    const film = await ctx.db.get("Film", args.filmId);
+    if (!film) throw ctx.error("NOT_FOUND", "The film does not exist.");
+
+    const editor = await ctx.services.instance("editor", film.id);
+    const res = await editor.fetch("/render", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cut: args.cut }),
+    });
+    if (!res.ok) throw ctx.error("EDITOR_FAILED", `The editor returned ${res.status}.`);
+    return res.json();
+  },
+});
+```
+
+`ctx.services.instance(name, key)` makes the instance on the first call for a key. `fetch` returns a `Response`, and the response body streams. The request body is sent whole and can be 16 MB at most.
+
+The key is 1 to 64 characters: letters, digits, `_`, and `-`. Use the id of the row.
+
+The host adds `Authorization: Bearer <token>` to each request. The token does not reach the function code of the app.
+
+### Write the service
+
+The service must check `Authorization: Bearer $PYLON_SERVICE_TOKEN` on each request except the health path.
+
+```ts services/editor/server.ts
+import { timingSafeEqual } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+
+const expected = Buffer.from(`Bearer ${process.env.PYLON_SERVICE_TOKEN}`);
+const dataDir = process.env.PYLON_SERVICE_DATA_DIR!;
+await mkdir(dataDir, { recursive: true });
+
+function hasToken(req: Request): boolean {
+  const sent = Buffer.from(req.headers.get("authorization") ?? "");
+  return sent.length === expected.length && timingSafeEqual(sent, expected);
+}
+
+Bun.serve({
+  port: Number(process.env.PORT),
+  hostname: "0.0.0.0",
+  async fetch(req) {
+    const { pathname } = new URL(req.url);
+    if (pathname === "/health") return new Response("ok");
+    if (!hasToken(req)) return Response.json({ code: "UNAUTHORIZED" }, { status: 401 });
+
+    if (req.method === "POST" && pathname === "/render") {
+      const { cut } = await req.json();
+      await Bun.write(`${dataDir}/cut.txt`, cut);
+      return Response.json({ film: process.env.PYLON_SERVICE_KEY, saved: true });
+    }
+    return new Response("Not found", { status: 404 });
+  },
+});
+```
+
+An instance sees these variables:
+
+| Variable | Value |
+| --- | --- |
+| `PORT` | The value of `port`. |
+| `PYLON_APP_URL` | The public URL of the app. |
+| `PYLON_APP_HOST` | The host of that URL. |
+| `PYLON_SERVICE_TOKEN` | The token of this instance. Each instance has its own token. |
+| `PYLON_SERVICE_KEY` | The key of this instance. |
+| `PYLON_SERVICE_DATA_DIR` | A directory that is kept across releases. Put the files of the instance there. |
+| Each name in `env` | The value of that project secret. |
+| Each key in `vars` | The value you wrote. |
+
+### How an instance starts
+
+`setup` runs one time for each deploy, on a template machine. A new instance starts as a copy of the disk of the template, so `setup` does not run again.
+
+- A new instance is healthy about 6 seconds after the first call.
+- A sleeping instance wakes in about 2 to 3 seconds when a request arrives.
+
+### Sleep and long work
+
+An instance sleeps about 30 seconds after its last request. Work that continues with no open request must hold the machine awake from inside the machine:
+
+```bash
+sprite-env keep-awake --for 30m    # 1 hour at most; run it again to renew
+sprite-env keep-awake --release    # when the work is done
+```
+
+### Releases
+
+A deploy does not touch an instance. A sleeping instance gets the new release on its next wake. An instance that is in use gets it within about 30 seconds of the deploy.
+
+1. The instance downloads the release and restarts.
+2. The instance must answer the health path in 30 seconds.
+3. An instance that does not answer goes back to the release it ran. It stays on that release until a newer deploy.
+
+The data directory is kept. Changes that `setup` makes outside the directory of the service (system packages, for example) are on new instances only. Instances that existed before the deploy do not get them.
+
+### When an instance is deleted
+
+- You delete a row of the `per` entity. The host deletes the instance whose key is the id of the row, a few seconds after the delete commits. The host tries again until the delete succeeds.
+- You call `ctx.services.destroy(name, key)`. Use it to delete an instance sooner, or to delete an instance whose key is not a row id. A second call for the same key does nothing.
+- The instance was not used for `deleteAfterIdleDays` days.
+- You delete the project, or you remove the service from `app.ts`. The host deletes all instances of the service.
+
+```ts
+await ctx.services.destroy("editor", film.id);
+```
+
+A deleted instance loses its files. The next `ctx.services.instance` call for that key makes a new instance with an empty data directory.
+
+### Instance limits and errors
+
+| Limit | Value |
+| --- | --- |
+| Instances of one service | `maxInstances` |
+| Instances in one workspace | 2,000 |
+| New instances of one service | 30 each minute |
+| New instances in one workspace | 60 each minute |
+| Request body | 16 MB |
+
+`ctx.services.instance` throws an error with one of these codes:
+
+| Code | Meaning |
+| --- | --- |
+| `SERVICE_INSTANCE_LIMIT` | The service has `maxInstances` instances. |
+| `SERVICE_INSTANCE_ORG_LIMIT` | The workspace has 2,000 instances. |
+| `SERVICE_INSTANCE_RATE_LIMIT` | Too many new instances in one minute. |
+| `INVALID_KEY` | The key is not 1 to 64 letters, digits, `_`, or `-`. |
+| `SERVICE_NOT_FOUND` | The app declares no service with that name and `per`. |
+| `SERVICE_INSTANCE_FAILED` | The host could not make or start the instance. |
+| `SERVICE_INSTANCE_TIMEOUT` | The instance was not ready in 2 minutes. |
+| `SERVICES_ACTIONS_ONLY` | The call is not in an action. |
+
+These are not supported:
+
+- more than one machine for one key
+- GPUs
+- instances in preview environments
+
+### Local development
+
+`pylon dev` runs a service with `per` as local processes:
+
+- one process for each key, started in the directory of the service
+- `PYLON_SERVICE_DATA_DIR` is `.pylon/services/<name>/<key>/`
+- `setup` runs one time for each service, and again when you change the command
+- the port is a free port, given in `PORT`
+- a process stops after 5 minutes with no request, and starts again on the next request with its files
+- each name in `env` is read from your `.env` files
+- `maxInstances` applies
+- a deleted row, or `ctx.services.destroy`, deletes the directory of that key
+
 ## See and operate services
 
 ```bash
-pylon services                  # status, run time, and cost
+pylon services                  # status, instances, run time, and cost
 pylon services logs worker      # the last lines the server printed
 pylon services restart worker   # restart the server on its current release
 ```
 
-The project's **Services** page in the dashboard shows the same data, with each deploy and its log. `logs` and `restart` need the owner role or the admin role.
+For a service with `per`, give the key to name one instance:
+
+```bash
+pylon services instances editor           # key, status, release, last use, and cost of each instance
+pylon services logs editor <key>          # the last lines that instance printed
+pylon services restart editor <key>       # restart that instance on its current release
+pylon services destroy editor <key>       # delete that instance and its files
+```
+
+`restart` and `destroy` ask before they run. `--yes` skips the question.
+
+The project's **Services** page in the dashboard shows the same data, with each deploy and its log. `logs`, `restart`, and `destroy` need the owner role or the admin role.
 
 ## Cost
 
@@ -170,10 +378,12 @@ Cloud bills a service for what it uses:
 
 A sleeping service bills for disk only. The usage appears on the invoice as Cloud compute. Services need a paid plan.
 
+Cloud bills each instance of a service with `per` the same way: CPU and memory while the instance runs, and disk all the time. Cloud also bills the template machine of the deploy.
+
 ## Limits
 
 - A service is an HTTP server. It has one port.
 - Each service has its own machine and its own disk. The disk keeps files between deploys and restarts.
 - A rollback builds the earlier commit again, so it also puts the services back on that commit.
 - A preview environment does not get services, and it does not get the URL or the token of the project's services.
-- `pylon dev` does not start services. Start each one yourself and set `urlEnv` and `tokenEnv` in `.env`.
+- `pylon dev` does not start shared services. Start each one yourself and set `urlEnv` and `tokenEnv` in `.env`. It does start the instances of a service with `per`.

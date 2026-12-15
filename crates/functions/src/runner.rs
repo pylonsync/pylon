@@ -298,6 +298,20 @@ pub type LlmStreamHookFn = dyn Fn(
     + Sync;
 pub type LlmStreamHook = Box<LlmStreamHookFn>;
 
+/// Callback for `ctx.services` (`services_op`): the machines of a service
+/// declared with `per`. Gets the request, a sink for events (the response
+/// head and body chunks of a `fetch`), and a flag that turns true when
+/// the handler stopped waiting. Runs on its own thread, so it may block
+/// for as long as the instance takes.
+pub type ServicesOpHookFn = dyn Fn(
+        &serde_json::Value,
+        &mut dyn FnMut(serde_json::Value),
+        &AtomicBool,
+    ) -> Result<serde_json::Value, (String, String)>
+    + Send
+    + Sync;
+pub type ServicesOpHook = Box<ServicesOpHookFn>;
+
 /// Callback for `ctx.llm.embed(texts)`. Same contract as [`LlmHook`]
 /// but routed to the embeddings provider (a separate config axis:
 /// PYLON_EMBEDDINGS_PROVIDER openai|voyage).
@@ -543,6 +557,7 @@ pub struct FnRunner {
     /// stream runs on its own thread without holding this lock (holding
     /// it serialized every concurrent stream on the runner).
     llm_stream_hook: Mutex<Option<Arc<LlmStreamHookFn>>>,
+    services_op_hook: Mutex<Option<Arc<ServicesOpHookFn>>>,
     /// Optional handler for `ctx.llm.embed(...)`. Unset returns an
     /// explicit EMBEDDINGS_NOT_CONFIGURED error.
     llm_embed_hook: Mutex<Option<Arc<LlmEmbedHookFn>>>,
@@ -612,6 +627,7 @@ impl FnRunner {
             email_hook: Mutex::new(None),
             llm_hook: Mutex::new(None),
             llm_stream_hook: Mutex::new(None),
+            services_op_hook: Mutex::new(None),
             llm_embed_hook: Mutex::new(None),
             room_broadcast_hook: Mutex::new(None),
             workflow_op_hook: Mutex::new(None),
@@ -810,6 +826,11 @@ impl FnRunner {
     /// Install a callback for `ctx.llm.stream(...)`. Same gating as
     /// [`Self::set_llm_hook`]; the hook additionally pumps provider
     /// events back to the handler as they arrive.
+    /// Install the hook backing `ctx.services`.
+    pub fn set_services_op_hook(&self, hook: ServicesOpHook) {
+        *self.services_op_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
     pub fn set_llm_stream_hook(&self, hook: LlmStreamHook) {
         *self.llm_stream_hook.lock().unwrap() = Some(Arc::from(hook));
     }
@@ -874,6 +895,10 @@ impl FnRunner {
     ) -> Result<Vec<crate::registry::FnDef>, String> {
         let mut child = Command::new(command)
             .args(args)
+            // The host calls Cloud for `ctx.services` with this token and
+            // adds each instance's own token to the requests it makes.
+            // App code gets neither.
+            .env_remove("PYLON_SERVICES_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -2581,6 +2606,94 @@ impl FnRunner {
                     }
                 }
 
+                TsMessage::ServicesOp(req) if req.call_id == call_id => {
+                    // Making or deleting a machine, and a request to one,
+                    // are side effects outside the database: a query runs
+                    // again whenever its reads change, and a mutation's
+                    // rollback cannot undo them.
+                    if !matches!(fn_type, crate::protocol::FnType::Action) {
+                        let reply = DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            req.op_id.clone(),
+                            "SERVICES_ACTIONS_ONLY",
+                            "ctx.services is available in actions only (a query runs again when its reads change, and a mutation's rollback cannot undo a machine or a request)",
+                        );
+                        self.send(&reply)?;
+                        continue;
+                    }
+                    let hook = self.services_op_hook.lock().unwrap().clone();
+                    let Some(hook) = hook else {
+                        let reply = DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            req.op_id.clone(),
+                            "SERVICES_NOT_CONFIGURED",
+                            "ctx.services: this app declares no service with `per`; add `per: \"<Entity>\"` to a service({...}) in app.ts",
+                        );
+                        self.send(&reply)?;
+                        continue;
+                    };
+                    // On its own thread, like a model stream: making an
+                    // instance can take a minute, and a response body
+                    // arrives over time. This loop keeps serving the
+                    // handler. The thread writes the `services_event`
+                    // frames and the terminal reply itself, and its
+                    // activity holds off the call's idle timeout.
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    llm_streams
+                        .ops
+                        .push((req.op_id.clone(), Arc::clone(&cancel)));
+                    llm_streams.active.fetch_add(1, Ordering::SeqCst);
+                    let active = ActiveStreamGuard(
+                        Arc::clone(&llm_streams.active),
+                        Arc::clone(&llm_streams.last_finished_ms),
+                    );
+                    let stdin = Arc::clone(&self.stdin);
+                    let op_call_id = call_id.clone();
+                    let op_id = req.op_id.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("pylon-services-op".into())
+                        .spawn(move || {
+                            let _active = active;
+                            let mut on_event = |event: serde_json::Value| {
+                                if cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let msg = crate::protocol::ServicesEventMessage::new(
+                                    op_call_id.clone(),
+                                    op_id.clone(),
+                                    event,
+                                );
+                                let _ = write_frame(&stdin, &msg);
+                            };
+                            let result = hook(&req.request, &mut on_event, &cancel);
+                            if cancel.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let reply = match result {
+                                Ok(value) => DbResultMessage::ok_with_op(op_call_id, op_id, value),
+                                Err((code, msg)) => {
+                                    DbResultMessage::err_with_op(op_call_id, op_id, &code, &msg)
+                                }
+                            };
+                            let _ = write_frame(&stdin, &reply);
+                        });
+                    if let Err(e) = spawned {
+                        let reply = DbResultMessage::err_with_op(
+                            call_id.clone(),
+                            req.op_id.clone(),
+                            "SERVICES_OP_FAILED",
+                            &format!("could not start the services thread: {e}"),
+                        );
+                        self.send(&reply)?;
+                    }
+                }
+
+                TsMessage::ServicesCancel(req) if req.call_id == call_id => {
+                    // The handler stopped waiting on one request. The
+                    // thread sees the flag and drops the connection.
+                    llm_streams.cancel(req.op_id.as_deref());
+                }
+
                 TsMessage::LlmCancel(req) if req.call_id == call_id => {
                     // The handler stopped waiting on one stream (its
                     // AbortSignal fired). Cancelling drops the provider
@@ -3000,8 +3113,8 @@ fn write_frame<T: serde::Serialize>(
     Ok(())
 }
 
-/// The `ctx.llm.stream` provider calls one function call has started.
-/// Each runs on its own thread. This tracks them so the call can cancel
+/// The `ctx.llm.stream` provider calls and `ctx.services` requests one
+/// function call has started. Each runs on its own thread. This tracks them so the call can cancel
 /// one by op id (`llm_cancel` from the handler), hold off its idle
 /// timeout while a provider is still generating, and cancel all of them
 /// when the call ends for any reason (the drop).

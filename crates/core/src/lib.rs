@@ -480,8 +480,11 @@ pub struct ManifestService {
     /// credentials.
     #[serde(default = "default_service_health_path")]
     pub health_path: String,
-    /// App environment variable that receives the service's URL.
-    pub url_env: String,
+    /// App environment variable that receives the service's URL. Unset
+    /// for a service with `per`: the app reaches an instance through
+    /// `ctx.services.instance(name, key)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_env: Option<String>,
     /// Environment variable, set on the app and on the service, that holds
     /// a token the host generates. The service checks it on each request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,6 +507,111 @@ pub struct ManifestService {
     /// and the next request wakes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_awake: bool,
+    /// An entity name. Set: the host runs one instance of the service per
+    /// row, made the first time the app asks for the row's instance, and
+    /// deleted when the row is deleted. Unset: one shared machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per: Option<String>,
+    /// The most instances that may exist at once. Required with `per`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<u32>,
+    /// Delete an instance that was not used for this many days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_after_idle_days: Option<u32>,
+}
+
+/// The most instances `max_instances` may allow.
+pub const MAX_SERVICE_INSTANCES: u32 = 10_000;
+
+/// Whether `key` may name an instance of a service: 1 to 64 of
+/// `[A-Za-z0-9_-]`. The key becomes part of a machine's name and of a
+/// directory in `pylon dev`, so nothing else is accepted.
+pub fn is_service_instance_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// How long after a write to a row of a `per` entity the host checks
+/// whether the row is gone, in seconds.
+pub const SERVICE_ROW_CHECK_SECS: u64 = 5;
+
+impl AppManifest {
+    /// The services with one instance per row of `entity`.
+    pub fn services_per(&self, entity: &str) -> impl Iterator<Item = &ManifestService> {
+        let entity = entity.to_string();
+        self.services
+            .iter()
+            .filter(move |s| s.per.as_deref() == Some(entity.as_str()))
+    }
+
+    /// When the outbox row of a write to `entity` at `now_secs` is due, or
+    /// `None` when writes to the entity note nothing: the end of the
+    /// `afterEdit` window, or a short wait for an entity that a service
+    /// with `per` names (the host deletes the instance of a deleted row).
+    pub fn outbox_due_at(&self, entity: &str, now_secs: u64) -> Option<u64> {
+        let hook = self
+            .entities
+            .iter()
+            .find(|e| e.name == entity)
+            .and_then(|e| e.after_edit.as_ref());
+        if let Some(hook) = hook {
+            return Some(hook.due_at(now_secs));
+        }
+        self.services_per(entity)
+            .next()
+            .map(|_| (now_secs / SERVICE_ROW_CHECK_SECS + 1) * SERVICE_ROW_CHECK_SECS)
+    }
+
+    /// Why the services with `per` cannot run, or `Ok`. The SDK checks the
+    /// same rules when it builds the manifest; this covers a manifest that
+    /// was written by hand.
+    pub fn validate_per_services(&self) -> Result<(), String> {
+        for s in &self.services {
+            let Some(entity) = s.per.as_deref() else {
+                if s.max_instances.is_some() || s.delete_after_idle_days.is_some() {
+                    return Err(format!(
+                        "service \"{}\": maxInstances and deleteAfterIdleDays need per",
+                        s.name
+                    ));
+                }
+                if s.url_env.is_none() {
+                    return Err(format!("service \"{}\": urlEnv is required", s.name));
+                }
+                continue;
+            };
+            if !self.entities.iter().any(|e| e.name == entity) {
+                return Err(format!(
+                    "service \"{}\": per names \"{entity}\", which is not an entity of this app",
+                    s.name
+                ));
+            }
+            if s.url_env.is_some() || s.token_env.is_some() || s.keep_awake {
+                return Err(format!(
+                    "service \"{}\": a service with per cannot have urlEnv, tokenEnv or keepAwake",
+                    s.name
+                ));
+            }
+            match s.max_instances {
+                Some(n) if (1..=MAX_SERVICE_INSTANCES).contains(&n) => {}
+                _ => {
+                    return Err(format!(
+                        "service \"{}\": a service with per needs maxInstances, from 1 to {MAX_SERVICE_INSTANCES}",
+                        s.name
+                    ))
+                }
+            }
+            if s.delete_after_idle_days == Some(0) {
+                return Err(format!(
+                    "service \"{}\": deleteAfterIdleDays must be 1 or more",
+                    s.name
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_service_port() -> u16 {

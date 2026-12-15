@@ -242,28 +242,24 @@ pub fn tx_delete<C: PgConn>(
     Ok(n > 0)
 }
 
-/// Note an `afterEdit` run for the row in the write's own transaction, so
-/// a committed write always gets its run (the runtime's dispatcher turns
-/// due rows into jobs). Writes in one window share the row.
+/// Note the row in the outbox in the write's own transaction, so a
+/// committed write always gets its `afterEdit` run (the runtime's
+/// dispatcher turns due rows into jobs). Writes in one window share the
+/// row. An entity that a service with `per` names is noted too: the
+/// dispatcher deletes the instance of a row that is gone.
 pub fn record_after_edit<C: PgConn>(
     conn: &mut C,
     manifest: &AppManifest,
     entity: &str,
     id: &str,
 ) -> Result<(), DataError> {
-    let Some(hook) = manifest
-        .entities
-        .iter()
-        .find(|e| e.name == entity)
-        .and_then(|e| e.after_edit.as_ref())
-    else {
-        return Ok(());
-    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let due = hook.due_at(now) as i64;
+    let Some(due) = manifest.outbox_due_at(entity, now).map(|at| at as i64) else {
+        return Ok(());
+    };
     conn.execute(
         &format!(
             // DO UPDATE, not DO NOTHING: it locks a row an earlier write
@@ -289,12 +285,11 @@ pub fn record_after_edits<C: PgConn>(
     entity: &str,
     ids: &[&str],
 ) -> Result<(), DataError> {
-    let Some(hook) = manifest
-        .entities
-        .iter()
-        .find(|e| e.name == entity)
-        .and_then(|e| e.after_edit.as_ref())
-    else {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Some(due) = manifest.outbox_due_at(entity, now).map(|at| at as i64) else {
         return Ok(());
     };
     // ON CONFLICT cannot touch one row twice in a statement.
@@ -304,11 +299,6 @@ pub fn record_after_edits<C: PgConn>(
     if unique.is_empty() {
         return Ok(());
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let due = hook.due_at(now) as i64;
     let gens: Vec<i64> = unique.iter().map(|_| rand::random::<i64>()).collect();
     conn.execute(
         &format!(

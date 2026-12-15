@@ -40,6 +40,8 @@ pub mod log_ring;
 pub mod retention;
 pub mod sealing_bus;
 mod search_reconcile;
+pub mod service_rows;
+pub mod services;
 
 /// What [`Runtime::prune_crdt_snapshots`] removed, per entity.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

@@ -6627,6 +6627,7 @@ pub fn try_spawn_functions(
     policy_engine: Arc<pylon_policy::PolicyEngine>,
     rooms: Arc<crate::rooms::RoomManager>,
     shards: Option<Arc<crate::shard_wasm::WasmShardHost>>,
+    services: Option<Arc<crate::services::Services>>,
 ) -> Option<Arc<FnOpsImpl>> {
     let fn_dir = std::env::var("PYLON_FUNCTIONS_DIR").unwrap_or_else(|_| "functions".into());
     // A `pylon build` artifact (`PYLON_SERVER_BUNDLE`, set by `pylon start
@@ -6814,6 +6815,14 @@ pub fn try_spawn_functions(
         install_email_hook(runner, Arc::clone(&email_adapter));
         install_llm_hook(runner, llm_client.clone());
         install_llm_stream_hook(runner, llm_client.clone());
+        // `ctx.services` — only when app.ts declares a service with `per`;
+        // without the hook the runner answers SERVICES_NOT_CONFIGURED.
+        if let Some(services) = &services {
+            let services = Arc::clone(services);
+            runner.set_services_op_hook(Box::new(move |request, on_event, cancel| {
+                services.handle_op(request, on_event, cancel)
+            }));
+        }
         install_llm_embed_hook(runner, embeddings_client.clone());
         install_room_broadcast_hook(runner, Arc::clone(&rooms), Arc::clone(&notifier));
         install_connection_hook(runner, connection_mgr.clone(), Arc::clone(&runtime));

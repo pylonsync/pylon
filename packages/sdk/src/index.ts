@@ -1412,11 +1412,12 @@ export interface ManifestService {
   /** Path that returns 2xx when the server is ready. The host calls it
    *  without credentials. Default "/". */
   healthPath?: string;
-  /** App environment variable that receives the service's URL. */
-  urlEnv: string;
+  /** App environment variable that receives the service's URL. Required
+   *  without `per`, refused with it. */
+  urlEnv?: string;
   /** Environment variable, set on the app and on the service, that holds a
    *  token the host generates. The service must check it on each request:
-   *  the URL is public. */
+   *  the URL is public. Refused with `per`. */
   tokenEnv?: string;
   /** Project secrets the service may read, by name. */
   env?: string[];
@@ -1429,8 +1430,20 @@ export interface ManifestService {
   /** Memory limit in MiB. Unset: the host's default. */
   memoryMb?: number;
   /** Keep the machine running with no requests. Default `false`: it sleeps
-   *  when idle and the next request wakes it. */
+   *  when idle and the next request wakes it. Refused with `per`. */
   keepAwake?: boolean;
+  /** An entity of the app. Set: the host runs one instance of the service,
+   *  on its own machine, for each row. The first
+   *  `ctx.services.instance(name, key)` for a key makes its instance, and
+   *  the host deletes the instance when the row is deleted. Unset: one
+   *  shared machine. */
+  per?: string;
+  /** The most instances that can exist at once, from 1 to 10000. Required
+   *  with `per`. */
+  maxInstances?: number;
+  /** Delete an instance that was not used for this many days, from 1 to
+   *  3650. Only with `per`. */
+  deleteAfterIdleDays?: number;
 }
 
 /**
@@ -1459,6 +1472,20 @@ export interface ManifestService {
  * The service's environment holds `PORT`, the app's public address in
  * `PYLON_APP_URL` and `PYLON_APP_HOST`, the token, the project secrets named
  * in `env`, and `vars`.
+ *
+ * With `per`, the host runs one instance for each row of an entity. An
+ * action reaches an instance with `ctx.services.instance(name, key)`, so
+ * the service has no `urlEnv` and no `tokenEnv`:
+ *
+ * ```ts
+ * service({
+ *   name: "editor",
+ *   dir: "services/editor",
+ *   start: "bun run server.ts",
+ *   per: "Film",
+ *   maxInstances: 500,
+ * })
+ * ```
  */
 export function service(def: ManifestService): ManifestService {
   validateService(def);
@@ -1470,6 +1497,10 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const SERVICE_HOST = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 /** Environment names the host sets on a service. */
 const SERVICE_RESERVED_ENV = new Set(["PORT", "PYLON_APP_URL", "PYLON_APP_HOST"]);
+/** Environment names the host also sets on an instance of a service with
+ *  `per`. */
+const SERVICE_INSTANCE_RESERVED_ENV = new Set(["PYLON_SERVICE_TOKEN", "PYLON_SERVICE_KEY", "PYLON_SERVICE_DATA_DIR"]);
+const MAX_SERVICE_INSTANCES = 10_000;
 
 /** Throws when a service has a value the host cannot deploy. */
 function validateService(def: ManifestService): void {
@@ -1505,11 +1536,33 @@ function validateService(def: ManifestService): void {
       fail(`${field} must be an environment variable name (A-Z, 0-9, '_')`);
     }
     if (SERVICE_RESERVED_ENV.has(value as string)) fail(`${field} cannot be ${value}: the host sets it`);
+    if (def.per !== undefined && SERVICE_INSTANCE_RESERVED_ENV.has(value as string)) {
+      fail(`${field} cannot be ${value}: the host sets it`);
+    }
   };
-  checkEnvName(def.urlEnv, "urlEnv");
-  if (def.tokenEnv !== undefined) {
-    checkEnvName(def.tokenEnv, "tokenEnv");
-    if (def.tokenEnv === def.urlEnv) fail("tokenEnv and urlEnv must differ");
+  if (def.per !== undefined) {
+    if (typeof def.per !== "string" || def.per === "") fail("per must be the name of an entity");
+    for (const field of ["urlEnv", "tokenEnv", "keepAwake"] as const) {
+      if (def[field] !== undefined) fail(`a service with per cannot have ${field}`);
+    }
+    if (!Number.isInteger(def.maxInstances) || def.maxInstances! < 1 || def.maxInstances! > MAX_SERVICE_INSTANCES) {
+      fail(`a service with per needs maxInstances, an integer from 1 to ${MAX_SERVICE_INSTANCES}`);
+    }
+    if (
+      def.deleteAfterIdleDays !== undefined &&
+      (!Number.isInteger(def.deleteAfterIdleDays) || def.deleteAfterIdleDays < 1 || def.deleteAfterIdleDays > 3650)
+    ) {
+      fail("deleteAfterIdleDays must be an integer from 1 to 3650");
+    }
+  } else {
+    for (const field of ["maxInstances", "deleteAfterIdleDays"] as const) {
+      if (def[field] !== undefined) fail(`${field} needs per`);
+    }
+    checkEnvName(def.urlEnv, "urlEnv");
+    if (def.tokenEnv !== undefined) {
+      checkEnvName(def.tokenEnv, "tokenEnv");
+      if (def.tokenEnv === def.urlEnv) fail("tokenEnv and urlEnv must differ");
+    }
   }
   const taken = new Set<string>(def.tokenEnv ? [def.tokenEnv] : []);
   if (def.env !== undefined) {
@@ -2945,6 +2998,9 @@ export function buildManifest(options: {
       throw new Error(`buildManifest: two services are named "${def.name}"`);
     }
     serviceNames.add(def.name);
+    if (def.per !== undefined && !options.entities.some((ent) => ent.name === def.per)) {
+      throw new Error(`buildManifest: service "${def.name}": per names "${def.per}", which is not an entity of this app`);
+    }
     for (const name of [def.urlEnv, def.tokenEnv]) {
       if (name === undefined) continue;
       if (serviceAppEnv.has(name)) {

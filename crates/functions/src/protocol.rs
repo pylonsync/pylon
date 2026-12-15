@@ -524,6 +524,18 @@ pub enum TsMessage {
     #[serde(rename = "llm_cancel")]
     LlmCancel(LlmCancelMessage),
 
+    /// `ctx.services.instance / destroy` and an instance's `fetch`: the
+    /// machines of a service declared with `per`. Actions only. The host
+    /// sends `services_event` frames (the response head, body chunks, and
+    /// a heartbeat while it waits) before the terminal reply.
+    #[serde(rename = "services_op")]
+    ServicesOp(ServicesOpMessage),
+
+    /// The handler aborted one `services_op` (its AbortSignal fired). The
+    /// host drops the request to the instance. No reply.
+    #[serde(rename = "services_cancel")]
+    ServicesCancel(LlmCancelMessage),
+
     /// `ctx.llm.embed(texts)` — batch-embed via the configured
     /// embeddings provider (a separate axis from chat: openai|voyage).
     /// Replied to with `{ embeddings: number[][], model, totalTokens }`.
@@ -638,6 +650,8 @@ impl TsMessage {
             TsMessage::LlmComplete(m) => Some(&m.call_id),
             TsMessage::LlmStream(m) => Some(&m.call_id),
             TsMessage::LlmCancel(m) => Some(&m.call_id),
+            TsMessage::ServicesOp(m) => Some(&m.call_id),
+            TsMessage::ServicesCancel(m) => Some(&m.call_id),
             TsMessage::LlmEmbed(m) => Some(&m.call_id),
             TsMessage::RoomBroadcast(m) => Some(&m.call_id),
             TsMessage::Connection(m) => Some(&m.call_id),
@@ -1160,6 +1174,42 @@ pub struct LlmStreamMessage {
     pub request: serde_json::Value,
 }
 
+/// See [`TsMessage::ServicesOp`]. `request` is
+/// `{ op: "instance" | "destroy" | "fetch", name, key, method?, path?,
+/// headers?, body? }` with `body` in base64; the runtime's services code
+/// owns its shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServicesOpMessage {
+    pub call_id: String,
+    #[serde(default)]
+    pub op_id: Option<String>,
+    pub request: serde_json::Value,
+}
+
+/// Rust → Bun: one event of a `services_op` before its reply, routed by
+/// `op_id` like [`LlmEventMessage`]. `event` is `{ kind: "head", status,
+/// headers }`, `{ kind: "chunk", data }` (base64) or `{ kind: "waiting" }`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServicesEventMessage {
+    #[serde(rename = "type")]
+    pub msg_type: &'static str, // always "services_event"
+    pub call_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    pub event: serde_json::Value,
+}
+
+impl ServicesEventMessage {
+    pub fn new(call_id: String, op_id: Option<String>, event: serde_json::Value) -> Self {
+        Self {
+            msg_type: "services_event",
+            call_id,
+            op_id,
+            event,
+        }
+    }
+}
+
 /// Cancel one in-flight `llm_stream`, addressed by the `op_id` it was
 /// sent with.
 #[derive(Debug, Clone, Deserialize)]
@@ -1411,6 +1461,30 @@ mod tests {
     /// the TS runtime. A rename on either side silently breaks
     /// `ctx.llm.stream` / `ctx.rooms.broadcast` at runtime — nothing
     /// else type-checks across the pipe.
+    #[test]
+    fn services_op_parses_and_its_event_names_the_op() {
+        let msg: TsMessage = serde_json::from_str(
+            r#"{"type":"services_op","call_id":"c1","op_id":"c1#2","request":{"op":"instance","name":"editor","key":"f1"}}"#,
+        )
+        .expect("services_op must deserialize");
+        assert_eq!(msg.call_id(), Some("c1"));
+        assert!(matches!(msg, TsMessage::ServicesOp(m) if m.request["key"] == "f1"));
+        let cancel: TsMessage =
+            serde_json::from_str(r#"{"type":"services_cancel","call_id":"c1","op_id":"c1#2"}"#)
+                .unwrap();
+        assert!(
+            matches!(cancel, TsMessage::ServicesCancel(m) if m.op_id.as_deref() == Some("c1#2"))
+        );
+        let event = ServicesEventMessage::new(
+            "c1".into(),
+            Some("c1#2".into()),
+            serde_json::json!({ "kind": "head", "status": 200 }),
+        );
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"type\":\"services_event\""), "got {json}");
+        assert!(json.contains("\"op_id\":\"c1#2\""), "got {json}");
+    }
+
     #[test]
     fn llm_cancel_parses_and_routes_by_call_id() {
         let msg: TsMessage =

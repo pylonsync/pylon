@@ -29,6 +29,8 @@ import type {
   StoredFile,
   Shards,
   ShardInfo,
+  Services,
+  ServiceFetchInit,
   ShardTransfer,
   Stream,
   Scheduler,
@@ -330,7 +332,7 @@ function dispatch(line: string): void {
     console.error(
       `[functions] host cancelled call ${c.call_id}: ${c.reason ?? "(no reason)"}`,
     );
-  } else if (msg.type === "llm_event") {
+  } else if (msg.type === "llm_event" || msg.type === "services_event") {
     const ev = msg as unknown as {
       call_id: string;
       op_id?: string;
@@ -399,13 +401,21 @@ function rpcDb(
  * When `signal` aborts, the promise rejects with `LLM_CANCELLED` at
  * once and an `llm_cancel` frame tells the host to drop the provider
  * request. Events and the result that arrive after that are ignored.
+ *
+ * `ctx.services` uses the same path (`kind: "services"`): its events are
+ * `services_event` frames, its cancel frame is `services_cancel`, and an
+ * abort rejects with `SERVICE_REQUEST_CANCELLED`.
  */
 function rpcStreaming(
   callId: string,
   msg: Record<string, unknown>,
   onEvent: (event: unknown) => void,
   signal?: AbortSignal,
+  kind: "llm" | "services" = "llm",
 ): Promise<unknown> {
+  const cancelFrame = kind === "llm" ? "llm_cancel" : "services_cancel";
+  const streamCancelledError =
+    kind === "llm" ? llmCancelledError : serviceCancelledError;
   throwIfCancelled(callId);
   if (signal?.aborted) return Promise.reject(streamCancelledError(signal));
   const opId = nextOpId(callId);
@@ -416,7 +426,7 @@ function rpcStreaming(
       pendingRpcs.delete(opId);
       streamSinks.delete(opId);
       clearTimeout(pending.timeout);
-      send({ type: "llm_cancel", call_id: callId, op_id: opId });
+      send({ type: cancelFrame, call_id: callId, op_id: opId });
       reject(streamCancelledError(signal));
     };
     const fail = () => {
@@ -425,7 +435,7 @@ function rpcStreaming(
         streamSinks.delete(opId);
         signal?.removeEventListener("abort", onAbort);
         // Nothing waits for this stream any more; stop the provider.
-        send({ type: "llm_cancel", call_id: callId, op_id: opId });
+        send({ type: cancelFrame, call_id: callId, op_id: opId });
         reject(
           new Error(
             `RPC timed out after ${RPC_TIMEOUT_MS}ms with no stream activity (call_id=${callId} op_id=${opId})`,
@@ -464,7 +474,21 @@ function rpcStreaming(
   });
 }
 
-function streamCancelledError(signal?: AbortSignal): Error {
+function serviceCancelledError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  let detail = "";
+  if (reason instanceof Error) detail = reason.message;
+  else if (reason) detail = String(reason);
+  const err = new Error(
+    detail
+      ? `the request to the service was cancelled: ${detail}`
+      : "the request to the service was cancelled",
+  );
+  (err as { code?: string }).code = "SERVICE_REQUEST_CANCELLED";
+  return err;
+}
+
+function llmCancelledError(signal?: AbortSignal): Error {
   const reason = signal?.reason;
   const detail =
     reason instanceof Error ? reason.message : reason ? String(reason) : "";
@@ -564,6 +588,148 @@ export function buildDbReader(callId: string, ssrRead = false): DbReader {
  * op_id) is correct here: concurrent calls queue settle-chained on the one
  * call_id, matching how ctx.runQuery behaves inside a function.
  */
+/** The most bytes one request body to a service instance may hold. */
+const SERVICE_BODY_MAX_BYTES = 16 * 1024 * 1024;
+/** Statuses whose response has no body. `new Response` refuses a body for them. */
+const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
+
+function serviceError(code: string, message: string): Error {
+  const err = new Error(message);
+  (err as { code?: string }).code = code;
+  return err;
+}
+
+/**
+ * One request to an instance. The host makes the HTTP call and adds the
+ * instance's token, so the token is never in this process. The promise
+ * resolves when the response head arrives; the body streams after it.
+ */
+async function serviceFetch(
+  callId: string,
+  name: string,
+  key: string,
+  path: string,
+  init: ServiceFetchInit = {},
+): Promise<Response> {
+  if (typeof path !== "string" || !path.startsWith("/")) {
+    throw serviceError("INVALID_ARGS", 'fetch: the path must start with "/"');
+  }
+  const method = (init.method ?? "GET").toUpperCase();
+  // A Request serializes every body type fetch accepts and sets the
+  // content type that goes with it (a form's boundary, for one).
+  const hasBody = init.body !== undefined && init.body !== null;
+  if (hasBody && (method === "GET" || method === "HEAD")) {
+    throw serviceError("INVALID_ARGS", `fetch: a ${method} request cannot have a body`);
+  }
+  const shaped = new Request("http://service.invalid/", {
+    method,
+    headers: init.headers,
+    body: hasBody ? init.body : undefined,
+  });
+  const body = hasBody ? new Uint8Array(await shaped.arrayBuffer()) : null;
+  if (body && body.byteLength > SERVICE_BODY_MAX_BYTES) {
+    throw serviceError(
+      "SERVICE_BODY_TOO_LARGE",
+      `fetch: the request body is ${body.byteLength} bytes; the most is ${SERVICE_BODY_MAX_BYTES}`,
+    );
+  }
+  const headers: [string, string][] = [];
+  shaped.headers.forEach((value, headerName) => headers.push([headerName, value]));
+
+  // Cancelling the response body, or the caller's signal, stops the host's
+  // request.
+  const abort = new AbortController();
+  const outer = init.signal;
+  if (outer?.aborted) abort.abort(outer.reason);
+  else outer?.addEventListener("abort", () => abort.abort(outer.reason), { once: true });
+
+  return new Promise<Response>((resolve, reject) => {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let head = false;
+    let ended = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+      cancel(reason) {
+        ended = true;
+        abort.abort(reason);
+      },
+    });
+    rpcStreaming(
+      callId,
+      {
+        type: "services_op",
+        request: {
+          op: "fetch",
+          name,
+          key,
+          method,
+          path,
+          headers,
+          ...(body ? { body: Buffer.from(body).toString("base64") } : {}),
+        },
+      },
+      (raw) => {
+        const event = raw as { kind?: string; status?: number; headers?: [string, string][]; data?: string };
+        if (event.kind === "head" && !head) {
+          head = true;
+          const status = event.status ?? 502;
+          resolve(
+            new Response(NULL_BODY_STATUS.has(status) ? null : stream, {
+              status,
+              headers: event.headers ?? [],
+            }),
+          );
+        } else if (event.kind === "chunk" && head && !ended && event.data) {
+          controller.enqueue(new Uint8Array(Buffer.from(event.data, "base64")));
+        }
+      },
+      abort.signal,
+      "services",
+    ).then(
+      () => {
+        if (!head) {
+          reject(serviceError("SERVICE_REQUEST_FAILED", "the host sent no response"));
+        } else if (!ended) {
+          ended = true;
+          controller.close();
+        }
+      },
+      (err) => {
+        if (!head) {
+          reject(err);
+        } else if (!ended) {
+          ended = true;
+          controller.error(err);
+        }
+      },
+    );
+  });
+}
+
+/** `ctx.services` — the machines of a service declared with `per`. */
+function buildServices(callId: string): Services {
+  const op = (request: Record<string, unknown>) =>
+    // Streaming, so the host's heartbeat while a machine is made keeps the
+    // call alive past the plain RPC timeout.
+    rpcStreaming(callId, { type: "services_op", request }, () => {}, undefined, "services");
+  return {
+    async instance(name, key) {
+      await op({ op: "instance", name, key });
+      return {
+        name,
+        key,
+        fetch: (path, init) => serviceFetch(callId, name, key, path, init),
+      };
+    },
+    async destroy(name, key) {
+      const res = (await op({ op: "destroy", name, key })) as { destroyed?: boolean };
+      return res?.destroyed === true;
+    },
+  };
+}
+
 /** `ctx.shards` — shard tickets, signed host-side. */
 function buildShards(callId: string): Shards {
   return {
@@ -1526,6 +1692,7 @@ function buildActionCtx(
     files: buildActionFiles(callId),
     crdt: buildCrdt(callId),
     shards: buildShards(callId),
+    services: buildServices(callId),
     // Actions have no ctx.db; read membership via the built-in internal query.
     requireMember: makeRequireMember(auth.userId, (entity, filter) =>
       rpc(callId, {
@@ -1741,6 +1908,9 @@ async function handleCall(msg: CallMessage): Promise<void> {
         // gets the host's CRDT_ACTIONS_ONLY instead of a TypeError.
         crdt: buildCrdt(msg.call_id),
         shards: buildShards(msg.call_id),
+        // Not on the query or mutation type; present at runtime so a call
+        // gets the host's SERVICES_ACTIONS_ONLY instead of a TypeError.
+        services: buildServices(msg.call_id),
       };
       break;
     }
@@ -1773,6 +1943,9 @@ async function handleCall(msg: CallMessage): Promise<void> {
         // gets the host's CRDT_ACTIONS_ONLY instead of a TypeError.
         crdt: buildCrdt(msg.call_id),
         shards: buildShards(msg.call_id),
+        // Not on the query or mutation type; present at runtime so a call
+        // gets the host's SERVICES_ACTIONS_ONLY instead of a TypeError.
+        services: buildServices(msg.call_id),
       };
       break;
     }

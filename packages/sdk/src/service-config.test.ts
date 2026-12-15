@@ -64,3 +64,69 @@ test("services must not collide", () => {
   const nine = Array.from({ length: 9 }, (_, i) => ({ ...worker, name: `s${i}`, urlEnv: `S${i}_URL` }));
   expect(() => buildManifest({ ...base, services: nine })).toThrow("up to 8 services");
 });
+
+const editor = {
+  name: "editor",
+  dir: "services/editor",
+  start: "bun run server.ts",
+  per: "Doc",
+  maxInstances: 500,
+};
+
+test("a service with per reaches the manifest as written", () => {
+  const full = service({
+    ...editor,
+    setup: "bun install",
+    healthPath: "/health",
+    deleteAfterIdleDays: 30,
+    env: ["MAPS_KEY"],
+    vars: { LOG_LEVEL: "info" },
+    allowHosts: ["api.example.com"],
+    memoryMb: 1024,
+    port: 9000,
+  });
+  expect(buildManifest({ ...base, services: [full, worker] }).services).toEqual([full, worker]);
+  expect(() => service({ ...editor, maxInstances: 1 })).not.toThrow();
+  expect(() => service({ ...editor, maxInstances: 10_000, deleteAfterIdleDays: 3650 })).not.toThrow();
+});
+
+test("a service with per refuses the fields of a shared service", () => {
+  expect(() => service({ ...editor, urlEnv: "EDITOR_URL" })).toThrow("a service with per cannot have urlEnv");
+  expect(() => service({ ...editor, tokenEnv: "EDITOR_TOKEN" })).toThrow("a service with per cannot have tokenEnv");
+  expect(() => service({ ...editor, keepAwake: true })).toThrow("a service with per cannot have keepAwake");
+  expect(() => service({ ...editor, keepAwake: false })).toThrow("a service with per cannot have keepAwake");
+});
+
+test("a service with per needs maxInstances", () => {
+  const { maxInstances: _, ...bare } = editor;
+  for (const bad of [undefined, 0, 10_001, 1.5, "500" as never]) {
+    expect(() => service({ ...bare, maxInstances: bad })).toThrow("needs maxInstances, an integer from 1 to 10000");
+  }
+});
+
+test("deleteAfterIdleDays is an integer from 1 to 3650", () => {
+  for (const bad of [0, 3651, 2.5, "30" as never]) {
+    expect(() => service({ ...editor, deleteAfterIdleDays: bad })).toThrow("deleteAfterIdleDays must be an integer");
+  }
+});
+
+test("per names an entity of the app", () => {
+  expect(() => service({ ...editor, per: "" })).toThrow("per must be the name of an entity");
+  expect(() => service({ ...editor, per: 1 as never })).toThrow("per must be the name of an entity");
+  expect(() => buildManifest({ ...base, services: [{ ...editor, per: "Film" }] })).toThrow(
+    'service "editor": per names "Film", which is not an entity of this app',
+  );
+});
+
+test("a service with per cannot set the variables the host sets on an instance", () => {
+  expect(() => service({ ...editor, env: ["PYLON_SERVICE_TOKEN"] })).toThrow("the host sets it");
+  expect(() => service({ ...editor, vars: { PYLON_SERVICE_DATA_DIR: "/data" } })).toThrow("the host sets it");
+  expect(() => service({ ...worker, vars: { PYLON_SERVICE_KEY: "k" } })).not.toThrow();
+});
+
+test("a shared service refuses the fields of per and needs urlEnv", () => {
+  expect(() => service({ ...worker, maxInstances: 5 })).toThrow("maxInstances needs per");
+  expect(() => service({ ...worker, deleteAfterIdleDays: 30 })).toThrow("deleteAfterIdleDays needs per");
+  const { urlEnv: _, ...noUrl } = worker;
+  expect(() => service(noUrl)).toThrow("urlEnv must be an environment variable name");
+});

@@ -522,7 +522,9 @@ fn print_usage() {
     );
     println!("  status                    One-glance project health");
     println!("  restart                   Restart the project's machines without rebuilding");
-    println!("  services [list|logs|restart] The services the app declares with service({{...}})");
+    println!(
+        "  services [list|logs|restart|instances|destroy] The services the app declares with service({{...}})"
+    );
     println!("  billing                   Plan, this month's usage + projected charge, invoices");
     println!("  billing upgrade           Move the org to Pro (opens Stripe checkout)");
     println!();

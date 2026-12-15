@@ -1334,6 +1334,65 @@ export interface ActionFiles extends Files {
   read(fileId: string): Promise<ReadFile>;
 }
 
+/** What `fetch` on a {@link ServiceInstance} takes. */
+export interface ServiceFetchInit {
+  /** Default: `GET`. */
+  method?: string;
+  headers?: HeadersInit;
+  /** Sent whole; at most 16 MB. */
+  body?: BodyInit | null;
+  /** Aborting it stops the request and rejects the promise or the body. */
+  signal?: AbortSignal;
+}
+
+/** The machine of one row, from `ctx.services.instance(name, key)`. */
+export interface ServiceInstance {
+  readonly name: string;
+  readonly key: string;
+  /**
+   * Send an HTTP request to the instance. `path` starts with `/`. The host
+   * makes the request and adds `Authorization: Bearer <the instance's
+   * token>`; the token is never in the function's process. The response
+   * body streams. A sleeping instance wakes on the request.
+   */
+  fetch(path: string, init?: ServiceFetchInit): Promise<Response>;
+}
+
+/**
+ * `ctx.services` — the machines of a service declared with `per` in
+ * app.ts (`service({ name: "editor", per: "Film", maxInstances: 500, ... })`).
+ * Each key has its own machine, disk and token. Actions only.
+ *
+ * ```ts
+ * export default action({
+ *   args: { filmId: v.id("Film") },
+ *   async handler(ctx, { filmId }) {
+ *     const editor = await ctx.services.instance("editor", filmId);
+ *     const res = await editor.fetch("/render", { method: "POST" });
+ *     return res.json();
+ *   },
+ * });
+ * ```
+ */
+export interface Services {
+  /**
+   * The instance for `key`: 1 to 64 letters, digits, `_` or `-`; use the
+   * row's id. The first call for a key makes the machine and waits until
+   * it answers its health path (up to 2 minutes). Later calls return at
+   * once. Throws with `code` `SERVICE_INSTANCE_LIMIT`,
+   * `SERVICE_INSTANCE_ORG_LIMIT`, `SERVICE_INSTANCE_RATE_LIMIT`,
+   * `SERVICE_INSTANCE_FAILED`, `SERVICE_INSTANCE_TIMEOUT`, `INVALID_KEY` or
+   * `SERVICE_NOT_FOUND`.
+   */
+  instance(name: string, key: string): Promise<ServiceInstance>;
+  /**
+   * Delete the machine for `key` and its files. Returns false when there
+   * was none; safe to call twice. The host also does this when a row of
+   * the service's `per` entity is deleted.
+   */
+  destroy(name: string, key: string): Promise<boolean>;
+}
+
 /**
  * Shard tickets: short-lived, signed permission to join one realtime shard,
  * with claims the shard's authorization hooks read without a database
@@ -1790,6 +1849,8 @@ export interface ActionCtx<R extends AuthRequirement = "optional"> {
   crdt: Crdt;
   /** Shard tickets, reads, and start/stop — see {@link Shards}. */
   shards: Shards;
+  /** The machines of a service declared with `per` — see {@link Services}. */
+  services: Services;
   /** Run a registered query within its own read transaction. */
   runQuery<T = unknown>(
     fnName: string,

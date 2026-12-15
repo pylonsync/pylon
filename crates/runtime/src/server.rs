@@ -1059,6 +1059,11 @@ fn start_server(
     // pool — the integration test drives the real request loop (routing, CSRF
     // gate, form dispatch) without a live Bun process.
     let t_runner = std::time::Instant::now();
+    // The machines of services declared with `per`, and the queue that
+    // deletes the machine of a deleted row.
+    runtime.manifest().validate_per_services()?;
+    let services = crate::services::Services::from_env(runtime.manifest(), port);
+    crate::service_rows::start_worker(&runtime, services.clone());
     let fn_ops_maybe = if fn_ops_override.is_some() {
         None
     } else {
@@ -1081,6 +1086,8 @@ fn start_server(
             Arc::clone(&room_mgr),
             // Backs ctx.shards.create/stop/get/list.
             wasm_shards.clone(),
+            // Backs ctx.services.
+            services,
         )
     };
     if std::env::var("PYLON_DEV_TIMING").is_ok() {
