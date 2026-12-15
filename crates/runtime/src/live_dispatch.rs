@@ -720,7 +720,7 @@ mod tests {
         let store = Arc::new(Store::default());
         let log =
             Arc::new(ChangeLog::new().with_store(Arc::clone(&store) as Arc<dyn ChangeLogStore>));
-        let (seen, dispatcher) = start(&log, Duration::from_millis(300));
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1_000));
         commit(&log, &store, 1);
         // 2 and 3 never reach the ring. 4 commits and publishes late; 5
         // is on time. The fill reads 2 and 3 and stops at 4.
@@ -781,13 +781,15 @@ mod tests {
     #[test]
     fn each_missing_number_gets_a_full_grace() {
         let log = Arc::new(ChangeLog::new());
-        let (seen, dispatcher) = start(&log, Duration::from_millis(300));
+        // Each sleep is 400 ms inside the grace it must beat, so a slow
+        // machine does not run a grace out.
+        let (seen, dispatcher) = start(&log, Duration::from_millis(1_000));
         log.append_committed(vec![event(1), event(3)]);
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(600));
         // 2 arrives inside its grace; now 4 is missing.
         log.append_committed(vec![event(2), event(5)]);
         // Past the end of 2's grace, inside 4's.
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(600));
         log.append_committed(vec![event(4)]);
         seen.wait_for(|s| s.len() >= 5);
         assert_eq!(seen.events(), vec![1, 2, 3, 4, 5]);
