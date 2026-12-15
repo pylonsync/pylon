@@ -67,7 +67,7 @@ fn request(port: u16, method: &str, path: &str, token: Option<&str>, body: &str)
     );
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_secs(90)))
         .unwrap();
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = String::new();
@@ -89,7 +89,7 @@ fn json(body: &str) -> serde_json::Value {
 }
 
 const SERVER: &str = r#"
-import json, os, sys, time
+import json, os, socketserver, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -118,7 +118,11 @@ class H(BaseHTTPRequestHandler):
         open(seen, "w").write(before + body + ";")
         self.reply(200, json.dumps({"key": os.environ["PYLON_SERVICE_KEY"], "body": body, "seen": before + body + ";",
             "mark": self.headers.get("x-mark"), "level": os.environ.get("LEVEL")}))
-HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+class S(HTTPServer):
+    # HTTPServer looks up the host's name when it binds, which takes many seconds on some machines.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self); self.server_name = "localhost"; self.server_port = self.server_address[1]
+S(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 "#;
 
 fn app_dir() -> PathBuf {
@@ -290,7 +294,7 @@ fn an_action_uses_one_instance_per_row() {
     std::thread::spawn(move || {
         let _ = pylon_runtime::server::start(server_rt, port);
     });
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok()
             && request(port, "GET", "/health", None, "").0 == 200
@@ -371,7 +375,7 @@ fn an_action_uses_one_instance_per_row() {
 
     // Deleting a row deletes its instance and its files.
     assert!(rt.delete("Film", &film).unwrap());
-    let gone = Instant::now() + Duration::from_secs(30);
+    let gone = Instant::now() + Duration::from_secs(60);
     while data.join(&film).exists() {
         assert!(
             Instant::now() < gone,

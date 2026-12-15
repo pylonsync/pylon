@@ -13,7 +13,8 @@
 //! - The processes stop when the dev server stops, also when it is killed.
 //!
 //! Secrets named in the service's `env` are read from the dev server's own
-//! environment (its `.env` files).
+//! environment (its `.env` files). The commands run in a shell that is not
+//! a login shell: they get the dev server's environment, `PATH` included.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -186,7 +187,7 @@ impl LocalBackend {
         }
         tracing::info!("[services] {}: running setup: {command}", service.name);
         let status = Command::new("bash")
-            .arg("-lc")
+            .arg("-c")
             .arg(command)
             .current_dir(source)
             .envs(self.base_env(service))
@@ -252,7 +253,7 @@ impl LocalBackend {
 
         let mut command = Command::new("bash");
         command
-            .arg("-lc")
+            .arg("-c")
             .arg(with_parent_watch(&service.start))
             .current_dir(&source)
             .envs(self.base_env(service))
@@ -438,7 +439,7 @@ mod tests {
     /// everything else wants the token, `/write` saves a file in the data
     /// directory and `/read` returns it.
     const SERVER: &str = r#"
-import os
+import os, socketserver
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -453,7 +454,11 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/read": return self.reply(200, open(note).read() if os.path.exists(note) else "")
         if self.path == "/setup": return self.reply(200, open("built").read().strip())
         self.reply(404, "")
-HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+class S(HTTPServer):
+    # HTTPServer looks up the host's name when it binds, which takes many seconds on some machines.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self); self.server_name = "localhost"; self.server_port = self.server_address[1]
+S(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 "#;
 
     fn app(max: u32) -> (tempfile::TempDir, ManifestService) {
