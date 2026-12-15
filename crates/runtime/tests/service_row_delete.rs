@@ -1,0 +1,194 @@
+//! Deleting a row of an entity that a service with `per` names deletes the
+//! row's instance: the afterEdit dispatcher queues it, and the queue's
+//! worker calls `destroy` until it succeeds. SQLite always; Postgres when
+//! `PYLON_TEST_PG_URL` is set.
+
+use std::sync::{Arc, Mutex};
+
+use pylon_kernel::*;
+use pylon_runtime::after_edit::dispatch_due;
+use pylon_runtime::jobs::JobQueue;
+use pylon_runtime::service_rows::run_due;
+use pylon_runtime::services::{Backend, Instance, OpError, Services};
+use pylon_runtime::Runtime;
+
+fn manifest() -> AppManifest {
+    AppManifest {
+        manifest_version: MANIFEST_VERSION,
+        name: "service-row-delete".into(),
+        version: "0.1.0".into(),
+        entities: vec![ManifestEntity {
+            name: "Film".into(),
+            fields: vec![ManifestField {
+                name: "title".into(),
+                field_type: "string".into(),
+                optional: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        services: serde_json::from_value(serde_json::json!([
+            { "name": "editor", "dir": "services/editor", "start": "run", "per": "Film", "maxInstances": 5 }
+        ]))
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+/// Records the destroy calls. Fails each one while `failing` is set.
+#[derive(Default)]
+struct Recorder {
+    destroyed: Mutex<Vec<(String, String)>>,
+    failing: Mutex<bool>,
+}
+
+impl Backend for Recorder {
+    fn ensure(&self, _service: &ManifestService, _key: &str) -> Result<Instance, OpError> {
+        unreachable!("this test makes no instance")
+    }
+    fn destroy(&self, service_name: &str, key: &str) -> Result<bool, OpError> {
+        if *self.failing.lock().unwrap() {
+            return Err(("SERVICES_BACKEND_ERROR".into(), "Cloud is down".into()));
+        }
+        self.destroyed
+            .lock()
+            .unwrap()
+            .push((service_name.to_string(), key.to_string()));
+        Ok(true)
+    }
+}
+
+/// The queue: (service, key, attempts, next_at).
+fn queued(rt: &Runtime) -> Vec<(String, String, i64, i64)> {
+    const SQL: &str =
+        "SELECT service, key, attempts, next_at FROM _pylon_service_destroy ORDER BY key";
+    if let Some(pg) = rt.pg_data_store_pub() {
+        return pg
+            .with_client(|c| -> Result<Vec<_>, pylon_http::DataError> {
+                Ok(c.query(SQL, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r.get(0), r.get(1), r.get::<_, i32>(2) as i64, r.get(3)))
+                    .collect())
+            })
+            .unwrap();
+    }
+    let conn = rt.lock_conn_pub().unwrap();
+    let mut stmt = conn.prepare(SQL).unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// Run the dispatcher until every outbox row of the writes so far is taken.
+fn dispatch_all(rt: &Runtime, jobs: &JobQueue, rows: usize) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut taken = 0;
+    while taken < rows {
+        assert!(
+            std::time::Instant::now() < until,
+            "the outbox rows never came due"
+        );
+        taken += dispatch_due(rt, jobs).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn exercise(rt: &Runtime, jobs: &JobQueue) {
+    let recorder = Arc::new(Recorder::default());
+    let services = Services::new(rt.manifest(), Some(recorder.clone())).unwrap();
+
+    let kept = rt
+        .insert("Film", &serde_json::json!({ "title": "Dune" }))
+        .unwrap();
+    let gone = rt
+        .insert("Film", &serde_json::json!({ "title": "Heat" }))
+        .unwrap();
+    rt.update("Film", &kept, &serde_json::json!({ "title": "Dune 2" }))
+        .unwrap();
+    // The inserts and the update are in the outbox; their rows exist, so
+    // nothing is queued.
+    dispatch_all(rt, jobs, 2);
+    assert!(queued(rt).is_empty(), "a row that exists is not queued");
+
+    assert!(rt.delete("Film", &gone).unwrap());
+    dispatch_all(rt, jobs, 1);
+    let queue = queued(rt);
+    assert_eq!(queue.len(), 1, "{queue:?}");
+    assert_eq!(
+        (queue[0].0.as_str(), queue[0].1.as_str(), queue[0].2),
+        ("editor", gone.as_str(), 0)
+    );
+
+    // A destroy that fails stays queued, with a later next try.
+    *recorder.failing.lock().unwrap() = true;
+    let t = now();
+    assert_eq!(run_due(rt, &services, t).unwrap(), 0);
+    let queue = queued(rt);
+    assert_eq!(queue[0].2, 1, "one failed attempt: {queue:?}");
+    assert_eq!(queue[0].3, t + 10, "next try in 10 seconds: {queue:?}");
+    // Not due yet: nothing is tried.
+    *recorder.failing.lock().unwrap() = false;
+    assert_eq!(run_due(rt, &services, t + 5).unwrap(), 0);
+    assert!(recorder.destroyed.lock().unwrap().is_empty());
+
+    // Due again: the instance is destroyed and the row leaves the queue.
+    assert_eq!(run_due(rt, &services, t + 10).unwrap(), 1);
+    assert_eq!(
+        *recorder.destroyed.lock().unwrap(),
+        vec![("editor".to_string(), gone.clone())]
+    );
+    assert!(queued(rt).is_empty());
+    assert_eq!(run_due(rt, &services, t + 10_000).unwrap(), 0);
+    assert!(rt.get_by_id("Film", &kept).unwrap().is_some());
+}
+
+#[test]
+fn sqlite_deleted_row_deletes_its_instance() {
+    let rt = Runtime::in_memory(manifest()).unwrap();
+    let jobs = JobQueue::new(100);
+    exercise(&rt, &jobs);
+}
+
+#[test]
+fn postgres_deleted_row_deletes_its_instance() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        eprintln!("skipping: PYLON_TEST_PG_URL not set");
+        return;
+    };
+    let manifest = manifest();
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for t in [
+        "\"Film\"",
+        "_pylon_after_edit",
+        "_pylon_service_destroy",
+        "_pylon_jobs",
+    ] {
+        let _ = adapter.exec_raw(&format!("DROP TABLE IF EXISTS {t} CASCADE"));
+    }
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = Runtime::open_postgres(&url, manifest).unwrap();
+    // The Postgres queue: the dispatcher takes the outbox row and queues
+    // the destroy in one transaction.
+    let store = Arc::new(
+        pylon_runtime::pg_job_store::PgJobStore::open(
+            rt.pg_data_store_pub().unwrap().shared_pool(),
+            "service-row-test".into(),
+        )
+        .unwrap(),
+    );
+    let jobs = JobQueue::new(100);
+    jobs.attach_pg_store(Arc::clone(&store));
+    exercise(&rt, &jobs);
+}

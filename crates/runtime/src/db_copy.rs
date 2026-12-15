@@ -283,6 +283,8 @@ const APP_DB_TABLES: &[&str] = &[
     "_pylon_crdt_base",
     // Pending afterEdit runs (after_edit.rs): they still run on Postgres.
     "_pylon_after_edit",
+    // Service instances waiting to be deleted (service_rows.rs).
+    "_pylon_service_destroy",
     "_pylon_crdt_links",
     "_pylon_fn_calls",
     "_pylon_shard_state",
