@@ -6,8 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 fn seed(runtime: &Runtime) {
-    runtime.bootstrap_sqlite_change_log().unwrap();
-    let events: Vec<_> = (1..=4)
+    let mut events: Vec<_> = (1..=4)
         .map(|seq| ChangeEvent {
             seq,
             entity: "Item".into(),
@@ -18,7 +17,7 @@ fn seed(runtime: &Runtime) {
             timestamp: "2026-10-08T00:00:00Z".into(),
         })
         .collect();
-    runtime.sqlite_change_log_persist_batch(&events).unwrap();
+    pylon_http::DataStore::in_transaction(runtime, &mut |tx| tx.log_changes(&mut events)).unwrap();
 }
 
 fn check_reads(runtime: &Runtime) {
@@ -65,10 +64,13 @@ fn replay_reads_do_not_wait_for_the_writer() {
     result.expect("replay reads must use the reader pool");
 }
 
+// An in-memory database restarts empty, so the ring is its only change
+// log: events get numbers, and the log table stays empty.
 #[test]
-fn replay_reads_keep_the_in_memory_fallback_and_missing_table_errors() {
+fn replay_reads_in_memory_find_no_rows() {
     let runtime = Runtime::in_memory(AppManifest::default()).unwrap();
-    assert!(runtime.sqlite_change_log_pull_range(0, 2).is_none());
+    assert_eq!(runtime.sqlite_change_log_pull_range(0, 2), Ok(Vec::new()));
     seed(&runtime);
-    check_reads(&runtime);
+    assert_eq!(runtime.sqlite_change_log_pull_range(0, 10), Ok(Vec::new()));
+    assert!(!runtime.sqlite_change_log_has_entity("Item"));
 }

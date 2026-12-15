@@ -130,6 +130,32 @@ describe("queueUpload", () => {
     expect(e.server.files.stored.size).toBe(0);
   });
 
+  test("a failed upload of one user is not shown to another", async () => {
+    const e = await start();
+    e.server.files.rejectInit(415, "FILE_TYPE_NOT_ALLOWED", "image/heic is not allowed");
+    const queued = await e.engine.queueUpload(photo(), { attach: target });
+    await queued.done.catch(() => {});
+    expect(e.engine.outbox().failed).toHaveLength(1);
+
+    e.signIn({ userId: "rep2" });
+    await e.engine.refreshResolvedSession();
+    expect(e.engine.outbox().failed).toHaveLength(0);
+  });
+
+  test("a guest's failed upload stays visible after the guest signs in", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "guest_1" });
+    env.server.seed("Photo", [{ id: "p1", leadId: "l1", fileId: null, url: null }]);
+    await env.start();
+    const e = env;
+    e.server.files.rejectInit(415, "FILE_TYPE_NOT_ALLOWED", "image/heic is not allowed");
+    const queued = await e.engine.queueUpload(photo(), { attach: target });
+    await queued.done.catch(() => {});
+    e.signIn({ userId: "rep1" });
+    await e.engine.refreshResolvedSession();
+    expect(e.engine.outbox().failed.map((f) => f.id)).toEqual([queued.localId]);
+  });
+
   test("past the size limit queueUpload refuses with a clear error", async () => {
     const e = await start({ maxQueuedUploadBytes: 3000 });
     e.server.files.dropNextPut();

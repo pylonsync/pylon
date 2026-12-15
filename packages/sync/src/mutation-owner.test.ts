@@ -134,7 +134,9 @@ describe("mutation owner", () => {
     await disk.saveIdentity(null);
     await disk.saveCursor({ last_seq: 1 });
     const { IndexedDBMutationPersistence } = await import("./persistence");
-    await new IndexedDBMutationPersistence(disk).saveAll([
+    const seed = new IndexedDBMutationPersistence(disk);
+    await seed.claim();
+    await seed.saveAll([
       {
         id: "op-1",
         change: { entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1" }, op_id: "op-1" },

@@ -72,6 +72,9 @@ final class SyncConformanceTests: XCTestCase {
             baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
         let engine = await SyncEngine(config: cfg, client: client)
         await engine.refreshResolvedSession()
+        // The TS runner's frames arrive over a socket whose `sync-ready`
+        // carries `ordered: 1`.
+        await engine.assumeOrderedConnection()
         let store = await engine.store
 
         for (index, step) in scenario.steps.enumerated() {

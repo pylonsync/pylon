@@ -2313,15 +2313,25 @@ fn many_row_writes_in_a_mutation_match_one_at_a_time_on_postgres() {
     );
     assert_eq!(doc_title(&rt, &ids[1]), "b3");
 
-    // A missing row of a CRDT entity fails the call, as one update does,
-    // and the other rows' docs are not written.
-    let err = rt
-        .run_in_pg_mutation_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
-            store.update_many("Note", &[patch(&ids[0], "a3"), patch("no-such-note", "x")])
-        })
-        .unwrap_err();
-    assert_eq!(err.code, "ENTITY_NOT_FOUND", "{err}");
-    assert_eq!(doc_title(&rt, &ids[0]), "a2");
+    // A missing row of a CRDT entity answers false, as one update does
+    // and as on SQLite; the other rows are written, and no doc is written
+    // for the missing one. Repeated ids (one at a time) answer the same.
+    for rows in [
+        vec![patch(&ids[0], "a3"), patch("no-such-note", "x")],
+        vec![
+            patch(&ids[0], "a3"),
+            patch("no-such-note", "x"),
+            patch(&ids[0], "a3"),
+        ],
+    ] {
+        let written = rt
+            .run_in_pg_mutation_tx_for_tests::<_, _, pylon_http::DataError>(|store| {
+                store.update_many("Note", &rows)
+            })
+            .unwrap();
+        assert!(written[0] && !written[1], "{written:?}");
+        assert_eq!(doc_title(&rt, &ids[0]), "a3");
+    }
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let orphans: i64 = client
         .query_one(
@@ -2649,4 +2659,173 @@ fn pg_buffered_tx_canonicalizes_datetimes() {
         rt.get_by_id("EventLog", &batch_ids[0]).unwrap().unwrap()["at"],
         "2026-05-01T00:00:00.000Z"
     );
+}
+
+/// A `json` field keeps its JSON type through the transaction store (the
+/// path entity API writes, actions and function mutations take): the
+/// string "42" stays a string, and JSON null stays JSON null. Plain and
+/// CRDT entities, one row and many.
+#[test]
+fn json_scalars_keep_their_type_through_the_transaction_store() {
+    use pylon_http::DataStore;
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let entity = |name: &str, crdt: bool| ManifestEntity {
+        name: name.into(),
+        fields: vec![ManifestField {
+            name: "meta".into(),
+            field_type: "json".into(),
+            optional: true,
+            ..Default::default()
+        }],
+        crdt,
+        sync: true,
+        ..Default::default()
+    };
+    let manifest = AppManifest {
+        entities: vec![entity("JsonPlain", false), entity("JsonCrdt", true)],
+        ..empty_manifest()
+    };
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for t in ["JsonPlain", "JsonCrdt"] {
+        adapter
+            .exec_raw(&format!("DROP TABLE IF EXISTS \"{t}\" CASCADE"))
+            .unwrap();
+    }
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = Runtime::open_postgres(&url, manifest).unwrap();
+
+    let values = [
+        serde_json::json!("42"),
+        serde_json::json!("true"),
+        serde_json::json!("null"),
+        serde_json::Value::Null,
+        serde_json::json!({"a": [1, "2"]}),
+    ];
+    for name in ["JsonPlain", "JsonCrdt"] {
+        for value in &values {
+            let meta = serde_json::json!({ "meta": value });
+            let mut ids = Vec::new();
+            rt.in_transaction(&mut |tx| {
+                ids = vec![tx.insert(name, &meta)?];
+                ids.extend(tx.insert_many(name, &[meta.clone(), meta.clone()])?);
+                Ok(())
+            })
+            .unwrap();
+            for id in &ids {
+                let row = rt.get_by_id(name, id).unwrap().unwrap();
+                assert_eq!(&row["meta"], value, "{name} insert of {value}");
+            }
+            // Update every row to the value, from a different one.
+            rt.in_transaction(&mut |tx| {
+                for id in &ids {
+                    tx.update(name, id, &serde_json::json!({ "meta": "other" }))?;
+                }
+                tx.update(name, &ids[0], &meta)?;
+                let rows: Vec<_> = ids[1..]
+                    .iter()
+                    .map(|id| pylon_http::RowUpdate {
+                        id: id.clone(),
+                        data: meta.clone(),
+                    })
+                    .collect();
+                tx.update_many(name, &rows)?;
+                Ok(())
+            })
+            .unwrap();
+            for id in &ids {
+                let row = rt.get_by_id(name, id).unwrap().unwrap();
+                assert_eq!(&row["meta"], value, "{name} update of {value}");
+            }
+        }
+    }
+}
+
+/// A delete that waits on the row lock while another transaction deletes
+/// the row and inserts a new one with the same id finds no row, and
+/// deletes nothing: under READ COMMITTED a later statement would see the
+/// new row, which is not this delete's to remove.
+#[test]
+fn a_delete_that_lost_its_row_leaves_a_reinserted_row_alone() {
+    use pylon_http::DataStore;
+    let Some(url) = pg_url() else {
+        return;
+    };
+    let manifest = AppManifest {
+        entities: vec![ManifestEntity {
+            name: "Reborn".into(),
+            fields: vec![ManifestField {
+                name: "gen".into(),
+                field_type: "string".into(),
+                ..Default::default()
+            }],
+            sync: true,
+            ..Default::default()
+        }],
+        ..empty_manifest()
+    };
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"Reborn\" CASCADE")
+        .unwrap();
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let rt = std::sync::Arc::new(Runtime::open_postgres(&url, manifest).unwrap());
+    let id = rt
+        .insert("Reborn", &serde_json::json!({ "gen": "old" }))
+        .unwrap();
+
+    // Another transaction deletes the row and inserts a new one with the
+    // same id, and holds both until our delete is waiting on the lock.
+    let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut tx = other.transaction().unwrap();
+    tx.execute("DELETE FROM \"Reborn\" WHERE id = $1", &[&id])
+        .unwrap();
+    tx.execute(
+        "INSERT INTO \"Reborn\" (id, gen) VALUES ($1, 'new')",
+        &[&id],
+    )
+    .unwrap();
+    let deleter = {
+        let rt = std::sync::Arc::clone(&rt);
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let mut deleted = None;
+            rt.in_transaction(&mut |store| {
+                deleted = Some(store.delete("Reborn", &id)?);
+                Ok(())
+            })
+            .unwrap();
+            deleted.unwrap()
+        })
+    };
+    // Commit only once the delete waits on the row lock.
+    let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query LIKE '%Reborn%'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delete never waited on the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    tx.commit().unwrap();
+
+    assert!(!deleter.join().unwrap(), "the delete found no row");
+    let row = rt.get_by_id("Reborn", &id).unwrap().expect("the new row");
+    assert_eq!(row["gen"], "new");
 }

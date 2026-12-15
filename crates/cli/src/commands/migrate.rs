@@ -13,7 +13,16 @@ use crate::output;
 
 const MIGRATIONS_DIR: &str = "migrations";
 
-const MIGRATE_SUBCOMMANDS: [&str; 7] = ["create", "list", "status", "plan", "apply", "auto", "up"];
+const MIGRATE_SUBCOMMANDS: [&str; 8] = [
+    "create",
+    "list",
+    "status",
+    "plan",
+    "apply",
+    "auto",
+    "up",
+    "change-log",
+];
 
 const MIGRATIONS_TABLE: &str = "_pylon_migrations";
 const SQL_MIGRATIONS_TABLE: &str = "_pylon_sql_migrations";
@@ -107,6 +116,7 @@ pub fn run(args: &[String], json_mode: bool) -> ExitCode {
         Some("apply") => run_apply(&hints, confirm_flag, allow_destructive, json_mode),
         Some("auto") => run_apply(&hints, true, allow_destructive, json_mode),
         Some("up") => run_up(confirm_flag, json_mode),
+        Some("change-log") => run_change_log(confirm_flag, json_mode),
         Some(sub) => {
             output::print_error(&format!("unknown migrate subcommand: \"{sub}\""));
             if let Some(suggestion) = suggest_subcommand(sub) {
@@ -880,12 +890,165 @@ fn print_migrate_usage() {
     eprintln!("  plan                    Show diff between manifest and DB schema");
     eprintln!("  apply [--yes]           Apply pending manifest schema changes transactionally");
     eprintln!("  auto                    Apply without prompting (alias for apply --yes)");
+    eprintln!(
+        "  change-log [--yes]      Move a Postgres database to this version's change numbering"
+    );
     eprintln!();
     eprintln!("Flags:");
     eprintln!("  --allow-destructive     Allow DROP TABLE and DROP COLUMN");
     eprintln!("  --yes, -y               Skip confirmation prompts");
     eprintln!("  --rename-table OLD:NEW  Treat a missing OLD entity as a rename to NEW");
     eprintln!("  --rename-column TBL.OLD:NEW  Treat a missing column as a rename");
+}
+
+// ---------------------------------------------------------------------------
+// migrate change-log
+// ---------------------------------------------------------------------------
+
+/// How long `migrate change-log` watches the old sequence for a server
+/// that still numbers changes with it.
+const LEGACY_WRITER_WATCH: Duration = Duration::from_secs(5);
+
+/// Give a Postgres database that older Pylon versions numbered with the
+/// `pylon_change_seq` sequence its change-log head. Servers of this
+/// version refuse to start on such a database until this runs, because a
+/// server of an older version still running would hand out the same
+/// numbers. SQLite databases need no step: one server opens the file.
+fn run_change_log(skip_confirm: bool, json_mode: bool) -> ExitCode {
+    let target = match MigrationTarget::from_env() {
+        Ok(t) => t,
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
+        }
+    };
+    let MigrationTarget::Postgres(url) = &target else {
+        if json_mode {
+            output::print_json(&serde_json::json!({
+                "target": target.label(),
+                "changed": false,
+            }));
+        } else {
+            eprintln!("SQLite databases move to the new change numbering when the server starts.");
+        }
+        return ExitCode::Ok;
+    };
+    if !skip_confirm {
+        eprintln!(
+            "About to move {} to the change numbering of this Pylon version.",
+            target.label()
+        );
+        eprintln!("Stop every server that uses this database first.");
+        eprintln!(
+            "A server of an older version that writes after this step loses its change events."
+        );
+        eprintln!();
+        if !prompt_confirm() {
+            eprintln!("Aborted.");
+            return ExitCode::Ok;
+        }
+    }
+    let pool = match connect_pg(url) {
+        Ok(p) => p,
+        Err(e) => {
+            output::print_error(&e);
+            return ExitCode::Error;
+        }
+    };
+    let mut outcome: Result<(pylon_storage::change_log::Head, bool), String> = Err(String::new());
+    if let Err(e) = pool.with_client_once(|c| {
+        outcome = cut_over_change_log(c);
+        Ok(())
+    }) {
+        output::print_error(&e);
+        return ExitCode::Error;
+    }
+    match outcome {
+        Ok((head, changed)) => {
+            if json_mode {
+                output::print_json(&serde_json::json!({
+                    "target": target.label(),
+                    "changed": changed,
+                    "head": head.seq,
+                }));
+            } else if changed {
+                eprintln!(
+                    "Done. Change numbers continue after {}. Start the servers of this version.",
+                    head.seq
+                );
+            } else {
+                eprintln!("This database already uses the change numbering of this version.");
+            }
+            ExitCode::Ok
+        }
+        Err(e) => {
+            output::print_error(&e);
+            ExitCode::Error
+        }
+    }
+}
+
+/// The head row, when the database has one. Postgres resolves a relation
+/// when it plans a statement, so the table is read only after it is known
+/// to exist.
+fn current_head(
+    c: &mut postgres::Client,
+) -> Result<Option<pylon_storage::change_log::Head>, String> {
+    let pg = |e: postgres::Error| format!("PG statement failed: {e}");
+    let has_table: bool = c
+        .query_one("SELECT to_regclass('pylon_change_head') IS NOT NULL", &[])
+        .map_err(pg)?
+        .get(0);
+    if !has_table {
+        return Ok(None);
+    }
+    Ok(c.query_opt(
+        "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
+        &[],
+    )
+    .map_err(pg)?
+    .map(|row| pylon_storage::change_log::Head {
+        seq: row.get::<_, i64>(0) as u64,
+        gap_floor: row.get::<_, i64>(1) as u64,
+    }))
+}
+
+/// The old sequence's `(last_value, is_called)`; `None` when it does not
+/// exist.
+fn legacy_counter(c: &mut postgres::Client) -> Result<Option<(i64, bool)>, String> {
+    let pg = |e: postgres::Error| format!("PG statement failed: {e}");
+    let has_sequence: bool = c
+        .query_one("SELECT to_regclass('pylon_change_seq') IS NOT NULL", &[])
+        .map_err(pg)?
+        .get(0);
+    if !has_sequence {
+        return Ok(None);
+    }
+    c.query_one("SELECT last_value, is_called FROM pylon_change_seq", &[])
+        .map(|row| Some((row.get(0), row.get(1))))
+        .map_err(pg)
+}
+
+/// Returns the head and whether this run created it.
+fn cut_over_change_log(
+    c: &mut postgres::Client,
+) -> Result<(pylon_storage::change_log::Head, bool), String> {
+    if let Some(head) = current_head(c)? {
+        return Ok((head, false));
+    }
+    let before = legacy_counter(c)?;
+    if before.is_some() {
+        std::thread::sleep(LEGACY_WRITER_WATCH);
+        if legacy_counter(c)? != before {
+            return Err(
+                "a server still numbers changes with pylon_change_seq. Stop it, then run this again"
+                    .into(),
+            );
+        }
+    }
+    let head = pylon_storage::change_log::pg_bootstrap(c, pylon_storage::change_log::PgLegacy::Cut)
+        .map_err(|e| e.message)?;
+    Ok((head, true))
 }
 
 // ---------------------------------------------------------------------------

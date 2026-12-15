@@ -148,6 +148,17 @@ pub trait DataStore: Send + Sync {
         })
     }
 
+    /// Read a row and lock it until the write transaction ends, so no
+    /// other transaction can change it in between. `None` when no row has
+    /// `id`. Only a transaction store that can lock a row implements this;
+    /// others fail closed.
+    fn lock_row(&self, _entity: &str, _id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        Err(DataError {
+            code: "ROW_LOCK_UNSUPPORTED".into(),
+            message: "This store cannot lock a row".into(),
+        })
+    }
+
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError>;
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError>;
@@ -216,8 +227,8 @@ pub trait DataStore: Send + Sync {
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError>;
 
-    /// Insert a row; returns its id and the row as stored (`None` when it
-    /// could not be read back). The default reads the row after the
+    /// Insert a row; returns its id and the row as stored (`None` when no
+    /// row has the id after the insert). The default reads the row after the
     /// insert; a store that can return it from the insert itself overrides
     /// this.
     fn insert_returning(
@@ -226,7 +237,7 @@ pub trait DataStore: Send + Sync {
         data: &serde_json::Value,
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let id = self.insert(entity, data)?;
-        let row = self.get_by_id(entity, &id).ok().flatten();
+        let row = self.get_by_id(entity, &id)?;
         Ok((id, row))
     }
 
@@ -240,12 +251,25 @@ pub trait DataStore: Send + Sync {
         id: &str,
         data: &serde_json::Value,
     ) -> Result<Option<UpdatedRow>, DataError> {
-        let before = self.get_by_id(entity, id).ok().flatten();
+        let before = self.get_by_id(entity, id)?;
         if !self.update(entity, id, data)? {
             return Ok(None);
         }
-        let after = self.get_by_id(entity, id).ok().flatten();
+        let after = self.get_by_id(entity, id)?;
         Ok(Some(UpdatedRow { before, after }))
+    }
+
+    /// Delete a row; returns whether a row was deleted and the row as
+    /// stored before the delete. The default reads the row, then deletes
+    /// it; a store that can lock the row first overrides this, so a
+    /// concurrent write cannot change the row in between.
+    fn delete_returning(
+        &self,
+        entity: &str,
+        id: &str,
+    ) -> Result<(bool, Option<serde_json::Value>), DataError> {
+        let before = self.get_by_id(entity, id)?;
+        Ok((self.delete(entity, id)?, before))
     }
 
     /// Insert rows of one entity, in order; returns their ids. The
@@ -482,6 +506,60 @@ pub trait DataStore: Send + Sync {
         })
     }
 
+    /// Run `f` in one write transaction. The transaction commits when `f`
+    /// returns `Ok` and rolls back when it returns `Err`. `f` gets a store
+    /// bound to the transaction; call [`DataStore::log_changes`] on it as
+    /// the last step.
+    ///
+    /// Stores with a durable change log implement it. The default returns
+    /// NOT_SUPPORTED: the store has no transactions, and its change events
+    /// are numbered in memory.
+    fn in_transaction(
+        &self,
+        _f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "this store has no write transactions".into(),
+        })
+    }
+
+    /// Run `f` with its writes in one write transaction. A store with a
+    /// change log logs and broadcasts their changes, as for single writes.
+    /// The default returns NOT_SUPPORTED without running `f`: the store has
+    /// no transactions.
+    fn write_atomically(
+        &self,
+        _f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "this store has no write transactions".into(),
+        })
+    }
+
+    /// The change events of this transaction's entity writes so far, and
+    /// clears them. Each write method of a transaction store records its
+    /// event as it writes. An error means a write's event could not be
+    /// built (a failed read after the write): the transaction must not
+    /// commit, even when the caller handled the write's own error.
+    fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "only a transaction store records change events".into(),
+        })
+    }
+
+    /// Number `events` and write them to the durable change log in the
+    /// current write transaction. Call it after the data writes and before
+    /// the commit. A rollback discards the numbers with the log rows.
+    fn log_changes(&self, _events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        Err(DataError {
+            code: "NOT_SUPPORTED".into(),
+            message: "the change log is written inside a write transaction".into(),
+        })
+    }
+
     /// The stored result of the idempotent call of `fn_name` with `key`,
     /// inside the current mutation transaction (see
     /// [`DataStore::record_fn_call`]). `None` when no such call committed.
@@ -634,13 +712,32 @@ pub trait DataStore: Send + Sync {
     ///
     /// Default impl returns `NOT_SUPPORTED` so backends without CRDT
     /// support compile cleanly.
+    ///
+    /// The merge is logged like any write (see
+    /// [`DataStore::crdt_apply_update_logged`]).
     fn crdt_apply_update(
+        &self,
+        entity: &str,
+        row_id: &str,
+        update: &[u8],
+        authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
+    ) -> Result<Vec<u8>, DataError> {
+        self.crdt_apply_update_logged(entity, row_id, update, authorize, &|_| {})
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`DataStore::crdt_apply_update`], and in the same transaction one
+    /// change-log Update event for the merged row, with the pre-merge row
+    /// as `prev_data`. `prepare` runs on the event before it is numbered
+    /// (`ChangeLog::prepare`). Returns the snapshot and the numbered event.
+    fn crdt_apply_update_logged(
         &self,
         _entity: &str,
         _row_id: &str,
         _update: &[u8],
         _authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
-    ) -> Result<Vec<u8>, DataError> {
+        _prepare: &dyn Fn(&mut [pylon_sync::ChangeEvent]),
+    ) -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), DataError> {
         Err(DataError {
             code: "NOT_SUPPORTED".into(),
             message: "crdt_apply_update() is not implemented by this backend".into(),

@@ -123,6 +123,7 @@ interface TestState {
   jsonMessages: Record<string, unknown>[];
   binaries: Uint8Array[];
   connectedCount: number;
+  malformed: number;
   reconnectPulls: number;
 }
 
@@ -140,6 +141,7 @@ function makeHost(
     jsonMessages: [],
     binaries: [],
     connectedCount: 0,
+    malformed: 0,
     reconnectPulls: 0,
   };
   const host: TransportHost = {
@@ -151,6 +153,9 @@ function makeHost(
     onChangeEvent: (ev) => state.changes.push(ev),
     onJsonMessage: (msg) => state.jsonMessages.push(msg),
     onBinaryFrame: (bytes) => state.binaries.push(bytes),
+    onMalformedFrame: () => {
+      state.malformed += 1;
+    },
     onConnected: () => {
       state.connectedCount += 1;
     },
@@ -222,6 +227,50 @@ describe("WebSocketTransport", () => {
     expect(fakeSockets[0].protocols).toBe("bearer.blob1");
   });
 
+  test("relay target \"origin\" dials the server socket with the machine token", async () => {
+    const { host } = makeHost({
+      getToken: () => "tok_abc",
+      getRelayTarget: async () => "origin" as const,
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+    expect(fakeSockets[0].url).toBe("ws://stub.invalid/api/sync/ws");
+    expect(fakeSockets[0].protocols).toBe("bearer.tok_abc");
+  });
+
+  test("a relay lookup that answers after stop opens no socket", async () => {
+    const answers: Array<(target: "origin") => void> = [];
+    const { host } = makeHost({
+      getRelayTarget: () => new Promise<"origin">((resolve) => answers.push(resolve)),
+    });
+    t = new WebSocketTransport(host);
+    t.start();
+    // The tab loses leadership: the engine stops this transport and keeps
+    // running. A restart before the old lookup answers starts its own.
+    t.stop();
+    t.start();
+    expect(answers.length).toBe(2);
+    answers[0]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(0);
+    answers[1]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+    t.stop();
+    answers.length = 0;
+    t.start();
+    t.stop();
+    answers[0]("origin");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fakeSockets.length).toBe(1);
+  });
+
   test("relay mint failure backs off instead of dialing", async () => {
     const { host } = makeHost({ getRelayTarget: async () => null });
     t = new WebSocketTransport(host);
@@ -273,6 +322,19 @@ describe("WebSocketTransport", () => {
     expect(state.jsonMessages.length).toBe(1);
     expect(state.jsonMessages[0].type).toBe("session-changed");
     expect(state.changes.length).toBe(0);
+  });
+
+  test("unreadable text frames are reported, not dropped", () => {
+    const { host, state } = makeHost();
+    t = new WebSocketTransport(host);
+    t.start();
+    fakeSockets[0].simulateOpen();
+    fakeSockets[0].simulateMessage("{not json");
+    fakeSockets[0].simulateMessage(JSON.stringify({ seq: 7, entity: "Todo" }));
+    fakeSockets[0].simulateMessage(JSON.stringify([1, 2]));
+    expect(state.malformed).toBe(3);
+    expect(state.changes.length).toBe(0);
+    expect(state.jsonMessages.length).toBe(0);
   });
 
   test("binary frames route through onBinaryFrame", () => {

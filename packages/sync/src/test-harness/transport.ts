@@ -22,7 +22,8 @@ export interface TransportHandle {
   /** Close the most-recently-opened mock WS so the engine sees a
    *  disconnect and schedules reconnect via its backoff. Returns
    *  true if a socket was actually closed, false otherwise. */
-  closeLatestWs: () => boolean;
+  /** Close the newest open socket, as the server would with `code`. */
+  closeLatestWs: (code?: number) => boolean;
   /** Tear down the global stubs. */
   restore: () => void;
 }
@@ -105,15 +106,17 @@ export function installTransport(server: TestServer): TransportHandle {
       const protoToken = extractBearerFromProtocols(protocols);
       this.boundToken = protoToken ?? token;
       const auth = server.authContextFor(this.boundToken);
-      if (auth.userId) {
-        this.unsubscribe = server.subscribe(auth.userId, (msg) => {
-          const event = new MessageEvent("message", {
-            data: JSON.stringify(msg),
-          });
-          this.dispatchEvent(event);
-          this.onmessage?.(event);
-        });
-      }
+      // Like the real server: the socket opens, then the server
+      // registers it for fan-out and sends `sync-ready`.
+      const register = () => {
+        if (this.readyState !== 1) return;
+        if (auth.userId) {
+          this.unsubscribe = server.subscribe(auth.userId, (msg) => this.deliver(msg));
+        }
+        if (server.sendsSyncReady) {
+          this.deliver(server.syncReadyOrdered ? { type: "sync-ready", ordered: 1 } : { type: "sync-ready" });
+        }
+      };
       // Fire onopen on the next microtask so listeners attached
       // synchronously after construction still see it.
       queueMicrotask(() => {
@@ -121,7 +124,18 @@ export function installTransport(server: TestServer): TransportHandle {
         const ev = new Event("open");
         this.dispatchEvent(ev);
         this.onopen?.(ev);
+        const gate = server.registrationGate;
+        if (gate) void gate.then(register);
+        else register();
       });
+    }
+
+    private deliver(msg: Record<string, unknown> | string): void {
+      const event = new MessageEvent("message", {
+        data: typeof msg === "string" ? msg : JSON.stringify(msg),
+      });
+      this.dispatchEvent(event);
+      this.onmessage?.(event);
     }
 
     send(data: string): void {
@@ -149,11 +163,11 @@ export function installTransport(server: TestServer): TransportHandle {
       }
     }
 
-    close(): void {
+    close(code = 1000): void {
       this.readyState = 3;
       this.unsubscribe?.();
       this.unsubscribe = null;
-      const ev = new Event("close");
+      const ev = Object.assign(new Event("close"), { code });
       this.dispatchEvent(ev);
       this.onclose?.(ev);
     }
@@ -167,13 +181,13 @@ export function installTransport(server: TestServer): TransportHandle {
     },
     fetchCount: () => fetchCount,
     wsConnectCount: () => wsConnectCount,
-    closeLatestWs: () => {
+    closeLatestWs: (code?: number) => {
       // Walk back from the most recent socket to find one that's
       // still open. Older closed sockets get skipped silently.
       for (let i = openSockets.length - 1; i >= 0; i--) {
         const s = openSockets[i];
         if (s.readyState !== 3) {
-          s.close();
+          s.close(code);
           return true;
         }
       }
@@ -263,6 +277,12 @@ async function handle(
     }
     server.pullUrls.push(url);
     const since = Number(new URL(url, "http://test").searchParams.get("since") ?? "0");
+    if (server.stuckPulls && since > 0) {
+      return {
+        status: 200,
+        body: { changes: [], cursor: { last_seq: since }, has_more: true },
+      };
+    }
     if (server.snapshotMode) {
       const params = new URL(url, "http://test").searchParams;
       const after = params.get("snapshot_after");
@@ -299,6 +319,8 @@ async function handle(
       // terminating snapshot (no snapshot_after → client exits the loop).
     }
     const resp = await server.pull(token, since);
+    // The answer is fixed; changes made in this hook are not in it.
+    await server.afterPull?.();
     // Delta paging sim: slice to `deltaPageSize` events with a real
     // per-page cursor + has_more, like the production DELTA_BATCH_LIMIT.
     if (
@@ -361,6 +383,20 @@ async function handle(
       return {
         status: outcome.status,
         body: { error: { code: "PUSH_REJECTED" } },
+      };
+    }
+    if (outcome?.kind === "inFlight") {
+      // Another push with the same op ids is still running on the server.
+      const body = typeof _init?.body === "string" ? JSON.parse(_init.body) : null;
+      const ops: Array<{ op_id?: string }> = Array.isArray(body?.changes) ? body.changes : [];
+      return {
+        status: 200,
+        body: {
+          applied: 0,
+          errors: [],
+          results: ops.map((c) => ({ op_id: c.op_id, status: "pending" })),
+          cursor: { last_seq: server.currentSeq() },
+        },
       };
     }
     // Apply the ops like the real server: rows + change log + fan-out,

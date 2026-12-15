@@ -174,19 +174,20 @@ export class IndexedDBUploadStore implements UploadStore {
   }
 }
 
-/** What the queue does with an upload, by its owner and who is signed in. */
-export type UploadOwnerVerdict = "send" | "hold" | "discard";
+/** What to do with a queued upload or write, by its owner and who is
+ *  signed in. */
+export type OwnerVerdict = "send" | "hold" | "discard";
 
 /**
- * The owner rule for uploads, the same as for queued writes: send when the
- * upload's owner is signed in (or it was a guest's and that guest signed in
- * to an account), hold while nobody or nobody known is signed in, discard
- * when another user is signed in.
+ * The owner rule for queued uploads, and for retrying and listing queued
+ * writes: send when the owner is signed in (or it was a guest's and that
+ * guest signed in to an account), hold while nobody or nobody known is
+ * signed in, discard when another user is signed in.
  */
-export function uploadOwnerVerdict(
+export function ownerVerdict(
   owner: string | null,
   current: string | null | undefined,
-): UploadOwnerVerdict {
+): OwnerVerdict {
   if (current === undefined) return "hold";
   if (owner === current) return "send";
   if (current === null) return "hold";
@@ -476,7 +477,7 @@ export class UploadManager {
       for (const record of this.list()) {
         if (!this.records.has(record.localId) || record.status !== "pending") continue;
         if (record.ownerPending) continue;
-        const verdict = uploadOwnerVerdict(record.owner, this.host.currentOwner());
+        const verdict = ownerVerdict(record.owner, this.host.currentOwner());
         if (verdict === "hold") continue;
         if (verdict === "discard") {
           await this.remove(record.localId);
@@ -563,7 +564,7 @@ export class UploadManager {
         localId,
       );
     }
-    if (uploadOwnerVerdict(record.owner, current) !== "send") {
+    if (ownerVerdict(record.owner, current) !== "send") {
       throw new UploadRejectedError(
         "This upload was made by another user and cannot be sent as the signed-in user.",
         "OWNER_MISMATCH",

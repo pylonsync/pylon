@@ -2,9 +2,9 @@
 //! aggregate, graph query. All non-admin paths apply read-policy
 //! gates (entity-level + per-row).
 
-use crate::{broadcast_change_with_crdt, json_error, json_error_safe, parse_json, RouterContext};
+use crate::{json_error, json_error_safe, parse_json, RouterContext};
 use pylon_http::HttpMethod;
-use pylon_sync::{ChangeKind, ChangeRecord};
+use pylon_sync::ChangeKind;
 
 pub(crate) fn handle(
     ctx: &RouterContext,
@@ -31,175 +31,50 @@ pub(crate) fn handle(
                 ));
             }
         };
-        // Pre-snapshot targets BEFORE the transact runs:
-        //   - Delete: attach the row to the broadcast so row-scoped
-        //     read policies on subscribers can authorize delivery.
-        //   - Update: attach the row as `prev_data` so visibility-
-        //     flip subscribers (whose policy passed pre-update but
-        //     denies post) get a synthesized Delete tombstone.
-        let mut delete_snapshots: std::collections::HashMap<(String, String), serde_json::Value> =
-            std::collections::HashMap::new();
-        let mut update_pre_snapshots: std::collections::HashMap<
-            (String, String),
-            serde_json::Value,
-        > = std::collections::HashMap::new();
-        for op in &ops {
-            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-            let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if entity.is_empty() || id.is_empty() {
-                continue;
-            }
-            match op_type {
-                "delete" => {
-                    if let Ok(Some(row)) = ctx.store.get_by_id(entity, id) {
-                        delete_snapshots.insert((entity.to_string(), id.to_string()), row);
-                    }
-                }
-                "update" => {
-                    if let Ok(Some(row)) = ctx.store.get_by_id(entity, id) {
-                        update_pre_snapshots.insert((entity.to_string(), id.to_string()), row);
-                    }
-                }
-                _ => {}
-            }
-        }
-        return Some(match ctx.store.transact(&ops) {
-            Ok((committed, results)) => {
-                // Broadcast per-op change events after the atomic
-                // commit lands. Without this, /api/transact writes
-                // were invisible to WS / SSE subscribers — Runtime::
-                // transact (both SQLite and PG paths) writes through
-                // the storage layer without touching change_log /
-                // notifier. The atomic-batch guarantee from the
-                // inner transact() is preserved (we only broadcast
-                // after the commit succeeded); on a rollback
-                // `committed` is false and we skip the per-op fanout.
-                //
-                // Re-read each op's row so the broadcast carries the
-                // full materialized row, matching every other write
-                // path's wire shape. `Ok(None)` on re-read = the row
-                // was concurrently deleted; skip that op's broadcast.
-                if committed {
-                    // Post-commit fanout. The inner `store.transact()`
-                    // is atomic; we couldn't run each op through the
-                    // mutation pipeline because that would lose the
-                    // all-or-nothing guarantee. Instead, after COMMIT
-                    // succeeds we route each op through the same
-                    // typed `ChangeRecord` + `broadcast_change_with_crdt`
-                    // path the pipeline uses. Plugin `after_*` hooks
-                    // run here too so transact writes observe the
-                    // same plugin chain as entity-API + sync/push.
-                    //
-                    // Invariant: insert/update without a successful
-                    // reread → skip broadcast (the row may have been
-                    // concurrently deleted, or the read side errored).
-                    // Don't fall back to caller payload — that would
-                    // trip the per-tenant policy filter on every
-                    // subscriber and ghost-apply unprojected fields.
-                    for (op, result) in ops.iter().zip(results.iter()) {
-                        let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                        let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-                        if entity.is_empty() {
-                            continue;
-                        }
-                        if result.get("error").is_some() {
-                            continue;
-                        }
-                        let id = result.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        if id.is_empty() && op_type != "delete" {
-                            continue;
-                        }
-                        match op_type {
-                            "insert" | "update" => {
-                                let row = match ctx.store.get_by_id(entity, id) {
-                                    Ok(Some(full)) => full,
-                                    Ok(None) => {
-                                        tracing::warn!(
-                                            "[/api/transact] post-{op_type} re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                                        );
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "[/api/transact] post-{op_type} re-read failed for {entity}/{id} ({}): skipping broadcast",
-                                            e.message
-                                        );
-                                        continue;
-                                    }
-                                };
-                                let record = if op_type == "insert" {
-                                    ChangeRecord::Insert { row: row.clone() }
-                                } else {
-                                    ChangeRecord::Update {
-                                        row: row.clone(),
-                                        prev: update_pre_snapshots
-                                            .remove(&(entity.to_string(), id.to_string())),
-                                    }
-                                };
-                                let event = ctx.change_log.record(entity, id, record);
-                                broadcast_change_with_crdt(
-                                    ctx.notifier,
-                                    ctx.store,
-                                    event.seq,
-                                    entity,
-                                    id,
-                                    event.kind.clone(),
-                                    event.data.as_ref(),
-                                    event.prev_data.as_ref(),
-                                );
-                                // after_* hook with the post-write row,
-                                // matching the entity-API + push path.
-                                if matches!(event.kind, ChangeKind::Insert) {
-                                    ctx.plugin_hooks
-                                        .after_insert(entity, id, &row, ctx.auth_ctx);
-                                } else {
-                                    ctx.plugin_hooks
-                                        .after_update(entity, id, &row, ctx.auth_ctx);
-                                }
-                            }
-                            "delete" => {
-                                let delete_id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                if delete_id.is_empty() {
-                                    continue;
-                                }
-                                let snapshot = delete_snapshots
-                                    .remove(&(entity.to_string(), delete_id.to_string()));
-                                let event = ctx.change_log.record(
-                                    entity,
-                                    delete_id,
-                                    ChangeRecord::Delete {
-                                        snapshot: snapshot.clone(),
-                                    },
-                                );
-                                broadcast_change_with_crdt(
-                                    ctx.notifier,
-                                    ctx.store,
-                                    event.seq,
-                                    entity,
-                                    delete_id,
-                                    ChangeKind::Delete,
-                                    event.data.as_ref(),
-                                    None,
-                                );
-                                ctx.plugin_hooks
-                                    .after_delete(entity, delete_id, ctx.auth_ctx);
-                            }
+        return Some(
+            match crate::transact_logged(ctx.store, ctx.change_log, &ops) {
+                Ok(done) => {
+                    // After the commit: fan out each change, then run the
+                    // `after_*` plugin hook of every write, as the entity
+                    // API and sync push do. An update that left its row as
+                    // it was has no event but still runs its hook.
+                    crate::broadcast_events(ctx.notifier, ctx.store, &done.events);
+                    for write in &done.writes {
+                        match (&write.kind, &write.row) {
+                            (ChangeKind::Insert, Some(row)) => ctx.plugin_hooks.after_insert(
+                                &write.entity,
+                                &write.id,
+                                row,
+                                ctx.auth_ctx,
+                            ),
+                            (ChangeKind::Update, Some(row)) => ctx.plugin_hooks.after_update(
+                                &write.entity,
+                                &write.id,
+                                row,
+                                ctx.auth_ctx,
+                            ),
+                            (ChangeKind::Delete, _) => ctx.plugin_hooks.after_delete(
+                                &write.entity,
+                                &write.id,
+                                ctx.auth_ctx,
+                            ),
                             _ => {}
                         }
                     }
+                    (
+                        200,
+                        serde_json::json!({ "committed": true, "results": done.results })
+                            .to_string(),
+                    )
                 }
-                (
-                    if committed { 200 } else { 400 },
-                    serde_json::json!({
-                        "committed": committed,
-                        "results": results,
-                    })
-                    .to_string(),
-                )
-            }
-            Err(e) => (500, json_error(&e.code, &e.message)),
-        });
+                Err(crate::TransactError::Failed(results)) => (
+                    400,
+                    serde_json::json!({ "committed": false, "results": results }).to_string(),
+                ),
+                Err(crate::TransactError::Invalid(e)) => (400, json_error(&e.code, &e.message)),
+                Err(crate::TransactError::Store(e)) => (500, json_error(&e.code, &e.message)),
+            },
+        );
     }
 
     // POST /api/query/:entity (filtered)

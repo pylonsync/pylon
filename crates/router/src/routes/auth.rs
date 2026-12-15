@@ -1228,7 +1228,8 @@ fn maybe_merge_anonymous(
     let user_entity = ctx.store.manifest().auth.user.entity.clone();
     let summary = crate::merge::transfer_user_ownership(
         ctx.store,
-        ctx.store.manifest(),
+        ctx.change_log,
+        ctx.notifier,
         &from_user_id,
         to_user_id,
         &user_entity,
@@ -2166,7 +2167,7 @@ pub(crate) fn handle(
             ),
         ) {
             Ok(id) => id,
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         };
 
         // Mint + send a verification code immediately so the user has
@@ -4191,7 +4192,7 @@ pub(crate) fn handle(
             &stamp_user_fields(ctx, serde_json::json!({"passwordHash": new_hash})),
         ) {
             Ok(_) => {}
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         }
         // P1 fix (codex Wave-2): revoke ALL other sessions on
         // password change — better-auth pattern. A stolen session
@@ -4302,7 +4303,7 @@ pub(crate) fn handle(
             ),
         ) {
             Ok(_) => {}
-            Err(e) => return Some((400, json_error(&e.code, &e.message))),
+            Err(e) => return Some(store_failure(&e)),
         }
         return Some((
             200,
@@ -5713,15 +5714,16 @@ pub(crate) fn handle(
                     )
                 }
                 Err(e) => {
-                    let code = match e {
+                    let code = match &e {
                         pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                         pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                         pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
                         pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                         pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
                         pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                        pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                     };
-                    (400, json_error(code, &e.to_string()))
+                    (accept_error_status(&e), json_error(code, &e.to_string()))
                 }
             },
         );
@@ -5765,11 +5767,12 @@ pub(crate) fn handle(
                         redirect(ctx, format!("{base}/?invite=already_accepted"))
                     }
                     Err(e) => {
-                        let code = match e {
+                        let code = match &e {
                             pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                             pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                             pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                             pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                             // Handled above; kept for exhaustiveness.
                             pylon_auth::org::AcceptError::AlreadyAccepted
                             | pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_ACCEPTED",
@@ -5813,15 +5816,16 @@ pub(crate) fn handle(
                         ));
                     }
                     Err(e) => {
-                        let code = match e {
+                        let code = match &e {
                             pylon_auth::org::AcceptError::NotFound => "INVITE_NOT_FOUND",
                             pylon_auth::org::AcceptError::Expired => "INVITE_EXPIRED",
                             pylon_auth::org::AcceptError::AlreadyAccepted => "ALREADY_ACCEPTED",
                             pylon_auth::org::AcceptError::EmailMismatch => "WRONG_EMAIL",
                             pylon_auth::org::AcceptError::AlreadyMember => "ALREADY_MEMBER",
                             pylon_auth::org::AcceptError::InvalidRole => "BAD_ROLE",
+                            pylon_auth::org::AcceptError::Store(code) => code.as_str(),
                         };
-                        return Some((400, json_error(code, &e.to_string())));
+                        return Some((accept_error_status(&e), json_error(code, &e.to_string())));
                     }
                 }
             }
@@ -7617,7 +7621,7 @@ pub(crate) fn handle(
             &user_id,
             &serde_json::json!({"passwordHash": new_hash}),
         ) {
-            return Some((400, json_error(&e.code, &e.message)));
+            return Some(store_failure(&e));
         }
         // Revoke ALL existing sessions — same posture as password change.
         let revoked = ctx.session_store.revoke_all_for_user(&user_id);
@@ -8924,4 +8928,22 @@ fn oidc_token_exchange(
         );
     }
     (200, value.to_string())
+}
+
+/// The response for a failed store write: 404 or 400 when the request
+/// caused it, 503 when a retry can succeed, 500 otherwise.
+fn store_failure(e: &pylon_http::DataError) -> (u16, String) {
+    (
+        crate::store_failure_status(&e.code),
+        json_error(&e.code, &e.message),
+    )
+}
+
+/// A refused accept is 400; a store failure is classified by its code
+/// ([`crate::store_failure_status`]).
+fn accept_error_status(e: &pylon_auth::org::AcceptError) -> u16 {
+    match e {
+        pylon_auth::org::AcceptError::Store(code) => crate::store_failure_status(code),
+        _ => 400,
+    }
 }

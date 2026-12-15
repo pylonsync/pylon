@@ -105,6 +105,19 @@ struct SseShard {
 }
 
 impl SseShard {
+    /// End every stream in the shard. Dropping a client aborts its
+    /// writer, so the client sees the stream end. Returns how many.
+    fn end_all(&self) -> usize {
+        let ended: Vec<SseClient> = self
+            .clients
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        ended.len()
+    }
+
     fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
@@ -151,19 +164,28 @@ impl SseShard {
         let writer = runtime
             .spawn(async move {
                 let _guard = guard;
-                while let Some(frame) = rx.recv().await {
+                // The ready frame goes out before the writer reads the
+                // queue, so it precedes every change this stream gets and
+                // does not count against the change byte budget.
+                let ready = format!("data: {}\n\n", crate::ws::SYNC_READY_ORDERED_FRAME);
+                let mut next: Option<Arc<str>> = Some(Arc::from(ready));
+                loop {
+                    let (data, _bytes) = match next.take() {
+                        Some(data) => (data, None),
+                        None => match rx.recv().await {
+                            Some(frame) => (frame.data, Some(frame._bytes)),
+                            None => break,
+                        },
+                    };
                     let result = if let Some(deadline) = timeout {
-                        match tokio::time::timeout(
-                            deadline,
-                            stream.write_all(frame.data.as_bytes()),
-                        )
-                        .await
+                        match tokio::time::timeout(deadline, stream.write_all(data.as_bytes()))
+                            .await
                         {
                             Ok(result) => result,
                             Err(_) => break,
                         }
                     } else {
-                        stream.write_all(frame.data.as_bytes()).await
+                        stream.write_all(data.as_bytes()).await
                     };
                     if result.is_err() {
                         break;
@@ -174,17 +196,15 @@ impl SseShard {
                 }
             })
             .abort_handle();
-        clients.insert(
-            id,
-            SseClient {
-                tx,
-                bytes: Arc::new(tokio::sync::Semaphore::new(CLIENT_QUEUE_BYTES)),
-                writer,
-                auth,
-                #[cfg(test)]
-                timeout,
-            },
-        );
+        let client = SseClient {
+            tx,
+            bytes: Arc::new(tokio::sync::Semaphore::new(CLIENT_QUEUE_BYTES)),
+            writer,
+            auth,
+            #[cfg(test)]
+            timeout,
+        };
+        clients.insert(id, client);
     }
 
     #[allow(dead_code)]
@@ -539,13 +559,16 @@ impl SseHub {
             let user_id: Arc<str> = Arc::from(hint.user_id);
             let frame: Arc<str> = Arc::from(format!("data: {}\n\n", hint.frame));
             let rows = Arc::new(hint.rows);
-            for tx in &self.broadcast_txs {
-                let _ = tx.try_send(SseJob::DependencyHint {
+            for (shard, tx) in self.broadcast_txs.iter().enumerate() {
+                let job = SseJob::DependencyHint {
                     user_id: Arc::clone(&user_id),
                     frame: Arc::clone(&frame),
                     source: Arc::clone(&source),
                     rows: Arc::clone(&rows),
-                });
+                };
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(job) {
+                    self.shard_overflowed(shard);
+                }
             }
         }
     }
@@ -624,14 +647,31 @@ impl SseHub {
                 None
             };
         let event_arc: Arc<ChangeEvent> = Arc::new(event.clone());
-        for tx in &self.broadcast_txs {
-            let _ = tx.try_send(SseJob::Change {
+        for (shard, tx) in self.broadcast_txs.iter().enumerate() {
+            let job = SseJob::Change {
                 event: Arc::clone(&event_arc),
                 frame: Arc::clone(&frame),
                 synth_delete_sse: synth_delete_sse.clone(),
                 id_only_delete_sse: id_only_delete_sse.clone(),
-            });
+            };
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(job) {
+                tracing::warn!(
+                    shard,
+                    entity = %event.entity,
+                    seq = event.seq,
+                    "[sse] shard broadcast queue full; ended its streams"
+                );
+                self.shard_overflowed(shard);
+            }
         }
+    }
+
+    /// A shard's queue had no room for a change or hint. Every stream in
+    /// the shard misses it: end them all before a later job can reach
+    /// them. A client that joins the shard after this starts from a pull
+    /// that includes the change.
+    fn shard_overflowed(&self, shard: usize) {
+        self.shards[shard].end_all();
     }
 
     /// Broadcast an arbitrary string message to ALL clients, no
@@ -676,6 +716,14 @@ impl SseHub {
     /// Total number of connected SSE clients across all shards.
     pub fn client_count(&self) -> usize {
         self.shards.iter().map(|s| s.count()).sum()
+    }
+
+    /// End every stream: live delivery skipped changes they may need.
+    /// Each is out of the fan-out before this returns and its writer is
+    /// stopped, so the client sees the stream end, reconnects and pulls.
+    /// Returns how many were ended.
+    pub fn invalidate_all(&self) -> usize {
+        self.shards.iter().map(|shard| shard.end_all()).sum()
     }
 }
 
@@ -952,6 +1000,14 @@ mod tests {
         assert_eq!(bytes, expected.as_bytes());
     }
 
+    /// Every new stream's first frame.
+    fn read_ready(stream: &mut TcpStream) {
+        read_frame(
+            stream,
+            &format!("data: {}\n\n", crate::ws::SYNC_READY_ORDERED_FRAME),
+        );
+    }
+
     #[test]
     fn hub_shares_framed_payloads_across_all_shards() {
         let manifest = Arc::new(AppManifest {
@@ -1029,6 +1085,32 @@ mod tests {
     }
 
     #[test]
+    fn a_full_size_change_fits_while_the_ready_frame_is_being_written() {
+        use tokio::io::AsyncReadExt;
+        let shard = Arc::new(SseShard::new());
+        // A buffer smaller than the ready frame: the writer stays inside
+        // that frame until the reader drains it.
+        let (mut reader, writer) = tokio::io::duplex(16);
+        let rt = crate::io_runtime::runtime().unwrap();
+        shard.add_writer(1, writer, AuthContext::user("u".into()), None, None, rt);
+        let big: Arc<str> = Arc::from(format!("data: {}\n\n", "x".repeat(CLIENT_QUEUE_BYTES)));
+        assert!(
+            shard.clients.lock().unwrap().get(&1).unwrap().enqueue(&big),
+            "the ready frame does not use the change byte budget"
+        );
+        let ready = format!("data: {}\n\n", crate::ws::SYNC_READY_ORDERED_FRAME);
+        let mut got = vec![0u8; ready.len() + big.len()];
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut got))
+                .await
+                .expect("both frames arrive")
+                .unwrap();
+        });
+        assert_eq!(&got[..ready.len()], ready.as_bytes());
+        assert_eq!(&got[ready.len()..], big.as_bytes());
+    }
+
+    #[test]
     fn a_blocked_writer_does_not_delay_another_client_or_shard_access() {
         let shard = Arc::new(SseShard::new());
         let (_slow_reader, slow_writer) = tokio::io::duplex(64);
@@ -1050,6 +1132,7 @@ mod tests {
             None,
             Some(Duration::from_secs(1)),
         );
+        read_ready(&mut healthy_reader);
         let huge: Arc<str> = Arc::from("x".repeat(16 * 1024 * 1024));
         assert!(shard
             .clients
@@ -1168,6 +1251,9 @@ mod tests {
                 None,
                 Some(Duration::from_secs(1)),
             );
+        }
+        for reader in [&mut old_reader, &mut new_reader, &mut other_reader] {
+            read_ready(reader);
         }
         shard.broadcast_change(
             &tenant_event(),
@@ -1322,6 +1408,9 @@ mod tests {
             );
             readers.push(reader);
         }
+        for reader in &mut readers {
+            read_ready(reader);
+        }
 
         let policy = PolicyEngine::from_manifest(&AppManifest {
             policies: vec![pylon_kernel::ManifestPolicy {
@@ -1363,6 +1452,68 @@ mod tests {
         );
     }
 
+    /// A shard queue with no room for a change ends every stream in the
+    /// shard: the client reads the ready frame, then the end of the stream.
+    #[test]
+    fn a_full_shard_queue_ends_every_stream_in_the_shard() {
+        let manifest = Arc::new(AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                sync: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // No workers: the queues fill.
+        let (senders, _receivers): (Vec<_>, Vec<_>) = (0..NUM_SHARDS)
+            .map(|_| mpsc::sync_channel(BROADCAST_QUEUE_DEPTH))
+            .unzip();
+        let shards: Vec<Arc<SseShard>> =
+            (0..NUM_SHARDS).map(|_| Arc::new(SseShard::new())).collect();
+        let (mut reader, writer) = socket_pair();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        shards[0].add(
+            1,
+            writer,
+            AuthContext::user("u-1".into()),
+            None,
+            Some(Duration::from_secs(1)),
+        );
+        read_ready(&mut reader);
+        let hub = SseHub {
+            shards,
+            next_id: Mutex::new(0),
+            broadcast_txs: senders,
+            policy: Arc::new(PolicyEngine::from_manifest(&manifest)),
+            auth_user: manifest.auth.user.clone(),
+            manifest,
+            sync_dependencies: HashMap::new(),
+        };
+        let event = |seq: u64| ChangeEvent {
+            seq,
+            entity: "Doc".into(),
+            row_id: format!("d-{seq}"),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "id": format!("d-{seq}") })),
+            prev_data: None,
+            timestamp: String::new(),
+        };
+        for seq in 1..=BROADCAST_QUEUE_DEPTH as u64 {
+            hub.broadcast(&event(seq));
+        }
+        assert_eq!(hub.shards[0].count(), 1);
+        hub.broadcast(&event(BROADCAST_QUEUE_DEPTH as u64 + 1));
+        assert_eq!(hub.shards[0].count(), 0);
+        let mut rest = Vec::new();
+        assert_eq!(
+            reader.read_to_end(&mut rest).unwrap(),
+            0,
+            "the stream ended"
+        );
+    }
+
     #[test]
     fn sse_broadcast_change_enforces_sync_scope_and_synthesizes_delete() {
         let shard = Arc::new(SseShard::new());
@@ -1377,6 +1528,7 @@ mod tests {
             None,
             Some(Duration::from_secs(1)),
         );
+        read_ready(&mut reader);
 
         let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
             entities: vec![pylon_kernel::ManifestEntity {

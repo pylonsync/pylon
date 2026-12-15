@@ -73,6 +73,69 @@ describe("SyncEngine.reconcile", () => {
     restore = null;
   });
 
+  test("an entity whose fetch a session change cut off is reconciled again", async () => {
+    let fetches = 0;
+    let engineRef: SyncEngine | null = null;
+    restore = installFetch(async (url) => {
+      if (url.includes("/api/entities/Recording/cursor")) {
+        fetches += 1;
+        if (fetches === 1) {
+          // The session changes while the fetch is out.
+          engineRef!.session.commitObservation({ userId: "u2", tenantId: null, isAdmin: false, roles: [] });
+        }
+        return { status: 200, body: { data: [{ id: "r1", title: "alive" }], next_cursor: null, has_more: false } };
+      }
+      return { status: 404, body: {} };
+    });
+    const engine = makeEngine();
+    engineRef = engine;
+    (engine as unknown as { running: boolean }).running = true;
+    seedStore(engine, "Recording", [{ id: "r2", title: "phantom" }]);
+    await engine.reconcile(["Recording"]);
+    for (let i = 0; i < 300 && fetches < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(fetches).toBe(2);
+    (engine as unknown as { running: boolean }).running = false;
+  });
+
+  test("a reconcile updates the server row under a pending write", async () => {
+    restore = installFetch(async (url) => {
+      if (url.includes("/api/entities/Note/cursor")) {
+        return { status: 200, body: { data: [{ id: "n1", title: "a", done: true }], next_cursor: null, has_more: false } };
+      }
+      return { status: 404, body: {} };
+    });
+    const engine = makeEngine();
+    seedStore(engine, "Note", [{ id: "n1", title: "a", done: false }]);
+    engine.store.applyPendingWrite({ id: "op_u", change: { entity: "Note", row_id: "n1", kind: "update", data: { title: "mine" } } });
+    await engine.reconcile(["Note"]);
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "mine", done: true });
+    engine.store.dropWrite("Note", "n1", "op_u");
+    expect(engine.store.get("Note", "n1")).toEqual({ id: "n1", title: "a", done: true });
+  });
+
+  test("a scoped reconcile does not hold back a full one", async () => {
+    let fetches = 0;
+    restore = installFetch(async (url) => {
+      if (url.includes("/api/entities/")) {
+        fetches += 1;
+        return { status: 200, body: { data: [], next_cursor: null, has_more: false } };
+      }
+      return { status: 404, body: {} };
+    });
+    const engine = new SyncEngine({
+      baseUrl: "http://stub.invalid",
+      persist: false,
+      reconcileMinIntervalMs: 60_000,
+      multiTab: false,
+    });
+    seedStore(engine, "Recording", [{ id: "r1", title: "a" }]);
+    seedStore(engine, "Org", [{ id: "o1", plan: "free" }]);
+    await engine.reconcile(["Recording"]);
+    const afterScoped = fetches;
+    await engine.reconcile();
+    expect(fetches).toBeGreaterThan(afterScoped);
+  });
+
   test("removes local rows the server no longer returns (Repro A)", async () => {
     // Server truth: only row "r1" survives.
     restore = installFetch(async (url) => {
@@ -924,7 +987,10 @@ describe("a reconcile whose fetch raced change events", () => {
     const engine = makeEngine();
     const inner = engine as unknown as Internals & {
       handleRowRevocation(entity: string, rowId: string, tombstoneSeq: number): void;
+      connectionOrdered: boolean;
     };
+    // Event 2 comes from a connection that keeps the order.
+    inner.connectionOrdered = true;
     seedStore(engine, "Folder", [{ id: "f1", name: "Team" }]);
     // The server read f1 before it revoked it. A later event for another
     // row moves the cursor past the revocation.

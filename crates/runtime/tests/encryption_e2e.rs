@@ -427,3 +427,315 @@ fn previous_keys_without_a_current_key_fail_boot() {
     std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
     assert!(result.is_err());
 }
+
+/// Log an insert and an update of `id` through one write transaction, and
+/// return the published events.
+fn log_insert_and_update(rt: &Runtime, id: &str) -> Vec<pylon_sync::ChangeEvent> {
+    use pylon_http::DataStore;
+    let mut published = Vec::new();
+    rt.in_transaction(&mut |tx| {
+        tx.insert(
+            "Customer",
+            &json!({"id": id, "name": "Log", "ssn": "first-ssn"}),
+        )?;
+        tx.update("Customer", id, &json!({"ssn": "second-ssn"}))?;
+        let mut events = tx.take_changes()?;
+        tx.log_changes(&mut events)?;
+        published = events;
+        Ok(())
+    })
+    .unwrap();
+    published
+}
+
+/// The published events and the events read back from the log carry the
+/// plaintext; the log rows hold only ciphertext.
+fn assert_sealed_log(
+    published: &[pylon_sync::ChangeEvent],
+    raw_rows: &[String],
+    read_back: &[pylon_sync::ChangeEvent],
+) {
+    assert_eq!(published.len(), 2);
+    assert!(published.iter().all(|e| e.seq > 0));
+    assert_eq!(published[0].data.as_ref().unwrap()["ssn"], "first-ssn");
+    assert_eq!(published[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    assert_eq!(published[1].prev_data.as_ref().unwrap()["ssn"], "first-ssn");
+    assert_eq!(raw_rows.len(), 2);
+    for raw in raw_rows {
+        assert!(
+            !raw.contains("first-ssn") && !raw.contains("second-ssn"),
+            "plaintext in the change log: {raw}"
+        );
+        assert!(raw.contains("enc:v2:"), "{raw}");
+    }
+    assert_eq!(
+        read_back.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        published.iter().map(|e| e.seq).collect::<Vec<_>>()
+    );
+    assert_eq!(read_back[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    assert_eq!(read_back[1].prev_data.as_ref().unwrap()["ssn"], "first-ssn");
+}
+
+#[test]
+fn the_sqlite_change_log_holds_encrypted_fields_as_ciphertext() {
+    with_encryption_key(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::open(
+            dir.path().join("log.sqlite").to_str().unwrap(),
+            manifest_with_encrypted_ssn(),
+        )
+        .unwrap();
+        let id = "abababababababababababababababababababab";
+        let published = log_insert_and_update(&rt, id);
+        let first = published[0].seq;
+        let raw: Vec<String> = {
+            let conn = rt.lock_conn_pub().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT CAST(data AS TEXT) || ' ' || COALESCE(CAST(prev_data AS TEXT), '') \
+                     FROM _pylon_change_log WHERE seq >= ?1 ORDER BY seq",
+                )
+                .unwrap();
+            stmt.query_map([first as i64], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let read_back = rt.sqlite_change_log_pull_range(first - 1, 10).unwrap();
+        assert_sealed_log(&published, &raw, &read_back);
+        let recent = rt.sqlite_change_log_load_recent(2, usize::MAX);
+        assert_eq!(recent[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    });
+}
+
+#[test]
+fn the_postgres_change_log_holds_encrypted_fields_as_ciphertext() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    with_encryption_key(|| {
+        let manifest = manifest_with_encrypted_ssn();
+        let mut adapter =
+            pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+        adapter
+            .exec_raw("DROP TABLE IF EXISTS \"Customer\" CASCADE")
+            .unwrap();
+        let plan = adapter.plan_from_live(&manifest).unwrap();
+        adapter.apply_plan(&plan).unwrap();
+        let rt = Runtime::open_postgres(&url, manifest).unwrap();
+        let id = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let published = log_insert_and_update(&rt, id);
+        let first = published[0].seq;
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let raw: Vec<String> = client
+            .query(
+                "SELECT data::text || ' ' || COALESCE(prev_data::text, '') \
+                 FROM pylon_change_log WHERE seq >= $1 ORDER BY seq",
+                &[&(first as i64)],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let read_back = rt.pg_change_log_pull_range(first - 1, 10).unwrap();
+        assert_sealed_log(&published, &raw, &read_back);
+    });
+}
+
+/// Rotation re-encrypts the sealed values in the change log, so the log
+/// still opens after the old key is removed.
+fn assert_log_rotates(
+    open: impl Fn(&str, &str) -> Runtime,
+    read: impl Fn(&Runtime, u64) -> Vec<pylon_sync::ChangeEvent>,
+    id: &str,
+) {
+    let first = {
+        let rt = open(OLD_KEY, "");
+        log_insert_and_update(&rt, id)[0].seq
+    };
+    {
+        let rt = open(NEW_KEY, OLD_KEY);
+        let report = rt.rotate_encrypted_fields(1).unwrap();
+        assert!(report.log_events_scanned >= 2, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+        // The table value, and the insert's data, the update's data and
+        // the update's prev_data in the log.
+        assert!(report.rotated >= 4, "{report:?}");
+        let again = rt.rotate_encrypted_fields(1).unwrap();
+        assert_eq!(again.rotated, 0, "{again:?}");
+    }
+    let rt = open(NEW_KEY, "");
+    let events = read(&rt, first - 1);
+    assert_eq!(events[0].data.as_ref().unwrap()["ssn"], "first-ssn");
+    assert_eq!(events[1].data.as_ref().unwrap()["ssn"], "second-ssn");
+    assert_eq!(events[1].prev_data.as_ref().unwrap()["ssn"], "first-ssn");
+}
+
+#[test]
+fn rotation_re_encrypts_the_sqlite_change_log() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotate-log.db");
+    let path = path.to_str().unwrap().to_string();
+    assert_log_rotates(
+        |current, previous| open_with_keys(&path, current, previous),
+        |rt, since| rt.sqlite_change_log_pull_range(since, 10).unwrap(),
+        "efefefefefefefefefefefefefefefefefefefef",
+    );
+}
+
+#[test]
+fn rotation_re_encrypts_the_postgres_change_log() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"Customer\" CASCADE")
+        .unwrap();
+    let plan = adapter
+        .plan_from_live(&manifest_with_encrypted_ssn())
+        .unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let open = |current: &str, previous: &str| {
+        std::env::set_var("PYLON_ENCRYPTION_KEY", current);
+        if previous.is_empty() {
+            std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
+        } else {
+            std::env::set_var("PYLON_ENCRYPTION_PREVIOUS_KEYS", previous);
+        }
+        let rt = Runtime::open_postgres(&url, manifest_with_encrypted_ssn()).unwrap();
+        std::env::remove_var("PYLON_ENCRYPTION_KEY");
+        std::env::remove_var("PYLON_ENCRYPTION_PREVIOUS_KEYS");
+        rt
+    };
+    // Rows other tests logged under other keys would fail to rotate.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM pylon_change_log WHERE entity = 'Customer'",
+            &[],
+        )
+        .ok();
+    assert_log_rotates(
+        open,
+        |rt, since| rt.pg_change_log_pull_range(since, 10).unwrap(),
+        "fafafafafafafafafafafafafafafafafafafafa",
+    );
+}
+
+/// An event whose encrypted fields are all null needs no key to log.
+#[test]
+fn an_event_without_encrypted_values_logs_without_a_key() {
+    use pylon_http::DataStore;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("PYLON_ENCRYPTION_KEY");
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Runtime::open(
+        dir.path().join("nokey.db").to_str().unwrap(),
+        manifest_with_encrypted_ssn(),
+    )
+    .unwrap();
+    let mut events = vec![pylon_sync::ChangeEvent {
+        seq: 0,
+        entity: "Customer".into(),
+        row_id: "c1".into(),
+        kind: pylon_sync::ChangeKind::Delete,
+        data: None,
+        prev_data: Some(json!({"id": "c1", "name": "n", "ssn": null})),
+        timestamp: "2026-12-12T00:00:00Z".into(),
+    }];
+    rt.in_transaction(&mut |tx| tx.log_changes(&mut events))
+        .unwrap();
+    assert!(events[0].seq > 0);
+}
+
+/// A logged event whose values no configured key opens is not served:
+/// read rules would run on ciphertext. The read reports the log as
+/// unreadable, which the sync engine retries.
+#[test]
+fn a_logged_event_that_does_not_decrypt_is_not_served() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-old-key.db");
+    let path = path.to_str().unwrap();
+    let first = {
+        let rt = open_with_keys(path, OLD_KEY, "");
+        log_insert_and_update(&rt, "abababababababababababababababababababab")[0].seq
+    };
+    let rt = std::sync::Arc::new(open_with_keys(path, NEW_KEY, ""));
+    assert_unreadable_events_fail_the_pull(rt, first, false);
+}
+
+#[test]
+fn a_postgres_logged_event_that_does_not_decrypt_is_not_served() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        return;
+    };
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    adapter
+        .exec_raw("DROP TABLE IF EXISTS \"Customer\" CASCADE")
+        .unwrap();
+    let plan = adapter
+        .plan_from_live(&manifest_with_encrypted_ssn())
+        .unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let open = |key: &str| {
+        std::env::set_var("PYLON_ENCRYPTION_KEY", key);
+        let rt = Runtime::open_postgres(&url, manifest_with_encrypted_ssn()).unwrap();
+        std::env::remove_var("PYLON_ENCRYPTION_KEY");
+        rt
+    };
+    let first =
+        log_insert_and_update(&open(OLD_KEY), "acacacacacacacacacacacacacacacacacacacac")[0].seq;
+    let rt = std::sync::Arc::new(open(NEW_KEY));
+    assert_unreadable_events_fail_the_pull(std::sync::Arc::clone(&rt), first, true);
+    // Other tests read this table under other keys.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM pylon_change_log WHERE seq >= $1",
+            &[&(first as i64)],
+        )
+        .unwrap();
+}
+
+/// After a restart with a key that cannot open events logged after
+/// `first - 1`, the range reader reports them unreadable, and a pull from
+/// before them fails with that error (the endpoint answers 503) instead
+/// of telling the client it is current.
+fn assert_unreadable_events_fail_the_pull(rt: std::sync::Arc<Runtime>, first: u64, postgres: bool) {
+    use pylon_sync::{ChangeLog, ChangeLogStore, PullError, StoreReadError, SyncCursor};
+    let read = if postgres {
+        rt.pg_change_log_pull_range(first - 1, 10)
+    } else {
+        rt.sqlite_change_log_pull_range(first - 1, 10)
+    };
+    assert!(matches!(read, Err(StoreReadError::Unreadable)), "{read:?}");
+    let head = rt.bootstrap_change_log().unwrap();
+    let store: std::sync::Arc<dyn ChangeLogStore> = if postgres {
+        std::sync::Arc::new(pylon_runtime::change_log_store::PgChangeLogStore::new(
+            std::sync::Arc::clone(&rt),
+        ))
+    } else {
+        std::sync::Arc::new(pylon_runtime::change_log_store::SqliteChangeLogStore::new(
+            std::sync::Arc::clone(&rt),
+        ))
+    };
+    let log = ChangeLog::new()
+        .with_initial_seq(head.seq)
+        .with_gap_floor(head.gap_floor)
+        .with_store(store);
+    let pulled = log.pull(
+        &SyncCursor {
+            last_seq: first - 1,
+        },
+        100,
+    );
+    assert!(
+        matches!(pulled, Err(PullError::Store(StoreReadError::Unreadable))),
+        "{pulled:?}"
+    );
+}

@@ -1190,6 +1190,11 @@ impl PgCrdtHook for PgCrdtHookImpl {
             .collect())
     }
 
+    fn storage_row(&self, entity: &str, row: &serde_json::Value) -> Option<serde_json::Value> {
+        let ent = self.manifest.entities.iter().find(|e| e.name == entity)?;
+        crate::serialize_json_fields_for_storage(ent, row)
+    }
+
     fn before_delete(
         &self,
         tx: &mut pylon_storage::pg_exec::CachedTransaction<'_>,

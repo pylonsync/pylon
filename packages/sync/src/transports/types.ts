@@ -90,11 +90,12 @@ export interface TransportHost {
    *  attempt — the ws `url` (with the `since` cursor) plus the signed
    *  auth `blob`. The transport sends the blob in the `bearer.<blob>`
    *  subprotocol, exactly like the machine token, so the credential
-   *  stays out of the URL (and out of proxy logs). `null` = the token
-   *  fetch failed; the transport backs off and retries like any failed
-   *  connect. When present, this replaces `wsUrl`/derivation and the
-   *  machine bearer token. */
-  getRelayTarget?(): Promise<{ url: string; blob: string } | null>;
+   *  stays out of the URL (and out of proxy logs). `"origin"` = the
+   *  server does not use a relay for this app; the transport connects to
+   *  the server's own socket (`wsUrl` and the machine token). `null` =
+   *  the token fetch failed; the transport backs off and retries like
+   *  any failed connect. */
+  getRelayTarget?(): Promise<{ url: string; blob: string } | "origin" | null>;
 
   /** Is this tab the multi-tab leader. Followers don't open their own
    *  transport — they mirror the leader's broadcasts. Transports check
@@ -116,6 +117,9 @@ export interface TransportHost {
    *  every Loro-mode write; the engine routes via its binaryHandlers
    *  + multi-tab forwarders. */
   onBinaryFrame(bytes: Uint8Array): void;
+  /** Inbound: a text frame that is not a change or a typed message.
+   *  A change may be lost, so the engine catches up through a pull. */
+  onMalformedFrame(): void;
 
   /** Lifecycle: the transport just connected. Engine uses this to
    *  replay active subscriptions, fire a catch-up pull + reconcile,
@@ -123,8 +127,12 @@ export interface TransportHost {
   onConnected(): void;
   /** Lifecycle: the transport just disconnected. Engine flips status
    *  to `reconnecting` while the transport's own backoff timer is
-   *  pending; or to `offline` when `isRunning()` is false. */
-  onDisconnected(): void;
+   *  pending; or to `offline` when `isRunning()` is false.
+   *  `resyncRequired`: the server ended the connection because it could
+   *  not deliver something to it (WebSocket close 4410, or any end of an
+   *  SSE stream, which has no close code). A pull does not bring back a
+   *  lost `sync-reconcile` or `session-changed` frame. */
+  onDisconnected(info?: { resyncRequired?: boolean }): void;
   /** Flip the engine's public `connectionStatus`. Transports drive
    *  this so the UI sees `connecting` / `connected` / `reconnecting`
    *  / `offline` at the right moments. */

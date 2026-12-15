@@ -81,45 +81,37 @@ final class SyncParityTests: XCTestCase {
         XCTAssertNil(store.get("Recording", id: tempId), "rejected insert ghost must be removed")
     }
 
-    func testRestoreRowBringsBackRejectedDeleteAndUnfences() {
+    func testARejectedDeleteBringsTheRowBack() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Recording", row_id: "r1", kind: .insert, data: ["title": "important"]))
-        let prev = store.get("Recording", id: "r1")
-        store.optimisticDelete("Recording", id: "r1")
+        store.applyPendingWrite(opId: "op_d", change: ClientChange(entity: "Recording", row_id: "r1", kind: .delete))
         XCTAssertNil(store.get("Recording", id: "r1"))
-        // Permanent rejection → restore the row.
-        store.restoreRow("Recording", id: "r1", prev: prev)
+        store.dropWrite("Recording", id: "r1", opId: "op_d")
         XCTAssertEqual(store.get("Recording", id: "r1")?["title"]?.stringValue, "important", "rejected delete must restore the row")
-        // The optimistic fence must clear so a later legitimate server event
-        // for the id isn't dropped.
+        // Later server events for the id apply.
         store.applyChange(ChangeEvent(seq: 2, entity: "Recording", row_id: "r1", kind: .update, data: ["title": "edited"]))
-        XCTAssertEqual(store.get("Recording", id: "r1")?["title"]?.stringValue, "edited", "fence must clear so future events apply")
+        XCTAssertEqual(store.get("Recording", id: "r1")?["title"]?.stringValue, "edited")
     }
 
-    func testRestoreRowRevertsRejectedUpdate() {
+    func testARejectedUpdateReverts() {
         let store = LocalStore()
         store.applyChange(ChangeEvent(seq: 1, entity: "Recording", row_id: "r1", kind: .insert, data: ["title": "original"]))
-        let prev = store.get("Recording", id: "r1")
-        store.optimisticUpdate("Recording", id: "r1", ["title": "typo"])
+        store.applyPendingWrite(opId: "op_u", change: ClientChange(entity: "Recording", row_id: "r1", kind: .update, data: ["title": "typo"]))
         XCTAssertEqual(store.get("Recording", id: "r1")?["title"]?.stringValue, "typo")
-        store.restoreRow("Recording", id: "r1", prev: prev)
+        store.dropWrite("Recording", id: "r1", opId: "op_u")
         XCTAssertEqual(store.get("Recording", id: "r1")?["title"]?.stringValue, "original", "rejected update must revert")
     }
 
-    // MARK: - MutationQueue prevRow + pendingRowKeys (reconcile protection)
+    // MARK: - MutationQueue prevRow
 
-    func testMutationQueueTracksPrevRowAndPendingKeys() async {
+    func testMutationQueueTracksPrevRow() async {
         let q = MutationQueue()
         _ = await q.add(
             ClientChange(entity: "Recording", row_id: "r1", kind: .update, data: ["x": 1]),
             prevRow: ["id": "r1", "x": 0]
         )
-        _ = await q.add(ClientChange(entity: "Recording", row_id: "r2", kind: .insert, data: ["x": 2]))
-        let keys = await q.pendingRowKeys()
-        XCTAssertTrue(keys.contains("Recording/r1"))
-        XCTAssertTrue(keys.contains("Recording/r2"))
         let pending = await q.pending()
         let r1 = pending.first { $0.change.row_id == "r1" }
-        XCTAssertEqual(r1?.prevRow?["x"]?.intValue, 0, "prevRow captured for rollback")
+        XCTAssertEqual(r1?.prevRow?["x"]?.intValue, 0)
     }
 }

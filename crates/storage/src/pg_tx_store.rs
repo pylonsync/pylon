@@ -767,6 +767,16 @@ pub trait PgCrdtHook: Send + Sync {
         id: &str,
     ) -> Result<(), DataError>;
 
+    /// The row as the SQL columns store it, or `None` when that is
+    /// `row` itself. The runtime stores a `json` field's value as its
+    /// JSON text, so a JSON string `"42"` does not read back as the
+    /// number 42. [`PgTxStore`] passes every row it writes through this,
+    /// for CRDT and plain entities, after the other hooks have seen the
+    /// values as given.
+    fn storage_row(&self, _entity: &str, _row: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Called after the surrounding tx commits successfully — runtime
     /// uses this to refresh its in-memory cache.
     fn after_commit(&self, entity: &str, id: &str);
@@ -910,6 +920,22 @@ impl<'a> Drop for PgTxStore<'a> {
 }
 
 impl<'a> PgTxStore<'a> {
+    /// `row` as the SQL columns store it (see [`PgCrdtHook::storage_row`]).
+    fn storage_row<'v>(
+        &self,
+        entity: &str,
+        row: &'v serde_json::Value,
+    ) -> std::borrow::Cow<'v, serde_json::Value> {
+        match self
+            .crdt_hook
+            .as_ref()
+            .and_then(|hook| hook.storage_row(entity, row))
+        {
+            Some(stored) => std::borrow::Cow::Owned(stored),
+            None => std::borrow::Cow::Borrowed(row),
+        }
+    }
+
     /// Insert through the CRDT hook for a CRDT entity; `returning` also
     /// returns the row as stored.
     fn insert_row(
@@ -920,7 +946,8 @@ impl<'a> PgTxStore<'a> {
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let manifest = self.manifest;
         if !self.entity_is_crdt(entity) {
-            return self.with_tx(|tx| insert_row(tx, manifest, entity, data, returning));
+            let stored = self.storage_row(entity, data);
+            return self.with_tx(|tx| insert_row(tx, manifest, entity, &stored, returning));
         }
         let hook = self
             .crdt_hook
@@ -930,7 +957,14 @@ impl<'a> PgTxStore<'a> {
         let inserted = self.with_tx(|tx| {
             let projected_data = hook.before_insert(tx, entity, data)?;
             let row = projected_data.as_ref().unwrap_or(data);
-            insert_row(tx, manifest, entity, row, returning)
+            let stored = hook.storage_row(entity, row);
+            insert_row(
+                tx,
+                manifest,
+                entity,
+                stored.as_ref().unwrap_or(row),
+                returning,
+            )
         })?;
         self.record_crdt_touched(entity, &inserted.0);
         Ok(inserted)
@@ -1095,12 +1129,13 @@ impl<'a> DataStore for PgTxStore<'a> {
         data: &serde_json::Value,
     ) -> Result<Option<UpdatedRow>, DataError> {
         let manifest = self.manifest;
+        let stored = self.storage_row(entity, data);
         if !self.entity_is_crdt(entity) {
             return self.with_tx(|tx| {
                 let Some(before) = tx_lock_row(tx, entity, id)? else {
                     return Ok(None);
                 };
-                let after = tx_update_locked(tx, manifest, entity, id, data, &before)?;
+                let after = tx_update_locked(tx, manifest, entity, id, &stored, &before)?;
                 Ok(Some(UpdatedRow {
                     before: Some(before),
                     after,
@@ -1112,32 +1147,29 @@ impl<'a> DataStore for PgTxStore<'a> {
             .as_ref()
             .expect("entity_is_crdt implies hook present")
             .clone();
-        let updated = self.with_tx(|tx| -> Result<UpdatedRow, DataError> {
+        let updated = self.with_tx(|tx| -> Result<Option<UpdatedRow>, DataError> {
             // The doc's lock before the row's, as every CRDT write takes them.
             lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            // No row: nothing is written, and no document is created for
+            // a row that does not exist. As on SQLite, the update reports
+            // that no row matched.
             let Some(before) = tx_lock_row(tx, entity, id)? else {
-                // Same orphan guard as Runtime::update — refuse to
-                // commit a snapshot for a row that doesn't exist.
-                return Err(DataError {
-                    code: "ENTITY_NOT_FOUND".into(),
-                    message: format!(
-                        "Update on {entity}/{id} found no row — refusing to commit a CRDT \
-                         snapshot that would orphan."
-                    ),
-                });
+                return Ok(None);
             };
             let corrections = hook.before_update(tx, entity, id, &before, data)?;
-            let mut after = tx_update_locked(tx, manifest, entity, id, data, &before)?;
+            let mut after = tx_update_locked(tx, manifest, entity, id, &stored, &before)?;
             if let (Some(corrections), Some(written)) = (&corrections, &after) {
                 after = tx_update_locked(tx, manifest, entity, id, corrections, written)?;
             }
-            Ok(UpdatedRow {
+            Ok(Some(UpdatedRow {
                 before: Some(before),
                 after,
-            })
+            }))
         })?;
-        self.record_crdt_touched(entity, id);
-        Ok(Some(updated))
+        if updated.is_some() {
+            self.record_crdt_touched(entity, id);
+        }
+        Ok(updated)
     }
 
     fn insert_many(
@@ -1172,11 +1204,19 @@ impl<'a> DataStore for PgTxStore<'a> {
             .clone()
             .filter(|_| self.entity_is_crdt(entity))
         else {
-            return self.with_tx(|tx| tx_insert_many_returning(tx, manifest, entity, rows));
+            let stored: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| self.storage_row(entity, row).into_owned())
+                .collect();
+            return self.with_tx(|tx| tx_insert_many_returning(tx, manifest, entity, &stored));
         };
         let inserted = self.with_tx(|tx| {
             let projected = hook.before_insert_many(tx, entity, rows)?;
-            tx_insert_many_returning(tx, manifest, entity, &projected)
+            let stored: Vec<serde_json::Value> = projected
+                .into_iter()
+                .map(|row| hook.storage_row(entity, &row).unwrap_or(row))
+                .collect();
+            tx_insert_many_returning(tx, manifest, entity, &stored)
         })?;
         for (id, _) in &inserted {
             self.record_crdt_touched(entity, id);
@@ -1214,6 +1254,10 @@ impl<'a> DataStore for PgTxStore<'a> {
             .clone()
             .filter(|_| self.entity_is_crdt(entity));
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let stored: Vec<std::borrow::Cow<'_, serde_json::Value>> = rows
+            .iter()
+            .map(|row| self.storage_row(entity, &row.data))
+            .collect();
         let written = self.with_tx(|tx| -> Result<Vec<Option<UpdatedRow>>, DataError> {
             if crdt.is_some() {
                 // The docs' locks before the rows', as every CRDT write
@@ -1231,26 +1275,25 @@ impl<'a> DataStore for PgTxStore<'a> {
                     })
                 })
                 .collect();
+            // A missing row is not written, and no doc is written for it:
+            // its result is `None`, as for one update.
             let corrections = match &crdt {
-                Some(hook) => {
-                    if found.len() < rows.len() {
-                        // Same orphan guard as one update: no doc is
-                        // written for a row that doesn't exist.
-                        let missing = rows.iter().find(|row| !before.contains_key(&row.id));
-                        return Err(DataError {
-                            code: "ENTITY_NOT_FOUND".into(),
-                            message: format!(
-                                "Update on {entity}/{} found no row — refusing to commit a \
-                                 CRDT snapshot that would orphan.",
-                                missing.map(|row| row.id.as_str()).unwrap_or_default()
-                            ),
-                        });
-                    }
-                    hook.before_update_many(tx, entity, &found)?
-                }
+                Some(hook) => hook.before_update_many(tx, entity, &found)?,
                 None => vec![None; found.len()],
             };
-            let after = tx_update_many_locked(tx, manifest, entity, &found)?;
+            // The hook saw the values as given; SQL takes them as stored.
+            let found_stored: Vec<LockedUpdate<'_>> = rows
+                .iter()
+                .zip(&stored)
+                .filter_map(|(row, stored)| {
+                    Some(LockedUpdate {
+                        id: &row.id,
+                        data: stored.as_ref(),
+                        before: before.get(&row.id)?,
+                    })
+                })
+                .collect();
+            let after = tx_update_many_locked(tx, manifest, entity, &found_stored)?;
             let mut by_id: std::collections::HashMap<&str, UpdatedRow> =
                 std::collections::HashMap::with_capacity(found.len());
             for ((row, after), corrections) in found.iter().zip(after).zip(corrections) {
@@ -1274,30 +1317,64 @@ impl<'a> DataStore for PgTxStore<'a> {
                 .collect())
         })?;
         if crdt.is_some() {
-            for row in rows {
-                self.record_crdt_touched(entity, &row.id);
+            for (row, written) in rows.iter().zip(&written) {
+                if written.is_some() {
+                    self.record_crdt_touched(entity, &row.id);
+                }
             }
         }
         Ok(written)
     }
 
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
+        self.delete_returning(entity, id)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Takes the locks an update takes, in its order: the row's CRDT doc,
+    /// then the row.
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        let crdt = self.entity_is_crdt(entity);
+        self.with_tx(|tx| {
+            if crdt {
+                lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            }
+            tx_lock_row(tx, entity, id)
+        })
+    }
+
+    /// Locks as an update does (the row's CRDT doc, then the row) before
+    /// reading the row and deleting it with its search and CRDT records.
+    /// When the lock finds no row, nothing is deleted: under READ
+    /// COMMITTED a later statement could see a row another transaction
+    /// inserted with the same id after deleting the old one, and that
+    /// row (and its CRDT doc) is not this delete's to remove.
+    fn delete_returning(
+        &self,
+        entity: &str,
+        id: &str,
+    ) -> Result<(bool, Option<serde_json::Value>), DataError> {
         let manifest = self.manifest;
-        if self.entity_is_crdt(entity) {
-            let hook = self
-                .crdt_hook
-                .as_ref()
-                .expect("entity_is_crdt implies hook present")
-                .clone();
-            let deleted = self.with_tx(|tx| -> Result<bool, DataError> {
+        let crdt = self
+            .crdt_hook
+            .clone()
+            .filter(|_| self.entity_is_crdt(entity));
+        let result = self.with_tx(|tx| {
+            if crdt.is_some() {
+                lock_crdt_row(tx, entity, id).map_err(pg_err_to_data)?;
+            }
+            let Some(before) = tx_lock_row(tx, entity, id)? else {
+                return Ok((false, None));
+            };
+            if let Some(hook) = &crdt {
                 hook.before_delete(tx, entity, id)?;
-                tx_delete(tx, manifest, entity, id)
-            })?;
+            }
+            Ok((tx_delete(tx, manifest, entity, id)?, Some(before)))
+        })?;
+        if crdt.is_some() {
             self.record_crdt_touched(entity, id);
-            Ok(deleted)
-        } else {
-            self.with_tx(|tx| tx_delete(tx, manifest, entity, id))
         }
+        Ok(result)
     }
 
     fn lookup(
@@ -1569,6 +1646,10 @@ impl<'a> DataStore for PgTxStore<'a> {
             .map(|row| row.is_some())
             .map_err(pg_err_to_data)
         })
+    }
+
+    fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        self.with_tx(|tx| crate::change_log::pg_append(tx, events))
     }
 
     fn fn_call_result(

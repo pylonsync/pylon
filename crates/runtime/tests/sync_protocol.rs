@@ -381,6 +381,111 @@ fn server_restart_still_delivers_prior_rows_to_fresh_clients() {
     }
 }
 
+/// A logged event the server cannot read is not skipped: a pull from
+/// before it answers 503 with the same cursor, so the client retries
+/// instead of treating itself as current.
+#[test]
+fn an_unreadable_logged_event_fails_the_pull_with_503() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let db_path = tmpdir.path().join("sync.db");
+    let db_str = db_path.to_str().unwrap();
+    {
+        let rt = Arc::new(Runtime::open(db_str, test_manifest()).unwrap());
+        let port = start_server(rt);
+        let token = mint_guest(port);
+        insert_note(port, &token, "one");
+        insert_note(port, &token, "two");
+        insert_note(port, &token, "three");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let conn = rusqlite::Connection::open(db_str).unwrap();
+    let seqs: Vec<u64> = conn
+        .prepare("SELECT seq FROM _pylon_change_log WHERE entity = 'Note' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .map(|seq| seq.unwrap() as u64)
+        .collect();
+    assert_eq!(seqs.len(), 3, "{seqs:?}");
+    let corrupted = conn
+        .execute(
+            "UPDATE _pylon_change_log SET data = 'not json' WHERE seq = ?1",
+            [seqs[1] as i64],
+        )
+        .unwrap();
+    assert_eq!(corrupted, 1);
+    drop(conn);
+
+    let rt2 = Arc::new(Runtime::open(db_str, test_manifest()).unwrap());
+    // The ring loads newest first and stops at the unreadable event, so it
+    // never holds an event older than one it is missing.
+    let loaded: Vec<u64> = rt2
+        .sqlite_change_log_load_recent(100, 1 << 20)
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(loaded, vec![seqs[2]]);
+    let port2 = start_server(rt2);
+    let token2 = mint_guest(port2);
+    let (status, resp) = pull(port2, &token2, seqs[0]);
+    assert_eq!(status, 503, "{resp}");
+    assert_eq!(resp["error"]["code"], "CHANGE_LOG_UNREADABLE", "{resp}");
+    // The event after it is still served.
+    let (status, resp) = pull(port2, &token2, seqs[1]);
+    assert_eq!(status, 200, "{resp}");
+    assert_eq!(resp["cursor"]["last_seq"], seqs[2], "{resp}");
+}
+
+/// Events before an unreadable one are served, including the cursor past
+/// events the caller may not see; the pull that reaches it answers 503.
+#[test]
+fn a_pull_serves_the_events_before_an_unreadable_one() {
+    use pylon_http::DataStore;
+    let tmpdir = tempfile::tempdir().unwrap();
+    let db_path = tmpdir.path().join("sync.db");
+    let db_str = db_path.to_str().unwrap();
+    {
+        let rt = Arc::new(Runtime::open(db_str, test_manifest()).unwrap());
+        let port = start_server(Arc::clone(&rt));
+        let token = mint_guest(port);
+        insert_note(port, &token, "before");
+        rt.insert("Secret", &serde_json::json!({"data": "a"}))
+            .unwrap();
+        rt.insert("Secret", &serde_json::json!({"data": "b"}))
+            .unwrap();
+        insert_note(port, &token, "unreadable");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let conn = rusqlite::Connection::open(db_str).unwrap();
+    let logged: Vec<(u64, String)> = conn
+        .prepare("SELECT seq, entity FROM _pylon_change_log WHERE entity IN ('Note', 'Secret') ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let entities: Vec<&str> = logged.iter().map(|(_, e)| e.as_str()).collect();
+    assert_eq!(entities, ["Note", "Secret", "Secret", "Note"], "{logged:?}");
+    conn.execute(
+        "UPDATE _pylon_change_log SET data = 'not json' WHERE seq = ?1",
+        [logged[3].0 as i64],
+    )
+    .unwrap();
+    drop(conn);
+
+    let rt2 = Arc::new(Runtime::open(db_str, test_manifest()).unwrap());
+    let port2 = start_server(rt2);
+    let token2 = mint_guest(port2);
+    let (status, resp) = pull(port2, &token2, logged[0].0);
+    assert_eq!(status, 200, "{resp}");
+    assert_eq!(resp["changes"].as_array().unwrap().len(), 0, "{resp}");
+    assert_eq!(resp["cursor"]["last_seq"], logged[2].0, "{resp}");
+    assert_eq!(resp["has_more"], true, "{resp}");
+    let (status, resp) = pull(port2, &token2, logged[2].0);
+    assert_eq!(status, 503, "{resp}");
+    assert_eq!(resp["error"]["code"], "CHANGE_LOG_UNREADABLE", "{resp}");
+}
+
 // ---------------------------------------------------------------------------
 // 4. Stale cursor from a previous server lifetime: get 410 (not silent empty)
 // ---------------------------------------------------------------------------

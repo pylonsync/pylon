@@ -59,6 +59,9 @@ async function startEngine() {
     applyQueue: Promise<void>;
   };
   const host = internals.transportHost();
+  // The frames come from a connection that keeps the order, so a skipped
+  // number is another user's change, not a lost one.
+  (engine as unknown as { connectionOrdered: boolean }).connectionOrdered = true;
   return {
     engine,
     persistence,

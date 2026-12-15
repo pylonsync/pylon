@@ -1096,3 +1096,32 @@ fn a_cached_doc_shows_another_processs_writes() {
     assert_eq!(seen["title"], "b");
     assert_eq!(seen["body"], "from b");
 }
+
+/// A CRDT insert through the transaction store (the entity API, actions,
+/// mutations) accepts only a Pylon id, on both backends.
+#[test]
+fn a_crdt_insert_in_a_transaction_checks_its_id() {
+    use pylon_http::DataStore as _;
+    on_both(|env| {
+        for bad in [json!(""), json!("row-1"), json!(5)] {
+            let mut doc = fresh_doc();
+            doc["id"] = bad.clone();
+            let err = env
+                .rt
+                .in_transaction(&mut |tx| tx.insert("Doc", &doc).map(|_| ()))
+                .expect_err("a bad id must fail");
+            assert_eq!(err.code, "INVALID_ID", "{} id {bad}", env.name());
+        }
+        let good = "0123456789abcdef0123456789abcdef01234567";
+        let mut doc = fresh_doc();
+        doc["id"] = json!(good);
+        let mut id = String::new();
+        env.rt
+            .in_transaction(&mut |tx| {
+                id = tx.insert("Doc", &doc)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(id, good, "{}", env.name());
+    });
+}

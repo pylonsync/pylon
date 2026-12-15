@@ -117,8 +117,17 @@ pub(crate) fn handle(
                 if let Some(obj) = data.as_object_mut() {
                     obj.remove("__internal__");
                 }
-                match ctx.store.insert(entity_name, &data) {
-                    Ok(_) => inserted += 1,
+                // One transaction per row: a bad row fails alone, and
+                // each imported row reaches the change log and live
+                // subscribers.
+                let logged = crate::write_logged(ctx.store, ctx.change_log, |tx| {
+                    tx.insert(entity_name, &data)
+                });
+                match logged {
+                    Ok((_, events)) => {
+                        crate::broadcast_events(ctx.notifier, ctx.store, &events);
+                        inserted += 1;
+                    }
                     Err(_) => failed += 1,
                 }
             }

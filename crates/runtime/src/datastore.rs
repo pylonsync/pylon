@@ -645,28 +645,7 @@ impl DataStoreResolver {
 
 impl pylon_policy::PolicyDataResolver for DataStoreResolver {
     fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool {
-        let mut filter = serde_json::Map::with_capacity(conditions.len() + 1);
-        for (path, value) in conditions {
-            // Skip conditions whose RHS is Null — they're almost
-            // certainly a misconfiguration (the policy referenced a
-            // field that wasn't on `auth`/`data`/`input` in this
-            // call's context). Letting them through would silently
-            // match every row where the column IS null, which is
-            // the worst-of-both-worlds: it leaks reads on a typo.
-            if value.is_null() {
-                return false;
-            }
-            filter.insert(path.join("."), value.clone());
-        }
-        filter.insert("$limit".to_string(), serde_json::json!(1));
-        // Any error (unknown entity, bad column, DB hiccup) →
-        // fail closed. The policy framework treats false as
-        // Denied; callers that wanted permissive behavior need
-        // to fix the policy expression instead of relying on a
-        // misconfiguration accidentally allowing access.
-        self.store
-            .exists_matching(entity, &serde_json::Value::Object(filter))
-            .unwrap_or(false)
+        pylon_router::StoreResolver(self.store.as_ref()).entity_exists(entity, conditions)
     }
 }
 
@@ -677,6 +656,63 @@ impl pylon_policy::PolicyDataResolver for DataStoreResolver {
 impl DataStore for Runtime {
     fn manifest(&self) -> &pylon_kernel::AppManifest {
         Runtime::manifest(self)
+    }
+
+    /// SQLite: `f` writes through a [`TxStore`] on the held write
+    /// connection. Postgres: through a [`PgBufferedTxStore`] with the CRDT
+    /// hook. Both are the stores function mutations write through.
+    fn write_atomically(
+        &self,
+        f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        let Some(targets) = self.capture_targets() else {
+            return self.in_transaction(f);
+        };
+        let (log, notifier) = targets?;
+        let ((), events) = pylon_router::write_logged(self, &log, &mut *f)?;
+        pylon_router::broadcast_events(notifier.as_ref(), self, &events);
+        Ok(())
+    }
+
+    fn in_transaction(
+        &self,
+        f: &mut dyn FnMut(&dyn DataStore) -> Result<(), DataError>,
+    ) -> Result<(), DataError> {
+        if let Some(pg) = self.pg_backend() {
+            let crdt_hook: Arc<dyn pylon_storage::pg_tx_store::PgCrdtHook> =
+                Arc::new(crate::pg_loro_store::PgCrdtHookImpl {
+                    crdt: Arc::clone(&pg.crdt),
+                    manifest: self.manifest_arc(),
+                });
+            return pg
+                .store
+                .with_transaction_crdt(crdt_hook, |inner| f(&PgBufferedTxStore::new(inner, self)));
+        }
+        let conn = self.lock_conn_pub().map_err(into_data_error)?;
+        crate::begin_write(&conn).map_err(|e| DataError {
+            code: crate::sqlite_write_code(&e, "BEGIN_FAILED").into(),
+            message: format!("failed to start transaction: {e}"),
+        })?;
+        let tx = TxStore::new(self, &conn);
+        let result = f(&tx);
+        drop(tx);
+        let ended = match &result {
+            Ok(()) => conn.execute("COMMIT", []).map(|_| ()),
+            Err(_) => self.rollback_write(&conn),
+        };
+        if let Err(e) = ended {
+            if result.is_ok() {
+                if let Err(rollback) = self.rollback_write(&conn) {
+                    tracing::warn!("[tx] ROLLBACK after a failed COMMIT also failed: {rollback}");
+                }
+                return Err(DataError {
+                    code: crate::sqlite_write_code(&e, "COMMIT_FAILED").into(),
+                    message: format!("COMMIT failed: {e}"),
+                });
+            }
+            tracing::warn!("[tx] ROLLBACK failed: {e}");
+        }
+        result
     }
 
     fn has_private_crdt_history(&self, entity: &str) -> bool {
@@ -849,155 +885,61 @@ impl DataStore for Runtime {
         Runtime::aggregate(self, entity, spec).map_err(into_data_error)
     }
 
+    /// Logged and broadcast when the runtime's writes are captured (see
+    /// [`Runtime::capture_changes`]).
     fn transact(
         &self,
         ops: &[serde_json::Value],
     ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
-        // Apply static field defaults (.default()/.defaultNow()) to insert ops
-        // up front, so the batched mutation path (what `ctx.db.insert` inside a
-        // mutation routes through) reaches parity with `Runtime::insert`. The tx
-        // path historically skipped this, so a mutation insert relying on a
-        // defaulted field hit `NOT NULL constraint failed`. Dynamic defaults
-        // (the `.owner()` `$auth` sentinel) are stamped later by the owner hook,
-        // and `apply_field_defaults` deliberately leaves those alone. Both the
-        // Postgres and SQLite paths below consume the defaulted ops.
-        let manifest = self.manifest();
-        let defaulted: Vec<serde_json::Value> = ops
-            .iter()
-            .map(|op| {
-                if op.get("op").and_then(|v| v.as_str()) != Some("insert") {
-                    return op.clone();
+        let captured = ops.iter().find_map(|op| {
+            let entity = op.get("entity").and_then(|v| v.as_str())?;
+            self.capture_for(entity)
+        });
+        if let Some(targets) = captured {
+            let (log, notifier) = targets?;
+            return match pylon_router::transact_logged(self, log.as_ref(), ops) {
+                Ok(done) => {
+                    pylon_router::broadcast_events(notifier.as_ref(), self, &done.events);
+                    Ok((true, done.results))
                 }
-                let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-                let Some(data) = op.get("data") else {
-                    return op.clone();
-                };
-                if !crate::entity_has_any_default(manifest, entity) {
-                    return op.clone();
-                }
-                let mut next = op.clone();
-                if let Some(obj) = next.as_object_mut() {
-                    obj.insert(
-                        "data".into(),
-                        crate::apply_field_defaults(manifest, entity, data),
-                    );
-                }
-                next
-            })
-            .collect();
-        let ops = &defaulted[..];
-
-        // Postgres mode: delegate to the runtime-layer wrapper that
-        // adds CRDT projection + sidecar maintenance for crdt:true
-        // entities. The storage layer's transact (PostgresDataStore::
-        // transact) only knows about FTS — codex flagged that
-        // /api/transact would silently desync CRDT state.
-        if let Some(pg) = self.pg_backend() {
-            return self.pg_transact_with_crdt(pg, ops);
+                Err(pylon_router::TransactError::Failed(results)) => Ok((false, results)),
+                Err(
+                    pylon_router::TransactError::Invalid(e) | pylon_router::TransactError::Store(e),
+                ) => Err(e),
+            };
         }
-        let conn = self.lock_conn_pub().map_err(into_data_error)?;
-        // BEGIN failure is non-recoverable for this request: if we
-        // ignore the error and continue, every subsequent op runs in
-        // undefined transaction state (autocommit-or-not depending on
-        // why BEGIN failed). The next caller would inherit the same
-        // unknown state. Surface immediately.
-        crate::begin_write(&conn).map_err(|e| DataError {
-            code: "SQLITE_BEGIN_FAILED".into(),
-            message: format!("BEGIN failed: {e}"),
-        })?;
-        let mut results: Vec<serde_json::Value> = Vec::new();
-        let mut rollback = false;
+        self.transact_direct(ops)
+    }
 
-        for op in ops {
-            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-
-            match op_type {
-                "insert" => {
-                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
-                    match self.insert_with_conn(&conn, entity, &data) {
-                        Ok(id) => {
-                            results.push(serde_json::json!({"op": "insert", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "insert", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                "update" => {
-                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
-                    match self.update_with_conn(&conn, entity, id, &data) {
-                        Ok(_) => {
-                            results.push(serde_json::json!({"op": "update", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "update", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                "delete" => {
-                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    match self.delete_with_conn(&conn, entity, id) {
-                        Ok(_) => {
-                            results.push(serde_json::json!({"op": "delete", "id": id}));
-                        }
-                        Err(e) => {
-                            results.push(serde_json::json!({"op": "delete", "error": e.message}));
-                            rollback = true;
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    results.push(serde_json::json!({"op": op_type, "error": "unknown operation"}));
-                }
-            }
-        }
-
-        // Surface COMMIT/ROLLBACK errors. A swallowed COMMIT failure is
-        // the worst possible outcome: the caller sees Ok((true, ...))
-        // but the data isn't durable. A swallowed ROLLBACK leaves the
-        // connection's transaction open, so the next caller on this
-        // same connection inherits an in-progress tx. Mirrors the
-        // `FnCallError` handling around line 3717 of this file
-        // (SQLite mutation tx) — same error class, same response.
-        if rollback {
-            if let Err(e) = self.rollback_write(&conn) {
-                return Err(DataError {
-                    code: "SQLITE_ROLLBACK_FAILED".into(),
-                    message: format!(
-                        "ROLLBACK failed: {e}; connection may be in inconsistent state. Operator may need to restart the runtime."
-                    ),
-                });
-            }
-        } else if let Err(commit_err) = conn.execute("COMMIT", []) {
-            // Best-effort cleanup: try to ROLLBACK so the failed tx
-            // doesn't bleed into the next request on this connection.
-            // If ROLLBACK also fails the connection is hosed —
-            // surface a louder error so the operator sees it.
-            if let Err(rollback_err) = self.rollback_write(&conn) {
-                tracing::warn!(
-                    "[transact] ROLLBACK after COMMIT failure also failed: {rollback_err}"
-                );
-                return Err(DataError {
-                    code: "SQLITE_ROLLBACK_FAILED".into(),
-                    message: format!(
-                        "COMMIT failed: {commit_err}; ROLLBACK also failed: {rollback_err}; connection may be in inconsistent state. Operator may need to restart the runtime."
-                    ),
-                });
-            }
-            return Err(DataError {
-                code: "SQLITE_COMMIT_FAILED".into(),
-                message: format!("COMMIT failed: {commit_err}"),
-            });
-        }
-
-        Ok((!rollback, results))
+    /// The CRDT route publishes and broadcasts the merge's event itself
+    /// (`crdt_apply_update_logged`). Called on the runtime directly, the
+    /// merge is published and broadcast here when the runtime's writes are
+    /// captured.
+    fn crdt_apply_update(
+        &self,
+        entity: &str,
+        row_id: &str,
+        update: &[u8],
+        authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
+    ) -> Result<Vec<u8>, DataError> {
+        let Some(targets) = self.capture_for(entity) else {
+            return self
+                .crdt_apply_update_logged(entity, row_id, update, authorize, &|_| {})
+                .map(|(snapshot, _)| snapshot);
+        };
+        let (log, notifier) = targets?;
+        let prepare = |events: &mut [pylon_sync::ChangeEvent]| log.prepare(events);
+        let (snapshot, events) =
+            self.crdt_apply_update_logged(entity, row_id, update, authorize, &prepare)?;
+        pylon_router::publish_crdt_merge(
+            &log,
+            notifier.as_ref(),
+            entity,
+            row_id,
+            &snapshot,
+            events,
+        );
+        Ok(snapshot)
     }
 
     /// Bridge the typed `SearchQuery` / `SearchResult` shapes to the
@@ -1317,16 +1259,16 @@ impl DataStore for Runtime {
     /// fresh full-row snapshot for the router to broadcast to other
     /// clients.
     ///
-    /// Wrapped in a single SQLite transaction — same crash-safety
-    /// shape as `Runtime::insert/update`. Either the LoroStore +
-    /// SQLite columns both update or neither does.
-    fn crdt_apply_update(
+    /// One transaction: the LoroDoc snapshot, the materialized row, and
+    /// the change-log Update event commit together or not at all.
+    fn crdt_apply_update_logged(
         &self,
         entity: &str,
         row_id: &str,
         update: &[u8],
         authorize: &dyn Fn(&serde_json::Value) -> Result<(), DataError>,
-    ) -> Result<Vec<u8>, DataError> {
+        prepare: &dyn Fn(&mut [pylon_sync::ChangeEvent]),
+    ) -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), DataError> {
         // Postgres: import the binary update into the row's PG-side
         // LoroDoc, persist the new snapshot in `_pylon_crdt_snapshots`,
         // re-project to the materialized PG row's columns, and return
@@ -1364,136 +1306,155 @@ impl DataStore for Runtime {
             // — a failure between them desynced the layers, and the
             // broadcast snapshot might not reflect what actually
             // landed on disk.
-            let result =
-                pg_backend
-                    .store
-                    .with_transaction_raw(|tx| -> Result<Vec<u8>, DataError> {
-                        // Distinguish decode errors (malformed client bytes,
-                        // 400) from apply errors.
-                        let crdt_err = |e: crate::loro_store::LoroStoreError| {
-                            let code = match &e {
-                                crate::loro_store::LoroStoreError::Decode(_) => {
-                                    "CRDT_DECODE_FAILED"
-                                }
-                                _ => "CRDT_APPLY_FAILED",
-                            };
-                            DataError {
-                                code: code.into(),
-                                message: format!("crdt apply update {entity}/{row_id}: {e}"),
-                            }
+            let result = pg_backend.store.with_transaction_raw(
+                |tx| -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), DataError> {
+                    // Distinguish decode errors (malformed client bytes,
+                    // 400) from apply errors.
+                    let crdt_err = |e: crate::loro_store::LoroStoreError| {
+                        let code = match &e {
+                            crate::loro_store::LoroStoreError::Decode(_) => "CRDT_DECODE_FAILED",
+                            _ => "CRDT_APPLY_FAILED",
                         };
-                        let orphan = || DataError {
-                            code: "ENTITY_NOT_FOUND".into(),
-                            message: format!(
-                                "Peer-pushed CRDT update targets {entity}/{row_id} which has \
+                        DataError {
+                            code: code.into(),
+                            message: format!("crdt apply update {entity}/{row_id}: {e}"),
+                        }
+                    };
+                    let orphan = || DataError {
+                        code: "ENTITY_NOT_FOUND".into(),
+                        message: format!(
+                            "Peer-pushed CRDT update targets {entity}/{row_id} which has \
                                  no materialized row — refusing to commit an orphan snapshot."
-                            ),
-                        };
-                        // A doc left partial by an older build takes the row's
-                        // values it lacks first, as a read does. The doc's
-                        // advisory lock comes before the row's (the order
-                        // every CRDT write takes them).
-                        if crate::pg_loro_store::PgLoroStore::has_snapshot(tx, entity, row_id)
-                            .map_err(crdt_err)?
-                        {
-                            pg_backend
-                                .crdt
-                                .seed_missing_fields(tx, entity, row_id, &crdt_fields, |c| {
-                                    crate::pg_row_for_doc(c, &ent, &crdt_fields, row_id)
-                                })
-                                .map_err(crdt_err)?;
-                        }
-                        let (before_push, touched, had_doc) = pg_backend
+                        ),
+                    };
+                    // A doc left partial by an older build takes the row's
+                    // values it lacks first, as a read does. The doc's
+                    // advisory lock comes before the row's (the order
+                    // every CRDT write takes them).
+                    if crate::pg_loro_store::PgLoroStore::has_snapshot(tx, entity, row_id)
+                        .map_err(crdt_err)?
+                    {
+                        pg_backend
                             .crdt
-                            .apply_client_update(tx, entity, row_id, &crdt_fields, update)
-                            .map_err(crdt_err)?;
-                        // A row that does not exist, or that a concurrent
-                        // delete removed (the row stays locked from here):
-                        // the snapshot is not committed.
-                        let Some(row) = crate::pg_row_for_doc(tx, &ent, &crdt_fields, row_id)
-                            .map_err(crdt_err)?
-                        else {
-                            return Err(orphan());
-                        };
-                        // A row with no doc: the update came first, so its
-                        // fields stand; the fields it did not set take the
-                        // row's values, or the projection below would null
-                        // them in the row.
-                        if !had_doc {
-                            let set = touched.clone().unwrap_or_default();
-                            let failed = pg_backend
-                                .crdt
-                                .apply_seed_fields(
-                                    tx,
-                                    entity,
-                                    row_id,
-                                    &crdt_fields,
-                                    crate::fill_values(&crdt_fields, &row, &set),
-                                )
-                                .map_err(crdt_err)?;
-                            for (field, why) in failed {
-                                tracing::warn!(
-                                    entity,
-                                    row_id,
-                                    field = %field,
-                                    "fill a CRDT doc from its row: {why}"
-                                );
-                            }
-                        }
-                        let projected = pg_backend
-                            .crdt
-                            .project_stored(tx, entity, row_id, &crdt_fields)
-                            .map_err(crdt_err)?;
-                        // The update policy must hold for the merged row.
-                        authorize(&self.projection_as_read(entity, &projected))?;
-                        // Only the fields this push changed or set: a column
-                        // the doc does not hold a value for (one it could not
-                        // take) keeps its value.
-                        let null = serde_json::Value::Null;
-                        let changes: serde_json::Map<String, serde_json::Value> = projected
-                            .as_object()
-                            .into_iter()
-                            .flatten()
-                            .filter(|(key, val)| {
-                                key.as_str() != "id"
-                                    && (touched.as_ref().is_some_and(|t| t.contains(key))
-                                        || !crate::same_json_value(
-                                            before_push.get(key.as_str()).unwrap_or(&null),
-                                            val,
-                                        ))
+                            .seed_missing_fields(tx, entity, row_id, &crdt_fields, |c| {
+                                crate::pg_row_for_doc(c, &ent, &crdt_fields, row_id)
                             })
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        self.check_crdt_push_lengths(&ent, &projected, &row)
-                            .map_err(into_data_error)?;
-                        if !changes.is_empty() {
-                            let changes = serde_json::Value::Object(changes);
-                            let stored = crate::serialize_json_fields_for_storage(&ent, &changes)
-                                .unwrap_or(changes);
-                            if !pylon_storage::pg_tx_store::tx_update(
+                            .map_err(crdt_err)?;
+                    }
+                    let (before_push, touched, had_doc) = pg_backend
+                        .crdt
+                        .apply_client_update(tx, entity, row_id, &crdt_fields, update)
+                        .map_err(crdt_err)?;
+                    // A row that does not exist, or that a concurrent
+                    // delete removed (the row stays locked from here):
+                    // the snapshot is not committed.
+                    let Some(row) =
+                        crate::pg_row_for_doc(tx, &ent, &crdt_fields, row_id).map_err(crdt_err)?
+                    else {
+                        return Err(orphan());
+                    };
+                    // The row as a read returns it, for the event's
+                    // `prev_data`. The row is locked from the line above.
+                    let read_row = |tx: &mut pylon_storage::pg_exec::CachedTransaction<'_>| {
+                        pylon_storage::pg_tx_store::tx_get_by_id(tx, entity, row_id).map(|row| {
+                            row.map(|mut r| {
+                                self.normalize_row_on_read(entity, &mut r);
+                                r
+                            })
+                        })
+                    };
+                    let pre_row = read_row(tx)?;
+                    // A row with no doc: the update came first, so its
+                    // fields stand; the fields it did not set take the
+                    // row's values, or the projection below would null
+                    // them in the row.
+                    if !had_doc {
+                        let set = touched.clone().unwrap_or_default();
+                        let failed = pg_backend
+                            .crdt
+                            .apply_seed_fields(
                                 tx,
-                                self.manifest(),
                                 entity,
                                 row_id,
-                                &stored,
-                            )? {
-                                return Err(orphan());
-                            }
+                                &crdt_fields,
+                                crate::fill_values(&crdt_fields, &row, &set),
+                            )
+                            .map_err(crdt_err)?;
+                        for (field, why) in failed {
+                            tracing::warn!(
+                                entity,
+                                row_id,
+                                field = %field,
+                                "fill a CRDT doc from its row: {why}"
+                            );
                         }
-                        // Read the snapshot back from the tx, bypassing the
-                        // cache — a prior `crdt_snapshot()` call could have
-                        // populated the cache with bytes that predate this
-                        // peer update, and broadcasting them would silently
-                        // omit the just-applied change. Codex flagged this.
-                        let snap = crate::pg_loro_store::PgLoroStore::read_snapshot_via_conn(
-                            tx, entity, row_id,
-                        )
-                        .map_err(|e| DataError {
-                            code: "CRDT_SNAPSHOT_FAILED".into(),
-                            message: format!("post-update snapshot {entity}/{row_id}: {e}"),
-                        })?;
-                        Ok(snap)
-                    });
+                    }
+                    let projected = pg_backend
+                        .crdt
+                        .project_stored(tx, entity, row_id, &crdt_fields)
+                        .map_err(crdt_err)?;
+                    // The update policy must hold for the merged row.
+                    authorize(&self.projection_as_read(entity, &projected))?;
+                    // Only the fields this push changed or set: a column
+                    // the doc does not hold a value for (one it could not
+                    // take) keeps its value.
+                    let null = serde_json::Value::Null;
+                    let changes: serde_json::Map<String, serde_json::Value> = projected
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(key, val)| {
+                            key.as_str() != "id"
+                                && (touched.as_ref().is_some_and(|t| t.contains(key))
+                                    || !crate::same_json_value(
+                                        before_push.get(key.as_str()).unwrap_or(&null),
+                                        val,
+                                    ))
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    self.check_crdt_push_lengths(&ent, &projected, &row)
+                        .map_err(into_data_error)?;
+                    if !changes.is_empty() {
+                        let changes = serde_json::Value::Object(changes);
+                        let stored = crate::serialize_json_fields_for_storage(&ent, &changes)
+                            .unwrap_or(changes);
+                        if !pylon_storage::pg_tx_store::tx_update(
+                            tx,
+                            self.manifest(),
+                            entity,
+                            row_id,
+                            &stored,
+                        )? {
+                            return Err(orphan());
+                        }
+                    }
+                    // Read the snapshot back from the tx, bypassing the
+                    // cache — a prior `crdt_snapshot()` call could have
+                    // populated the cache with bytes that predate this
+                    // peer update, and broadcasting them would silently
+                    // omit the just-applied change. Codex flagged this.
+                    let snap = crate::pg_loro_store::PgLoroStore::read_snapshot_via_conn(
+                        tx, entity, row_id,
+                    )
+                    .map_err(|e| DataError {
+                        code: "CRDT_SNAPSHOT_FAILED".into(),
+                        message: format!("post-update snapshot {entity}/{row_id}: {e}"),
+                    })?;
+                    let post_row = read_row(tx)?.ok_or_else(orphan)?;
+                    // An internal entity's merge is not logged.
+                    let mut events = self.logged_changes(vec![pylon_sync::ChangeRecord::Update {
+                        row: post_row,
+                        prev: pre_row,
+                    }
+                    .into_event(entity, row_id)]);
+                    prepare(&mut events);
+                    self.log_sealed(&mut events, |events| {
+                        pylon_storage::change_log::pg_append(tx, events)
+                    })?;
+                    Ok((snap, events))
+                },
+            );
             // The next read hydrates from what committed.
             pg_backend.crdt.evict(entity, row_id);
             return result;
@@ -1519,8 +1480,12 @@ impl DataStore for Runtime {
         let crdt_fields = self.crdt_fields_for(&ent).map_err(into_data_error)?;
 
         let conn = self.lock_conn_pub().map_err(into_data_error)?;
-        let result =
-            crate::with_write_tx(self, &conn, || -> Result<Vec<u8>, crate::RuntimeError> {
+        let result = crate::with_write_tx(
+            self,
+            &conn,
+            || -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), crate::RuntimeError> {
+                // The row as a read returns it, for the event's `prev_data`.
+                let pre_row = self.get_by_id_with_conn(&conn, entity, row_id)?;
                 // A row a delete removed after the router's check: no snapshot
                 // for a row that does not exist (as on Postgres).
                 let Some(row_before) = self.crdt_row_for_doc(&conn, &ent, row_id, &crdt_fields)?
@@ -1571,11 +1536,16 @@ impl DataStore for Runtime {
                         code: "CRDT_APPLY_FAILED".into(),
                         message: format!("read the doc of {entity}/{row_id}: {e}"),
                     })?;
-                authorize(&self.projection_as_read(entity, &projected)).map_err(|e| {
-                    crate::RuntimeError {
-                        code: e.code,
-                        message: e.message,
-                    }
+                // Policy `exists(...)` reads through the held connection;
+                // the runtime's own reads would wait for it forever.
+                let tx_reads = TxStore::new(self, &conn);
+                let row = self.projection_as_read(entity, &projected);
+                pylon_policy::with_scoped_resolver(&pylon_router::StoreResolver(&tx_reads), || {
+                    authorize(&row)
+                })
+                .map_err(|e| crate::RuntimeError {
+                    code: e.code,
+                    message: e.message,
                 })?;
                 self.check_crdt_push_lengths(&ent, &projected, &row_before)?;
 
@@ -1652,9 +1622,25 @@ impl DataStore for Runtime {
                         code: "CRDT_SNAPSHOT_FAILED".into(),
                         message: format!("post-merge snapshot {entity}/{row_id}: {e}"),
                     })?;
-                Ok(snap)
-            })
-            .map_err(into_data_error);
+                let post_row = self
+                    .get_by_id_with_conn(&conn, entity, row_id)?
+                    .ok_or_else(|| crate::RuntimeError {
+                        code: "ENTITY_NOT_FOUND".into(),
+                        message: format!("{entity}/{row_id} is gone after the merge"),
+                    })?;
+                // An internal entity's merge is not logged.
+                let mut events = self.logged_changes(vec![pylon_sync::ChangeRecord::Update {
+                    row: post_row,
+                    prev: pre_row,
+                }
+                .into_event(entity, row_id)]);
+                prepare(&mut events);
+                self.sqlite_log_changes(&conn, &mut events)
+                    .map_err(crate::data_err_to_runtime)?;
+                Ok((snap, events))
+            },
+        )
+        .map_err(into_data_error);
         if result.is_err() {
             // The cached LoroDoc absorbed the update before the tx rolled
             // back. Evict it so the next reader re-hydrates from the
@@ -1662,6 +1648,154 @@ impl DataStore for Runtime {
             self.crdt_store().evict(entity, row_id);
         }
         result
+    }
+}
+
+impl Runtime {
+    /// [`DataStore::transact`] without change capture. Insert ops take
+    /// static field defaults (`.default()`, `.defaultNow()`) first, as
+    /// [`Runtime::insert`] does; the owner hook stamps `.owner()` later.
+    fn transact_direct(
+        &self,
+        ops: &[serde_json::Value],
+    ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+        let manifest = self.manifest();
+        let defaulted: Vec<serde_json::Value> = ops
+            .iter()
+            .map(|op| {
+                if op.get("op").and_then(|v| v.as_str()) != Some("insert") {
+                    return op.clone();
+                }
+                let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(data) = op.get("data") else {
+                    return op.clone();
+                };
+                if !crate::entity_has_any_default(manifest, entity) {
+                    return op.clone();
+                }
+                let mut next = op.clone();
+                if let Some(obj) = next.as_object_mut() {
+                    obj.insert(
+                        "data".into(),
+                        crate::apply_field_defaults(manifest, entity, data),
+                    );
+                }
+                next
+            })
+            .collect();
+        let ops = &defaulted[..];
+
+        // Postgres mode: delegate to the runtime-layer wrapper that
+        // adds CRDT projection + sidecar maintenance for crdt:true
+        // entities. The storage layer's transact (PostgresDataStore::
+        // transact) only knows about FTS — codex flagged that
+        // /api/transact would silently desync CRDT state.
+        if let Some(pg) = self.pg_backend() {
+            return self.pg_transact_with_crdt(pg, ops);
+        }
+        let conn = self.lock_conn_pub().map_err(into_data_error)?;
+        // BEGIN failure is non-recoverable for this request: if we
+        // ignore the error and continue, every subsequent op runs in
+        // undefined transaction state (autocommit-or-not depending on
+        // why BEGIN failed). The next caller would inherit the same
+        // unknown state. Surface immediately.
+        crate::begin_write(&conn).map_err(|e| DataError {
+            code: "SQLITE_BEGIN_FAILED".into(),
+            message: format!("BEGIN failed: {e}"),
+        })?;
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        let mut rollback = false;
+
+        for op in ops {
+            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
+
+            match op_type {
+                "insert" => {
+                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
+                    match self.insert_with_conn(&conn, entity, &data) {
+                        Ok(id) => {
+                            results.push(serde_json::json!({"op": "insert", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "insert", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                "update" => {
+                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let data = op.get("data").cloned().unwrap_or(serde_json::json!({}));
+                    match self.update_with_conn(&conn, entity, id, &data) {
+                        Ok(_) => {
+                            results.push(serde_json::json!({"op": "update", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "update", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                "delete" => {
+                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    match self.delete_with_conn(&conn, entity, id) {
+                        Ok(_) => {
+                            results.push(serde_json::json!({"op": "delete", "id": id}));
+                        }
+                        Err(e) => {
+                            results.push(serde_json::json!({"op": "delete", "error": e.message}));
+                            rollback = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    results.push(serde_json::json!({"op": op_type, "error": "unknown operation"}));
+                }
+            }
+        }
+
+        // Surface COMMIT/ROLLBACK errors. A swallowed COMMIT failure is
+        // the worst possible outcome: the caller sees Ok((true, ...))
+        // but the data isn't durable. A swallowed ROLLBACK leaves the
+        // connection's transaction open, so the next caller on this
+        // same connection inherits an in-progress tx. Mirrors the
+        // `FnCallError` handling around line 3717 of this file
+        // (SQLite mutation tx) — same error class, same response.
+        if rollback {
+            if let Err(e) = self.rollback_write(&conn) {
+                return Err(DataError {
+                    code: "SQLITE_ROLLBACK_FAILED".into(),
+                    message: format!(
+                        "ROLLBACK failed: {e}; connection may be in inconsistent state. Operator may need to restart the runtime."
+                    ),
+                });
+            }
+        } else if let Err(commit_err) = conn.execute("COMMIT", []) {
+            // Best-effort cleanup: try to ROLLBACK so the failed tx
+            // doesn't bleed into the next request on this connection.
+            // If ROLLBACK also fails the connection is hosed —
+            // surface a louder error so the operator sees it.
+            if let Err(rollback_err) = self.rollback_write(&conn) {
+                tracing::warn!(
+                    "[transact] ROLLBACK after COMMIT failure also failed: {rollback_err}"
+                );
+                return Err(DataError {
+                    code: "SQLITE_ROLLBACK_FAILED".into(),
+                    message: format!(
+                        "COMMIT failed: {commit_err}; ROLLBACK also failed: {rollback_err}; connection may be in inconsistent state. Operator may need to restart the runtime."
+                    ),
+                });
+            }
+            return Err(DataError {
+                code: "SQLITE_COMMIT_FAILED".into(),
+                message: format!("COMMIT failed: {commit_err}"),
+            });
+        }
+
+        Ok((!rollback, results))
     }
 }
 
@@ -1720,17 +1854,15 @@ use crate::sse::SseHub;
 use crate::ws::WsHub;
 use std::sync::Arc;
 
-/// Bridges WebSocket + SSE hubs to the router's [`ChangeNotifier`] trait.
+/// The router's [`ChangeNotifier`] for a server: reactive queries, the
+/// cluster bus, presence, and CRDT frames. Row change frames reach WS
+/// and SSE clients through the live dispatcher (`crate::live_dispatch`),
+/// in number order.
 ///
-/// Holds the manifest's `auth.user` config so every `User` change event
-/// gets the same field-level redaction the `/api/sync/pull` route
-/// applies — `passwordHash`, underscore-prefixed secrets, and anything
-/// outside the configured `expose` list get stripped before the JSON is
-/// fanned out to WS / SSE subscribers. Without this projection, the
-/// full-row broadcasts that the action / mutation / entity-API paths
-/// now emit would leak credential material to any client whose User
-/// `allowRead` policy permitted the row at all (e.g. apps that let
-/// users look up displayNames across the org).
+/// Holds the manifest's `auth.user` config so every `User` row a frame
+/// sent from here carries gets the same field-level redaction the
+/// `/api/sync/pull` route applies: `passwordHash`, underscore-prefixed
+/// secrets, and anything outside the configured `expose` list.
 ///
 /// Also publishes every fanout to the [`pylon_cluster::ClusterBus`] so
 /// horizontally-scaled deploys propagate mutations across machines —
@@ -1816,21 +1948,12 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
         if let Some(reactive) = &self.reactive {
             reactive.on_change(event);
         }
-        // Pass the RAW event through to WS / SSE / cluster bus.
+        // The event is in the change log's ring: the live dispatcher
+        // (`crate::live_dispatch`) hands it to the WS and SSE hubs in
+        // number order. Peers get the RAW event: each hub checks the raw
+        // row against each client's policy before it sends the projected
+        // frame, and peers append the raw row to their change log.
         //
-        // Each hub prepares a projected frame. Its worker checks the
-        // raw row against each client's policy before sending that frame.
-        // Pre-fix this method
-        // projected upfront and the projected event was what the
-        // policy check saw — a read policy that referenced a
-        // `serverOnly` field (e.g. `auth.userId == data.ownerId`
-        // with ownerId serverOnly) would false-deny because the
-        // field was already stripped. Similarly cluster peers
-        // appended the projected row to their change log, so
-        // /api/sync/pull on the peer saw stripped data even for
-        // server-side callers.
-        self.ws.broadcast(event);
-        self.sse.broadcast(event);
         // Building the change envelope serializes the whole row (data +
         // prev_data) to JSON; skip it entirely when no cross-machine transport
         // is configured (single-machine deploy → NoopBus).
@@ -2051,14 +2174,14 @@ impl pylon_router::ChangeNotifier for WsSseNotifier {
     }
 }
 
-/// Install the cluster-bus subscriber that fans inbound peer events
-/// to the local WS/SSE hubs. Call once at server startup AFTER the
-/// notifier is constructed.
+/// Install the cluster-bus subscriber for inbound peer messages. Call
+/// once at server startup AFTER the notifier is constructed.
 ///
-/// Subscriber path mirrors [`WsSseNotifier::notify`] but skips the
-/// cluster publish (no re-broadcast — that's how feedback loops
-/// happen). The handler is the only place inbound peer events touch
-/// the hubs; the local mutation path goes through `notify` directly.
+/// A peer change event goes into the change log's ring, where the live
+/// dispatcher (`crate::live_dispatch`) takes it to the local WS/SSE hubs
+/// in number order with this machine's own events. Presence and CRDT
+/// frames go to the hubs directly. Nothing is published back to the bus
+/// (that is how feedback loops happen).
 ///
 /// Reactive registry receives peer events too: a mutation on machine
 /// A that triggers a subscription on machine B's `useReactiveQuery`
@@ -2095,18 +2218,12 @@ pub fn install_cluster_bus_subscriber(
             // that observes a peer-issued seq via WS and then pulls
             // from this instance trips the `cursor > current_seq`
             // RESYNC branch.
+            // The live dispatcher takes it from the ring to the local
+            // hubs, in number order with this machine's own events.
             change_log_handler.append_peer(event.clone());
             if let Some(r) = &reactive_handler {
                 r.on_change(&event);
             }
-            // Forward the RAW event to local hubs — they project at
-            // the wire-serialization step, after the per-client
-            // policy check has evaluated against the raw row.
-            // The peer's change log retention also keeps the raw
-            // event (append_peer above) so /api/sync/pull serves
-            // server-side callers with full rows.
-            ws_handler.broadcast(&event);
-            sse_handler.broadcast(&event);
             // Suppress the now-unused manifest/auth_user warnings —
             // they remain in scope so a future projection-shifting
             // change can use them without re-threading.
@@ -3769,11 +3886,9 @@ mod file_ownership_tests {
 pub struct TxStore<'a> {
     runtime: &'a Runtime,
     conn: &'a rusqlite::Connection,
-    /// Pending change events to broadcast after the outer transaction
-    /// commits. Buffered here rather than pushed to ChangeLog + notifier
-    /// immediately so a rollback doesn't emit events for writes that
-    /// didn't actually land.
-    pending: std::cell::RefCell<Vec<pylon_sync::ChangeEvent>>,
+    /// The change events of this transaction's writes, logged before
+    /// COMMIT and published after it; a rollback drops them.
+    changes: pylon_router::ChangeRecorder,
 }
 
 impl<'a> TxStore<'a> {
@@ -3781,48 +3896,34 @@ impl<'a> TxStore<'a> {
         Self {
             runtime,
             conn,
-            pending: std::cell::RefCell::new(Vec::new()),
+            changes: pylon_router::ChangeRecorder::new(),
         }
     }
 
-    /// Drain the pending-events buffer. Called after COMMIT succeeds;
-    /// the caller is responsible for appending each event to the
-    /// ChangeLog and broadcasting via the notifier. On rollback the
-    /// caller just drops the buffer without calling this.
-    pub fn take_pending(&self) -> Vec<pylon_sync::ChangeEvent> {
-        std::mem::take(&mut *self.pending.borrow_mut())
+    fn read(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        self.runtime
+            .get_by_id_with_conn(self.conn, entity, id)
+            .map_err(into_data_error)
     }
 
-    fn record(
+    /// Run an update-shaped write of `entity/id` and record its event:
+    /// the row before it is read first, inside the held write
+    /// transaction, so no other writer can change it in between. Returns
+    /// the row before and after it; `None` when no row has `id`.
+    fn change_row(
         &self,
         entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-    ) {
-        self.record_with_prev(entity, row_id, kind, data, None);
-    }
-
-    /// Variant that also captures the pre-update row snapshot.
-    /// Used by `update` to enable the per-subscriber visibility-
-    /// transition tombstone (see `ChangeEvent::prev_data`).
-    fn record_with_prev(
-        &self,
-        entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-        prev_data: Option<&serde_json::Value>,
-    ) {
-        self.pending.borrow_mut().push(pylon_sync::ChangeEvent {
-            seq: 0, // assigned by ChangeLog::append after commit
-            entity: entity.to_string(),
-            row_id: row_id.to_string(),
-            kind,
-            data: data.cloned(),
-            prev_data: prev_data.cloned(),
-            timestamp: String::new(),
-        });
+        id: &str,
+        write: impl FnOnce() -> Result<bool, crate::RuntimeError>,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        let before = self.read(entity, id)?;
+        if !write().map_err(into_data_error)? {
+            return Ok(None);
+        }
+        let after = self.changes.after_write(self.read(entity, id))?;
+        self.changes
+            .updated(self.manifest(), entity, id, before.clone(), after.clone())?;
+        Ok(Some(pylon_http::UpdatedRow { before, after }))
     }
 }
 
@@ -3831,6 +3932,16 @@ unsafe impl<'a> Sync for TxStore<'a> {}
 unsafe impl<'a> Send for TxStore<'a> {}
 
 impl<'a> DataStore for TxStore<'a> {
+    /// Only the changes of entities the change log keeps
+    /// ([`crate::Runtime::logs_entity`]).
+    fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
+        Ok(self.runtime.logged_changes(self.changes.take()?))
+    }
+
+    fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        self.runtime.sqlite_log_changes(self.conn, events)
+    }
+
     fn fn_call_result(
         &self,
         fn_name: &str,
@@ -3870,47 +3981,21 @@ impl<'a> DataStore for TxStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+        self.insert_returning(entity, data).map(|(id, _)| id)
+    }
+
+    fn insert_returning(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let id = self
             .runtime
             .insert_with_conn(self.conn, entity, data)
             .map_err(into_data_error)?;
-        // Re-read so the broadcast event carries the full materialized
-        // row, not just the caller's partial input. Without this,
-        // server-stamped fields (createdAt, plugin-supplied tenantId,
-        // SQL defaults) are missing from the WS frame — and the
-        // per-client policy filter that runs at broadcast time silently
-        // denies any client whose `allowRead` rule keys on a missing
-        // field (e.g. `auth.tenantId == row.tenantId` against a row that
-        // never even carried `tenantId`). Yapless's Mac client hit this:
-        // an action wrote `Render` and the WS event was filtered out
-        // because the broadcast carried only `{status: "voicing"}`.
-        //
-        // Re-read failures don't bubble — the row is already in the
-        // open tx, and erroring out would force a rollback of a write
-        // the caller has no reason to roll back. Log + skip the
-        // broadcast: a partial payload would trip the per-tenant
-        // policy filter on every connected subscriber.
-        let payload = match self.runtime.get_by_id_with_conn(self.conn, entity, &id) {
-            Ok(Some(full)) => full,
-            Ok(None) => {
-                tracing::warn!(
-                    "[TxStore] post-insert re-read returned None for {entity}/{id} — likely deleted by trigger; skipping broadcast"
-                );
-                return Ok(id);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[TxStore] post-insert re-read failed for {entity}/{id} ({}): skipping broadcast",
-                    e.message
-                );
-                return Ok(id);
-            }
-        };
-        // Buffer the event. If the outer mutation rolls back, the buffer
-        // is dropped instead of flushed, so sync subscribers never see a
-        // row that doesn't exist.
-        self.record(entity, &id, pylon_sync::ChangeKind::Insert, Some(&payload));
-        Ok(id)
+        let row = self.changes.after_write(self.read(entity, &id))?;
+        self.changes.inserted(entity, &id, row.clone())?;
+        Ok((id, row))
     }
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
@@ -3937,80 +4022,52 @@ impl<'a> DataStore for TxStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
-        // Snapshot the row BEFORE the update so the buffered event
-        // carries `prev_data`. The per-subscriber broadcast filter
-        // uses it to synthesize a Delete tombstone for clients whose
-        // policy passed pre-update but denies post-update (e.g.
-        // ownership transferred away). Without this they'd keep a
-        // stale local row indefinitely.
-        let pre_row = self
-            .runtime
-            .get_by_id_with_conn(self.conn, entity, id)
-            .ok()
-            .flatten();
-        let updated = self
-            .runtime
-            .update_with_conn(self.conn, entity, id, data)
-            .map_err(into_data_error)?;
-        if updated {
-            let payload = match self.runtime.get_by_id_with_conn(self.conn, entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[TxStore] post-update re-read returned None for {entity}/{id} — likely deleted by trigger; skipping broadcast"
-                    );
-                    return Ok(updated);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[TxStore] post-update re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(updated);
-                }
-            };
-            // No-op suppression — an identical row has nothing to
-            // replicate (see pylon_router::update_is_noop).
-            if pylon_router::update_is_noop(self.manifest(), entity, pre_row.as_ref(), &payload) {
-                return Ok(updated);
-            }
-            self.record_with_prev(
-                entity,
-                id,
-                pylon_sync::ChangeKind::Update,
-                Some(&payload),
-                pre_row.as_ref(),
-            );
+        self.update_returning(entity, id, data)
+            .map(|written| written.is_some())
+    }
+
+    /// The held write transaction keeps other writers out between the
+    /// read and the update.
+    /// `BEGIN IMMEDIATE` holds the database write lock for the whole
+    /// transaction, so the row cannot change before it ends.
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        self.read(entity, id)
+    }
+
+    fn update_if_matches(
+        &self,
+        entity: &str,
+        id: &str,
+        expected: &serde_json::Value,
+        data: &serde_json::Value,
+    ) -> Result<bool, DataError> {
+        match self.read(entity, id)? {
+            Some(row) if crate::row_matches(&row, expected) => self.update(entity, id, data),
+            _ => Ok(false),
         }
-        Ok(updated)
+    }
+
+    fn update_returning(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        self.change_row(entity, id, || {
+            self.runtime.update_with_conn(self.conn, entity, id, data)
+        })
     }
 
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
-        // Snapshot the row BEFORE delete so the per-client read-policy
-        // filter can evaluate row-scoped predicates (e.g. `auth.userId ==
-        // data.userId`) against the actual deleted row. Otherwise the
-        // policy gets `data: None`, fails on every `data.X` comparison,
-        // and suppresses the broadcast — even to the owner. The owner's
-        // tab keeps the ghost row until a manual reconcile, sometimes
-        // forever. The snapshot is gated by the same read policy that
-        // gated the row originally, so any client receiving this delete
-        // has already had read access to that row.
-        let snapshot = self
-            .runtime
-            .get_by_id_with_conn(self.conn, entity, id)
-            .ok()
-            .flatten();
+        // The deleted row goes on the event: per-subscriber read rules
+        // that key on row fields need it to deliver the delete.
+        let snapshot = self.read(entity, id)?;
         let deleted = self
             .runtime
             .delete_with_conn(self.conn, entity, id)
             .map_err(into_data_error)?;
         if deleted {
-            self.record(
-                entity,
-                id,
-                pylon_sync::ChangeKind::Delete,
-                snapshot.as_ref(),
-            );
+            self.changes.deleted(entity, id, snapshot);
         }
         Ok(deleted)
     }
@@ -4033,64 +4090,19 @@ impl<'a> DataStore for TxStore<'a> {
         relation: &str,
         target_id: &str,
     ) -> Result<bool, DataError> {
-        let linked = self
-            .runtime
-            .link_with_conn(self.conn, entity, id, relation, target_id)
-            .map_err(into_data_error)?;
-        if linked {
-            // Re-read the full row so the broadcast carries every
-            // policy-keyed field — same partial-row pitfall as
-            // `update` above. Without this, a link() broadcast
-            // carrying just `{relation: target_id}` gets denied by
-            // any tenant/owner policy filter at the WS shard worker.
-            // `Ok(None)` = concurrent delete; skip broadcast to
-            // avoid resurrecting.
-            let payload = match self.runtime.get_by_id_with_conn(self.conn, entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[TxStore] post-link re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(linked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[TxStore] post-link re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(linked);
-                }
-            };
-            self.record(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(linked)
+        self.change_row(entity, id, || {
+            self.runtime
+                .link_with_conn(self.conn, entity, id, relation, target_id)
+        })
+        .map(|written| written.is_some())
     }
 
     fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
-        let unlinked = self
-            .runtime
-            .unlink_with_conn(self.conn, entity, id, relation)
-            .map_err(into_data_error)?;
-        if unlinked {
-            let payload = match self.runtime.get_by_id_with_conn(self.conn, entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[TxStore] post-unlink re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(unlinked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[TxStore] post-unlink re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(unlinked);
-                }
-            };
-            self.record(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(unlinked)
+        self.change_row(entity, id, || {
+            self.runtime
+                .unlink_with_conn(self.conn, entity, id, relation)
+        })
+        .map(|written| written.is_some())
     }
 
     fn query_filtered(
@@ -4335,6 +4347,14 @@ impl<'a> HookEnforcingDataStore<'a> {
 }
 
 impl<'a> DataStore for HookEnforcingDataStore<'a> {
+    fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
+        self.inner.take_changes()
+    }
+
+    fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        self.inner.log_changes(events)
+    }
+
     fn cancel_internal_job(&self, id: &str) -> Result<bool, DataError> {
         self.inner.cancel_internal_job(id)
     }
@@ -4372,11 +4392,9 @@ impl<'a> DataStore for HookEnforcingDataStore<'a> {
                 code: e.code,
                 message: e.message,
             })?;
-        // Fill static field defaults (`.default()` / `.defaultNow()`) before the
-        // inner transactional write. The tx stores (`TxStore` / `PgBufferedTxStore`)
-        // write raw, unlike `Runtime::insert` — so without this a function
-        // `ctx.db.insert` relying on a defaulted NOT NULL field hit a constraint
-        // error. Runs AFTER `before_insert` so owner/tenant stamps land first;
+        // Fill static field defaults (`.default()` / `.defaultNow()`) here as
+        // well as in the inner store, so `after_insert` sees the row as stored.
+        // Runs AFTER `before_insert` so owner/tenant stamps land first;
         // `apply_field_defaults` skips dynamic (`.owner()` `$auth`) defaults, so it
         // only fills static literals + `now`.
         if crate::entity_has_any_default(self.manifest(), entity) {
@@ -4736,7 +4754,8 @@ pub(crate) struct PgBufferedTxStore<'a> {
     /// (decrypt, parse `json` and vector fields), the same as the
     /// runtime's own read and write paths.
     runtime: &'a crate::Runtime,
-    pending: std::sync::Mutex<Vec<pylon_sync::ChangeEvent>>,
+    /// The change events of this transaction's writes.
+    changes: pylon_router::ChangeRecorder,
 }
 
 impl<'a> PgBufferedTxStore<'a> {
@@ -4744,139 +4763,107 @@ impl<'a> PgBufferedTxStore<'a> {
         Self {
             inner,
             runtime,
-            pending: std::sync::Mutex::new(Vec::new()),
+            changes: pylon_router::ChangeRecorder::new(),
         }
     }
 
     /// Run the runtime's canonical write preprocessing (`maxLength`,
     /// UTC RFC 3339 datetime canonicalization, AEAD field encryption,
-    /// and vector validation) for this transaction store.
-    ///
-    /// For inserts on entities with `encrypted()` fields, resolves or
-    /// generates the row `id` first so `encrypt_row_fields` binds AAD to
-    /// the same row id that `inner` persists.
+    /// and vector validation) for this transaction store. An insert
+    /// (`assign_id`) also takes field defaults and a checked id.
     fn prepare_for_write<'d>(
         &self,
         entity: &str,
         data: &'d serde_json::Value,
         assign_id: bool,
     ) -> Result<std::borrow::Cow<'d, serde_json::Value>, DataError> {
-        if assign_id && self.runtime.has_encrypted_fields(entity) {
-            if let Some(ent) = self
-                .runtime
-                .manifest
-                .entities
-                .iter()
-                .find(|e| e.name == entity)
-            {
-                crate::validate_field_lengths(ent, data).map_err(runtime_err_to_data)?;
-            }
-            let mut owned = data.clone();
-            let id = crate::resolve_or_generate_id(&owned).map_err(runtime_err_to_data)?;
-            if let Some(obj) = owned.as_object_mut() {
-                obj.insert("id".into(), serde_json::Value::String(id));
-            }
+        if !assign_id {
             return self
                 .runtime
-                .prepare_write_payload(entity, &owned, false)
-                .map(|c| std::borrow::Cow::Owned(c.into_owned()))
+                .prepare_write_payload(entity, data, false)
                 .map_err(runtime_err_to_data);
         }
+        // An insert takes the static field defaults and a checked id, as
+        // `Runtime::insert` does on SQLite: a client-provided id must be a
+        // Pylon id, and the id is set before the CRDT hook and encryption
+        // see the row (encryption binds its AAD to the id).
+        let mut row = if crate::entity_has_any_default(self.runtime.manifest(), entity) {
+            crate::apply_field_defaults(self.runtime.manifest(), entity, data)
+        } else {
+            data.clone()
+        };
+        let id = crate::resolve_or_generate_id(&row).map_err(runtime_err_to_data)?;
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("id".into(), serde_json::Value::String(id));
+        }
         self.runtime
-            .prepare_write_payload(entity, data, false)
+            .prepare_write_payload(entity, &row, false)
+            .map(|c| std::borrow::Cow::Owned(c.into_owned()))
             .map_err(runtime_err_to_data)
     }
 
-    fn record(
+    /// Record the change event of an insert. `row` is the row as stored,
+    /// returned by the insert (server-stamped fields included).
+    fn record_inserted(
         &self,
         entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-    ) {
-        self.record_with_prev(entity, row_id, kind, data, None);
-    }
-
-    /// Variant that also captures the pre-update row snapshot.
-    /// Used by `update` to enable the per-subscriber visibility-
-    /// transition tombstone (see `ChangeEvent::prev_data`).
-    fn record_with_prev(
-        &self,
-        entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-        prev_data: Option<&serde_json::Value>,
-    ) {
-        if let Ok(mut p) = self.pending.lock() {
-            p.push(pylon_sync::ChangeEvent {
-                seq: 0,
-                entity: entity.to_string(),
-                row_id: row_id.to_string(),
-                kind,
-                data: data.cloned(),
-                prev_data: prev_data.cloned(),
-                timestamp: String::new(),
-            });
+        id: &str,
+        mut row: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        if let Some(r) = row.as_mut() {
+            self.normalize(entity, r);
         }
+        self.changes.inserted(entity, id, row.clone())?;
+        Ok(row)
     }
 
-    /// Buffer the change event of an insert. `row` is the row as stored,
-    /// returned by the insert (server-stamped fields included), so the
-    /// broadcast carries it without a re-read. See the equivalent comment
-    /// on TxStore::insert.
-    fn record_inserted(&self, entity: &str, id: &str, row: Option<serde_json::Value>) {
-        let Some(mut payload) = row else {
-            tracing::warn!(
-                "[PgBufferedTxStore] the insert of {entity}/{id} returned no row; skipping broadcast"
-            );
-            return;
-        };
-        self.normalize(entity, &mut payload);
-        self.record(entity, id, pylon_sync::ChangeKind::Insert, Some(&payload));
-    }
-
-    /// Buffer the change event of an update; returns whether the row
-    /// existed. The row before the write (read under its lock) goes on the
-    /// event as `prev_data` for the visibility-transition tombstone
-    /// (matches the SQLite TxStore::update fix); the row after it, full,
-    /// is the broadcast.
+    /// Record the change event of an update; returns the rows, read as
+    /// the runtime reads them, or `None` when no row has `id`. The row
+    /// before the write was read under its lock.
     fn record_updated(
         &self,
         entity: &str,
         id: &str,
         written: Option<pylon_http::UpdatedRow>,
-    ) -> bool {
-        let Some(written) = written else {
-            return false;
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
+        let Some(mut written) = written else {
+            return Ok(None);
         };
-        let mut pre_row = written.before;
-        if let Some(r) = pre_row.as_mut() {
+        for r in [written.before.as_mut(), written.after.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             self.normalize(entity, r);
         }
-        let Some(mut payload) = written.after else {
-            tracing::warn!(
-                "[PgBufferedTxStore] the update of {entity}/{id} returned no row; skipping broadcast"
-            );
-            return true;
-        };
-        self.normalize(entity, &mut payload);
-        // No-op suppression — an identical row has nothing to
-        // replicate (see pylon_router::update_is_noop).
-        if !pylon_router::update_is_noop(self.manifest(), entity, pre_row.as_ref(), &payload) {
-            self.record_with_prev(
-                entity,
-                id,
-                pylon_sync::ChangeKind::Update,
-                Some(&payload),
-                pre_row.as_ref(),
-            );
-        }
-        true
+        self.changes.updated(
+            self.manifest(),
+            entity,
+            id,
+            written.before.clone(),
+            written.after.clone(),
+        )?;
+        Ok(Some(written))
     }
 
-    pub(crate) fn take_pending(self) -> Vec<pylon_sync::ChangeEvent> {
-        self.pending.into_inner().unwrap_or_default()
+    /// The foreign-key column `relation` of `entity` sets.
+    fn relation_field(&self, entity: &str, relation: &str) -> Result<String, DataError> {
+        let ent = self
+            .manifest()
+            .entities
+            .iter()
+            .find(|e| e.name == entity)
+            .ok_or_else(|| DataError {
+                code: "ENTITY_NOT_FOUND".into(),
+                message: format!("Unknown entity: \"{entity}\""),
+            })?;
+        ent.relations
+            .iter()
+            .find(|r| r.name == relation)
+            .map(|r| r.field.clone())
+            .ok_or_else(|| DataError {
+                code: "RELATION_NOT_FOUND".into(),
+                message: format!("Relation \"{relation}\" not found"),
+            })
     }
 
     /// The inner `PgTxStore` reads straight off PG TEXT columns, so
@@ -4912,6 +4899,21 @@ fn runtime_err_to_data(e: crate::RuntimeError) -> DataError {
 }
 
 impl<'a> DataStore for PgBufferedTxStore<'a> {
+    /// Only the changes of entities the change log keeps
+    /// ([`crate::Runtime::logs_entity`]).
+    fn take_changes(&self) -> Result<Vec<pylon_sync::ChangeEvent>, DataError> {
+        Ok(self.runtime.logged_changes(self.changes.take()?))
+    }
+
+    fn log_changes(&self, events: &mut [pylon_sync::ChangeEvent]) -> Result<(), DataError> {
+        self.runtime
+            .log_sealed(events, |events| self.inner.log_changes(events))
+    }
+
+    fn check_shard_fence(&self, shard: &str, machine: &str, epoch: i64) -> Result<bool, DataError> {
+        self.inner.check_shard_fence(shard, machine, epoch)
+    }
+
     fn cancel_internal_job(&self, id: &str) -> Result<bool, DataError> {
         self.inner.cancel_internal_job(id)
     }
@@ -4943,10 +4945,18 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
+        self.insert_returning(entity, data).map(|(id, _)| id)
+    }
+
+    fn insert_returning(
+        &self,
+        entity: &str,
+        data: &serde_json::Value,
+    ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let data = self.prepare_for_write(entity, data, true)?;
         let (id, row) = self.inner.insert_returning(entity, &data)?;
-        self.record_inserted(entity, &id, row);
-        Ok(id)
+        let row = self.record_inserted(entity, &id, row)?;
+        Ok((id, row))
     }
 
     fn insert_many(
@@ -4959,13 +4969,13 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
             prepared.push(self.prepare_for_write(entity, row, true)?.into_owned());
         }
         let inserted = self.inner.insert_many_returning(entity, &prepared)?;
-        Ok(inserted
+        inserted
             .into_iter()
             .map(|(id, row)| {
-                self.record_inserted(entity, &id, row);
-                id
+                self.record_inserted(entity, &id, row)?;
+                Ok(id)
             })
-            .collect())
+            .collect()
     }
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
@@ -4998,9 +5008,42 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
+        self.update_returning(entity, id, data)
+            .map(|written| written.is_some())
+    }
+
+    /// The row stays locked from the comparison to the end of the
+    /// transaction.
+    fn update_if_matches(
+        &self,
+        entity: &str,
+        id: &str,
+        expected: &serde_json::Value,
+        data: &serde_json::Value,
+    ) -> Result<bool, DataError> {
+        match self.lock_row(entity, id)? {
+            Some(row) if crate::row_matches(&row, expected) => self.update(entity, id, data),
+            _ => Ok(false),
+        }
+    }
+
+    fn lock_row(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
+        let Some(mut row) = self.inner.lock_row(entity, id)? else {
+            return Ok(None);
+        };
+        self.normalize(entity, &mut row);
+        Ok(Some(row))
+    }
+
+    fn update_returning(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &serde_json::Value,
+    ) -> Result<Option<pylon_http::UpdatedRow>, DataError> {
         let data = self.prepare_for_write(entity, data, false)?;
         let written = self.inner.update_returning(entity, id, &data)?;
-        Ok(self.record_updated(entity, id, written))
+        self.record_updated(entity, id, written)
     }
 
     fn update_many(
@@ -5018,32 +5061,26 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
             });
         }
         let written = self.inner.update_many_returning(entity, &prepared)?;
-        Ok(prepared
+        prepared
             .iter()
             .zip(written)
-            .map(|(row, written)| self.record_updated(entity, &row.id, written))
-            .collect())
+            .map(|(row, written)| {
+                self.record_updated(entity, &row.id, written)
+                    .map(|written| written.is_some())
+            })
+            .collect()
     }
 
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
-        // Snapshot BEFORE the delete so the buffered change event
-        // carries the pre-delete row. Without it, every row-scoped
-        // read policy (e.g. `auth.userId == data.userId`) on the
-        // broadcast filter evaluates against `data: None`, fails,
-        // and suppresses the delete event — including from the
-        // owner's own tab. Matches the SQLite TxStore::delete fix.
-        let mut snapshot = self.inner.get_by_id(entity, id).ok().flatten();
-        if let Some(r) = snapshot.as_mut() {
-            self.normalize(entity, r);
-        }
-        let deleted = self.inner.delete(entity, id)?;
+        // The deleted row, read under its lock, goes on the event:
+        // per-subscriber read rules that key on row fields need it to
+        // deliver the delete.
+        let (deleted, mut snapshot) = self.inner.delete_returning(entity, id)?;
         if deleted {
-            self.record(
-                entity,
-                id,
-                pylon_sync::ChangeKind::Delete,
-                snapshot.as_ref(),
-            );
+            if let Some(r) = snapshot.as_mut() {
+                self.normalize(entity, r);
+            }
+            self.changes.deleted(entity, id, snapshot);
         }
         Ok(deleted)
     }
@@ -5061,6 +5098,7 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         Ok(row)
     }
 
+    /// An update of the relation's foreign-key column, as on `PgTxStore`.
     fn link(
         &self,
         entity: &str,
@@ -5068,56 +5106,17 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
         relation: &str,
         target_id: &str,
     ) -> Result<bool, DataError> {
-        let linked = self.inner.link(entity, id, relation, target_id)?;
-        if linked {
-            // Re-read the full row so subscribers see the same
-            // policy-keyed fields they'd see on any other update. See
-            // TxStore::link for the longer commentary.
-            let mut payload = match self.inner.get_by_id(entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[PgBufferedTxStore] post-link re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(linked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[PgBufferedTxStore] post-link re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(linked);
-                }
-            };
-            self.normalize(entity, &mut payload);
-            self.record(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(linked)
+        let field = self.relation_field(entity, relation)?;
+        self.update(entity, id, &serde_json::json!({ field: target_id }))
     }
 
     fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
-        let unlinked = self.inner.unlink(entity, id, relation)?;
-        if unlinked {
-            let mut payload = match self.inner.get_by_id(entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[PgBufferedTxStore] post-unlink re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(unlinked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[PgBufferedTxStore] post-unlink re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(unlinked);
-                }
-            };
-            self.normalize(entity, &mut payload);
-            self.record(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(unlinked)
+        let field = self.relation_field(entity, relation)?;
+        self.update(
+            entity,
+            id,
+            &serde_json::json!({ field: serde_json::Value::Null }),
+        )
     }
 
     fn query_filtered(
@@ -5205,29 +5204,13 @@ impl<'a> DataStore for PgBufferedTxStore<'a> {
 // AutoBroadcastStore — DataStore wrapper for the action path
 // ---------------------------------------------------------------------------
 
-/// Wraps a `DataStore` and broadcasts a `ChangeEvent` after every
-/// successful insert/update/delete.
-///
-/// Why this exists: mutation handlers (`FnType::Mutation`) write through
-/// `TxStore` / `PgBufferedTxStore`, which buffer change events and flush
-/// them after COMMIT. Action handlers (`FnType::Action`) write through
-/// the raw `DataStore for Runtime` impl, which is autocommit and emits
-/// NOTHING — change events never reach `ChangeLog::append` and never
-/// hit the WS notifier. The result is an asymmetry: identical
-/// `ctx.db.update(...)` calls produce different sync behavior depending
-/// on whether the function was declared `mutation()` or `action()`.
-///
-/// This wrapper closes the gap. Each write is immediately reflected to
-/// every subscribed client just like the entity-API path (`POST
-/// /api/entities/X`). Because actions are autocommit there's no
-/// transaction to roll back, so we broadcast inline rather than
-/// buffering — the cost is one extra `get_by_id` per write to fetch
-/// the full row state for the WS frame (so per-client policy filters
-/// that key on row fields don't drop the event).
-///
-/// Delete operations broadcast with `data: None` (no row to fetch
-/// post-delete) — entity-level policy rules still apply via the
-/// `check_entity_read` path on each subscriber.
+/// The store action handlers (`FnType::Action`) and other server-side
+/// code write through: each insert, update, delete, link, unlink, or
+/// `transact` commits in its own transaction with its change-log events,
+/// then broadcasts them, as the entity API does. Mutation handlers write
+/// through `TxStore` / `PgBufferedTxStore` instead and log at their COMMIT.
+/// Those transaction stores record the events in both cases (see
+/// `pylon_router::ChangeRecorder`).
 pub struct AutoBroadcastStore<'a> {
     inner: &'a dyn DataStore,
     change_log: &'a Arc<pylon_sync::ChangeLog>,
@@ -5247,45 +5230,20 @@ impl<'a> AutoBroadcastStore<'a> {
         }
     }
 
-    fn emit(
+    /// Run `write` in a transaction with its change-log events, then
+    /// broadcast them.
+    fn logged<T>(
         &self,
-        entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-    ) {
-        self.emit_with_prev(entity, row_id, kind, data, None);
+        write: impl FnMut(&dyn DataStore) -> Result<T, DataError>,
+    ) -> Result<T, DataError> {
+        let (value, events) =
+            pylon_router::write_logged(self.inner, self.change_log.as_ref(), write)?;
+        self.broadcast(&events);
+        Ok(value)
     }
 
-    /// Variant that also carries the pre-update row snapshot.
-    /// Used by `transact` to pass the captured pre-row through so
-    /// visibility-flip subscribers can tombstone (matches the router
-    /// mutation pipeline's invariant).
-    fn emit_with_prev(
-        &self,
-        entity: &str,
-        row_id: &str,
-        kind: pylon_sync::ChangeKind,
-        data: Option<&serde_json::Value>,
-        prev_data: Option<&serde_json::Value>,
-    ) {
-        let stored = self.change_log.append_with_prev(
-            entity,
-            row_id,
-            kind.clone(),
-            data.cloned(),
-            prev_data.cloned(),
-        );
-        pylon_router::broadcast_change_with_crdt(
-            self.notifier.as_ref(),
-            self.inner,
-            stored.seq,
-            entity,
-            row_id,
-            kind,
-            data,
-            prev_data,
-        );
+    fn broadcast(&self, events: &[pylon_sync::ChangeEvent]) {
+        pylon_router::broadcast_events(self.notifier.as_ref(), self.inner, events);
     }
 }
 
@@ -5311,45 +5269,7 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
     }
 
     fn insert(&self, entity: &str, data: &serde_json::Value) -> Result<String, DataError> {
-        let id = self.inner.insert(entity, data)?;
-        // Re-read so the broadcast event carries the full row, not just
-        // the caller's partial input. See `TxStore::insert` for the
-        // longer commentary on why partial broadcasts hit the WS
-        // policy filter.
-        //
-        // Crucially: the write is already durable. If the re-read
-        // fails, we must NOT bubble the error back to the caller —
-        // that would leave the DB modified while the caller sees a
-        // failure. Three outcomes:
-        //   - `Ok(Some(full))` — happy path, broadcast the full row.
-        //   - `Ok(None)` — row was concurrently deleted between our
-        //     insert and the re-read. Skip the broadcast: the
-        //     concurrent delete will fire its own event, and
-        //     emitting a phantom Insert here would resurrect the row
-        //     in client replicas.
-        //   - `Err(e)` — read-side outage. Log and skip the
-        //     broadcast: a partial payload trips the per-tenant
-        //     policy filter on every connected subscriber and
-        //     ghost-applies unprojected fields. The write is durable
-        //     either way.
-        let payload = match self.inner.get_by_id(entity, &id) {
-            Ok(Some(full)) => full,
-            Ok(None) => {
-                tracing::warn!(
-                    "[AutoBroadcastStore] post-insert re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                );
-                return Ok(id);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[AutoBroadcastStore] post-insert re-read failed for {entity}/{id} ({}): skipping broadcast",
-                    e.message
-                );
-                return Ok(id);
-            }
-        };
-        self.emit(entity, &id, pylon_sync::ChangeKind::Insert, Some(&payload));
-        Ok(id)
+        self.logged(|tx| tx.insert(entity, data))
     }
 
     fn get_by_id(&self, entity: &str, id: &str) -> Result<Option<serde_json::Value>, DataError> {
@@ -5370,59 +5290,11 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
     }
 
     fn update(&self, entity: &str, id: &str, data: &serde_json::Value) -> Result<bool, DataError> {
-        // Pre-read for no-op suppression. This path serves server-side
-        // writes — crons rewriting stat tables every run are exactly the
-        // no-op-heavy workload the suppression exists for.
-        let pre_row = self.inner.get_by_id(entity, id).ok().flatten();
-        let updated = self.inner.update(entity, id, data)?;
-        if updated {
-            // Same three-outcome handling as `insert` above. `Ok(None)`
-            // on re-read = concurrent delete; skip the Update broadcast
-            // so we don't tell subscribers a row exists that the server
-            // already considers gone.
-            let payload = match self.inner.get_by_id(entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-update re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(updated);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-update re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(updated);
-                }
-            };
-            // No-op suppression — an identical row has nothing to
-            // replicate (see pylon_router::update_is_noop).
-            if pylon_router::update_is_noop(self.manifest(), entity, pre_row.as_ref(), &payload) {
-                return Ok(updated);
-            }
-            self.emit(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(updated)
+        self.logged(|tx| tx.update(entity, id, data))
     }
 
     fn delete(&self, entity: &str, id: &str) -> Result<bool, DataError> {
-        // Snapshot pre-delete so row-scoped read policies can evaluate
-        // against the actual row. See TxStore::delete for the longer
-        // commentary on why the previous `data: None` broadcast was
-        // silently denied by tenant-scoped read filters and left ghost
-        // rows in owner replicas.
-        let snapshot = self.inner.get_by_id(entity, id).ok().flatten();
-        let deleted = self.inner.delete(entity, id)?;
-        if deleted {
-            self.emit(
-                entity,
-                id,
-                pylon_sync::ChangeKind::Delete,
-                snapshot.as_ref(),
-            );
-        }
-        Ok(deleted)
+        self.logged(|tx| tx.delete(entity, id))
     }
 
     fn lookup(
@@ -5441,51 +5313,11 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
         relation: &str,
         target_id: &str,
     ) -> Result<bool, DataError> {
-        let linked = self.inner.link(entity, id, relation, target_id)?;
-        if linked {
-            let payload = match self.inner.get_by_id(entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-link re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(linked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-link re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(linked);
-                }
-            };
-            self.emit(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(linked)
+        self.logged(|tx| tx.link(entity, id, relation, target_id))
     }
 
     fn unlink(&self, entity: &str, id: &str, relation: &str) -> Result<bool, DataError> {
-        let unlinked = self.inner.unlink(entity, id, relation)?;
-        if unlinked {
-            let payload = match self.inner.get_by_id(entity, id) {
-                Ok(Some(full)) => full,
-                Ok(None) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-unlink re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                    );
-                    return Ok(unlinked);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "[AutoBroadcastStore] post-unlink re-read failed for {entity}/{id} ({}): skipping broadcast",
-                        e.message
-                    );
-                    return Ok(unlinked);
-                }
-            };
-            self.emit(entity, id, pylon_sync::ChangeKind::Update, Some(&payload));
-        }
-        Ok(unlinked)
+        self.logged(|tx| tx.unlink(entity, id, relation))
     }
 
     fn query_filtered(
@@ -5512,129 +5344,16 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
         &self,
         ops: &[serde_json::Value],
     ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
-        // Run the atomic batch through the inner store (preserves
-        // all-or-nothing semantics). Then, if the batch committed,
-        // emit one change event per successful op. Without this,
-        // `ctx.db.transact([...])` from inside an action handler
-        // would silently bypass sync — the inner Runtime::transact
-        // never touches ChangeLog or the WS notifier.
-        //
-        // Pre-snapshot delete + update targets BEFORE the atomic
-        // commit so the post-commit broadcast can attach the pre-
-        // row payload. For delete, that's the row scoped read
-        // policies use to authorize delivery; for update, that's
-        // `prev_data` for the visibility-flip tombstone. Skipped
-        // for inserts (no pre-row exists yet).
-        let mut pre_snapshots: std::collections::HashMap<(String, String), serde_json::Value> =
-            std::collections::HashMap::new();
-        for op in ops {
-            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches!(op_type, "delete" | "update") {
-                continue;
+        match pylon_router::transact_logged(self.inner, self.change_log.as_ref(), ops) {
+            Ok(done) => {
+                self.broadcast(&done.events);
+                Ok((true, done.results))
             }
-            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-            let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if entity.is_empty() || id.is_empty() {
-                continue;
-            }
-            if let Ok(Some(row)) = self.inner.get_by_id(entity, id) {
-                pre_snapshots.insert((entity.to_string(), id.to_string()), row);
-            }
+            Err(pylon_router::TransactError::Failed(results)) => Ok((false, results)),
+            Err(
+                pylon_router::TransactError::Invalid(e) | pylon_router::TransactError::Store(e),
+            ) => Err(e),
         }
-        let (committed, results) = self.inner.transact(ops)?;
-        if !committed {
-            return Ok((committed, results));
-        }
-        for (op, result) in ops.iter().zip(results.iter()) {
-            // Inner transact reports per-op success via the `{op, id,
-            // error?}` shape that the storage layer emits — skip ops
-            // that errored even when the batch overall committed
-            // (mixed-result transacts shouldn't broadcast phantom
-            // events for the failed entries).
-            if result.get("error").is_some() {
-                continue;
-            }
-            let op_type = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            let entity = op.get("entity").and_then(|v| v.as_str()).unwrap_or("");
-            if entity.is_empty() {
-                continue;
-            }
-            match op_type {
-                "insert" | "update" => {
-                    let id = result.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let kind = if op_type == "insert" {
-                        pylon_sync::ChangeKind::Insert
-                    } else {
-                        pylon_sync::ChangeKind::Update
-                    };
-                    // Re-read for full-row broadcast; skip on
-                    // `Ok(None)` (row concurrently deleted) so we
-                    // don't resurrect it client-side.
-                    match self.inner.get_by_id(entity, id) {
-                        Ok(Some(full)) => {
-                            // For Updates, pass the captured pre-row
-                            // so visibility-flip subscribers get a
-                            // tombstone instead of a silent drop.
-                            // Inserts have no pre-row.
-                            let prev = if matches!(kind, pylon_sync::ChangeKind::Update) {
-                                pre_snapshots.remove(&(entity.to_string(), id.to_string()))
-                            } else {
-                                None
-                            };
-                            // No-op suppression — an identical row has
-                            // nothing to replicate (see
-                            // pylon_router::update_is_noop).
-                            if matches!(kind, pylon_sync::ChangeKind::Update)
-                                && pylon_router::update_is_noop(
-                                    self.manifest(),
-                                    entity,
-                                    prev.as_ref(),
-                                    &full,
-                                )
-                            {
-                                continue;
-                            }
-                            self.emit_with_prev(entity, id, kind, Some(&full), prev.as_ref());
-                        }
-                        Ok(None) => {
-                            tracing::warn!(
-                                "[AutoBroadcastStore] post-transact re-read returned None for {entity}/{id} — concurrent delete; skipping broadcast"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "[AutoBroadcastStore] post-transact re-read failed for {entity}/{id} ({}): skipping broadcast",
-                                e.message
-                            );
-                        }
-                    }
-                }
-                "delete" => {
-                    let id = op.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    if id.is_empty() {
-                        continue;
-                    }
-                    // Pre-snapshot captured BEFORE the inner transact
-                    // committed. Row-scoped read policies on
-                    // subscribers can authorize delivery against the
-                    // pre-delete snapshot. Falls back to `None` when
-                    // the snapshot couldn't be captured (concurrent
-                    // delete before transact ran, missing row).
-                    let snapshot = pre_snapshots.remove(&(entity.to_string(), id.to_string()));
-                    self.emit(
-                        entity,
-                        id,
-                        pylon_sync::ChangeKind::Delete,
-                        snapshot.as_ref(),
-                    );
-                }
-                _ => {}
-            }
-        }
-        Ok((committed, results))
     }
 
     fn search(
@@ -5665,6 +5384,24 @@ impl<'a> DataStore for AutoBroadcastStore<'a> {
 // ---------------------------------------------------------------------------
 // Adapter: FnRunner → FnOps
 // ---------------------------------------------------------------------------
+
+/// Number the change events `tx` recorded for a mutation and write them
+/// to the change log through it. Call it as the transaction's last write,
+/// before COMMIT. Fails when an event could not be built, so the
+/// mutation rolls back.
+fn log_mutation_changes(
+    change_log: &pylon_sync::ChangeLog,
+    tx: &dyn DataStore,
+) -> Result<Vec<pylon_sync::ChangeEvent>, FnCallError> {
+    let to_fn_error = |e: DataError| FnCallError {
+        code: e.code,
+        message: e.message,
+    };
+    let mut events = tx.take_changes().map_err(to_fn_error)?;
+    change_log.prepare(&mut events);
+    tx.log_changes(&mut events).map_err(to_fn_error)?;
+    Ok(events)
+}
 
 use pylon_functions::protocol::{AuthInfo as FnAuth, FnType};
 use pylon_functions::registry::{FnDef, FnRegistry};
@@ -5747,12 +5484,13 @@ impl FnOpsImpl {
         let _ = self.audit.set(store);
     }
 
-    /// Append a committed transaction's change events to the change log,
-    /// minting their seqs in one call, then broadcast each. Append first
-    /// so /api/sync/pull callers that race the broadcast see the rows in
-    /// the tail.
-    fn publish_committed(&self, pending: Vec<pylon_sync::ChangeEvent>) {
-        for ev in self.change_log.append_all(pending) {
+    /// Add a committed mutation's logged events to the change log's
+    /// memory, then notify for each (reactive queries, peers, CRDT
+    /// frames). The live dispatcher sends them to WS and SSE clients
+    /// from the ring, so a `/api/sync/pull` that races that delivery
+    /// sees the rows.
+    fn publish_committed(&self, logged: Vec<pylon_sync::ChangeEvent>) {
+        for ev in self.change_log.publish(logged) {
             pylon_router::broadcast_change_with_crdt(
                 self.notifier.as_ref(),
                 self.runtime.as_ref(),
@@ -5994,7 +5732,8 @@ impl FnOpsImpl {
                                 inner_store,
                                 ScheduleBufferGuard::take_current(),
                             )?;
-                            Ok((value, trace, buffered.take_pending()))
+                            let logged = log_mutation_changes(&self.change_log, &buffered)?;
+                            Ok((value, trace, logged))
                         },
                     );
                     // Release the mutation concurrency slot as soon as the DB
@@ -6002,15 +5741,11 @@ impl FnOpsImpl {
                     drop(mutation_permit);
 
                     return match tx_result {
-                        Ok((value, trace, pending)) => {
-                            // Documented exception to the "typed
-                            // `ChangeRecord` only" invariant: the pending
-                            // events are buffered by `PgBufferedTxStore`,
-                            // which has already enforced the shape contract
-                            // (full row on insert/update, pre-delete
-                            // snapshot on delete), so they are appended
-                            // as they are.
-                            self.publish_committed(pending);
+                        Ok((value, trace, logged)) => {
+                            // `PgBufferedTxStore` buffered these events with
+                            // the full row on insert/update and the row before
+                            // a delete, as `ChangeRecord` requires.
+                            self.publish_committed(logged);
                             // Flush scheduled jobs after the commit lands.
                             // On rollback the early `Err(e)` arm below
                             // skips this and the buffer is dropped.
@@ -6131,9 +5866,9 @@ impl FnOpsImpl {
                 // is the worst possible outcome: the caller sees success but
                 // the data isn't durable. A swallowed ROLLBACK failure leaves
                 // the connection in an unknown txn state for the next caller.
-                // Phase 1 (write_conn HELD): COMMIT or ROLLBACK, and drain
-                // the buffered change events into an owned Vec. Do NOT append
-                // to the change log, broadcast, or flush schedules yet — every
+                // Phase 1 (write_conn HELD): log the buffered change events,
+                // then COMMIT or ROLLBACK. Do NOT publish the events,
+                // broadcast, or flush schedules yet — every
                 // one of those re-acquires write_conn (crdt_snapshot inside
                 // broadcast_change_with_crdt for CRDT entities; the schedule-
                 // row insert inside flush_pending_schedules). std::sync::Mutex
@@ -6145,9 +5880,12 @@ impl FnOpsImpl {
                 let committed: Result<
                     ((serde_json::Value, FnTrace), Vec<pylon_sync::ChangeEvent>),
                     FnCallError,
-                > = match result {
-                    Ok(value) => match conn_guard.execute("COMMIT", []) {
-                        Ok(_) => Ok((value, tx_store.take_pending())),
+                > = match result.and_then(|value| {
+                    let logged = log_mutation_changes(&self.change_log, &tx_store)?;
+                    Ok((value, logged))
+                }) {
+                    Ok((value, logged)) => match conn_guard.execute("COMMIT", []) {
+                        Ok(_) => Ok((value, logged)),
                         Err(commit_err) => {
                             // Best-effort cleanup. If ROLLBACK also fails the
                             // connection is in a bad state — at minimum the
@@ -6183,15 +5921,12 @@ impl FnOpsImpl {
                 drop(conn_guard);
                 drop(mutation_permit);
 
-                // Phase 2 (write_conn RELEASED): append to the change log,
+                // Phase 2 (write_conn RELEASED): publish the logged events,
                 // then broadcast (crdt_snapshot now re-locks write_conn
-                // freely), then flush deferred schedules. Ordering matters:
-                // append first so /api/sync/pull callers that race the
-                // broadcast see the row in the tail; `seq` starts at 0 and
-                // append assigns the real seq.
+                // freely), then flush deferred schedules.
                 match committed {
-                    Ok((value, pending)) => {
-                        self.publish_committed(pending);
+                    Ok((value, logged)) => {
+                        self.publish_committed(logged);
                         // Durable commit landed — flush deferred runAfter jobs.
                         // Their schedule-row inserts need write_conn, now free.
                         self.flush_pending_schedules(sched_guard.take());
@@ -8729,6 +8464,7 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                         let plugins = Arc::clone(&ops.plugins);
                         let tx_job_queue = Arc::clone(&ops.job_queue);
                         let tx_runtime = Arc::clone(&ops.runtime);
+                        let tx_change_log = Arc::clone(&ops.change_log);
                         let tx_result: Result<
                             (serde_json::Value, Vec<pylon_sync::ChangeEvent>),
                             FnCallError,
@@ -8760,12 +8496,13 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                                 inner_store,
                                 ScheduleBufferGuard::take_current(),
                             )?;
-                            Ok((value, buffered.take_pending()))
+                            let logged = log_mutation_changes(&tx_change_log, &buffered)?;
+                            Ok((value, logged))
                         });
                         drop(mutation_permit);
                         return match tx_result {
-                            Ok((value, pending)) => {
-                                ops.publish_committed(pending);
+                            Ok((value, logged)) => {
+                                ops.publish_committed(logged);
                                 ops.flush_pending_schedules(sched_guard.take());
                                 ops.flush_shard_sends(sched_guard.take_sends());
                                 ops.flush_audits(sched_guard.take_audits());
@@ -8819,8 +8556,8 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                         None,
                         None,
                     );
-                    // Phase 1 (write_conn HELD): COMMIT or ROLLBACK and drain
-                    // the buffered events. Defer append/broadcast/flush until
+                    // Phase 1 (write_conn HELD): log the buffered events, then
+                    // COMMIT or ROLLBACK. Defer publish/broadcast/flush until
                     // after the lock drops — broadcast_change_with_crdt's
                     // crdt_snapshot re-locks write_conn (non-reentrant), so
                     // running it here deadlocks the nested-mutation path
@@ -8828,9 +8565,12 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                     let committed: Result<
                         (serde_json::Value, Vec<pylon_sync::ChangeEvent>),
                         (String, String),
-                    > = match result {
-                        Ok((value, _trace)) => match conn_guard.execute("COMMIT", []) {
-                            Ok(_) => Ok((value, tx_store.take_pending())),
+                    > = match result.and_then(|(value, _trace)| {
+                        let logged = log_mutation_changes(&ops.change_log, &tx_store)?;
+                        Ok((value, logged))
+                    }) {
+                        Ok((value, logged)) => match conn_guard.execute("COMMIT", []) {
+                            Ok(_) => Ok((value, logged)),
                             Err(e) => {
                                 let _ = ops.runtime.rollback_write(&conn_guard);
                                 Err(("COMMIT_FAILED".into(), e.to_string()))
@@ -8847,19 +8587,19 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
                     drop(conn_guard);
                     drop(mutation_permit);
 
-                    // Phase 2 (write_conn RELEASED): append + broadcast +
+                    // Phase 2 (write_conn RELEASED): publish + broadcast +
                     // flush so nested mutations (action → runMutation(...))
                     // propagate to subscribers the same way top-level
                     // mutations do — without holding the write lock across
                     // crdt_snapshot. Without the broadcast, nested writes
                     // stay invisible until the next top-level mutation lands.
                     match committed {
-                        Ok((value, pending)) => {
-                            ops.publish_committed(pending);
+                        Ok((value, logged)) => {
+                            ops.publish_committed(logged);
                             ops.flush_pending_schedules(sched_guard.take());
-                                ops.flush_shard_sends(sched_guard.take_sends());
-                                ops.flush_audits(sched_guard.take_audits());
-                                sched_guard.commit_cancels();
+                            ops.flush_shard_sends(sched_guard.take_sends());
+                            ops.flush_audits(sched_guard.take_audits());
+                            sched_guard.commit_cancels();
                             drop(sched_guard);
                             Ok(value)
                         }
@@ -10092,53 +9832,38 @@ mod auto_broadcast_tests {
         }
     }
 
-    /// P2 regression: when the post-write re-read returns `Ok(None)`
-    /// (concurrent delete), `AutoBroadcastStore::insert` MUST NOT
-    /// broadcast a phantom Insert event. Otherwise client replicas
-    /// resurrect the row until the deleting transaction's own event
-    /// catches up. The insert call itself still returns `Ok(id)` —
-    /// the write was durable, just superseded.
+    /// A write whose row cannot be read back in its own transaction fails,
+    /// and nothing is broadcast: a store with write transactions cannot
+    /// lose the row in between, so the event could not carry the row as
+    /// stored, and a write is never committed without its event.
     #[test]
-    fn auto_broadcast_skips_insert_when_concurrent_delete_blanks_row() {
+    fn auto_broadcast_fails_an_insert_whose_row_is_gone() {
         let manifest = minimal_manifest();
         let inner = DeletingStore { manifest };
         let (cap, notifier) = capturing_pair();
         let change_log = Arc::new(pylon_sync::ChangeLog::new());
         let store = AutoBroadcastStore::new(&inner, &change_log, &notifier);
 
-        let id = store
+        let err = store
             .insert("Render", &serde_json::json!({"status": "x"}))
-            .expect("insert succeeds");
-        assert_eq!(id, "new");
-
-        assert_eq!(
-            cap.events.lock().unwrap().len(),
-            0,
-            "no event must be broadcast when the row no longer exists"
-        );
+            .expect_err("the insert must fail");
+        assert_eq!(err.code, pylon_router::CHANGE_CAPTURE_FAILED);
+        assert!(cap.events.lock().unwrap().is_empty());
     }
 
-    /// Same regression for updates — `update` returns `Ok(true)`
-    /// (the row was updated, then deleted) but the broadcast is
-    /// skipped because the post-write re-read can't see it.
     #[test]
-    fn auto_broadcast_skips_update_when_concurrent_delete_blanks_row() {
+    fn auto_broadcast_fails_an_update_whose_row_is_gone() {
         let manifest = minimal_manifest();
         let inner = DeletingStore { manifest };
         let (cap, notifier) = capturing_pair();
         let change_log = Arc::new(pylon_sync::ChangeLog::new());
         let store = AutoBroadcastStore::new(&inner, &change_log, &notifier);
 
-        let updated = store
+        let err = store
             .update("Render", "r1", &serde_json::json!({"status": "x"}))
-            .expect("update succeeds");
-        assert!(updated);
-
-        assert_eq!(
-            cap.events.lock().unwrap().len(),
-            0,
-            "no event must be broadcast when the row no longer exists"
-        );
+            .expect_err("the update must fail");
+        assert_eq!(err.code, pylon_router::CHANGE_CAPTURE_FAILED);
+        assert!(cap.events.lock().unwrap().is_empty());
     }
 
     /// In-memory store that implements `transact` end-to-end so the
@@ -10654,6 +10379,38 @@ mod sqlite_transact_tx_safety_tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// A batch update that leaves its row as it was logs no event, but is
+    /// still one of the batch's writes, so its `after_update` hook runs.
+    #[test]
+    fn transact_reports_a_no_op_update_as_a_write_without_an_event() {
+        let rt = Runtime::in_memory(manifest_with_unique_email()).unwrap();
+        let id = rt
+            .insert(
+                "User",
+                &serde_json::json!({"email": "a@b.com", "displayName": "A"}),
+            )
+            .unwrap();
+        let ops = vec![
+            serde_json::json!({"op": "update", "entity": "User", "id": id, "data": {"displayName": "A"}}),
+            serde_json::json!({"op": "update", "entity": "User", "id": id, "data": {"displayName": "B"}}),
+        ];
+        let done = pylon_router::transact_logged(&rt, &pylon_sync::ChangeLog::new(), &ops)
+            .expect("the batch commits");
+        assert_eq!(done.writes.len(), 2);
+        assert!(done
+            .writes
+            .iter()
+            .all(|w| w.kind == pylon_sync::ChangeKind::Update && w.id == id));
+        assert_eq!(done.writes[0].row.as_ref().unwrap()["displayName"], "A");
+        assert_eq!(done.writes[1].row.as_ref().unwrap()["displayName"], "B");
+        assert_eq!(
+            done.events.len(),
+            1,
+            "only the second update changed the row"
+        );
+        assert_eq!(done.events[0].data.as_ref().unwrap()["displayName"], "B");
     }
 
     /// Happy path: a single-insert transact commits and the row is

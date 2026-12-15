@@ -85,7 +85,10 @@ test("every row mutation invalidates the entity version", async () => {
   mutate(() => store.applyChange(change("A", "1")));
   mutate(() => store.optimisticUpdate("A", "1", { text: "new" }));
   mutate(() => store.optimisticDelete("A", "1"));
-  mutate(() => store.restoreRow("A", "1", { id: "1" }));
+  mutate(() =>
+    store.applyPendingWrite({ id: "op1", change: { entity: "A", row_id: "1", kind: "update", data: { text: "q" } } }),
+  );
+  mutate(() => store.dropWrite("A", "1", "op1"));
   mutate(() => store.reconcileRemove("A", "1", 5));
   mutate(() => store.optimisticInsertWithId("A", "2", {}));
   mutate(() => store.rollbackOptimisticInsert("A", "2"));
@@ -107,9 +110,13 @@ test("row versions track writes, removals, reconciliation, and reset", () => {
   mutate(() => store.applyChange(change("A", "1")));
   mutate(() => store.optimisticUpdate("A", "1", { text: "new" }));
   mutate(() => store.optimisticDelete("A", "1"));
-  mutate(() => store.restoreRow("A", "1", { id: "1" }));
-  mutate(() => store.rollbackOptimisticInsert("A", "1"));
+  mutate(() =>
+    store.applyPendingWrite({ id: "op1", change: { entity: "A", row_id: "1", kind: "insert", data: { id: "1" } } }),
+  );
+  mutate(() => store.dropWrite("A", "1", "op1"));
   mutate(() => store.optimisticInsertWithId("A", "1", {}));
+  mutate(() => store.rollbackOptimisticInsert("A", "1"));
+  mutate(() => store.applyChange({ ...change("A", "1"), seq: 2, kind: "update", data: { text: "server" } }));
   mutate(() => store.reconcileRemove("A", "1", 5));
   mutate(() => store.applyReconcileInMemory("A", [{ id: "1" }], [], 6));
   mutate(() => store.revokeRow("A", "1", 7));
@@ -204,6 +211,7 @@ test("reconcile single-row fallback stops if reset happens during persistence", 
 test("1000 queued writes and acknowledgements persist linear entry counts", async () => {
   const persistence = new IndexedDBMutationPersistence(await disk());
   const queue = new MutationQueue(persistence);
+  await queue.hydrate();
   const saveChanges = persistence.saveChanges.bind(persistence);
   let puts = 0;
   let deletes = 0;
@@ -217,13 +225,18 @@ test("1000 queued writes and acknowledgements persist linear entry counts", asyn
   const ids = Array.from({ length: 1000 }, (_, i) => queue.add({
     entity: "A", row_id: String(i), kind: "insert", data: { id: String(i) },
   }, undefined, "user-1"));
+  await queue.saved();
   expect((await persistence.loadAll())).toHaveLength(1000);
   expect(puts).toBe(1000);
+  // Writes made while a save runs share the next one.
+  expect(batches).toBeLessThanOrEqual(2);
   queue.markAppliedMany(ids);
+  await queue.saved();
   expect((await persistence.loadAll()).every((m) => m.status === "applied")).toBe(true);
   expect(puts).toBe(2000);
-  expect(batches).toBe(1001);
+  expect(batches).toBeLessThanOrEqual(3);
   queue.clear();
+  await queue.saved();
   expect(await persistence.loadAll()).toEqual([]);
   expect(deletes).toBe(1000);
 });
@@ -231,18 +244,22 @@ test("1000 queued writes and acknowledgements persist linear entry counts", asyn
 test("incremental writes preserve failures and owners across hydration and reset", async () => {
   const persistence = new IndexedDBMutationPersistence(await disk());
   const queue = new MutationQueue(persistence);
+  await queue.hydrate();
   const failed = queue.add({ entity: "A", row_id: "1", kind: "delete" }, { id: "1" }, undefined, true);
   const pending = queue.add({ entity: "A", row_id: "2", kind: "delete" }, null, undefined, true);
   queue.stampPendingOwner("owner-1");
   queue.markFailed(failed, "denied", "POLICY_DENIED");
+  await queue.saved();
   const reloaded = new MutationQueue(persistence);
   await reloaded.hydrate();
   expect(reloaded.get(failed)).toMatchObject({ status: "failed", owner: "owner-1", errorCode: "POLICY_DENIED", prevRow: { id: "1" } });
   expect(reloaded.get(pending)).toMatchObject({ status: "pending", owner: "owner-1" });
   expect(reloaded.get(pending)?.ownerPending).toBeUndefined();
   reloaded.remove(failed);
+  await reloaded.saved();
   expect((await persistence.loadAll()).map((m) => m.id)).toEqual([pending]);
   reloaded.clearAll();
+  await reloaded.saved();
   expect(await persistence.loadAll()).toEqual([]);
 });
 
@@ -254,9 +271,13 @@ test("custom mutation backends keep full snapshots and batch acknowledgements", 
   const a = queue.add({ entity: "A", row_id: "1", kind: "delete" });
   const b = queue.add({ entity: "A", row_id: "2", kind: "delete" });
   queue.markAppliedMany([a, b]);
-  expect(snapshots).toHaveLength(3);
-  expect(snapshots[1]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "pending" })]));
-  expect(snapshots[2]).toEqual(expect.arrayContaining([expect.objectContaining({ id: a, status: "applied" })]));
+  await queue.saved();
+  // Each save is a full snapshot; the acknowledgement shares one.
+  expect(snapshots.length).toBeLessThanOrEqual(3);
+  expect(snapshots.at(-1)).toEqual([
+    expect.objectContaining({ id: a, status: "applied" }),
+    expect.objectContaining({ id: b, status: "applied" }),
+  ]);
 });
 
 test("queue ID operations do not visit unrelated mutations", () => {
@@ -291,7 +312,7 @@ test("hydration preserves live entry identity and deduplicates stored IDs in ord
   queue.add(makeChange("live"));
   const live = queue.get("live");
   release([
-    { id: "live", change: makeChange("live"), status: "failed" },
+    { id: "live", change: makeChange("live"), status: "pending" },
     { id: "saved", change: makeChange("saved"), status: "pending" },
     { id: "saved", change: makeChange("saved"), status: "failed" },
   ]);
@@ -299,8 +320,10 @@ test("hydration preserves live entry identity and deduplicates stored IDs in ord
   expect(queue.get("live")).toBe(live);
   expect(queue.pending().map((m) => m.id)).toEqual(["live", "saved"]);
   queue.markAppliedMany(["saved", "live"]);
+  await queue.saved();
   expect(snapshots.at(-1)?.map((m) => m.id)).toEqual(["live", "saved"]);
   queue.clear();
+  await queue.saved();
   expect(snapshots.at(-1)).toEqual([]);
 });
 

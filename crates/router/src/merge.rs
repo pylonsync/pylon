@@ -26,6 +26,9 @@
 //! cold path.
 
 use pylon_http::DataStore;
+use pylon_sync::ChangeLog;
+
+use crate::ChangeNotifier;
 use pylon_kernel::AppManifest;
 use serde_json::json;
 
@@ -81,21 +84,21 @@ pub fn find_user_referencing_fields(
 }
 
 /// Rewrite every `id(<user_entity>)` field whose value equals `from_user_id`
-/// to `to_user_id`. Runs each entity sequentially via `query_filtered` +
-/// per-row `update`.
+/// to `to_user_id`.
 ///
-/// Errors from individual entity updates are swallowed and counted as
-/// "0 rows updated for that entity" — a partial merge is preferable to
-/// rolling back the magic-link sign-in itself, since the user is now
-/// authenticated and re-running the merge later (via a separate hook) is
-/// safer than blocking the login.
+/// Each entity's rows move in one transaction with their change-log
+/// events, so every device of the new owner receives them. A failure
+/// rolls that entity back and counts it as 0 rows moved: a partial merge
+/// is preferable to failing the sign-in itself, since the user is now
+/// authenticated and the merge can run again later.
 ///
 /// Returns a [`MergeResult`] describing what moved. Caller is responsible
 /// for the audit-log entry and for deciding whether to delete the (now
 /// empty) guest user row.
 pub fn transfer_user_ownership(
     store: &dyn DataStore,
-    manifest: &AppManifest,
+    change_log: &ChangeLog,
+    notifier: &dyn ChangeNotifier,
     from_user_id: &str,
     to_user_id: &str,
     user_entity: &str,
@@ -104,26 +107,27 @@ pub fn transfer_user_ownership(
         return MergeResult::default();
     }
     let mut result = MergeResult::default();
-    for (entity, field) in find_user_referencing_fields(manifest, user_entity) {
-        let filter = json!({ &field: from_user_id });
-        let rows = match store.query_filtered(&entity, &filter) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let mut updated_here = 0usize;
-        for row in rows {
-            let id = match row.get("id").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
+    for (entity, field) in find_user_referencing_fields(store.manifest(), user_entity) {
+        let moved = crate::write_logged(store, change_log, |tx| {
+            let rows = tx.query_filtered(&entity, &json!({ &field: from_user_id }))?;
             let patch = json!({ &field: to_user_id });
-            if store.update(&entity, &id, &patch).is_ok() {
-                updated_here += 1;
+            let mut moved = 0usize;
+            for id in rows.iter().filter_map(|row| row.get("id")?.as_str()) {
+                moved += usize::from(tx.update(&entity, id, &patch)?);
             }
-        }
-        if updated_here > 0 {
-            result.rows_updated += updated_here;
-            result.touched.push((entity, field, updated_here));
+            Ok::<_, pylon_http::DataError>(moved)
+        });
+        match moved {
+            Ok((moved, events)) => {
+                crate::broadcast_events(notifier, store, &events);
+                if moved > 0 {
+                    result.rows_updated += moved;
+                    result.touched.push((entity, field, moved));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[merge] moving {entity}.{field} rows failed: {}", e.message);
+            }
         }
     }
     result

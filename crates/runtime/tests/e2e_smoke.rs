@@ -327,30 +327,57 @@ fn multiplexed_ws_delivers_changes_to_quiet_subscriber() {
 }
 
 /// Defense-in-depth: an unauthenticated WS connection attempt is rejected.
-/// Regression test for the pentest fix that added bearer-token auth on /ws.
+/// A socket with no credentials is accepted as anonymous (reads still go
+/// through each entity's read policy). Its first frame is `sync-ready`.
 #[test]
-fn ws_rejects_unauthenticated() {
+fn ws_accepts_anonymous_with_sync_ready_first() {
     let (port, _rt) = start_server();
-    let ws_url = format!("ws://127.0.0.1:{}/", port + 1);
+    let req = format!("ws://127.0.0.1:{}/", port + 1)
+        .into_client_request()
+        .expect("ws request");
+    let (mut ws, _) = client::connect(req).expect("anonymous handshake");
+    if let tungstenite::stream::MaybeTlsStream::Plain(ref s) = ws.get_ref() {
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    }
+    match ws.read().expect("first frame") {
+        Message::Text(text) => assert_eq!(text.as_str(), pylon_sync::SYNC_READY_ORDERED_FRAME),
+        other => panic!("expected sync-ready, got {other:?}"),
+    }
+}
 
-    // No Authorization header, no subprotocol → unauth. Handshake itself
-    // succeeds; the server closes immediately with policy code.
-    let req = ws_url.into_client_request().expect("ws request");
-    let connect_result = client::connect(req);
-    match connect_result {
+/// Regression test for the pentest fix that added bearer-token auth on /ws:
+/// an API key that does not verify closes the socket with a policy code and
+/// sends no frame before the close. (An unknown session token resolves as
+/// anonymous, as it does over HTTP.)
+#[test]
+fn ws_rejects_invalid_api_key() {
+    let (port, _rt) = start_server();
+    let mut req = format!("ws://127.0.0.1:{}/", port + 1)
+        .into_client_request()
+        .expect("ws request");
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        "bearer.pk.not-a-real-key".parse().unwrap(),
+    );
+    match client::connect(req) {
         Ok((mut ws, _)) => {
-            // Reading must return a Close (or connection error) quickly.
             if let tungstenite::stream::MaybeTlsStream::Plain(ref s) = ws.get_ref() {
                 s.set_read_timeout(Some(Duration::from_secs(2))).ok();
             }
             match ws.read() {
-                Ok(Message::Close(_)) => { /* expected */ }
-                Ok(other) => panic!("expected Close, got {other:?}"),
-                Err(_) => { /* connection dropped — also acceptable */ }
+                Ok(Message::Close(Some(frame))) => assert_eq!(
+                    frame.code,
+                    tungstenite::protocol::frame::coding::CloseCode::Policy
+                ),
+                Ok(other) => panic!("expected a policy close, got {other:?}"),
+                // The server may drop the connection right after the close.
+                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Protocol(_)) => {}
+                Err(e) => panic!("expected a policy close, got {e:?}"),
             }
         }
-        Err(_) => {
-            // Handshake rejection is also acceptable depending on timing.
-        }
+        // A server that rejects during the handshake (it may echo no
+        // subprotocol) also keeps the token out.
+        Err(tungstenite::Error::Http(_) | tungstenite::Error::Protocol(_)) => {}
+        Err(e) => panic!("unexpected handshake error: {e:?}"),
     }
 }

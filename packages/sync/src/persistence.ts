@@ -5,6 +5,7 @@ import type {
   MutationQueuePersistence,
   PendingMutation,
 } from "./index";
+import { QueueWriterChangedError } from "./mutation-queue";
 
 // ---------------------------------------------------------------------------
 // Replica persistence contract
@@ -39,6 +40,11 @@ export interface ReplicaPersistence {
    * at once; without it the engine writes row by row, then the cursor.
    */
   saveBatch?(changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean>;
+  /**
+   * Optional: where to store queued writes, so they survive a restart.
+   * `IndexedDBPersistence` stores them in its own database instead.
+   */
+  mutationPersistence?(): MutationQueuePersistence;
 }
 
 // ---------------------------------------------------------------------------
@@ -53,6 +59,8 @@ const DB_VERSION = 2;
 const STORE_NAME = "entities";
 const CURSOR_STORE = "cursors";
 const MUTATIONS_STORE = "pendingMutations";
+/** Key in CURSOR_STORE of the stored queue's writer (see `claim`). */
+const QUEUE_WRITER_KEY = "queueWriter";
 
 /**
  * IndexedDB-backed persistence for the sync store.
@@ -371,12 +379,19 @@ export class IndexedDBPersistence implements ReplicaPersistence {
    *  `MutationQueue.clearAll()` (which persists an empty `MUTATIONS_STORE`
    *  via its own backend), gated on `resetReplica({ wipeMutations })` at
    *  the token/tenant-flip call sites. Splitting the two stores keeps each
-   *  reset path honest: 410 keeps writes, identity flip drops them. */
+   *  reset path honest: 410 keeps writes, identity flip drops them.
+   *  The queue's writer claim stays too (see `IndexedDBMutationPersistence`). */
   async clear(): Promise<boolean> {
     if (!this.db) return false;
     const tx = this.db.transaction([STORE_NAME, CURSOR_STORE], "readwrite");
     tx.objectStore(STORE_NAME).clear();
-    tx.objectStore(CURSOR_STORE).clear();
+    const cursors = tx.objectStore(CURSOR_STORE);
+    const writer = cursors.get(QUEUE_WRITER_KEY);
+    cursors.clear();
+    // Runs after the clear: requests in a transaction run in order.
+    writer.onsuccess = () => {
+      if (writer.result !== undefined) cursors.put(writer.result);
+    };
     return this.commit(tx, "clear");
   }
 }
@@ -421,7 +436,8 @@ export async function persistChange(
  * hydration and identity reset, and remain available to custom backends.
  */
 export class IndexedDBMutationPersistence implements MutationQueuePersistence {
-  private db: IDBDatabase | null = null;
+  /** This backend's writer id, recorded by `claim`. Unique across tabs. */
+  private readonly writer = writerId();
 
   constructor(private readonly parent: IndexedDBPersistence) {}
 
@@ -429,35 +445,61 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
     return this.parent.connection;
   }
 
-  async saveAll(mutations: PendingMutation[]): Promise<void> {
+  /** Record this backend as the queue's writer and read the queue, in
+   *  one transaction: no other tab can write between the two. */
+  async claim(): Promise<PendingMutation[]> {
     const db = this.handle();
-    if (!db) return;
-    const tx = db.transaction(MUTATIONS_STORE, "readwrite");
-    const store = tx.objectStore(MUTATIONS_STORE);
-    // Clear then re-put everything. Simpler than diffing, and correct under
-    // the "save-full-snapshot on every change" contract.
-    store.clear();
-    for (const m of mutations) {
-      store.put(m);
-    }
+    if (!db) return [];
+    const tx = db.transaction([MUTATIONS_STORE, CURSOR_STORE], "readwrite");
+    tx.objectStore(CURSOR_STORE).put({ key: QUEUE_WRITER_KEY, writer: this.writer });
+    const req = tx.objectStore(MUTATIONS_STORE).getAll();
     return new Promise((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("mutation queue save failed"));
-      tx.onabort = () => reject(tx.error ?? new Error("mutation queue save aborted"));
+      tx.oncomplete = () => resolve((req.result as PendingMutation[]) ?? []);
+      tx.onerror = () => reject(tx.error ?? new Error("mutation queue claim failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("mutation queue claim aborted"));
     });
   }
 
-  async saveChanges(upserts: PendingMutation[], removedIds: string[]): Promise<void> {
+  /** Run `write` in a transaction that first checks this backend is
+   *  still the queue's writer. When it is not (another tab claimed the
+   *  queue, or a replica clear removed the claim), nothing is written and
+   *  the promise rejects with `QueueWriterChangedError`. */
+  private writeIfWriter(write: (store: IDBObjectStore) => void): Promise<void> {
     const db = this.handle();
-    if (!db) return;
-    const tx = db.transaction(MUTATIONS_STORE, "readwrite");
-    const store = tx.objectStore(MUTATIONS_STORE);
-    for (const mutation of upserts) store.put(mutation);
-    for (const id of removedIds) store.delete(id);
+    if (!db) return Promise.resolve();
+    const tx = db.transaction([MUTATIONS_STORE, CURSOR_STORE], "readwrite");
+    let replaced = false;
+    const check = tx.objectStore(CURSOR_STORE).get(QUEUE_WRITER_KEY);
+    check.onsuccess = () => {
+      const record = check.result as { writer?: string } | undefined;
+      if (record?.writer !== this.writer) {
+        replaced = true;
+        tx.abort();
+        return;
+      }
+      write(tx.objectStore(MUTATIONS_STORE));
+    };
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("mutation queue update failed"));
-      tx.onabort = () => reject(tx.error ?? new Error("mutation queue update aborted"));
+      tx.onerror = () => reject(tx.error ?? new Error("mutation queue save failed"));
+      tx.onabort = () =>
+        reject(replaced ? new QueueWriterChangedError() : (tx.error ?? new Error("mutation queue save aborted")));
+    });
+  }
+
+  saveAll(mutations: PendingMutation[]): Promise<void> {
+    return this.writeIfWriter((store) => {
+      // Clear then re-put everything. Simpler than diffing, and correct
+      // under the "save-full-snapshot on every change" contract.
+      store.clear();
+      for (const m of mutations) store.put(m);
+    });
+  }
+
+  saveChanges(upserts: PendingMutation[], removedIds: string[]): Promise<void> {
+    return this.writeIfWriter((store) => {
+      for (const mutation of upserts) store.put(mutation);
+      for (const id of removedIds) store.delete(id);
     });
   }
 
@@ -472,4 +514,13 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
       req.onerror = () => reject(req.error ?? new Error("mutation queue load failed"));
     });
   }
+}
+
+/** A random id. `crypto.randomUUID` is missing outside secure contexts. */
+function writerId(): string {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }

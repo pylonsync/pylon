@@ -700,6 +700,9 @@ describe("sync scenarios", () => {
     await env.start();
     await env.flush();
     engineRef = env.engine;
+    // The frame comes from a connection that keeps the order: its number
+    // skipping ahead is not a lost change.
+    (engineRef as unknown as { connectionOrdered: boolean }).connectionOrdered = true;
 
     for (let i = 1; i <= 30; i++) {
       env.server.insert("Note", { id: `n${i}`, title: `t${i}` });
@@ -716,6 +719,47 @@ describe("sync scenarios", () => {
     expect(env.engine.store.get("Note", "n30")).not.toBeNull();
     // And the held live frame itself replayed after the pull.
     expect(env.engine.store.get("Note", "live_1")).not.toBeNull();
+  });
+
+  // FAILED PULL, THEN A LIVE FRAME (pins `catchUpRequired`). The pull
+  // fails (a 503 for an event the server cannot read, say) and its hold is
+  // dropped. A live frame for the newest write then used to apply and move
+  // the cursor past the events the pull never delivered: the next pull
+  // started after them, and they never applied.
+  test("a live frame after a failed pull does not move the cursor past the gap", async () => {
+    env = createTestEnv({ transport: "poll", reconnectDelay: 60_000 });
+    env.signIn({ userId: "u1" });
+    await env.start();
+    await env.flush();
+
+    env.server.insert("Note", { id: "gap_1", title: "one" });
+    env.server.insert("Note", { id: "gap_2", title: "two" });
+    env.server.primeNextPullStatus(503);
+    await env.engine.pull();
+    await env.flush();
+    expect(env.engine.store.get("Note", "gap_1")).toBeNull();
+
+    // The live frame for the newest write.
+    env.server.insert("Note", { id: "live", title: "live" });
+    await (
+      env.engine as unknown as { enqueueApply(c: unknown[]): Promise<void> }
+    ).enqueueApply([
+      {
+        seq: env.server.currentSeq(),
+        entity: "Note",
+        row_id: "live",
+        kind: "insert",
+        data: { id: "live", title: "live" },
+        timestamp: "",
+      },
+    ]);
+    await env.flush();
+
+    await env.engine.pull();
+    await env.flush();
+    expect(env.engine.store.get("Note", "gap_1")).not.toBeNull();
+    expect(env.engine.store.get("Note", "gap_2")).not.toBeNull();
+    expect(env.engine.store.get("Note", "live")).not.toBeNull();
   });
 
   // OFFLINE WRITES (pins the transient/permanent split in pushInner).
@@ -926,7 +970,7 @@ describe("sync scenarios", () => {
     // Optimistic insert — push will queue this op, server returns
     // ops:[] from our mock (success no-op), but the queue still
     // tracks the in-flight mutation until clearance. Reconcile
-    // running mid-flight sees `pendingRowKeys` and skips the row.
+    // works on the server rows; the queued insert stays applied over them.
     const id = await env.engine.insert("Note", { title: "draft" });
     await env.flush();
     expect(env.engine.store.get("Note", id)).not.toBeNull();
@@ -935,8 +979,8 @@ describe("sync scenarios", () => {
     await env.engine.reconcile(["Note"]);
     await env.flush();
 
-    // The optimistic row survives because pendingRowKeys protected
-    // it from the removal pass. Reverting #150 would tombstone it.
+    // The optimistic row survives: the removal pass only touches
+    // server rows.
     expect(env.engine.store.get("Note", id)).not.toBeNull();
   });
 

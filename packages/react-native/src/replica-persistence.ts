@@ -1,5 +1,11 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { ReplicaPersistence, Row, SyncCursor } from "@pylonsync/sync";
+import type {
+  MutationQueuePersistence,
+  PendingMutation,
+  ReplicaPersistence,
+  Row,
+  SyncCursor,
+} from "@pylonsync/sync";
 
 // ---------------------------------------------------------------------------
 // AsyncStorage-backed replica persistence
@@ -28,8 +34,16 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
   private pendingFlush = new Map<string, Promise<boolean>>();
   private loaded = false;
 
+  private readonly mutations: AsyncStorageMutationPersistence;
+
   constructor(appName = "default") {
     this.prefix = `pylon:${appName}:replica`;
+    // Outside the replica prefix: `clear()` drops rows, not queued writes.
+    this.mutations = new AsyncStorageMutationPersistence(`pylon:${appName}:mutations`);
+  }
+
+  mutationPersistence(): MutationQueuePersistence {
+    return this.mutations;
   }
 
   private key(suffix: string): string {
@@ -163,5 +177,36 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
     } catch {
       return false;
     }
+  }
+}
+
+/**
+ * The queued writes, as one JSON array under one key. Each save writes
+ * the whole queue. Saves run one at a time, in call order, so an older
+ * snapshot never lands after a newer one.
+ */
+export class AsyncStorageMutationPersistence implements MutationQueuePersistence {
+  private last: Promise<void> = Promise.resolve();
+
+  constructor(private readonly key: string) {}
+
+  saveAll(mutations: PendingMutation[]): Promise<void> {
+    const json = JSON.stringify(mutations);
+    const write = this.last.then(() => AsyncStorage.setItem(this.key, json));
+    this.last = write.catch(() => {});
+    return write;
+  }
+
+  /** Throws when the stored value cannot be read, so the queue keeps
+   *  it on disk instead of saving over it. */
+  async loadAll(): Promise<PendingMutation[]> {
+    await this.last;
+    const raw = await AsyncStorage.getItem(this.key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`the stored write queue at ${this.key} is not a list`);
+    }
+    return parsed as PendingMutation[];
   }
 }

@@ -41,7 +41,10 @@ class QuietWebSocket {
   onclose: ((ev: CloseEvent) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
   constructor(_url: string, _proto?: string | string[]) {
-    queueMicrotask(() => this.onopen?.(new Event("open")));
+    queueMicrotask(() => {
+      this.onopen?.(new Event("open"));
+      this.onmessage?.({ data: '{"type":"sync-ready"}' } as MessageEvent);
+    });
   }
   send(_data: string): void {}
   close(): void {

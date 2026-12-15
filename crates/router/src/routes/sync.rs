@@ -14,7 +14,7 @@
 //! filter shared by both pull paths.
 
 use crate::mutate::{apply_mutation, MutationCtx, MutationError, MutationOp};
-use crate::{gdpr_export, gdpr_purge, json_error_safe, require_admin, RouterContext};
+use crate::{gdpr_export, gdpr_purge, json_error, json_error_safe, require_admin, RouterContext};
 use pylon_http::HttpMethod;
 use pylon_sync::{ChangeEvent, ChangeKind, SyncCursor};
 
@@ -206,6 +206,18 @@ fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
         );
     };
     let manifest = ctx.store.manifest();
+    // The server does not ship this app's changes to the relay (see
+    // `relay_limits`); clients sync over the server's WebSocket.
+    if !crate::relay_limits(manifest, ctx.policy_engine).is_empty() {
+        return (
+            404,
+            json_error_safe(
+                "NOT_FOUND",
+                "No sync relay configured",
+                "the sync relay cannot filter this app's changes as the server does",
+            ),
+        );
+    }
     let app = std::env::var("PYLON_SYNC_RELAY_APP")
         .ok()
         .filter(|s| !s.is_empty())
@@ -366,7 +378,7 @@ fn handle_snapshot_pull(ctx: &RouterContext, url: &str) -> (u16, String) {
     let snapshot_seq: u64 = snapshot_after_parsed
         .as_ref()
         .and_then(|v| v.get("s").and_then(|s| s.as_u64()))
-        .unwrap_or_else(|| ctx.change_log.current_seq());
+        .unwrap_or_else(|| ctx.change_log.durable_seq());
 
     // Per-request scanned-row budget. The page row limit bounds rows
     // EMITTED, but a data-dependent sparse policy (e.g. `auth.userId ==
@@ -1074,6 +1086,22 @@ fn handle_delta_pull(ctx: &RouterContext, url: &str, since: u64) -> (u16, String
                 // already accumulated: return the page (contiguous from
                 // `since`) with has_more so the NEXT request surfaces
                 // the 410 cleanly on its own.
+                has_more = true;
+                break;
+            }
+            Err(pylon_sync::PullError::Store(e)) => {
+                if changes.is_empty() && cursor_seq == since {
+                    // The cursor does not move; the client retries it.
+                    return (
+                        503,
+                        json_error(
+                            e.code(),
+                            "The change log could not be read past this cursor. Retry.",
+                        ),
+                    );
+                }
+                // Serve what was read, and the cursor past events the
+                // caller may not see; the next request reports the error.
                 has_more = true;
                 break;
             }

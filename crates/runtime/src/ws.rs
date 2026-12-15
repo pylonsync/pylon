@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use pylon_auth::{AuthContext, SessionStore};
+use pylon_auth::AuthContext;
 use pylon_policy::{PolicyEngine, PolicyResult};
 
 pub use crate::request_auth::AuthEnricher;
@@ -390,6 +390,11 @@ const BROADCAST_QUEUE_DEPTH: usize = 1024;
 /// one quiet client could wedge the shard's writer for up to two minutes.
 const WS_READ_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// The close code for "resync required": live delivery skipped changes
+/// this connection may need. The client reconnects and pulls. The relay
+/// uses the same code.
+pub const RESYNC_REQUIRED_CLOSE: u16 = 4410;
+
 /// One entry per connected client. The socket lives behind its OWN
 /// `Mutex`, not a shard-wide one, so the reader thread's blocking
 /// `socket.read()` doesn't hold a lock that covers every client in the
@@ -421,6 +426,8 @@ const WS_READ_TIMEOUT: Duration = Duration::from_millis(200);
 /// for any realistic burst — broadcasters that overrun a single client
 /// at this rate are probably misconfigured.
 const PER_CLIENT_OUTBOUND_DEPTH: usize = 256;
+
+pub use pylon_sync::SYNC_READY_ORDERED_FRAME;
 
 /// A queued payload. Shared data becomes an owned WebSocket message only
 /// when the writer removes it from the queue.
@@ -464,19 +471,142 @@ pub struct WsClient {
     /// The bearer token the connection authenticated with. Re-resolved
     /// when a session of this user ends (see [`WsHub::revalidate_user`]).
     token: Option<String>,
-    /// Set when the connection's token stopped resolving. The hub has
-    /// already dropped the client; the reader thread ends the session at
-    /// its next iteration and processes no further control messages.
-    revoked: std::sync::atomic::AtomicBool,
+    /// Set once when the server ends the connection: its credentials
+    /// ended, or live delivery can no longer reach it in order. The client
+    /// is out of the fan-out; the reader thread ends the session at its
+    /// next iteration and processes no further control messages, and the
+    /// writer sends what is queued, then this close.
+    ///
+    /// Shared with the dedicated writer, which holds no sender: it still
+    /// sends the close after the hub and the reader drop the client.
+    ended: Arc<std::sync::OnceLock<EndReason>>,
     /// The roles the connection's credential itself carries (JWT claims),
     /// before the active org's role was added. A role refresh starts from
     /// these, so it replaces the org role and keeps the credential's.
     base_roles: RwLock<Vec<String>>,
 }
 
+/// Why the server ended a connection: its close frame.
+#[derive(Clone, Copy, Debug)]
+struct EndReason {
+    code: u16,
+    reason: &'static str,
+}
+
+impl EndReason {
+    /// Credentials ended.
+    const SESSION_ENDED: Self = Self {
+        code: 1008,
+        reason: "session ended",
+    };
+    /// Live delivery skipped changes this connection may need.
+    const RESYNC_REQUIRED: Self = Self {
+        code: RESYNC_REQUIRED_CLOSE,
+        reason: "resync required",
+    };
+
+    fn close_message(self) -> Message {
+        Message::Close(Some(tungstenite::protocol::CloseFrame {
+            code: tungstenite::protocol::frame::coding::CloseCode::from(self.code),
+            reason: self.reason.into(),
+        }))
+    }
+}
+
 impl WsClient {
-    fn is_revoked(&self) -> bool {
-        self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    fn is_ended(&self) -> bool {
+        self.ended.get().is_some()
+    }
+
+    /// End the connection. The first reason wins. The close goes through
+    /// the outbound queue when it has room; when the queue is full, the
+    /// writer sends it after the queued frames (see `drain_outbound`).
+    /// Removing the client from the fan-out is the caller's part.
+    fn end(&self, reason: EndReason) {
+        if self.ended.set(reason).is_ok() {
+            let _ = self
+                .outbound_tx
+                .try_send(OutboundMessage::Control(reason.close_message()));
+        }
+    }
+}
+
+/// Send one queued frame. Returns false when the connection is finished:
+/// the send failed or the frame was the close.
+fn send_outbound(ws: &mut WebSocket<Box<dyn WsStream>>, msg: OutboundMessage) -> bool {
+    let close = matches!(&msg, OutboundMessage::Control(Message::Close(_)));
+    ws.send(msg.into_message()).is_ok() && !close
+}
+
+/// The dedicated writer thread's loop: send each frame as it is queued,
+/// until a send fails, the close goes out, or the queue closes (the
+/// client was dropped; the close follows the frames still queued).
+fn write_until_finished(
+    ws: &mut WebSocket<Box<dyn WsStream>>,
+    rx: &mpsc::Receiver<OutboundMessage>,
+    ended: &std::sync::OnceLock<EndReason>,
+) {
+    loop {
+        if !drain_outbound(ws, rx, ended) {
+            return;
+        }
+        // A close `end` cannot queue comes after a full queue, which
+        // wakes this.
+        match rx.recv() {
+            Ok(msg) => {
+                if !send_outbound(ws, msg) {
+                    return;
+                }
+            }
+            Err(_) => {
+                send_end_close(ws, ended);
+                return;
+            }
+        }
+    }
+}
+
+/// The queue closed: send the close of a connection the server ended.
+fn send_end_close(ws: &mut WebSocket<Box<dyn WsStream>>, ended: &std::sync::OnceLock<EndReason>) {
+    if let Some(reason) = ended.get() {
+        let _ = ws.send(reason.close_message());
+    }
+}
+
+/// Send queued frames, ending with the close when the connection has
+/// ended. Returns false when the connection is finished: a send failed or
+/// the close went out. Used by both writer modes.
+fn drain_outbound(
+    ws: &mut WebSocket<Box<dyn WsStream>>,
+    rx: &mpsc::Receiver<OutboundMessage>,
+    ended: &std::sync::OnceLock<EndReason>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(msg) => {
+                if !send_outbound(ws, msg) {
+                    return false;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                let Some(reason) = ended.get() else {
+                    return true;
+                };
+                // Frames queued before the end are visible now; the close
+                // may be among them (it is missing when the queue was full).
+                while let Ok(msg) = rx.try_recv() {
+                    if !send_outbound(ws, msg) {
+                        return false;
+                    }
+                }
+                let _ = ws.send(reason.close_message());
+                return false;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                send_end_close(ws, ended);
+                return false;
+            }
+        }
     }
 }
 
@@ -505,14 +635,20 @@ impl Shard {
         token: Option<String>,
         base_roles: Vec<String>,
     ) -> ClientSocket {
-        let (outbound_tx, outbound_rx) = mpsc::sync_channel(PER_CLIENT_OUTBOUND_DEPTH);
+        // One slot more than the change budget, for the ready frame.
+        let (outbound_tx, outbound_rx) = mpsc::sync_channel(PER_CLIENT_OUTBOUND_DEPTH + 1);
+        // First frame, queued before the client joins the fan-out map, so
+        // it precedes every change this socket gets. A client starts its
+        // catch-up pull when it arrives: an event committed before then
+        // is in the pull, and one committed after reaches this socket.
+        let _ = outbound_tx.try_send(OutboundMessage::Text(Arc::from(SYNC_READY_ORDERED_FRAME)));
         let handle = Arc::new(WsClient {
             socket: Mutex::new(ws),
             outbound_tx,
             outbound_rx: Mutex::new(Some(outbound_rx)),
             auth: RwLock::new(auth),
             token,
-            revoked: std::sync::atomic::AtomicBool::new(false),
+            ended: Arc::new(std::sync::OnceLock::new()),
             base_roles: RwLock::new(base_roles),
         });
         self.clients.lock().unwrap().insert(id, Arc::clone(&handle));
@@ -622,6 +758,10 @@ impl Shard {
         let mut denied = 0u32;
         let mut tombstoned = 0u32;
         for (id, handle) in handles {
+            // Ended since the snapshot: it gets no later change.
+            if handle.is_ended() {
+                continue;
+            }
             // Per-client policy check. Read-lock the per-client auth
             // so a concurrent session-changed update doesn't tear
             // the AuthContext mid-check.
@@ -716,12 +856,17 @@ impl Shard {
                 Ok(()) => delivered += 1,
                 Err(mpsc::TrySendError::Disconnected(_)) => dead.push(id),
                 Err(mpsc::TrySendError::Full(_)) => {
-                    tracing::error!(
+                    // A later change must not reach this client: its
+                    // cursor would move past this one. End it; it
+                    // reconnects and pulls.
+                    tracing::warn!(
                         client_id = id,
                         entity = %event.entity,
                         seq = event.seq,
-                        "[ws.broadcast_change] per-client outbound full — dropping change event; client will catch up on next pull"
+                        "[ws] client outbound queue full; closed it with 4410"
                     );
+                    handle.end(EndReason::RESYNC_REQUIRED);
+                    dead.push(id);
                 }
             }
         }
@@ -984,11 +1129,16 @@ impl Shard {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Disconnected(_)) => dead.push(id),
                 Err(mpsc::TrySendError::Full(_)) => {
-                    tracing::error!(
+                    // A session change or a re-sync hint for this user.
+                    // Without it the replica can keep rows it may no
+                    // longer read: end the connection so it resyncs.
+                    tracing::warn!(
                         client_id = id,
                         user_id = %user_id,
-                        "[ws] per-client outbound full — dropping per-user text frame"
+                        "[ws] client outbound queue full; closed it with 4410"
                     );
+                    handle.end(EndReason::RESYNC_REQUIRED);
+                    dead.push(id);
                 }
             }
         }
@@ -1553,13 +1703,16 @@ impl WsHub {
             let user_id: Arc<str> = Arc::from(hint.user_id);
             let frame: Arc<str> = Arc::from(hint.frame);
             let rows = Arc::new(hint.rows);
-            for tx in &self.broadcast_txs {
-                let _ = tx.try_send(BroadcastJob::DependencyHint {
+            for (shard, tx) in self.broadcast_txs.iter().enumerate() {
+                let job = BroadcastJob::DependencyHint {
                     user_id: Arc::clone(&user_id),
                     frame: Arc::clone(&frame),
                     source: Arc::clone(&source),
                     rows: Arc::clone(&rows),
-                });
+                };
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(job) {
+                    self.shard_overflowed(shard);
+                }
             }
         }
     }
@@ -1645,37 +1798,32 @@ impl WsHub {
                 None
             };
         let event_arc: Arc<ChangeEvent> = Arc::new(event.clone());
-        for tx in &self.broadcast_txs {
+        for (shard, tx) in self.broadcast_txs.iter().enumerate() {
             let job = BroadcastJob::Change {
                 event: Arc::clone(&event_arc),
                 json: Arc::clone(&json_arc),
                 synth_delete_json: synth_delete_arc.clone(),
                 id_only_delete_json: id_only_delete_arc.clone(),
             };
-            match tx.try_send(job) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    // Codex P2: silently dropping a shard's event meant
-                    // every client in that shard missed the row update
-                    // until a future incidental pull (visibility-change,
-                    // mutation, reconnect). In WS-only mode that could
-                    // be never. Log at error so operators see it in the
-                    // hot path; the client SDK's pull-on-WS-message-gap
-                    // is the recovery channel (a future `{"type":"gap"}`
-                    // synthetic broadcast would force it, but that path
-                    // hits the same per-client mutex contention we're
-                    // already trying to relieve — file follow-up to add
-                    // a non-blocking gap signal via a dedicated lane).
-                    // Operators can tune BROADCAST_QUEUE_DEPTH if this
-                    // is frequent.
-                    tracing::error!(
-                        entity = %event.entity,
-                        seq = event.seq,
-                        "[ws] broadcast queue full — event dropped for one shard; affected clients will catch up on the next pull"
-                    );
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {}
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(job) {
+                tracing::warn!(
+                    shard,
+                    entity = %event.entity,
+                    seq = event.seq,
+                    "[ws] shard broadcast queue full; closed its connections with 4410"
+                );
+                self.shard_overflowed(shard);
             }
+        }
+    }
+
+    /// A shard's queue had no room for a change or hint. Every client in
+    /// the shard misses it: end them all before a later job can reach
+    /// them. A client that joins the shard after this starts from a pull
+    /// that includes the change.
+    fn shard_overflowed(&self, shard: usize) {
+        for (id, handle) in self.shards[shard].all_clients() {
+            self.close_client(id, &handle, EndReason::RESYNC_REQUIRED);
         }
     }
 
@@ -2013,21 +2161,34 @@ impl WsHub {
     /// Drop a connection whose credentials ended: out of the hub and every
     /// subscription registry, marked revoked, and sent a Policy close.
     fn end_client(&self, id: u64, handle: &ClientSocket) {
-        handle
-            .revoked
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.close_client(id, handle, EndReason::SESSION_ENDED);
+    }
+
+    /// Close every connection with 4410 (`resync required`): live delivery
+    /// skipped changes they may need. Each is out of the fan-out before
+    /// this returns; its client reconnects and pulls. Returns how many
+    /// were closed.
+    pub fn invalidate_all(&self) -> usize {
+        let mut closed = 0;
+        for shard in &self.shards {
+            for (id, handle) in shard.all_clients() {
+                self.close_client(id, &handle, EndReason::RESYNC_REQUIRED);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// End a connection (see [`WsClient::end`]) and take it out of the hub
+    /// and every subscription registry. Its reader stops at the next read.
+    fn close_client(&self, id: u64, handle: &ClientSocket, reason: EndReason) {
+        // Ended first: a broadcaster holding an older snapshot of the
+        // shard skips it.
+        handle.end(reason);
         // Room subscriptions stay until the reader's `end_session`: only it
         // holds the room bridge that announces the leaves.
         self.subscriptions.unsubscribe_all(id);
         self.remove_client(id);
-        let _ = handle
-            .outbound_tx
-            .try_send(OutboundMessage::Control(Message::Close(Some(
-                tungstenite::protocol::CloseFrame {
-                    code: tungstenite::protocol::frame::coding::CloseCode::Policy,
-                    reason: "session ended".into(),
-                },
-            ))));
     }
 
     /// Install the identity-completion hook used when a connection's
@@ -2510,6 +2671,9 @@ fn run_authenticated_session(
         let mut writer_ws = WebSocket::from_raw_socket(write_stream, Role::Server, Some(ws_config));
         let hub_for_writer = Arc::clone(&hub);
         let writer_client_id = client_id;
+        // No client reference: dropping the client closes the queue and
+        // ends this thread, after the queued frames and the close.
+        let writer_ended = Arc::clone(&socket_handle.ended);
         let _ = std::thread::Builder::new()
             .name(format!("ws-writer-{client_id}"))
             .stack_size(64 * 1024)
@@ -2517,11 +2681,7 @@ fn run_authenticated_session(
                 // Block on the channel. Wakes instantly the moment a
                 // broadcaster pushes via `try_send`. No mutex
                 // contention; no ping-bounded latency; no polling.
-                while let Ok(msg) = outbound_rx.recv() {
-                    if writer_ws.send(msg.into_message()).is_err() {
-                        break;
-                    }
-                }
+                write_until_finished(&mut writer_ws, &outbound_rx, &writer_ended);
                 // Channel closed (client swept out of hub) or send
                 // failed — sweep ourselves to be defensive. Cheap if
                 // the reader already removed us.
@@ -2543,7 +2703,7 @@ fn run_authenticated_session(
         // The hub ended this connection (its session ended). It is already
         // out of the hub and every registry; drop what the reader still
         // holds and stop.
-        if socket_handle.is_revoked() {
+        if socket_handle.is_ended() {
             // The hub already dropped this connection from its client map
             // and CRDT registry; release its rooms (leaving only those no
             // other connection holds), its reactive subscriptions, and
@@ -2555,11 +2715,7 @@ fn run_authenticated_session(
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                while let Ok(out_msg) = outbound_rx.try_recv() {
-                    if guard.send(out_msg.into_message()).is_err() {
-                        break;
-                    }
-                }
+                drain_outbound(&mut guard, outbound_rx, &socket_handle.ended);
             }
             break;
         }
@@ -2572,16 +2728,13 @@ fn run_authenticated_session(
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            while let Ok(out_msg) = outbound_rx.try_recv() {
-                if guard.send(out_msg.into_message()).is_err() {
-                    // Socket dead. Drop the guard, sweep the client,
-                    // and exit the session. The remaining queued
-                    // messages will be discarded when the channel
-                    // half is dropped.
-                    drop(guard);
-                    end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
-                    return;
-                }
+            if !drain_outbound(&mut guard, outbound_rx, &socket_handle.ended) {
+                // The socket failed or the close went out. Sweep the
+                // client and exit the session; frames still queued are
+                // discarded with the channel.
+                drop(guard);
+                end_session(&hub, client_id, reactive.as_ref(), rooms.as_ref());
+                return;
             }
         }
 
@@ -2611,7 +2764,7 @@ fn run_authenticated_session(
                 let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 // A message that arrived after the session ended is not
                 // processed under the ended identity.
-                if socket_handle.is_revoked() {
+                if socket_handle.is_ended() {
                     continue;
                 }
                 // Refresh the per-message auth view from the
@@ -3493,14 +3646,299 @@ mod tests {
     use super::*;
 
     fn queued_client(shard: &Shard, id: u64) -> ClientSocket {
+        queued_client_as(shard, id, AuthContext::admin())
+    }
+
+    fn queued_client_as(shard: &Shard, id: u64, auth: AuthContext) -> ClientSocket {
         let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
-        shard.add(
+        let client = shard.add(
             id,
+            WebSocket::from_raw_socket(stream, Role::Server, None),
+            auth,
+            None,
+            Vec::new(),
+        );
+        take_ready_frame(&client);
+        client
+    }
+
+    /// Remove the ready frame every new client gets first.
+    fn take_ready_frame(client: &ClientSocket) {
+        let rx = client.outbound_rx.lock().unwrap();
+        match rx.as_ref().expect("receiver").try_recv() {
+            Ok(OutboundMessage::Text(text)) => assert_eq!(&*text, SYNC_READY_ORDERED_FRAME),
+            _ => panic!("the first queued frame is not the ready frame"),
+        }
+    }
+
+    fn doc_event(seq: u64) -> ChangeEvent {
+        ChangeEvent {
+            seq,
+            entity: "Doc".into(),
+            row_id: format!("doc-{seq}"),
+            kind: ChangeKind::Insert,
+            data: Some(serde_json::json!({ "id": format!("doc-{seq}") })),
+            prev_data: None,
+            timestamp: String::new(),
+        }
+    }
+
+    fn open_doc_policy() -> PolicyEngine {
+        PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "open".into(),
+                entity: Some("Doc".into()),
+                allow_read: Some("true".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// The change numbers in the queued frames.
+    fn queued_seqs(rx: &mpsc::Receiver<OutboundMessage>) -> Vec<u64> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                OutboundMessage::Text(text) => serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("seq").and_then(|s| s.as_u64())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn change_payload(seq: u64) -> Arc<str> {
+        Arc::from(format!(r#"{{"seq":{seq}}}"#))
+    }
+
+    /// A client whose queue has no room for 10 never gets 11, even
+    /// after its queue drains. A healthy client gets both.
+    #[test]
+    fn a_full_client_queue_ends_the_client_before_a_later_change() {
+        let shard = Shard::new();
+        let policy = open_doc_policy();
+        let slow = queued_client(&shard, 1);
+        let healthy = queued_client(&shard, 2);
+        let slow_rx = slow.outbound_rx.lock().unwrap().take().unwrap();
+        let healthy_rx = healthy.outbound_rx.lock().unwrap().take().unwrap();
+        while slow
+            .outbound_tx
+            .try_send(OutboundMessage::Text(Arc::from("filler")))
+            .is_ok()
+        {}
+        shard.broadcast_change(&doc_event(10), &change_payload(10), None, None, &policy);
+        assert_eq!(
+            slow.ended.get().map(|r| r.code),
+            Some(RESYNC_REQUIRED_CLOSE)
+        );
+        assert_eq!(shard.count(), 1);
+        // The writer frees the queue; 11 still does not reach it.
+        let drained = queued_seqs(&slow_rx);
+        assert!(drained.is_empty(), "{drained:?}");
+        shard.broadcast_change(&doc_event(11), &change_payload(11), None, None, &policy);
+        assert!(queued_seqs(&slow_rx).is_empty());
+        assert_eq!(queued_seqs(&healthy_rx), vec![10, 11]);
+    }
+
+    /// Bytes a WebSocket wrote, readable after it is gone.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Read for Written {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn read_messages(bytes: Vec<u8>) -> Vec<Message> {
+        let mut ws = WebSocket::from_raw_socket(std::io::Cursor::new(bytes), Role::Client, None);
+        std::iter::from_fn(|| ws.read().ok()).collect()
+    }
+
+    /// The close cannot go into a full queue. The writer sends the queued
+    /// frames, then the close.
+    #[test]
+    fn a_client_ended_with_a_full_queue_gets_its_frames_then_the_close() {
+        let shard = Shard::new();
+        let client = queued_client(&shard, 1);
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let mut queued = 0;
+        while client
+            .outbound_tx
+            .try_send(OutboundMessage::Text(Arc::from(format!("frame {queued}"))))
+            .is_ok()
+        {
+            queued += 1;
+        }
+        client.end(EndReason::RESYNC_REQUIRED);
+        let written = Written::default();
+        let mut ws = WebSocket::from_raw_socket(
+            Box::new(written.clone()) as Box<dyn WsStream>,
+            Role::Server,
+            None,
+        );
+        assert!(!drain_outbound(&mut ws, &rx, &client.ended));
+        let messages = read_messages(written.0.lock().unwrap().clone());
+        assert_eq!(messages.len(), queued + 1);
+        assert!(messages[..queued]
+            .iter()
+            .enumerate()
+            .all(|(i, m)| *m == Message::Text(format!("frame {i}"))));
+        match &messages[queued] {
+            Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), RESYNC_REQUIRED_CLOSE);
+                assert_eq!(frame.reason, "resync required");
+            }
+            other => panic!("expected the close, got {other:?}"),
+        }
+    }
+
+    /// The hub and the reader drop an ended client before its writer has
+    /// sent the queue. The writer still sends the frames, then the close.
+    #[test]
+    fn the_writer_sends_the_close_after_the_client_is_dropped() {
+        let shard = Shard::new();
+        let client = queued_client(&shard, 1);
+        let rx = client.outbound_rx.lock().unwrap().take().unwrap();
+        let mut queued = 0;
+        while client
+            .outbound_tx
+            .try_send(OutboundMessage::Text(Arc::from(format!("frame {queued}"))))
+            .is_ok()
+        {
+            queued += 1;
+        }
+        client.end(EndReason::RESYNC_REQUIRED);
+        let ended = Arc::clone(&client.ended);
+        shard.remove(1);
+        drop(client);
+        let written = Written::default();
+        let mut ws = WebSocket::from_raw_socket(
+            Box::new(written.clone()) as Box<dyn WsStream>,
+            Role::Server,
+            None,
+        );
+        write_until_finished(&mut ws, &rx, &ended);
+        let messages = read_messages(written.0.lock().unwrap().clone());
+        assert_eq!(messages.len(), queued + 1);
+        assert!(matches!(
+            &messages[queued],
+            Message::Close(Some(frame)) if u16::from(frame.code) == RESYNC_REQUIRED_CLOSE
+        ));
+    }
+
+    /// A shard queue with no room for a change ends every client in the
+    /// shard: none of them gets that change or a later one.
+    #[test]
+    fn a_full_shard_queue_ends_every_client_in_the_shard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// Holds the shard worker inside a policy check until released.
+        struct Gate {
+            entered: AtomicBool,
+            open: Mutex<()>,
+        }
+        impl pylon_policy::PolicyDataResolver for Gate {
+            fn entity_exists(&self, _: &str, _: &[(Vec<String>, serde_json::Value)]) -> bool {
+                self.entered.store(true, Ordering::SeqCst);
+                drop(self.open.lock().unwrap());
+                true
+            }
+        }
+        let manifest = Arc::new(pylon_kernel::AppManifest {
+            entities: vec![pylon_kernel::ManifestEntity {
+                name: "Doc".into(),
+                sync: true,
+                ..Default::default()
+            }],
+            policies: vec![pylon_kernel::ManifestPolicy {
+                name: "gated".into(),
+                entity: Some("Doc".into()),
+                allow_read: Some("exists(Gate where id == data.id)".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let policy = Arc::new(PolicyEngine::from_manifest(&manifest));
+        let gate = Arc::new(Gate {
+            entered: AtomicBool::new(false),
+            open: Mutex::new(()),
+        });
+        policy.set_resolver(gate.clone());
+        let hub = WsHub::new(
+            Arc::clone(&policy),
+            manifest.clone(),
+            manifest.auth.user.clone(),
+        );
+        // Signed-in users: an admin skips read policies.
+        let a = queued_client_as(&hub.shards[0], 0, AuthContext::user("a".into()));
+        let b = queued_client_as(
+            &hub.shards[0],
+            NUM_SHARDS as u64,
+            AuthContext::user("b".into()),
+        );
+        let a_rx = a.outbound_rx.lock().unwrap().take().unwrap();
+        let b_rx = b.outbound_rx.lock().unwrap().take().unwrap();
+
+        let held = gate.open.lock().unwrap();
+        hub.broadcast(&doc_event(1));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !gate.entered.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(gate.entered.load(Ordering::SeqCst));
+        // The worker holds 1. These fill shard 0's queue; the last one
+        // has no room.
+        let last = BROADCAST_QUEUE_DEPTH as u64 + 2;
+        for seq in 2..=last {
+            hub.broadcast(&doc_event(seq));
+        }
+        for client in [&a, &b] {
+            assert_eq!(
+                client.ended.get().map(|r| r.code),
+                Some(RESYNC_REQUIRED_CLOSE)
+            );
+        }
+        assert_eq!(hub.shards[0].count(), 0);
+        drop(held);
+        // The worker finishes the queue; nothing past 1 reaches them.
+        std::thread::sleep(Duration::from_millis(100));
+        for rx in [&a_rx, &b_rx] {
+            assert!(queued_seqs(rx).iter().all(|&seq| seq == 1));
+        }
+    }
+
+    /// A new socket's first frame says it is registered for changes, and
+    /// it comes before any change.
+    #[test]
+    fn a_new_client_gets_the_ready_frame_before_any_change() {
+        let shard = Shard::new();
+        let stream: Box<dyn WsStream> = Box::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let client = shard.add(
+            1,
             WebSocket::from_raw_socket(stream, Role::Server, None),
             AuthContext::admin(),
             None,
             Vec::new(),
-        )
+        );
+        shard.broadcast(&Arc::from(r#"{"seq":1}"#));
+        let rx = client.outbound_rx.lock().unwrap();
+        let rx = rx.as_ref().unwrap();
+        let texts: Vec<String> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(OutboundMessage::Text(text)) => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(texts, [SYNC_READY_ORDERED_FRAME, r#"{"seq":1}"#]);
     }
 
     #[test]
@@ -3684,12 +4122,33 @@ mod tests {
         let other = queued_client(&shard, 4);
         drop(disconnected.outbound_rx.lock().unwrap().take().unwrap());
         let text: Arc<str> = Arc::from("room update");
-        for _ in 0..PER_CLIENT_OUTBOUND_DEPTH {
-            full.outbound_tx
-                .try_send(OutboundMessage::Text(text.clone()))
-                .unwrap();
+        // The channel has one slot for the ready frame on top of the
+        // change budget; that slot is free once the frame is taken.
+        let filler: Arc<str> = Arc::from("filler");
+        let mut queued = 0;
+        while full
+            .outbound_tx
+            .try_send(OutboundMessage::Text(filler.clone()))
+            .is_ok()
+        {
+            queued += 1;
         }
+        assert_eq!(queued, PER_CLIENT_OUTBOUND_DEPTH + 1);
         shard.send_text_to_many(&[1, 2, 3, 999], &text);
+        {
+            let rx = full.outbound_rx.lock().unwrap();
+            let rx = rx.as_ref().unwrap();
+            for _ in 0..queued {
+                match rx.try_recv().unwrap() {
+                    OutboundMessage::Text(t) => assert!(Arc::ptr_eq(&t, &filler)),
+                    message => panic!("unexpected message: {message:?}"),
+                }
+            }
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "a full queue does not take the batch message"
+            );
+        }
         let rx = healthy.outbound_rx.lock().unwrap().take().unwrap();
         match rx.try_recv().unwrap() {
             OutboundMessage::Text(queued) => assert!(Arc::ptr_eq(&text, &queued)),
@@ -3797,7 +4256,7 @@ mod tests {
         fn hdr(name: &str, value: &str) -> crate::http_transport::Header {
             crate::http_transport::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
         }
-        let sessions = Arc::new(SessionStore::new());
+        let sessions = Arc::new(pylon_auth::SessionStore::new());
         let cookie_session = sessions.create("user-cookie".into());
         let bearer_session = sessions.create("user-bearer".into());
         let auth = AuthResolver {
@@ -4254,6 +4713,7 @@ mod tests {
                 Some(session.token.clone()),
                 Vec::new(),
             );
+            take_ready_frame(&client);
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
             hub.subscriptions.subscribe(0, "Doc", "private");
             assert!(hub.revalidate_all_clients().is_empty());
@@ -4915,7 +5375,7 @@ mod tests {
 
         let hub = make_test_hub();
         let auth = Arc::new(AuthResolver {
-            sessions: Arc::new(SessionStore::new()),
+            sessions: Arc::new(pylon_auth::SessionStore::new()),
             api_keys: Arc::new(pylon_auth::api_key::ApiKeyStore::new()),
             admin_token: None,
             jwt_secret: None,
@@ -4951,6 +5411,10 @@ mod tests {
         });
 
         let mut client_ws = WebSocket::from_raw_socket(client_tcp, Role::Client, None);
+        match client_ws.read().expect("read ready") {
+            Message::Text(text) => assert_eq!(text, SYNC_READY_ORDERED_FRAME),
+            other => panic!("expected the ready frame, got {other:?}"),
+        }
         client_ws
             .send(Message::Text(r#"{"type":"ping"}"#.into()))
             .expect("send ping");
@@ -4999,6 +5463,7 @@ mod tests {
                 None,
                 Vec::new(),
             );
+            take_ready_frame(&client);
             let rx = client.outbound_rx.lock().unwrap().take().unwrap();
             receivers.push(rx);
         }
@@ -5063,6 +5528,7 @@ mod tests {
             None,
             Vec::new(),
         );
+        take_ready_frame(&client);
         let rx = client.outbound_rx.lock().unwrap().take().unwrap();
         let policy = PolicyEngine::from_manifest(&pylon_kernel::AppManifest {
             entities: vec![pylon_kernel::ManifestEntity {

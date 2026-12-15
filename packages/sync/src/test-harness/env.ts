@@ -73,6 +73,14 @@ export interface CreateTestEnvOptions {
   reconnectDelay?: number;
   /** Passed through to the engine config (SyncEngineConfig). */
   autoReconcileIntervalMs?: number;
+  /** Passed through to the engine config. Default 0: no debounce. */
+  reconcileMinIntervalMs?: number;
+  /** Passed through to the engine config. */
+  liveCatchUpIntervalMs?: number;
+  /** Run the leader election. Default false: the engine leads at once. */
+  multiTab?: boolean;
+  /** A replica adapter. Without one the engine keeps nothing on disk. */
+  persistence?: import("../persistence").ReplicaPersistence;
 }
 
 export interface TestEnv {
@@ -124,7 +132,8 @@ export function createTestEnv(opts: CreateTestEnvOptions = {}): TestEnv {
   const engine = new SyncEngine({
     baseUrl: "http://test.invalid",
     appName,
-    persist: false,
+    persist: opts.persistence != null,
+    persistence: opts.persistence,
     storage,
     transport: opts.transport ?? "websocket",
     reconnectDelay: opts.reconnectDelay,
@@ -133,13 +142,13 @@ export function createTestEnv(opts: CreateTestEnvOptions = {}): TestEnv {
     // Tight timings so scenarios don't have to sleep seconds. The
     // engine's reconcile debounce is also relaxed so back-to-back
     // visibility-change triggers don't get coalesced away in tests.
-    reconcileMinIntervalMs: 0,
+    reconcileMinIntervalMs: opts.reconcileMinIntervalMs ?? 0,
+    liveCatchUpIntervalMs: opts.liveCatchUpIntervalMs,
     // Disable multi-tab coordination by default — each scenario is a
     // single isolated engine, and the broker's 400ms settle window
     // would add seconds of wait across the suite. Scenarios that need
-    // the multi-tab path opt in by creating two envs with a shared
-    // appName + multiTab:true.
-    multiTab: false,
+    // the multi-tab path opt in with `multiTab: true`.
+    multiTab: opts.multiTab ?? false,
   });
 
   let token: string | undefined;

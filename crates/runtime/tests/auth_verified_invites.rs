@@ -414,7 +414,9 @@ fn a_failed_membership_insert_leaves_the_invite_pending() {
         Some(&erin_tok),
         "",
     );
-    assert_eq!(status, 400);
+    // The schema needs a field the org store does not write: a server
+    // fault, not the caller's.
+    assert_eq!(status, 500);
 
     // The invite is still pending, so the user can accept it once the
     // cause is fixed.

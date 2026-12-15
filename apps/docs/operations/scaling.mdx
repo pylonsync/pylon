@@ -78,6 +78,17 @@ bounded replay ring for WebSocket reconnects.
   into the JSON envelope, so a single pubsub channel handles every
   payload shape.
 
+Change events cross the bus with `encrypted()` fields sealed, as they are
+in the change log. The Postgres bus keeps envelopes in
+`_pylon_cluster_outbox` and the relay bus keeps them in Durable Object
+storage, so neither holds plaintext. The receiving machine decrypts an
+event before it logs or delivers it, and drops an event that none of its
+keys decrypt. Give every machine the same `PYLON_ENCRYPTION_KEY` and
+`PYLON_ENCRYPTION_PREVIOUS_KEYS`.
+
+During a rolling deploy, a machine on an earlier release ignores sealed
+events and reads those changes from the shared change log on its next pull.
+
 ## Shared sync state
 
 Postgres provides one global sequence for all changes. It also stores
@@ -88,6 +99,17 @@ The cluster bus mirrors a peer event into each process's local ring.
 As a result, a write on machine A is available from
 `/api/sync/pull?since=N` on machine B. If the local ring does not cover
 the requested range, the pull reads the shared Postgres change log.
+
+When that read fails and no events are ready to return, the pull answers
+503 and the client retries with the same cursor:
+
+| Code | Cause |
+| --- | --- |
+| `SYNC_LOG_UNAVAILABLE` | The database query failed or timed out. |
+| `CHANGE_LOG_UNREADABLE` | A logged event is malformed, or no configured key decrypts it. |
+
+When some events are ready, the pull returns them with `has_more: true`,
+and the next pull reads from there.
 
 The client-side `reconcile()` pass remains a safety check. On reconnect
 or a visibility change, it compares the local replica with the
@@ -199,6 +221,11 @@ while more than one machine serves the project.
 
 SQLite projects stay on one application machine. Switch the project to
 Postgres before you request replicas.
+
+Browsers connect to the sync relay only when it can run the app's read
+rules. A synced entity with an `exists(...)` read rule, a read rule on an
+`encrypted()` field, or a `syncScope` keeps clients on the machines' own
+WebSockets. See [Sync relay limits](/operations/sync-relay#limits).
 
 ## Backend choice
 

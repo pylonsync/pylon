@@ -16,6 +16,32 @@ use pylon_kernel::*;
 use pylon_router::merge::{find_user_referencing_fields, transfer_user_ownership};
 use serde_json::json;
 
+/// Records the events a merge broadcasts.
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<pylon_sync::ChangeEvent>>);
+
+impl pylon_router::ChangeNotifier for Events {
+    fn notify(&self, event: &pylon_sync::ChangeEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+    fn notify_presence(&self, _json: &str) {}
+}
+
+/// Run the merge with a fresh change log; returns the broadcast events too.
+fn merge(
+    store: &dyn DataStore,
+    from: &str,
+    to: &str,
+) -> (
+    pylon_router::merge::MergeResult,
+    Vec<pylon_sync::ChangeEvent>,
+) {
+    let change_log = pylon_sync::ChangeLog::new();
+    let events = Events::default();
+    let result = transfer_user_ownership(store, &change_log, &events, from, to, "User");
+    (result, events.0.into_inner().unwrap())
+}
+
 fn field(name: &str, ty: &str) -> ManifestField {
     ManifestField {
         name: name.into(),
@@ -125,8 +151,22 @@ fn transfer_moves_rows_across_entities_and_skips_decoys() {
         .insert("Doc", &json!({ "ownerId": &guest_id }))
         .unwrap();
 
-    let result = transfer_user_ownership(store, store.manifest(), &guest_id, &real_id, "User");
+    let (result, events) = merge(store, &guest_id, &real_id);
     assert_eq!(result.rows_updated, 3, "2 carts + 1 order should move");
+    // Every moved row reaches the change log and live subscribers, with
+    // the old owner as `prev_data`, so the guest's devices drop it.
+    assert_eq!(events.len(), 3, "{events:?}");
+    for event in &events {
+        assert_eq!(event.kind, pylon_sync::ChangeKind::Update);
+        assert!(event.seq > 0, "a logged event has a number");
+        let field = if event.entity == "Order" {
+            "buyerId"
+        } else {
+            "userId"
+        };
+        assert_eq!(event.data.as_ref().unwrap()[field], json!(real_id));
+        assert_eq!(event.prev_data.as_ref().unwrap()[field], json!(guest_id));
+    }
     // Touched entries are sorted by manifest order: Cart, Order.
     assert_eq!(
         result.touched,
@@ -165,7 +205,7 @@ fn self_merge_is_a_noop() {
     store
         .insert("Cart", &json!({ "userId": &id, "note": "n" }))
         .unwrap();
-    let result = transfer_user_ownership(store, store.manifest(), &id, &id, "User");
+    let (result, _) = merge(store, &id, &id);
     assert_eq!(result.rows_updated, 0);
     assert!(result.touched.is_empty());
 }
@@ -175,7 +215,7 @@ fn empty_merge_returns_no_touched_entries() {
     let runtime = pylon_runtime::Runtime::in_memory(merge_manifest()).unwrap();
     let store: &dyn DataStore = &runtime;
     // Guest has no rows anywhere.
-    let result = transfer_user_ownership(store, store.manifest(), "ghost-guest", "real-id", "User");
+    let (result, _) = merge(store, "ghost-guest", "real-id");
     assert_eq!(result.rows_updated, 0);
     assert!(result.touched.is_empty());
     assert_eq!(result.entities_csv(), "");
@@ -200,7 +240,7 @@ fn entities_csv_format() {
     store
         .insert("Order", &json!({ "buyerId": &guest, "amount": 5 }))
         .unwrap();
-    let result = transfer_user_ownership(store, store.manifest(), &guest, &real, "User");
+    let (result, _) = merge(store, &guest, &real);
     assert_eq!(result.entities_csv(), "Cart.userId:2,Order.buyerId:1");
 }
 

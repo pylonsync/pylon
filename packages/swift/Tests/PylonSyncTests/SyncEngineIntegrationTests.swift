@@ -222,6 +222,8 @@ final class SyncEngineIntegrationTests: XCTestCase {
         )
         let engine = await SyncEngine(config: SyncEngineConfig(baseURL: URL(string: "http://test.invalid")!, transport: .poll), client: client)
         transport.setHandler { [server] req in try await server.handle(req) }
+        // The live frame comes from a connection that keeps the order.
+        await engine.assumeOrderedConnection()
         await engine.pull()
         let boot = await engine.currentCursor()
         XCTAssertEqual(boot.last_seq, 1)
@@ -252,6 +254,107 @@ final class SyncEngineIntegrationTests: XCTestCase {
         XCTAssertEqual(store.get("Todo", id: "t20")?["title"]?.stringValue, "newer-live")
         let cursor = await engine.currentCursor()
         XCTAssertEqual(cursor.last_seq, 10_000, "replayed live frame advances the cursor")
+    }
+
+    // FAILED PULL, THEN A LIVE FRAME (parity with the TS engine's
+    // `catchUpRequired`). The pull fails (a 503 for an event the server
+    // cannot read, say). A live frame for the newest write used to apply
+    // and move the cursor past the events the pull never delivered.
+    func testALiveFrameAfterAFailedPullDoesNotMoveTheCursorPastTheGap() async throws {
+        let server = FakeServer()
+        await server.seedChange(ChangeEvent(seq: 1, entity: "Todo", row_id: "t0", kind: .insert, data: ["title": "anchor"]))
+        let transport = MockTransport()
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: transport
+        )
+        let engine = await SyncEngine(
+            config: SyncEngineConfig(
+                baseURL: URL(string: "http://test.invalid")!, transport: .poll, reconnectBaseDelay: 60),
+            client: client)
+        transport.setHandler { [server] req in try await server.handle(req) }
+        await engine.pull()
+
+        await server.seedChange(ChangeEvent(seq: 2, entity: "Todo", row_id: "t2", kind: .insert, data: ["title": "gap"]))
+        await server.seedChange(ChangeEvent(seq: 3, entity: "Todo", row_id: "t3", kind: .insert, data: ["title": "live"]))
+        transport.setHandler { req in
+            if req.url?.path == "/api/sync/pull" {
+                let body = #"{"error":{"code":"CHANGE_LOG_UNREADABLE","message":"retry"}}"#
+                return (503, Data(body.utf8))
+            }
+            return (404, Data("{}".utf8))
+        }
+        await engine.pull()
+        await engine.handleTextFrame(
+            #"{"type":"change","seq":3,"entity":"Todo","row_id":"t3","kind":"insert","data":{"id":"t3","title":"live"}}"#)
+
+        transport.setHandler { [server] req in try await server.handle(req) }
+        await engine.pull()
+        let store = await engine.store
+        XCTAssertNotNil(store.get("Todo", id: "t2"), "the event the failed pull missed")
+        XCTAssertNotNil(store.get("Todo", id: "t3"))
+        let cursor = await engine.currentCursor()
+        XCTAssertEqual(cursor.last_seq, 3)
+    }
+
+    private final class PullGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private var open = false
+        func arrive() -> Int { lock.lock(); defer { lock.unlock() }; calls += 1; return calls }
+        var arrived: Int { lock.lock(); defer { lock.unlock() }; return calls }
+        func release() { lock.lock(); open = true; lock.unlock() }
+        func wait() async {
+            while !{ lock.lock(); defer { lock.unlock() }; return open }() {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+        }
+    }
+
+    // An older pull that lands after a newer pull failed does not lift the
+    // newer pull's fence: a live frame then would still move the cursor
+    // past the events the failed pull did not deliver.
+    func testAnOlderPullLandingAfterAFailedOneKeepsTheFence() async throws {
+        let server = FakeServer()
+        await server.seedChange(ChangeEvent(seq: 1, entity: "Todo", row_id: "t0", kind: .insert, data: ["title": "anchor"]))
+        let transport = MockTransport()
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: transport
+        )
+        let engine = await SyncEngine(
+            config: SyncEngineConfig(
+                baseURL: URL(string: "http://test.invalid")!, transport: .poll, reconnectBaseDelay: 60),
+            client: client)
+        transport.setHandler { [server] req in try await server.handle(req) }
+        await engine.pull()
+
+        let gate = PullGate()
+        transport.setHandler { req in
+            guard req.url?.path == "/api/sync/pull" else { return (404, Data("{}".utf8)) }
+            if gate.arrive() == 1 {
+                // The older pull: held, then an empty success.
+                await gate.wait()
+                return (200, Data(#"{"changes":[],"cursor":{"last_seq":1},"has_more":false}"#.utf8))
+            }
+            return (503, Data(#"{"error":{"code":"SYNC_LOG_UNAVAILABLE","message":"retry"}}"#.utf8))
+        }
+        let older = Task { await engine.pull() }
+        while gate.arrived < 1 { try await Task.sleep(nanoseconds: 2_000_000) }
+        await engine.pull()
+        gate.release()
+        await older.value
+
+        await server.seedChange(ChangeEvent(seq: 2, entity: "Todo", row_id: "t2", kind: .insert, data: ["title": "gap"]))
+        await server.seedChange(ChangeEvent(seq: 3, entity: "Todo", row_id: "t3", kind: .insert, data: ["title": "live"]))
+        await engine.handleTextFrame(
+            #"{"type":"change","seq":3,"entity":"Todo","row_id":"t3","kind":"insert","data":{"id":"t3","title":"live"}}"#)
+        transport.setHandler { [server] req in try await server.handle(req) }
+        await engine.pull()
+        let store = await engine.store
+        XCTAssertNotNil(store.get("Todo", id: "t2"), "the event behind the fence")
     }
 }
 

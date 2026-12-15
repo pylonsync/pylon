@@ -535,6 +535,9 @@ fn print_usage() {
     println!("  migrate create <name>     Create a new migration file");
     println!("  migrate list              List all migrations");
     println!("  migrate status            Show migration state");
+    println!(
+        "  migrate change-log        Move a Postgres database to this version's change numbering"
+    );
     println!();
     println!("  codegen                   Generate manifest from TypeScript");
     println!("  codegen client            Generate typed client SDK");

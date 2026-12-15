@@ -26,6 +26,7 @@ function noopHost(): TransportHost {
     onChangeEvent: () => {},
     onJsonMessage: () => {},
     onBinaryFrame: () => {},
+    onMalformedFrame: () => {},
     onConnected: () => {},
     onDisconnected: () => {},
     setStatus: () => {},

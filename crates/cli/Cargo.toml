@@ -25,6 +25,8 @@ pylon-migrate = { path = "../migrate", version = "0.22.89" }  # x-release-please
 pylon-policy = { path = "../policy", version = "0.22.89" }  # x-release-please-version
 pylon-auth = { path = "../auth", version = "0.22.89" }  # x-release-please-version
 rusqlite = { workspace = true }
+# `pylon migrate change-log` reads the change-log tables directly.
+postgres = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }

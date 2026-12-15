@@ -3,36 +3,22 @@
 use std::sync::Arc;
 
 use pylon_policy::PolicyEngine;
-use pylon_sync::{ChangeKind, ChangeLog};
+use pylon_sync::{ChangeEvent, ChangeKind, ChangeLog};
 
 use crate::Runtime;
 
-/// Build the boot-time change log: seq provider + persistent on-disk
-/// store + per-entity seed. This is the exact wiring `start_server`
-/// uses; it's a standalone function so the lifecycle test harness
-/// (`crate::lifecycle_scenario`) drives the real code path rather than
-/// a reimplementation. Every restart/reload correctness P0 (the
-/// reentrant-write_conn deadlock, the per-database seed gate that hid
-/// new entities, the hydrate-from-disk path) lives somewhere in here,
-/// so a test that reimplemented the wiring would test the wrong thing.
+/// Build the boot-time change log: the durable head and log tables, the
+/// in-memory ring filled from them, and one insert event for every row of
+/// an entity the log has never seen. This is the exact wiring
+/// `start_server` uses; it's a standalone function so the lifecycle test
+/// harness (`crate::lifecycle_scenario`) drives the real code path rather
+/// than a reimplementation.
 ///
-/// Returns an `Arc<ChangeLog>` ready to hand to the WS hub + routes.
-pub(crate) fn build_persistent_change_log(runtime: &Arc<Runtime>) -> Arc<ChangeLog> {
-    // Postgres backends: wire a global SEQUENCE-backed seq provider so
-    // every instance writing to the same database shares one
-    // monotonically-increasing seq space. Without this, instance A and
-    // instance B can independently mint seq=N for different events;
-    // a client connected to one and pulling from the other drops
-    // events as "duplicate seq" (codex P1).
-    //
-    // SQLite backends: wire a _pylon_change_seq-row-backed provider so
-    // seqs persist across process restarts. Without this, every deploy
-    // resets the in-memory seq counter to 0 + seeds to ~entity_count;
-    // any cached client cursor ahead of the new seed range fires a
-    // permanent 410 RESYNC_REQUIRED → reset → re-pull (visible churn
-    // on every deploy). Persisted seqs are strictly monotonic across
-    // boots so the 410 path only ever fires under genuine retention
-    // eviction.
+/// Fails when the change-log tables cannot be created: every write logs
+/// its changes in its own transaction and would fail too.
+pub(crate) fn build_persistent_change_log(
+    runtime: &Arc<Runtime>,
+) -> Result<Arc<ChangeLog>, String> {
     // PYLON_CHANGE_LOG_MEMORY_MB: the byte budget for change events held
     // in memory (pylon_sync::DEFAULT_MAX_BYTES when unset). Set before the
     // store attaches, so the events loaded at start fit it too.
@@ -61,239 +47,168 @@ pub(crate) fn build_persistent_change_log(runtime: &Arc<Runtime>) -> Arc<ChangeL
             dependency_sources.contains(entity)
                 || visibility.update_can_change_visibility(entity, pre, post)
         }));
-    if runtime.is_postgres() {
-        if let Err(e) = runtime.bootstrap_global_change_seq() {
-            tracing::warn!(
-                "[change_log] failed to bootstrap PG SEQUENCE; falling back to per-instance seq: {}",
-                e.message
-            );
-        } else {
-            let rt_for_provider = Arc::clone(runtime);
-            let initial = runtime.current_global_change_seq().unwrap_or(0);
-            let local_fallback = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial));
-            let local_for_provider = std::sync::Arc::clone(&local_fallback);
-            let provider: pylon_sync::SeqProvider = std::sync::Arc::new(move |n| {
-                // Try Postgres first; on transient failure fall back
-                // to a local atomic incremented from the last known PG
-                // value. Single-instance behavior under outage; the
-                // next successful PG call resyncs via the max() guard
-                // inside ChangeLog::append.
-                rt_for_provider
-                    .next_global_change_seqs(n)
-                    .unwrap_or_else(|| {
-                        let first = local_for_provider
-                            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        (first..first + n as u64).collect()
-                    })
-            });
-            change_log_builder = change_log_builder
-                .with_seq(provider)
-                .with_initial_seq(initial);
-            tracing::info!(
-                "[change_log] using PG SEQUENCE pylon_change_seq (initial seq = {initial})"
-            );
-        }
-    } else if !runtime.is_in_memory() {
-        // File-backed SQLite: persist a high-water mark on disk via a
-        // background thread so seqs stay monotonic across process
-        // restarts (no 410 RESYNC_REQUIRED storm on redeploy).
-        //
-        // Persistence MUST stay off the hot path: persisting INLINE inside
-        // the SeqProvider closure — which the mutation pipeline calls while
-        // holding write_conn — recursively acquires write_conn and deadlocks
-        // every mutation. So an in-memory atomic issues seqs from a reserved
-        // chunk, and a bg thread writes the next chunk's high-water
-        // mark to disk before that chunk gets used. The bg thread has
-        // its own write_conn lock acquisition, queued behind any
-        // active mutation tx — no recursive lock, no deadlock.
-        // See crates/runtime/src/seq_allocator.rs for the full design.
-        if let Err(e) = runtime.bootstrap_sqlite_change_seq() {
-            tracing::warn!(
-                "[change_log] failed to bootstrap SQLite _pylon_change_seq; falling back to per-instance seq: {}",
-                e.message
-            );
-        } else {
-            match crate::seq_allocator::SqliteSeqAllocator::new(Arc::clone(runtime)) {
-                Some(allocator) => {
-                    let allocator = std::sync::Arc::new(allocator);
-                    // Seed the change-log snapshot cursor to the allocator's
-                    // FLOOR (the value its first `next()` issues one above),
-                    // NOT the persisted `_pylon_change_seq` value — that was
-                    // already bumped by `+chunk_size` when the allocator
-                    // reserved its first chunk inside `new()`. Using the
-                    // post-reservation value seeds the cursor a full chunk
-                    // (1000) above the seqs we actually issue (1, 2, 3, …), so
-                    // every delta in the first chunk lands below the client's
-                    // cursor and gets dropped as "already seen" — live queries
-                    // silently never update on SQLite (`pylon dev`) until 1000+
-                    // writes. (Postgres reads `initial` before wiring, so it's
-                    // unaffected.)
-                    let initial = allocator.floor_seq();
-                    let alloc_for_provider = std::sync::Arc::clone(&allocator);
-                    let provider: pylon_sync::SeqProvider = std::sync::Arc::new(move |n| {
-                        (0..n).map(|_| alloc_for_provider.next()).collect()
-                    });
-                    change_log_builder = change_log_builder
-                        .with_seq(provider)
-                        .with_initial_seq(initial);
-                    // Hold the allocator past this scope so the bg
-                    // thread isn't dropped immediately. The closure
-                    // holds its own Arc to the allocator; this binding
-                    // keeps the bg thread alive for the runtime's
-                    // lifetime by escaping into the ChangeLog's seq
-                    // provider field.
-                    std::mem::forget(allocator);
-                    tracing::info!(
-                        "[change_log] using SQLite _pylon_change_seq (initial reservation past = {initial})"
-                    );
-                }
-                None => {
-                    tracing::warn!(
-                        "[change_log] failed to initialize SqliteSeqAllocator; falling back to per-instance seq"
-                    );
-                }
-            }
-        }
-    }
 
-    // Attach the SQLite-backed persistent change log so deltas
-    // survive restarts. Without this, the in-memory ring buffer
-    // resets on every process boot; clients with a persisted
-    // cursor get a `ResyncRequired` and lose any events that
-    // landed post-restart but pre-reconnect.
-    //
-    // Bootstrap is idempotent (CREATE TABLE IF NOT EXISTS). The
-    // hydrate-from-disk inside `with_store` seeds the in-memory
-    // ring with the most recent `capacity` events ordered ASC, so
-    // post-boot pulls cover the same window the previous process
-    // was serving.
-    let mut change_log_persistent = false;
-    enum PersistedBackend {
-        None,
-        Sqlite,
-        Postgres,
-    }
-    let mut persisted_backend = PersistedBackend::None;
-    if runtime.is_postgres() {
-        // Pg deployment: persistence lives in `pylon_change_log`.
-        // Without this, every rolling deploy silently desyncs every
-        // connected client (the cluster-path equivalent of the SQLite
-        // high-water-mark persistence above).
-        if let Err(e) = runtime.bootstrap_pg_change_log() {
-            tracing::warn!(
-                "[change_log] failed to bootstrap pylon_change_log; PG persistent log disabled: {}",
-                e.message
-            );
+    // Write transactions number their events from the head row and insert
+    // the log rows before COMMIT (see `pylon_storage::change_log`). The
+    // ring starts at the head, so the first event after boot is above any
+    // cursor a client holds.
+    let head = runtime
+        .bootstrap_change_log()
+        .map_err(|e| format!("cannot create the change log: {}", e.message))?;
+    change_log_builder = change_log_builder
+        .with_initial_seq(head.seq)
+        .with_gap_floor(head.gap_floor);
+    tracing::info!(
+        seq = head.seq,
+        gap_floor = head.gap_floor,
+        "[change_log] durable head ready"
+    );
+
+    // Fill the ring from the durable log and read from it when a client is
+    // behind the ring. An in-memory database restarts empty, so it keeps
+    // the ring only and its per-boot epoch.
+    let persisted = !runtime.is_in_memory();
+    if persisted {
+        let store: Arc<dyn pylon_sync::ChangeLogStore> = if runtime.is_postgres() {
+            Arc::new(crate::change_log_store::PgChangeLogStore::new(Arc::clone(
+                runtime,
+            )))
         } else {
-            use pylon_sync::ChangeLogStore as _;
-            let store = std::sync::Arc::new(crate::change_log_store::PgChangeLogStore::new(
+            Arc::new(crate::change_log_store::SqliteChangeLogStore::new(
                 Arc::clone(runtime),
-            ));
-            let hydrated_any = !store.load_recent(1, usize::MAX).is_empty();
-            change_log_builder = change_log_builder.with_store(store);
-            change_log_persistent = true;
-            persisted_backend = PersistedBackend::Postgres;
-            if hydrated_any {
-                tracing::info!("[change_log] hydrated in-memory ring from pylon_change_log (PG)");
-            } else {
-                tracing::info!("[change_log] using PG pylon_change_log (empty on first boot)");
-            }
-        }
-    } else if !runtime.is_in_memory() {
-        if let Err(e) = runtime.bootstrap_sqlite_change_log() {
-            tracing::warn!(
-                "[change_log] failed to bootstrap _pylon_change_log; persistent log disabled: {}",
-                e.message
-            );
-        } else {
-            use pylon_sync::ChangeLogStore as _;
-            let store = std::sync::Arc::new(crate::change_log_store::SqliteChangeLogStore::new(
-                Arc::clone(runtime),
-            ));
-            let hydrated_any = !store.load_recent(1, usize::MAX).is_empty();
-            change_log_builder = change_log_builder.with_store(store);
-            change_log_persistent = true;
-            persisted_backend = PersistedBackend::Sqlite;
-            if hydrated_any {
-                tracing::info!("[change_log] hydrated in-memory ring from _pylon_change_log");
-            } else {
-                tracing::info!("[change_log] using SQLite _pylon_change_log (empty on first boot)");
-            }
-        }
+            ))
+        };
+        change_log_builder = change_log_builder.with_store(store);
     }
 
     // Durable Object sync relay (docs.pylonsync.com/operations/sync-relay):
     // when PYLON_SYNC_RELAY_URL + _SECRET are set, every
     // locally-committed event also ships to the relay. Dual-write —
     // the machine's own WS/SSE fan-out is untouched.
-    {
-        let manifest = runtime.manifest();
-        if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&manifest.name) {
-            // `app` inside the signed manifest binds this policy payload
-            // to its target app so a captured manifest push can't be
-            // replayed to another app's DO to swap its policies.
-            let manifest_json = serde_json::json!({
-                "app": &cfg.app,
-                "manifest": &*manifest,
-                "auth_user": &manifest.auth.user,
-            })
-            .to_string();
-            let sink = crate::sync_relay::SyncRelaySink::start(cfg, manifest_json);
-            change_log_builder = change_log_builder.with_sink(sink);
-        }
+    let mut shipping = None;
+    if let Some(cfg) = crate::sync_relay::RelayConfig::from_env(&runtime.manifest().name) {
+        let sink: Arc<dyn pylon_sync::ChangeLogSink> = match start_relay(runtime, cfg) {
+            RelayStart::Shipping(sink) => {
+                shipping = Some(Arc::clone(&sink));
+                sink
+            }
+            RelayStart::Disabled(disabler) => disabler,
+        };
+        change_log_builder = change_log_builder.with_sink(sink);
     }
 
     let change_log = Arc::new(change_log_builder);
+    if let Some(sink) = shipping {
+        sink.attach_log(change_log.log_epoch(), change_log.current_seq());
+    }
 
-    // Seed the change log with one synthetic insert per extant row so that
-    // a pull from seq=0 after a restart reconstructs current state. The
-    // change log is in-memory — restarting the process without this would
-    // leave SQLite rows unreachable via /api/sync/pull (clients would
-    // pull nothing and see an empty replica). Seqs here are fresh; clients
-    // whose cursors are ahead of `self.seq` get a 410 and full resync,
-    // which then hits this seeded log and gets every current row back.
-    //
-    // PER-ENTITY gating when persistence is on: skip seeding for
-    // entities whose rows are already covered by events in
-    // `_pylon_change_log`, but DO seed entities that are absent from
-    // the persisted log (e.g. a new entity added to the manifest
-    // after the previous boot, a table restored from a snapshot,
-    // an entity migrated in via out-of-band SQL). A binary
-    // had-any-persisted-event gate would silently make new
-    // entities invisible to /api/sync/pull until the next write.
+    // One insert event per row of every entity the log has never seen, so
+    // a pull from 0 reconstructs current state: a new entity in the
+    // manifest, a table restored from a snapshot, rows added by
+    // out-of-band SQL, or an in-memory database. Each entity is listed and
+    // logged in one transaction.
     for entity in runtime.manifest().entities.iter() {
-        let already_seeded = match persisted_backend {
-            PersistedBackend::Sqlite => runtime.sqlite_change_log_has_entity(&entity.name),
-            PersistedBackend::Postgres => runtime.pg_change_log_has_entity(&entity.name),
-            PersistedBackend::None => false,
-        };
-        let _ = change_log_persistent;
-        if already_seeded {
+        if !runtime.logs_entity(&entity.name) {
             continue;
         }
-        match runtime.list(&entity.name) {
-            Ok(rows) => {
-                for row in rows {
-                    if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                        change_log.append(&entity.name, id, ChangeKind::Insert, Some(row.clone()));
-                    }
-                }
-            }
-            Err(_) => {
-                // Entity table may not exist yet on first boot — skip.
-            }
+        let seen = persisted
+            && if runtime.is_postgres() {
+                runtime.pg_change_log_has_entity(&entity.name)
+            } else {
+                runtime.sqlite_change_log_has_entity(&entity.name)
+            };
+        if seen {
+            continue;
+        }
+        if let Err(e) = seed_entity(runtime.as_ref(), &change_log, &entity.name) {
+            // The table may not exist yet on first boot.
+            tracing::debug!(entity = %entity.name, "[change_log] no seed: {}", e.message);
         }
     }
 
-    change_log
+    Ok(change_log)
+}
+
+enum RelayStart {
+    Shipping(Arc<crate::sync_relay::SyncRelaySink>),
+    Disabled(Arc<crate::sync_relay::RelayDisabler>),
+}
+
+/// Start shipping committed events to the sync relay. `Disabled` when the
+/// relay cannot filter this app's changes as the server does (it would
+/// deliver a different set of changes, or grant access through a negated
+/// rule it cannot resolve): no event goes to the relay, the relay is told
+/// to close its client sockets, `/api/sync/relay-token` answers 404, and
+/// clients sync over the server's own WebSocket.
+fn start_relay(runtime: &Arc<Runtime>, cfg: crate::sync_relay::RelayConfig) -> RelayStart {
+    let manifest = runtime.manifest();
+    let limits = pylon_router::relay_limits(manifest, &PolicyEngine::from_manifest(manifest));
+    if !limits.is_empty() {
+        tracing::warn!(
+            "[sync-relay] not used: the relay cannot filter this app's changes as the \
+             server does: {}. Clients sync over this server's WebSocket. See \
+             https://docs.pylonsync.com/operations/sync-relay",
+            limits.join("; ")
+        );
+        return RelayStart::Disabled(Arc::new(crate::sync_relay::RelayDisabler::start(
+            cfg, limits,
+        )));
+    }
+    // `app` inside the signed manifest binds this policy payload to its
+    // target app so a captured manifest push can't be replayed to another
+    // app's DO to swap its policies.
+    let manifest_json = serde_json::json!({
+        "app": &cfg.app,
+        "manifest": manifest,
+        "auth_user": &manifest.auth.user,
+    })
+    .to_string();
+    // The relay stores the events it receives: encrypted fields go
+    // sealed. They are server-only, so no subscriber gets them.
+    let sealer = Arc::clone(runtime);
+    RelayStart::Shipping(crate::sync_relay::SyncRelaySink::start(
+        cfg,
+        manifest_json,
+        move |event| sealer.seal_event(event),
+    ))
+}
+
+/// Log an insert event for every row of `entity` and publish them.
+fn seed_entity(
+    runtime: &Runtime,
+    change_log: &ChangeLog,
+    entity: &str,
+) -> Result<(), pylon_http::DataError> {
+    use pylon_http::DataStore as _;
+    let mut events = Vec::new();
+    runtime.in_transaction(&mut |tx| {
+        events = tx
+            .list(entity)?
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?.to_string();
+                Some(ChangeEvent {
+                    seq: 0,
+                    entity: entity.to_string(),
+                    row_id: id,
+                    kind: ChangeKind::Insert,
+                    data: Some(row),
+                    prev_data: None,
+                    timestamp: String::new(),
+                })
+            })
+            .collect();
+        change_log.prepare(&mut events);
+        tx.log_changes(&mut events)
+    })?;
+    change_log.publish(events);
+    Ok(())
 }
 
 #[cfg(test)]
 mod change_log_wiring_tests {
     use super::build_persistent_change_log;
     use crate::Runtime;
-    use pylon_sync::ChangeKind;
     use std::sync::Arc;
 
     fn minimal_manifest() -> pylon_kernel::AppManifest {
@@ -343,40 +258,33 @@ mod change_log_wiring_tests {
         }
     }
 
-    /// The end-to-end regression the SQLite seq-floor bug needed and didn't
-    /// have. It exercises the REAL `serve()` wiring — `build_persistent_change_log`
-    /// — not a hand-rolled copy, so reverting `server.rs` back to seeding the
-    /// snapshot cursor from the post-reservation `_pylon_change_seq` value trips
-    /// it. Invariant: a freshly-connecting client adopts `current_seq()` as its
-    /// cursor on the first pull; the next write MUST land ABOVE that cursor, or
-    /// every live-query delta in the first reservation chunk (1000 writes) is
-    /// silently dropped as "already seen" — the bug that made realtime never
-    /// update on `pylon dev` and on SQLite-backed Pylon Cloud apps.
+    /// Through the real boot wiring (`build_persistent_change_log`), a
+    /// write after boot gets a number above `current_seq()`, the cursor a
+    /// client adopts from its first snapshot pull. At or below it, the
+    /// client drops the delta as already seen and its live queries never
+    /// update.
     #[test]
     fn sqlite_change_log_first_delta_lands_above_the_client_snapshot_cursor() {
-        let tmp = std::env::temp_dir().join("pylon-changelog-wiring.sqlite");
-        let _ = std::fs::remove_file(&tmp);
-        let rt = Arc::new(Runtime::open(tmp.to_str().unwrap(), minimal_manifest()).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changelog-wiring.sqlite");
+        let rt = Arc::new(Runtime::open(path.to_str().unwrap(), minimal_manifest()).unwrap());
+        let change_log = build_persistent_change_log(&rt).unwrap();
 
-        // Wire the change log exactly as the server does at boot.
-        let change_log = build_persistent_change_log(&rt);
-
-        // The cursor a client adopts from its initial snapshot pull.
         let snapshot_cursor = change_log.current_seq();
-        let first_seq = change_log.append(
-            "T",
-            "row-1",
-            ChangeKind::Insert,
-            Some(serde_json::json!({ "x": 1 })),
-        );
+        let (_, events) = pylon_router::write_logged(
+            rt.as_ref(),
+            &change_log,
+            |tx| -> Result<_, pylon_http::DataError> {
+                tx.insert("T", &serde_json::json!({ "x": "1" }))
+            },
+        )
+        .unwrap();
 
         assert!(
-            first_seq > snapshot_cursor,
-            "first SQLite change-log delta seq ({first_seq}) must be ABOVE the client \
-             snapshot cursor ({snapshot_cursor}); below it, live-query deltas in the \
-             first reservation chunk are dropped and realtime silently never updates"
+            events[0].seq > snapshot_cursor,
+            "the first delta ({}) must be above the snapshot cursor ({snapshot_cursor})",
+            events[0].seq
         );
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -611,5 +519,38 @@ mod pg_cluster_bus_url_tests {
             !err.contains("secret"),
             "error must redact credentials: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay for an app whose read rule reads an encrypted field does
+    /// not start: the relay would compare ciphertext.
+    #[test]
+    fn a_relay_that_cannot_filter_the_app_is_not_used() {
+        let manifest: pylon_kernel::AppManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1, "name": "relay-refused", "version": "1",
+            "entities": [{
+                "name": "Note",
+                "fields": [{ "name": "ownerId", "type": "string", "optional": false,
+                             "unique": false, "encrypted": true, "serverOnly": true }],
+                "indexes": []
+            }],
+            "routes": [], "queries": [], "actions": [],
+            "policies": [{ "name": "own", "entity": "Note", "allow": "data.ownerId == auth.userId" }]
+        }))
+        .unwrap();
+        let runtime = Arc::new(Runtime::in_memory(manifest).unwrap());
+        let cfg = crate::sync_relay::RelayConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            secret: "s".into(),
+            app: "relay-refused".into(),
+        };
+        assert!(matches!(
+            start_relay(&runtime, cfg),
+            RelayStart::Disabled(_)
+        ));
     }
 }

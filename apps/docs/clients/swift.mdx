@@ -70,7 +70,8 @@ await engine.start()
 
 // 3. Optimistic mutations — local store updates immediately. The call returns
 //    when the server applies the write (or queues it while offline) and throws
-//    MutationRejectedError, after rolling back, when the server refuses it.
+//    MutationRejectedError, after removing the write from the row, when the
+//    server refuses it.
 _ = try await engine.insert("Todo", ["title": "ship it", "done": false])
 
 // 4. React to local-store changes
@@ -348,27 +349,66 @@ Run on every manifest change. Add to your build script.
 
 `SQLitePersistence` mirrors the IndexedDB schema used by the web client:
 
-- `rows(entity, row_id, data)` — entity rows
+- `rows(entity, row_id, data)` — the server's version of each row. Writes not yet on the server are not saved here; on start, the engine applies the queued writes over these rows again.
 - `cursors(key, last_seq)` — sync cursor
 - `mutations(id, payload)` — offline write queue
 
 WAL mode for concurrent reads while writes happen. All access serialized through a `DispatchQueue` so async callers don't hold a sync lock across `await`.
 
-## Background sessions
+The write queue saves changes as deltas (`IncrementalMutationQueuePersistence.saveChanges`): an entry this build cannot decode stays in the table. The table keeps the queue's order: a changed entry is updated in place. The queue saves nothing until it has read the stored queue, and the read waits for earlier saves to finish. A write made before or during that read returns after the read and a save that includes it. Saves run one at a time; changes made while a save runs are written together by the next one.
 
-For long-running uploads / downloads, use a background `URLSessionConfiguration`:
+If a save fails, the queue keeps the entries in memory and saves them again after 1 second (doubling up to 30 seconds), or sooner with the next change. Stopping the engine cancels the retry. A save already running finishes; if it fails, its writes stay in memory only, and the same engine saves them when it starts again, after it reads the stored queue. An entry that cannot be encoded as JSON (a NaN, for example) stays in memory only and does not block the others. If the read fails, writes stay in memory and the queue records what changed; the next successful read saves those changes.
+
+A wipe on an identity change replaces the whole table with the queue, so it also deletes entries this build cannot decode. The table has one writer (the app's process), so nothing stored since the wipe belongs to anyone else.
+
+A custom backend can conform to `MutationQueuePersistence` only (`saveAll` and `loadAll`). The queue then writes the whole queue each time, one save at a time, in order.
+
+Queue times are valid within ±2^52 ms (about 142,000 years from 1970). A read gives an entry stored with a time outside that range a valid time in the table's order. Near the bound there are no free times left, so write order is not kept in every case (for example, a write queued after an acknowledged write at the bound can go under it after a restart).
+
+## Live delivery
+
+The Swift engine reads `sync-ready` the same way as the TypeScript engine (see [Sync engine](/clients/sync)). On a connection whose `sync-ready` carries `ordered: 1`, a change that skips numbers applies at once. Without it, the engine pulls once. While connected, the engine pulls every `liveCatchUpInterval` to 1.5 times that, in seconds (default 60; 0 turns it off). A reconcile read that fails with no response, 408, 429 or a 5xx is retried with backoff; another failure is not.
+
+## Background and foreground
+
+iOS suspends an app a few seconds after it goes to the background, and its sockets close. The sync engine follows the app's lifecycle so that the user does not see stale data when they come back:
+
+- **Going to the background:** the engine sends queued writes, saves its cursor, and closes the live connection. The work runs as an expiring activity, so the system gives it time before it suspends the app. Writes that do not finish stay in the on-disk queue.
+- **Coming back:** the engine pulls what changed, sends queued writes, and connects again at once, without backoff.
+- **Network back:** when the device goes from no network to a network, the engine connects again at once.
+
+An app launched in the background (background app refresh, a silent push) starts in the background state and opens no live connection. While the app is in the background, the engine makes no automatic retries; `syncNow()` still runs. A reconcile read that failed waits and runs when the app comes back. As in the TypeScript engine, each entity whose reconcile read failed has its own retry delay: 250 ms after the first failure, doubling with each failure in a row up to 5 minutes.
+
+This is on by default on iOS, iPadOS, tvOS, visionOS and watchOS. To call the steps yourself, turn it off:
 
 ```swift
-let cfg = URLSessionConfiguration.background(withIdentifier: "com.your-app.uploads")
-let session = URLSession(configuration: cfg)
-let transport = URLSessionTransport(session: session)
-let client = PylonClient(
-    config: PylonClientConfig(baseURL: URL(string: "https://your-app.com")!),
-    transport: transport
-)
+var config = SyncEngineConfig(baseURL: URL(string: "https://your-app.com")!)
+config.followsAppLifecycle = false
+
+// Later, from your own lifecycle code:
+await engine.enterBackground()
+await engine.enterForeground()
 ```
 
-Use for large file uploads that should continue even when the app is backgrounded.
+### Sync while the app is in the background
+
+The engine does not sync while the app is suspended. To refresh data in the background, call `syncNow()` from a background app refresh task or a silent push notification. It sends queued writes, pulls once, and saves the cursor. It returns `true` when the pull succeeded and no write is still waiting.
+
+```swift
+import BackgroundTasks
+
+BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.your-app.sync", using: nil) { task in
+    let work = Task {
+        let ok = await engine.syncNow()
+        task.setTaskCompleted(success: ok)
+    }
+    task.expirationHandler = { work.cancel() }
+}
+```
+
+Add `com.your-app.sync` to `BGTaskSchedulerPermittedIdentifiers` in your `Info.plist`, and submit a `BGAppRefreshTaskRequest` when the app goes to the background. iOS decides when the task runs.
+
+For a silent push (`content-available: 1`), call `syncNow()` in `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` and pass `.newData` or `.failed` to the completion handler.
 
 ## Storage adapters
 
@@ -391,7 +431,7 @@ let client = PylonClient(
 
 - **Actor isolation:** `PylonClient` and `SyncEngine` are `actor`s, so calls into them require `await`
 - **Codable everywhere:** entities decode into your Swift structs at the boundary; no JSON-as-`Any` values
-- **Background sessions:** Apple's `URLSession.background` works
+- **App lifecycle:** the engine closes its connection in the background and reconnects on foreground; see [Background and foreground](#background-and-foreground)
 - **No bundler:** Swift Package Manager handles versioning, no webpack/esbuild
 - **Linux-compatible:** server-side Swift apps can use the same SDK
 

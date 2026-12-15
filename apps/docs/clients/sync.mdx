@@ -78,7 +78,9 @@ await engine.update("Todo", id, { done: true });
 await engine.delete("Todo", id);
 ```
 
-If the server rejects a mutation, the engine rolls it back and keeps it in the queue as `failed`. `engine.outbox()` lists the writes that are not on the server:
+The store keeps the server's version of each row and the writes not yet on the server. A row you read is the server's row with its pending writes applied, oldest first. A pending write stays applied until the server's change for it arrives, so a pending edit shows over a newer server change to the same field.
+
+If the server rejects a mutation, the engine removes it from the row and keeps it in the queue as `failed`. The row becomes the server's current row with the other pending writes applied. Server changes that arrived while the write was in flight stay. `engine.outbox()` lists the writes that are not on the server:
 
 ```typescript
 const { pending, failed } = engine.outbox();
@@ -103,9 +105,9 @@ Dismiss a failed write after the user has seen it:
 engine.dismissWrite(w.id); // false when no failed write has that id
 ```
 
-A write is sent only as the user who made it. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
+A write is sent only as the user who made it, or as the account a guest signs in to. `retryWrite` rejects with code `OWNER_MISMATCH` when another user is signed in, and with `OWNER_UNKNOWN` when the engine does not know who made the write or who is signed in. Dismiss those writes.
 
-Rows written offline stay on screen after a reload: on start, the engine applies the pending writes from the saved queue to the local replica again.
+Rows written offline stay on screen after a reload: the saved replica holds only the server's rows, and on start the engine applies the pending writes from the saved queue over them again.
 
 For a simpler per-call API, prefer the React [`db.useMutation`](/clients/react) hook. It exposes `loading` / `data` / `error` for the specific call, without reaching into the queue.
 
@@ -222,9 +224,23 @@ createSyncEngine("https://your-app.com", {
 
 The engine sends the auth token via the `bearer.<percent-encoded-token>` Sec-WebSocket-Protocol subprotocol because browser WebSocket has no header API.
 
-Each text frame is a JSON `ChangeEvent`; binary frames go to whichever consumer registered via `engine.onBinaryFrame(handler)`. The Loro CRDT integration uses this for binary CRDT updates.
+Each text frame is a JSON `ChangeEvent` or a typed message (`{"type": ...}`); binary frames go to whichever consumer registered via `engine.onBinaryFrame(handler)`. The Loro CRDT integration uses this for binary CRDT updates.
+
+The first frame on every connection (WebSocket, SSE stream, or relay socket) is `sync-ready`. The server's WebSocket and SSE connections send `{"type":"sync-ready","ordered":1}`. The relay sends it with `ordered: 1` once it keeps the order (see [Sync relay](/operations/sync-relay)), and `{"type":"sync-ready"}` before that. The server sends it when the connection is registered for change fan-out, so every change committed after it reaches the connection. The engine holds the connection's changes until a pull that started after `sync-ready` has finished, then applies the held changes that the pull did not already deliver. A change committed between an earlier pull and the connection's registration therefore arrives through that pull. Against an older server that does not send `sync-ready`, the engine pulls after 2 seconds. If `sync-ready` arrives after those 2 seconds, the engine holds changes again and pulls once more.
+
+On a connection with `ordered: 1`, the server sends changes in number order, each before any higher number. When it cannot send a change to a connection (the connection's queue is full, or the change is no longer in the log), it ends the connection: a WebSocket closes with code 4410 (`resync required`) and an SSE stream ends. It does the same when it cannot send a `sync-reconcile` or `session-changed` frame. The engine reconnects and pulls from its last cursor. A pull does not bring back those two frames, so after a 4410 close or the end of an SSE stream the engine also reads `/api/auth/me` and reconciles every entity on the new connection, even if it reconciled a moment earlier. If the session read fails, the engine does both again on the next connection.
+
+A change can skip numbers: the numbers in between belong to rows this client cannot read. On a connection with `ordered: 1`, the engine applies such a change at once. On a connection without it (an older server, or a relay that does not keep the order yet), a skipped number can be a lost change. The engine then stops applying live changes and pulls once. Changes that skip numbers before that pull starts share it.
+
+While a live connection is open, the engine also pulls every 60 to 90 seconds (`liveCatchUpIntervalMs`; 0 turns it off). That pull reads a change the server committed but the connection lost, when no later change shows the gap.
+
+A reconcile read that fails with no response, 408, 429 or a 5xx is retried. Each entity has its own delay: 250ms after the first failure, doubling with each failure in a row up to 5 minutes. The engine fetches pending entities at most once a second, so the first retries come about 1 second apart. A hint for another entity does not wait for that delay, and hints that repeat do not delay their entity's fetch. A failed `reconcile()` call is first retried after 100ms. Another failure (a 400, or a response that does not parse) is not, because it would fail again. It also clears a retry queued for that entity, and a full reconcile with such a failure does not count as a match with the server. While the app is in the background (`enterBackground()`), retries wait; `enterForeground()` runs them.
+
+The hold keeps at most 10,000 changes or 16 MiB. Past that, and after a text frame the engine cannot read, the engine applies no more live changes until a pull that started after that point succeeds. A pull succeeds only when it reaches the last page; one that stops early (the server reports more pages but its cursor does not move) fails and is retried. A change frame must have a positive `seq`, an `entity`, a `row_id`, and a `kind` of `insert`, `update` or `delete`.
 
 Reconnect uses full-jitter exponential backoff: `random(0, base * 2^attempts)`, capped at 30s. The backoff counter resets only after a connection has been stable for 5s, so an auth-failure-then-disconnect loop can't tight-loop reconnect.
+
+A pull that fails with a network error, 408, 429 or a 5xx is retried with the same cursor. The wait starts at `reconnectDelay` (at least 250ms), doubles on each failure up to 30s, and adds up to 20% jitter. Until a pull succeeds, the engine does not apply live events: one would move the cursor past the events the failed pull did not deliver. The next successful pull delivers them from the log.
 
 ### SSE (fallback)
 
@@ -286,12 +302,26 @@ Both ride the same WebSocket. Subscribers see updates via the store notifier (pr
 The engine writes through to IndexedDB by default in browsers. The schema:
 
 - `entities` store — keyed `entity:row_id`, value `{ entity, id, data }`
-- `cursors` store — keyed `cursor`, value `{ last_seq }`
+- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's `identity` and the `queueWriter` record (see below)
 - `pendingMutations` store — keyed `id`, value `{ id, change, status, error? }`
 
-On startup, the engine loads every entity row and the cursor, then catches up via pull. Mutations queued offline are hydrated and pushed on the next `push()` tick.
+On startup, the engine loads every entity row and the cursor, then catches up via pull. The leader tab reads the writes queued offline and pushes them before its first pull.
 
 For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
+
+A custom `ReplicaPersistence` stores queued writes when it implements `mutationPersistence()`, which returns a `MutationQueuePersistence` (`saveAll` and `loadAll`). Without it, queued writes stay in memory and an app kill loses them. `AsyncStorageReplicaPersistence` implements it.
+
+Only one tab writes the stored queue: the multi-tab leader. A follower reads the stored queue once at start, to show the writes waiting in it, and never saves it. It keeps its own writes in memory and forwards them to the leader, and its `insert`/`update`/`delete` resolve once the leader reports that a save holding them succeeded. A tab that becomes leader reads the stored queue, adds the writes it holds in memory, and saves them. A write it holds as pending that the stored queue records as applied or rejected (the earlier leader got the answer and closed first) takes that result; rejected writes are rolled back newest first. Followers forward their pending writes again to a new leader; the leader answers a write it already has a result for with that result. When a follower's identity changes, it clears the writes it holds and asks the leader to read the session at once; the leader's reset for the new identity covers every tab. Stored writes keep their owner, and a push drops the ones that belong to another signed-in user. `outbox()` lists only the writes and uploads that would be sent for the signed-in user: their own, a guest's after that guest signs in, and those whose owner is not known yet.
+
+The leader claims the stored queue before it reads it. The IndexedDB backend records the leader as the `queueWriter` and reads the queue in one transaction, and each save checks that record in its own transaction. Two tabs can lead at once until the election settles. Then the saves of the tab that claimed first are refused: it keeps its writes in memory, claims the queue again after 1 second if it still leads, and otherwise forwards them to the leader. A custom backend that several tabs or processes share must implement `claim()`, which records the backend as the only writer and returns the stored queue in one atomic step. After another backend claims the queue, its `saveAll` and `saveChanges` must write nothing and throw `QueueWriterChangedError`. A backend without `claim()` must have one writer.
+
+The queue saves nothing until `loadAll` has returned: a save before the read could replace stored writes. Writes made before the read (while the replica opens) or during it are saved after it, and `insert`/`update`/`delete` resolve only once a save that includes them has run. A read waits for the queue's earlier saves to finish. If the leader's read throws, that run keeps the queue in memory only and does not read the stored queue again: the stored entries stay as they are for the next run, and writes resolve once they have an outcome, as with an adapter that stores no queue. A wipe (`resetReplica({ wipeMutations: true })` or a tenant change) still clears the stored queue, and the queue is saved after that. A follower forwards only the writes it made, not the ones it shows from the stored queue. A follower that becomes leader and cannot read the stored queue keeps showing those writes as pending and does not send them; the next run sends them. The queue is kept in the order writes were queued, in memory and when it is read. A retry counts from when it was retried, and a forwarded write from when its tab queued it. A write both stored and in memory keeps its state in memory. Entries stored by an older client get a queue time that keeps their place among the stored entries when the times around them allow it, and are saved with it. Such an entry goes after the stored entries queued before its creation time. Every tab that reads the same stored queue gives these entries the same times. Writes from two tabs with the same queue time go in op id order in every tab. A queue time or creation time that is not a finite number within ±2^52 ms (about 142,000 years from 1970) counts as missing, whether it is stored or forwarded. A queue gives out no time above that bound. Once its times reach the bound, its writes share it and go in op id order, which is the order a tab made its own writes in. Near the bound, writes that share the bound with a write that already left the queue can go in another order. A write both stored and queued in this tab takes the stored queue time when it is valid. Otherwise it takes the time that an entry stored by an older client gets, so it has the same time in every tab. A follower that reads the stored queue does the same for the writes it holds. The replica shows queued writes in queue order; a write made outside the queue (`useMutation` optimistic data) shows over the queued writes made before it, including the ones read from the stored queue and the ones the replica showed before it. A forwarded write that arrives after it but was queued before it was made, or before those writes, also goes under it, unless a write made in this tab after the edit sorts before the forwarded write. It stays there when one of those writes leaves the queue.
+
+Saves run one at a time. Changes made while a save runs are written together by the next one. If a save fails, the queue keeps the writes in memory and saves them again after 1 second (doubling up to 30 seconds), or sooner with the next change. Stopping the engine cancels the retry. A save already running finishes; if it fails, its writes stay in memory only, and the same engine saves them when it starts again, after it reads the stored queue.
+
+A wipe on an identity change deletes every stored entry that is not queued, including entries the tab never read. A write made after the wipe is kept. On a `saveChanges` backend the wipe reads the stored entries to find them, so it also works after a failed read.
+
+A backend may also implement `saveChanges(upserts, removedIds)`, one ordered, atomic write. The queue then writes only what changed, so an entry this build cannot read stays stored. The IndexedDB backend implements it.
 
 ## Resetting
 
@@ -311,6 +341,7 @@ type SyncEngineConfig = {
   transport?: "websocket" | "sse" | "poll";  // default "websocket"
   wsUrl?: string;                             // override WS URL
   pollInterval?: number;                      // default 1000ms (poll mode)
+  liveCatchUpIntervalMs?: number;             // default 60000ms; pull while connected
   reconnectDelay?: number;                    // default 1000ms (backoff base)
   token?: string;                             // overrides storage
   persist?: boolean;                          // default true in browser

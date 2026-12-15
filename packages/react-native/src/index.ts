@@ -18,12 +18,14 @@
 // ---------------------------------------------------------------------------
 
 import {
+  getSync,
   init as reactInit,
   setReactStorage,
 } from "@pylonsync/react";
 import type { SyncEngineConfig } from "@pylonsync/sync";
 import { createAsyncStorageBridge } from "./storage";
 import { AsyncStorageReplicaPersistence } from "./replica-persistence";
+import { followAppLifecycle } from "./lifecycle";
 
 // All hooks, db, callFn, configureClient, etc.
 export * from "@pylonsync/react";
@@ -69,7 +71,15 @@ export {
  * ```
  */
 export async function init(
-  config?: Partial<SyncEngineConfig> & { baseUrl?: string },
+  config?: Partial<SyncEngineConfig> & {
+    baseUrl?: string;
+    /**
+     * Close the live connection when the app goes to the background
+     * (after sending queued writes), and pull and reconnect at once when
+     * it comes back or the network returns. Default `true`.
+     */
+    followsAppLifecycle?: boolean;
+  },
 ): Promise<void> {
   const storage = await createAsyncStorageBridge();
   setReactStorage(storage);
@@ -82,4 +92,9 @@ export async function init(
       ? undefined
       : new AsyncStorageReplicaPersistence(config?.appName ?? "default"));
   reactInit({ ...config, storage, persistence });
+  stopFollowingLifecycle?.();
+  stopFollowingLifecycle =
+    config?.followsAppLifecycle === false ? null : followAppLifecycle(getSync());
 }
+
+let stopFollowingLifecycle: (() => void) | null = null;

@@ -402,14 +402,11 @@ fn start_server(
     policy_engine.set_resolver(Arc::new(crate::datastore::DataStoreResolver::new(
         Arc::clone(&runtime) as Arc<dyn pylon_http::DataStore>,
     )));
-    // Build the persistent change log: seq provider (PG SEQUENCE /
-    // SQLite high-water allocator) + on-disk store (hydrate the
-    // in-memory ring) + per-entity seed. Extracted so the lifecycle
-    // test harness exercises the exact wiring a real boot does — the
-    // four restart/reload P0s all lived in this seam, so the harness
-    // must drive it directly, not a reimplementation. See
-    // `build_persistent_change_log`.
-    let change_log = build_persistent_change_log(&runtime);
+    // Build the change log: durable head and log tables, the in-memory
+    // ring filled from them, and the per-entity seed. Extracted so the
+    // lifecycle test harness exercises the exact wiring a real boot does.
+    // See `build_persistent_change_log`.
+    let change_log = build_persistent_change_log(&runtime)?;
 
     // Snapshot the manifest once for every component that needs to
     // read it on the broadcast hot path. The hubs use it at the
@@ -700,8 +697,9 @@ fn start_server(
                 Arc::new(move |_job| match rt_rotate.rotate_encrypted_fields(500) {
                     Ok(report) => {
                         tracing::info!(
-                            "[encryption] rotation pass: {} rows scanned, {} rotated, {} changed concurrently, {} failed",
+                            "[encryption] rotation pass: {} rows scanned, {} logged events scanned, {} rotated, {} changed concurrently, {} failed",
                             report.rows_scanned,
+                            report.log_events_scanned,
                             report.rotated,
                             report.skipped_changed,
                             report.failed
@@ -940,6 +938,7 @@ fn start_server(
         Arc<dyn pylon_cluster::ClusterBus>,
         Option<Arc<crate::pg_bus::PgBus>>,
     ) = build_cluster_bus(&runtime.manifest().name);
+    let cluster_bus = crate::sealing_bus::SealingBus::wrap(cluster_bus, &runtime);
     // Messages between shards on different machines travel on the bus too.
     if let Some(host) = &wasm_shards {
         host.attach_bus(Arc::clone(&cluster_bus));
@@ -961,6 +960,10 @@ fn start_server(
         // revoked mid-session stops receiving frames immediately.
         .with_policy(Arc::clone(&policy_engine)),
     );
+    // Writes made on the runtime itself (auth routes, the org store) are
+    // logged and broadcast like entity API writes.
+    let change_notifier = Arc::clone(&fn_notifier);
+    runtime.capture_changes(&change_log, &change_notifier);
     // Room events that start outside an HTTP request (a WS close, the
     // idle sweep) go through this notifier, so they reach the same room
     // subscribers, on every machine, as the /api/rooms routes.
@@ -1026,6 +1029,18 @@ fn start_server(
         Some(Arc::clone(&reactive_registry)),
         Some(Arc::clone(&policy_engine)),
     );
+    // Live delivery: one dispatcher hands numbered changes, local and from
+    // peers, to the hubs in number order. Started before the WS and SSE
+    // listeners open, so every client's catch-up pull starts at or after
+    // its starting head. See `crate::live_dispatch`.
+    let live_dispatcher = crate::live_dispatch::LiveDispatcher::start(
+        &change_log,
+        Arc::new(crate::live_dispatch::Hubs {
+            ws: Arc::downgrade(&ws_hub),
+            sse: Arc::downgrade(&sse_hub),
+        }),
+    )
+    .map_err(|e| format!("could not start live delivery: {e}"))?;
     // All startup subscribers (shard host + datastore fanout) are now wired;
     // release any startup peer notifications buffered by PgBus in FIFO order.
     if let Some(pg) = &pg_cluster_bus {
@@ -1956,9 +1971,9 @@ fn start_server(
         session_store,
         policy_engine,
         change_log,
+        change_notifier,
         ws_hub,
         sse_hub,
-        cluster_bus,
         reactive_registry,
         shared_manifest,
         magic_codes,
@@ -2196,28 +2211,14 @@ fn start_server(
         final_streams,
     );
 
-    // Flush the change-log persister BEFORE the WAL checkpoint. The
-    // persister batches appends on a background thread (off the
-    // mutation hot path), so at shutdown the last few events may still
-    // be sitting in its channel. Draining them here is what makes a
-    // clean redeploy durable — without it, the final messages before a
-    // restart die in the channel and the next boot's hydration misses
-    // them ("send a message, restart, refresh, it's gone", narrowed to
-    // the shutdown window). Bounded by the same drain timeout; a
-    // timeout just means we exit with a few events un-persisted, same
-    // as a hard kill.
     // The requests that finished during the drain are in the request log;
     // write them, so the next process has them.
     crate::log_ring::flush();
 
-    if server_ctx.change_log.flush(drain_timeout) {
-        tracing::info!("Change-log persister flushed");
-    } else {
-        tracing::warn!(
-            "Change-log persister flush timed out after {}s; some events may not have persisted",
-            drain_timeout.as_secs()
-        );
-    }
+    // Stop the sync relay threads. Function runners can hold the change
+    // log after this server stops, and its relay state must not outlive it.
+    server_ctx.change_log.close_sinks();
+    live_dispatcher.stop();
 
     // Force-checkpoint the WAL so the next boot doesn't have to recover
     // any uncommitted journal pages. The wedge we hit on dev.db.jobs.db

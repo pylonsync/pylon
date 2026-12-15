@@ -7,10 +7,9 @@ import FoundationNetworking
 
 public struct SyncEngineConfig: Sendable {
     public var baseURL: URL
-    /// Override for the WebSocket URL. Falls back to a derivation from
-    /// `baseURL` (port + 1 if explicit port is set, else same hostname on
-    /// `wss`/`ws`). Set this when the WebSocket is exposed on a different
-    /// host or port (e.g. behind a separate Fly service).
+    /// Override for the WebSocket URL. Defaults to `/api/sync/ws` on the
+    /// `baseURL` origin (`wss` for `https`), which the server accepts on its
+    /// main port. Set this when the WebSocket is on a different host or port.
     public var wsURL: URL?
     /// Override for the SSE endpoint. Falls back to `baseURL` host with
     /// port + 2 and path `/events` (matches `pylon dev` convention).
@@ -38,6 +37,20 @@ public struct SyncEngineConfig: Sendable {
     /// room, CRDT, and reactive subscriptions need the direct machine
     /// WS. Parity with the TS engine's `relay` config.
     public var relay: Bool
+    /// Follow the app's lifecycle on iOS, iPadOS, tvOS and visionOS. When
+    /// the app goes to the background, the engine sends queued writes,
+    /// saves its cursor and closes the live connection. When the app
+    /// comes back, it pulls and connects again at once, without backoff.
+    /// It also reconnects when the network comes back. Default `true`. Set
+    /// `false` to call `enterBackground()` and `enterForeground()` yourself.
+    public var followsAppLifecycle: Bool
+    /// While a live connection is open, pull every `liveCatchUpInterval`
+    /// to 1.5 times that, in seconds. The pull reads a change the server
+    /// committed but the connection lost, when no later change shows the
+    /// gap. Default 60. 0, a negative number or `.infinity` turns it off;
+    /// values above about 16 days are capped. Parity with the TS engine's
+    /// `liveCatchUpIntervalMs`.
+    public var liveCatchUpInterval: TimeInterval
 
     public enum TransportType: String, Sendable {
         case websocket
@@ -54,7 +67,9 @@ public struct SyncEngineConfig: Sendable {
         reconnectBaseDelay: TimeInterval = 1.0,
         appName: String = "default",
         resetOnTenantFlip: Bool = true,
-        relay: Bool = false
+        relay: Bool = false,
+        followsAppLifecycle: Bool = true,
+        liveCatchUpInterval: TimeInterval = 60
     ) {
         self.baseURL = baseURL
         self.wsURL = wsURL
@@ -65,6 +80,8 @@ public struct SyncEngineConfig: Sendable {
         self.appName = appName
         self.resetOnTenantFlip = resetOnTenantFlip
         self.relay = relay
+        self.followsAppLifecycle = followsAppLifecycle
+        self.liveCatchUpInterval = liveCatchUpInterval
     }
 }
 
@@ -92,6 +109,60 @@ public actor SyncEngine {
     /// check it, so a stopped engine makes no further requests. (Not
     /// `running`: an engine used without `start()` still retries.)
     private var stopped = false
+    /// The app is in the background (`enterBackground()`): the live
+    /// connection is closed and does not reconnect until
+    /// `enterForeground()`.
+    private var suspended = false
+    /// Highest lifecycle notification applied. See `applyLifecycle`.
+    private var lifecycleSequence: UInt64 = 0
+    /// Numbers lifecycle notifications for every observer this engine
+    /// has, so one from an observer of an earlier `start()` is older than
+    /// any from the current one.
+    nonisolated let lifecycleCounter = LifecycleCounter()
+    /// Startup has read the saved cursor (or there is no persistence).
+    private var persistenceLoaded = false
+
+    /// Live frames from the current connection, held from the moment it
+    /// opens until a pull that started after the server's `sync-ready`
+    /// frame has landed. The server sends `sync-ready` once the connection
+    /// gets every later change; a held frame applied after an earlier pull
+    /// could move the cursor past a change committed in between. Parity
+    /// with the TS `connectionHold`.
+    private struct ConnectionHold {
+        let generation: UInt64
+        var events: [ChangeEvent] = []
+        var bytes = 0
+        /// The hold passed its limit or saw an unreadable frame: catch up
+        /// through a pull instead of applying it.
+        var overflowed = false
+    }
+    private var connectionHold: ConnectionHold?
+    /// A connection is open (between `openConnection` and
+    /// `closeConnection`).
+    private var connectionOpen = false
+    /// The open connection's `sync-ready` carried `ordered: 1`: changes
+    /// arrive in number order, so a skipped number is a change this client
+    /// cannot read. Without it, a skipped number may be a lost change.
+    private var connectionOrdered = false
+    /// The open connection's periodic pull (`liveCatchUpInterval`).
+    private var liveCatchUpTask: Task<Void, Never>?
+    /// `pullStarts` when the open connection's `sync-ready` arrived; nil
+    /// before it does. A pull numbered above it started after the server
+    /// registered the connection.
+    private var connectionReadyAt: Int?
+    /// The current connection's wait for `sync-ready`.
+    private var syncReadyWaiter: (generation: UInt64, continuation: CheckedContinuation<Void, Never>)?
+    private static let connectionHoldMaxEvents = 10_000
+    private static let connectionHoldMaxBytes = 16 * 1024 * 1024
+    /// Older servers never send `sync-ready`.
+    private static let syncReadyTimeoutNanos: UInt64 = 2_000_000_000
+    /// `syncNow()` is running: a push does not start its own catch-up pull.
+    private var syncNowInProgress = false
+    /// The pending backoff reconnect. Cancelled when the transport closes
+    /// or reconnects at once.
+    private var reconnectTask: Task<Void, Never>?
+    /// App lifecycle and network observers (`followsAppLifecycle`).
+    private var lifecycle: AppLifecycleObserver?
     private var ws: PylonWebSocket?
     private var reconnectAttempts = 0
     private var consecutive410s = 0
@@ -115,6 +186,27 @@ public actor SyncEngine {
     /// pull they're discarded — the cursor never reached their seqs, so
     /// the next pull re-fetches them from the log.
     private var pullHold: [ChangeEvent]? = nil
+    /// A pull failed, so the cursor is behind events the log holds. Until
+    /// a pull succeeds, live frames are not applied: one would move the
+    /// cursor past the events the pull could not read, and they would
+    /// never apply. The next pull delivers them from the log. Parity with
+    /// the TS engine's `catchUpRequired`.
+    private var catchUpRequired = false
+    /// Only a pull with a start number above this lifts `catchUpRequired`.
+    /// A pull that started before an unreadable frame may not hold the
+    /// change that frame carried. See `requireCatchUp`.
+    private var catchUpAfter = 0
+    /// Pulls started, and the start number of the newest that succeeded.
+    /// A pull numbered above a mark started after the mark was taken.
+    private var pullStarts = 0
+    private var lastSucceededPullStart = 0
+    /// The catch-up pull an unreadable frame started, while it runs.
+    private var catchUpPullTask: Task<Void, Never>?
+    /// The queue's stop from `stop()`, which `start()` waits for.
+    private var queueStop: Task<Void, Never>?
+    /// Failed pulls in a row, for the retry backoff.
+    private var pullFailureCount = 0
+    private var pullRetryTask: Task<Void, Never>? = nil
     // Group commit (TS parity: live frames share one IndexedDB
     // transaction). Rows and the cursor queue here and a single writer
     // drains them: everything queued while a write is in flight goes to
@@ -170,9 +262,13 @@ public actor SyncEngine {
     private var inFlightPush: Task<Void, Never>?
     private var stableTimer: Task<Void, Never>?
     private var persistence: SyncPersistence?
-    private var sseStream: SSEStream?
+    private var sseStream: PylonEventStream?
     private var sseTask: Task<Void, Never>?
     private var wsConnected = false
+    /// Set when `/api/sync/relay-token` answers 404: the server does not
+    /// use a relay for this app, so this engine syncs over the server's
+    /// socket. Parity with the TS engine's `relayUnavailable`.
+    private var relayUnavailable = false
 
     // Reconcile state (TS parity). `observedEntities` are entities the UI has
     // queried (even if empty locally) so reconcile sweeps server rows in a
@@ -185,11 +281,24 @@ public actor SyncEngine {
     private var observedEntities: Set<String> = []
     private var hydrated = false
     private var lastReconcileAt: Date = .distantPast
+    /// The server ended the last connection because it could not deliver
+    /// to it (WebSocket close 4410, or any end of an SSE stream). The next
+    /// connection runs a full reconcile. Parity with TS `resyncAfterReconnect`.
+    private var resyncAfterReconnect = false
     private var reconcileInFlight = false
+    /// Entities whose last reconcile fetch failed (offline, a 5xx). Each
+    /// is fetched again with its own backoff until a fetch succeeds.
+    /// Parity with the TS `pendingReconcile` retry.
+    private var failedReconcile: [String: ReconcileRetry] = [:]
+    /// Sleeps until the earliest due retry.
+    private var reconcileRetryTask: Task<Void, Never>?
+    private static let reconcileRetryBaseMs: UInt64 = 250
+    private static let reconcileRetryMaxMs: UInt64 = 300_000
     /// Requests that arrived while a reconcile was running. Drained by the
     /// running call before it returns, so no requested entity is dropped.
     private var pendingScopedReconcile: Set<String> = []
-    private var pendingFullReconcile = false
+    /// Readable from tests, which wait for a full sweep to queue.
+    private(set) var pendingFullReconcile = false
     private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastPullStartedFromZero = false
 
@@ -249,13 +358,16 @@ public actor SyncEngine {
 
     /// Optional WebSocket factory. Default is `URLSessionWebSocket`.
     private let webSocketFactory: @Sendable (URL, String?) -> PylonWebSocket
+    private let sseStreamFactory: @Sendable (URL, String?) -> PylonEventStream
 
     public init(
         config: SyncEngineConfig,
         client: PylonClient,
         persistence: SyncPersistence? = nil,
-        webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil
+        webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil,
+        sseStreamFactory: (@Sendable (URL, String?) -> PylonEventStream)? = nil
     ) async {
+        self.sseStreamFactory = sseStreamFactory ?? { url, token in SSEStream(url: url, token: token) }
         self.config = config
         self.client = client
         self.store = LocalStore()
@@ -283,7 +395,22 @@ public actor SyncEngine {
         guard !running else { return }
         running = true
         stopped = false
+        persistenceLoaded = false
+        // Before the first await: a background notification during the
+        // startup requests must not be missed.
+        if config.followsAppLifecycle, lifecycle == nil {
+            lifecycle = AppLifecycleObserver(engine: self)
+        }
 
+        // A write made before the queue's storage is read is saved by its
+        // hydrate, and returns only then.
+        var queueStored = false
+        await queueStop?.value
+        queueStop = nil
+        // Hold first: a failed save is tried again only after the stored
+        // queue is read, so it cannot replace what another engine stored.
+        if persistence != nil { await mutations.holdSavesForStorage() }
+        await mutations.resume()
         if let persistence {
             do {
                 let cached = try await persistence.loadAllRows()
@@ -317,10 +444,19 @@ public actor SyncEngine {
                 }
                 await mutations.attachPersistence(persistence)
                 await mutations.hydrate()
+                // Disk holds server rows only: show the queued writes over
+                // them, in queue order. The stored ones were made before
+                // this run's writes; writes made during the read are not
+                // restored ones.
+                let storedIds = await mutations.storedIds()
+                store.applyPendingWrites(await mutations.pending(), source: { storedIds.contains($0.id) ? .stored : .local })
+                queueStored = true
+                persistenceLoaded = true
             } catch {
                 // Persistence init failures degrade to memory-only.
             }
         }
+        if !queueStored { await mutations.releaseSaves() }
 
         await refreshResolvedSession()
         // Re-enter loading until the FIRST pull lands rows (or the fallback
@@ -333,6 +469,127 @@ public actor SyncEngine {
             try? await persistence.saveCursor(cursor)
         }
 
+        await connectTransport()
+    }
+
+    public func stop() {
+        running = false
+        stopped = true
+        suspended = false
+        lifecycle?.cancel()
+        lifecycle = nil
+        closeTransport()
+        initialSyncFallback?.cancel()
+        initialSyncFallback = nil
+        cancelReconcileRetry()
+        // No save retries from a stopped engine. `start()` waits for this.
+        let queue = mutations
+        queueStop = Task { await queue.stop() }
+    }
+
+    /// The app is going to the background. Sends queued writes, saves the
+    /// cursor, and closes the live connection, which iOS would otherwise
+    /// cut when it suspends the app. Called automatically when
+    /// `followsAppLifecycle` is on.
+    public func enterBackground() async {
+        guard running, !suspended else { return }
+        suspended = true
+        closeTransport()
+        await push()
+        await saveCursorUnlessDegraded()
+    }
+
+    /// Save the cursor once queued row writes are on disk. After a failed
+    /// row write the cursor stays frozen, so a restart pulls the gap again.
+    /// Before startup has read the saved cursor, the in-memory one is
+    /// zero and must not replace it.
+    private func saveCursorUnlessDegraded() async {
+        await waitForPersistIdle()
+        if let persistence, persistenceLoaded, !persistDegraded {
+            try? await persistence.saveCursor(cursor)
+        }
+    }
+
+    enum LifecycleEvent: Sendable { case background, foreground }
+
+    /// Apply a lifecycle notification. `sequence` numbers notifications in
+    /// the order the system posted them; one older than the last applied
+    /// is dropped, so a background step that runs late cannot close the
+    /// connection of an app that is already back.
+    func applyLifecycle(_ event: LifecycleEvent, sequence: UInt64) async {
+        guard sequence > lifecycleSequence else { return }
+        lifecycleSequence = sequence
+        switch event {
+        case .background: await enterBackground()
+        case .foreground: await enterForeground()
+        }
+    }
+
+    /// The app is back in the foreground. Pulls what changed while it was
+    /// away, sends queued writes, and connects again at once. Called
+    /// automatically when `followsAppLifecycle` is on.
+    public func enterForeground() async {
+        guard running, suspended else { return }
+        suspended = false
+        reconnectAttempts = 0
+        await refreshResolvedSession()
+        await push()
+        await pull()
+        await connectTransport()
+        scheduleReconcileRetry()
+    }
+
+    /// The network came back. If the live connection is down, connect
+    /// again at once instead of waiting out the backoff, and pull.
+    func networkBecameAvailable() async {
+        guard running, !suspended else { return }
+        reconnectAttempts = 0
+        switch config.transport {
+        case .websocket:
+            guard !wsConnected else { return }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await pull()
+            // A foreground step can connect during the pull.
+            guard running, !suspended, !wsConnected else { return }
+            await connectWs()
+        case .sse:
+            guard sseStream == nil else {
+                await pull()
+                return
+            }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            await pull()
+            // A foreground step can connect during the pull.
+            guard running, !suspended, sseStream == nil else { return }
+            await connectSse()
+        case .poll:
+            await pull()
+        }
+    }
+
+    /// Send queued writes and pull once, then save the cursor. For work the
+    /// app runs while in the background: a `BGAppRefreshTask`, or a silent
+    /// push notification. Returns `true` when the pull succeeded and no
+    /// write is still waiting to be sent.
+    @discardableResult
+    public func syncNow() async -> Bool {
+        guard running else { return false }
+        // Writes made before the session resolved wait for it; the
+        // automatic identity retry does not run in the background. That
+        // covers a session that never resolved (an offline cold start).
+        if identityPending || !lastSeenTenantObserved { await refreshResolvedSession() }
+        syncNowInProgress = true
+        await push()
+        syncNowInProgress = false
+        let pulled = await pull()
+        await saveCursorUnlessDegraded()
+        let unsent = await mutations.pending()
+        return pulled && unsent.isEmpty
+    }
+
+    private func connectTransport() async {
         switch config.transport {
         case .websocket:
             await connectWs()
@@ -343,14 +600,20 @@ public actor SyncEngine {
         }
     }
 
-    public func stop() {
-        running = false
-        stopped = true
+    /// Close the live connection and cancel every timer that would reopen
+    /// it or send requests.
+    private func closeTransport() {
+        // A connect attempt waiting on a token sees the new number and
+        // opens nothing.
+        transportGeneration &+= 1
+        closeConnection()
         ws?.close()
         ws = nil
         wsConnected = false
         receiveTask?.cancel()
         receiveTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         pollTask?.cancel()
         pollTask = nil
         stableTimer?.cancel()
@@ -359,8 +622,8 @@ public actor SyncEngine {
         sseStream = nil
         sseTask?.cancel()
         sseTask = nil
-        initialSyncFallback?.cancel()
-        initialSyncFallback = nil
+        pullRetryTask?.cancel()
+        pullRetryTask = nil
     }
 
     /// True when the WebSocket transport is currently connected. SSE/poll
@@ -373,8 +636,21 @@ public actor SyncEngine {
 
     /// Pull changes from the server. Detects identity flips (token /
     /// tenant) and resets the replica before pulling under the new
-    /// identity.
-    public func pull() async {
+    /// identity. Returns `true` when this pull read the server to its head
+    /// and applied what it read.
+    @discardableResult
+    public func pull() async -> Bool {
+        await runPull().ok
+    }
+
+    /// A pull's result. `lostHold`: it failed after a newer pull took the
+    /// live-frame hold, so it scheduled no retry of its own.
+    private struct PullOutcome {
+        var ok: Bool
+        var lostHold = false
+    }
+
+    private func runPull() async -> PullOutcome {
         let tokenNow = await client.currentToken()
         if lastSeenTokenObserved && lastSeenToken != tokenNow {
             lastSeenToken = tokenNow
@@ -409,14 +685,20 @@ public actor SyncEngine {
         // drains + replays it; this backstop discards whatever remains
         // on a failed pull (the next pull re-fetches those events).
         let holdOwner = UUID()
+        var lostHold = false
+        pullStarts += 1
+        let pullStart = pullStarts
         // An overlapping older pull's buffered frames carry over: this pull
         // now owns the hold and replays them when it lands.
         pullHold = pullHold ?? []
         pullHoldOwner = holdOwner
         defer {
+            // Still the owner here means this pull did not land: discard
+            // the held frames and fence later ones (`catchUpRequired`).
             if pullHoldOwner == holdOwner {
                 pullHold = nil
                 pullHoldOwner = nil
+                catchUpRequired = true
             }
         }
         // Fetch/apply pipelining (parity with the TS engine): page N's
@@ -439,6 +721,9 @@ public actor SyncEngine {
             var snapshotAfter: String? = nil
             var nextSince = sinceParam
             var pages = 0
+            // The server said there is nothing more. False when a guard
+            // below stopped paging first.
+            var readToEnd = false
             while pages < 10_000 {
                 pages += 1
                 let since = snapshotAfter != nil ? sinceParam : nextSince
@@ -471,6 +756,9 @@ public actor SyncEngine {
                     if respCursor.last_seq > self.cursor.last_seq {
                         self.cursor = respCursor
                         advance = respCursor
+                        // Writes the server applied at or before the cursor
+                        // are in the server rows now.
+                        self.store.releaseAcked(respCursor.last_seq)
                     }
                     // Rows and cursor land in one transaction; the pull
                     // waits for it before the next page applies.
@@ -485,22 +773,43 @@ public actor SyncEngine {
                 } else if resp.has_more && advanced {
                     snapshotAfter = nil // delta tail — `since` advances per response
                 } else {
+                    readToEnd = !resp.has_more
                     break
                 }
             }
             if let pending = pendingApply { await pending.value }
             // Cut short by a reset: nothing here describes the new replica.
-            if epoch != replicaEpoch { return }
+            if epoch != replicaEpoch {
+                return PullOutcome(ok: false, lostHold: pullHoldOwner != holdOwner)
+            }
+            // Pages remain: this pull did not catch up, so it fails (and is
+            // retried) instead of lifting the fences.
+            if !readToEnd { throw PullStoppedEarly() }
             // Pull landed cleanly → replay the frames held during it, in
             // arrival order. Each one re-checks the seq gate against the
             // now-advanced cursor, so frames the pull already delivered
             // dedupe and genuinely newer ones apply. Nil FIRST so the
             // replay isn't re-held.
-            if pullHoldOwner == holdOwner, let held = pullHold {
+            // Only the pull that owns the hold settles it: an older pull that
+            // lands after a newer one failed must not lift the newer fence.
+            lastSucceededPullStart = max(lastSucceededPullStart, pullStart)
+            if pullHoldOwner == holdOwner {
+                pullFailureCount = 0
+                pullRetryTask?.cancel()
+                pullRetryTask = nil
+                let held = pullHold ?? []
                 pullHold = nil
                 pullHoldOwner = nil
-                for change in held {
-                    await applyLiveEvent(change)
+                if pullStart > catchUpAfter {
+                    catchUpRequired = false
+                    for change in held {
+                        guard await applyLiveEvent(change) else { break }
+                    }
+                } else {
+                    // This pull started before the frame that set the
+                    // fence, so it may not hold that frame's change. The
+                    // held events stay in the log for the next pull.
+                    startCatchUpPull()
                 }
             }
             lastPullStartedFromZero = startedFromZero
@@ -509,15 +818,24 @@ public actor SyncEngine {
             // flips the signal back to false).
             markInitialSyncSettled()
             markSynced()
+            return PullOutcome(ok: true)
         } catch let error as PylonError {
             // Settle any in-flight page apply before acting on the
             // error — the 410 path wipes the replica, and an apply
             // landing after the wipe would resurrect stale rows and
             // advance the cursor under the recursive re-pull.
             if let pending = pendingApply { await pending.value }
+            // A newer pull owns the hold and schedules its own retries.
+            let owner = pullHoldOwner == holdOwner
+            lostHold = !owner
             switch error.httpStatus {
             case 429:
                 reconnectAttempts += 3
+                if owner { schedulePullRetry(minimum: 4) }
+            case let status? where status >= 500 || status == 408:
+                if owner { schedulePullRetry() }
+            case nil:
+                if owner { schedulePullRetry() }
             case 410:
                 let attempt = consecutive410s
                 consecutive410s += 1
@@ -527,7 +845,7 @@ public actor SyncEngine {
                     // snapshot it runs covers everything the buffer held.
                     pullHold = nil
                     await resetReplica()
-                    await pull()
+                    return await runPull()
                 } else {
                     let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
                     Task {
@@ -539,11 +857,39 @@ public actor SyncEngine {
                 break
             }
         } catch {
-            // Other transport errors swallow — caller will retry on next
-            // tick. Still settle an in-flight apply so its rows and
+            // A network failure. Settle an in-flight apply so its rows and
             // cursor advance land before the next pull reads the cursor.
             if let pending = pendingApply { await pending.value }
+            if pullHoldOwner == holdOwner { schedulePullRetry() } else { lostHold = true }
         }
+        return PullOutcome(ok: false, lostHold: lostHold)
+    }
+
+    /// Retry a failed pull with exponential backoff from
+    /// `reconnectBaseDelay` (at least 0.25s, so a zero base cannot retry in
+    /// a tight loop), capped at 30s, plus up to 20% jitter. Parity with the
+    /// TS engine's pull retry.
+    private func schedulePullRetry(minimum: TimeInterval = 0) {
+        guard running, !suspended else { return }
+        let attempt = pullFailureCount
+        pullFailureCount += 1
+        let base = max(0.25, config.reconnectBaseDelay)
+        let delay = max(minimum, min(30, base * pow(2, Double(min(attempt, 5)))))
+        let jittered = delay * Double.random(in: 1...1.2)
+        pullRetryTask?.cancel()
+        pullRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            await self.retryFired()
+        }
+    }
+
+    /// The scheduled retry is no longer pending once it runs.
+    private func retryFired() async {
+        // Replaced by a newer retry while this one hopped to the actor.
+        guard !Task.isCancelled else { return }
+        pullRetryTask = nil
+        await pullUnlessStopped()
     }
 
     // MARK: - Reconcile (phantom-row sweep)
@@ -577,8 +923,12 @@ public actor SyncEngine {
     /// behavior that clears recordings deleted on another surface / server-
     /// side, which the Swift engine previously never did.
     public func reconcile(_ entities: [String]? = nil) async {
+        await reconcile(entities, ignoringInterval: false)
+    }
+
+    private func reconcile(_ entities: [String]?, ignoringInterval: Bool) async {
         let minIntervalMs = 2000.0
-        if entities == nil,
+        if entities == nil, !ignoringInterval,
            Date().timeIntervalSince(lastReconcileAt) * 1000 < minIntervalMs {
             return
         }
@@ -596,19 +946,105 @@ public actor SyncEngine {
             return
         }
         reconcileInFlight = true
-        await reconcileInner(entities)
+        // Only a full sweep holds back the next full sweep; a scoped one
+        // covers only its entities.
+        var ranFull = entities == nil
+        // An entity a session change cut off is fetched again.
+        pendingScopedReconcile.formUnion(await reconcileInner(entities))
         while pendingFullReconcile || !pendingScopedReconcile.isEmpty {
             let full = pendingFullReconcile
             let scoped = pendingScopedReconcile
             pendingFullReconcile = false
             pendingScopedReconcile = []
-            await reconcileInner(full ? nil : Array(scoped))
+            let cutOff: [String]
+            if full {
+                ranFull = true
+                // A full sweep covers local and observed entities; requested
+                // ones outside those are fetched with it.
+                cutOff = await reconcileInner(nil, also: scoped)
+            } else {
+                cutOff = await reconcileInner(Array(scoped))
+            }
+            pendingScopedReconcile.formUnion(cutOff)
         }
         reconcileInFlight = false
-        lastReconcileAt = Date()
+        if ranFull { lastReconcileAt = Date() }
+        scheduleReconcileRetry()
         let waiters = reconcileWaiters
         reconcileWaiters = []
         for w in waiters { w.resume() }
+    }
+
+    /// A failed entity's retry: failed fetches in a row, and when the next
+    /// one may run. `ContinuousClock` keeps counting while the device
+    /// sleeps, and a change of the device's time does not move it.
+    private struct ReconcileRetry {
+        var attempts: Int
+        var dueAt: ContinuousClock.Instant
+    }
+
+    /// Record a failed fetch of `entity`. Its delay doubles with each
+    /// failure in a row (250 ms up to 5 minutes).
+    private func recordReconcileFailure(_ entity: String) {
+        let attempts = (failedReconcile[entity]?.attempts ?? 0) + 1
+        let exponent = UInt64(min(attempts - 1, 20))
+        let delayMs = min(Self.reconcileRetryBaseMs << exponent, Self.reconcileRetryMaxMs)
+        failedReconcile[entity] = ReconcileRetry(
+            attempts: attempts,
+            dueAt: .now + .milliseconds(Int(delayMs))
+        )
+    }
+
+    /// Wake at the earliest due retry. A sweep in flight calls this when it
+    /// ends; in the background the failed entities wait for
+    /// `enterForeground`.
+    private func scheduleReconcileRetry() {
+        reconcileRetryTask?.cancel()
+        reconcileRetryTask = nil
+        guard isLive, !reconcileInFlight,
+              let earliest = failedReconcile.values.map(\.dueAt).min()
+        else { return }
+        reconcileRetryTask = Task { [weak self] in
+            if earliest > .now { try? await Task.sleep(until: earliest, clock: .continuous) }
+            guard !Task.isCancelled, let self else { return }
+            await self.retryFailedReconcile()
+        }
+    }
+
+    /// Fetch the failed entities that are due. The others wait for their
+    /// own due time.
+    private func retryFailedReconcile() async {
+        reconcileRetryTask = nil
+        // A sweep in flight reschedules when it ends; joining it would
+        // fetch after it even if the app went to the background.
+        guard isLive, !reconcileInFlight else { return }
+        let now = ContinuousClock.now
+        let due = failedReconcile.filter { $0.value.dueAt <= now }.map(\.key)
+        if due.isEmpty {
+            scheduleReconcileRetry()
+            return
+        }
+        await reconcile(due)
+    }
+
+    /// No response, 408, 429 or a 5xx. Parity with the TS reconcile.
+    private static func isRetryableFetchError(_ error: Error) -> Bool {
+        guard let error = error as? PylonError else { return true }
+        switch error {
+        case .transport:
+            return true
+        case .http(let status, _, _):
+            return status == 408 || status == 429 || status >= 500
+        default:
+            return false
+        }
+    }
+
+    /// Drop the retry (stop, replica reset).
+    private func cancelReconcileRetry() {
+        reconcileRetryTask?.cancel()
+        reconcileRetryTask = nil
+        failedReconcile = [:]
     }
 
     /// One per reconcile fetch in flight: the ids of the entity's rows that
@@ -630,36 +1066,51 @@ public actor SyncEngine {
         }
     }
 
-    private func reconcileInner(_ entities: [String]?) async {
-        let names = entities ?? Array(Set(store.entityNames()).union(observedEntities))
-        if names.isEmpty { return }
+    /// Returns the entities whose fetch a session change cut off.
+    private func reconcileInner(_ entities: [String]?, also extra: Set<String> = []) async -> [String] {
+        let names = entities.map { Array(Set($0).union(extra)) }
+            ?? Array(Set(store.entityNames()).union(observedEntities).union(extra))
+        if names.isEmpty { return [] }
+        var cutOff: [String] = []
         // Tombstone any local row the server omits at the current cursor, so
         // a future re-creation (higher seq) still flows through.
         let tombstoneSeq = cursor.last_seq
-        let pendingKeys = await mutations.pendingRowKeys()
         for entity in names {
             let sessionBefore = sessionSignature()
             let epochBefore = replicaEpoch
             let serverRows: [Row]
+            let truncated: Bool
             nextReconcileWatch += 1
             let watch = nextReconcileWatch
             reconcileWatches[watch] = (entity: entity, touched: [])
             // Read after the fetch, with no suspension before the apply below.
             defer { reconcileWatches[watch] = nil }
             do {
-                serverRows = try await fetchEntityRows(entity)
-            } catch let err as PylonError {
-                if err.httpStatus == 403 || err.httpStatus == 404 {
-                    await dropEntity(entity, tombstoneSeq: tombstoneSeq, pendingKeys: pendingKeys)
-                }
+                (serverRows, truncated) = try await fetchEntityRows(entity)
+            } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
+                failedReconcile[entity] = nil
+                dropEntity(entity, tombstoneSeq: tombstoneSeq)
                 continue
             } catch {
-                continue // transient — next trigger retries
+                // A reset during the fetch dropped the old replica's retries.
+                guard replicaEpoch == epochBefore else { continue }
+                // Offline, 408, 429 or a 5xx: fetched again by
+                // `scheduleReconcileRetry`. Another failure would fail again.
+                if Self.isRetryableFetchError(error) {
+                    recordReconcileFailure(entity)
+                } else {
+                    failedReconcile[entity] = nil
+                }
+                continue
             }
+            failedReconcile[entity] = nil
             // The session flipped during the fetch: the rows were read
             // under the old session and would tombstone rows the new one
-            // can see. Skip.
-            if sessionSignature() != sessionBefore { continue }
+            // can see. Fetched again under the new session.
+            if sessionSignature() != sessionBefore {
+                cutOff.append(entity)
+                continue
+            }
             // A replica reset during the fetch wiped the rows this fetch
             // would be compared with; the pull after the reset refills them.
             if replicaEpoch != epochBefore { continue }
@@ -674,21 +1125,25 @@ public actor SyncEngine {
             for row in serverRows {
                 guard case let .string(id)? = row["id"], !id.isEmpty else { continue }
                 serverIds.insert(id)
-                if pendingKeys.contains("\(entity)/\(id)") { continue }
                 if touched.contains(id) { continue }
-                let local = store.get(entity, id: id)
+                // Compared with the server row; local writes stay applied
+                // over it.
+                let local = store.serverGet(entity, id: id)
                 if local == nil || local! != row { upserts.append(row) }
             }
             var removalIds: [String] = []
-            for local in store.list(entity) {
-                guard case let .string(id)? = local["id"] else { continue }
-                if pendingKeys.contains("\(entity)/\(id)") { continue }
-                if touched.contains(id) { continue }
-                if !serverIds.contains(id) { removalIds.append(id) }
+            // An incomplete fetch updates rows and removes none: a row it
+            // did not reach may still exist. Parity with the TS engine.
+            if !truncated {
+                for id in store.reconcileIds(entity) {
+                    if touched.contains(id) { continue }
+                    if !serverIds.contains(id) { removalIds.append(id) }
+                }
             }
             if upserts.isEmpty && removalIds.isEmpty { continue }
             store.applyReconcileBatch(entity, upserts: upserts, removalIds: removalIds, tombstoneSeq: tombstoneSeq)
         }
+        return cutOff
     }
 
     /// Fetch every row for an entity via cursor pagination (cap 20 pages =
@@ -697,7 +1152,8 @@ public actor SyncEngine {
     /// only on replication fetches, and each page is a full round trip, so
     /// the page size directly divides sweep latency (parity with the TS
     /// engine's fetchEntityRows).
-    private func fetchEntityRows(_ entity: String) async throws -> [Row] {
+    /// `truncated`: the page cap ran out while the server had more rows.
+    private func fetchEntityRows(_ entity: String) async throws -> (rows: [Row], truncated: Bool) {
         var out: [Row] = []
         var after: String? = nil
         for _ in 0..<20 {
@@ -707,22 +1163,17 @@ public actor SyncEngine {
             let page = try await client.listCursor(
                 entity, after: after, limit: 1000, replication: true, as: Row.self)
             out.append(contentsOf: page.data)
-            guard page.has_more, let next = page.next_cursor else { break }
+            guard page.has_more, let next = page.next_cursor else { return (out, false) }
             after = next
         }
-        return out
+        return (out, true)
     }
 
     /// Drop every (unprotected) local row for an entity that became
     /// unreadable (403, policy revoked) or removed (404) — keeping them
     /// around just leaks invisible state.
-    private func dropEntity(_ entity: String, tombstoneSeq: Int64, pendingKeys: Set<String>) async {
-        var removalIds: [String] = []
-        for local in store.list(entity) {
-            guard case let .string(id)? = local["id"] else { continue }
-            if pendingKeys.contains("\(entity)/\(id)") { continue }
-            removalIds.append(id)
-        }
+    private func dropEntity(_ entity: String, tombstoneSeq: Int64) {
+        let removalIds = store.reconcileIds(entity)
         if removalIds.isEmpty { return }
         store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
     }
@@ -765,7 +1216,9 @@ public actor SyncEngine {
         for m in queued {
             switch pushable(m, token: token) {
             case .send: pending.append(m)
-            case .discard: await mutations.discard(m.id)
+            case .discard:
+                store.dropWrite(m.change.entity, id: m.change.row_id, opId: m.id)
+                await mutations.discard(m.id)
             case .hold:
                 anyHeld = true
                 await mutations.settleQueued(m.id)
@@ -799,6 +1252,7 @@ public actor SyncEngine {
                     switch r.status {
                     case "applied", "replayed", "deduped":
                         await mutations.markApplied(m.id)
+                        ackWrite(m, seq: r.seq)
                     case "error":
                         await failPushedMutation(m, error: r.error?.message ?? "rejected", code: r.error?.code)
                     case "pending":
@@ -815,6 +1269,7 @@ public actor SyncEngine {
                 for (i, m) in pending.enumerated() {
                     if i < resp.applied {
                         await mutations.markApplied(m.id)
+                        ackWrite(m, seq: nil)
                     } else if i - resp.applied < resp.errors.count {
                         await failPushedMutation(m, error: resp.errors[i - resp.applied])
                     } else {
@@ -828,13 +1283,18 @@ public actor SyncEngine {
             // side defaults, linked-row side effects), pull NOW instead of
             // waiting for the WS rebroadcast (which may be slow or dropped).
             let maxApplied = resp.max_applied_seq ?? resp.cursor.last_seq
-            if maxApplied > cursor.last_seq {
+            // syncNow pulls right after its push and reports that pull;
+            // a background engine pulls on foreground.
+            if maxApplied > cursor.last_seq, !syncNowInProgress, !suspended {
                 Task { await self.pull() }
             }
+            // A caller may be waiting on these ops, so this retry runs in
+            // the background too.
             if inFlightDedupe {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 250_000_000)
-                    await self?.pushUnlessStopped()
+                    guard let self, await !self.stopped else { return }
+                    await self.push()
                 }
             }
         } catch let err as PylonError {
@@ -887,13 +1347,18 @@ public actor SyncEngine {
         await pushUnlessStopped()
     }
 
+    /// Running and not in the background: automatic work may run.
+    private var isLive: Bool { running && !suspended }
+
+    /// For automatic retries. A backgrounded engine skips them; the
+    /// foreground pull and push cover what they would have done.
     private func pushUnlessStopped() async {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         await push()
     }
 
     private func pullUnlessStopped() async {
-        guard !stopped else { return }
+        guard !stopped, !suspended else { return }
         await pull()
     }
 
@@ -908,14 +1373,25 @@ public actor SyncEngine {
         for m in pending { await mutations.settleQueued(m.id) }
     }
 
+    /// The server applied `m` at `seq`. It stays shown until its change
+    /// event reaches the store; at or below the cursor it already has.
+    private func ackWrite(_ m: PendingMutation, seq: Int64?) {
+        let pendingSeq = seq.flatMap { $0 > cursor.last_seq ? $0 : nil }
+        store.ackWrite(m.change.entity, id: m.change.row_id, opId: m.id, seq: pendingSeq)
+    }
+
     private func failPushedMutation(_ m: PendingMutation, error: String, code: String? = nil) async {
-        switch m.change.kind {
-        case .insert:
-            store.rollbackOptimisticInsert(m.change.entity, id: m.change.row_id)
-        case .update, .delete:
-            store.restoreRow(m.change.entity, id: m.change.row_id, prev: m.prevRow)
-        }
+        let (entity, rowId) = (m.change.entity, m.change.row_id)
+        // Replicas saved by older clients dropped a row from disk as soon
+        // as its delete was queued. With no server row held, the row is
+        // fetched again.
+        let refetch = m.change.kind == .delete && m.prevRow != nil && store.serverGet(entity, id: rowId) == nil
+        // The row goes back to the server row with the other writes on it.
+        store.dropWrite(entity, id: rowId, opId: m.id)
         await mutations.markFailed(m.id, error: error, code: code)
+        if refetch {
+            Task { [weak self] in await self?.reconcile([entity]) }
+        }
     }
 
     /// Permanent push errors must NOT retry: 400/403/404/409/422. A missing
@@ -946,11 +1422,12 @@ public actor SyncEngine {
         let id = PylonIds.generate()
         var withId = data
         withId["id"] = .string(id)
-        store.optimisticInsertWithId(entity, id: id, withId)
+        let change = ClientChange(entity: entity, row_id: id, kind: .insert, data: withId)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .insert, data: withId), trackOutcome: true,
+            change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
         return id
     }
@@ -959,14 +1436,14 @@ public actor SyncEngine {
     /// `MutationRejectedError` (after restoring the prior value) when the
     /// server rejects the write.
     public func update(_ entity: String, id: String, _ data: Row) async throws {
-        // Snapshot the row BEFORE the optimistic apply so a permanent
-        // rejection can restore it.
+        // The row before the write (`PendingMutation.prevRow`).
         let prev = store.get(entity, id: id)
-        store.optimisticUpdate(entity, id: id, data)
+        let change = ClientChange(entity: entity, row_id: id, kind: .update, data: data)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .update, data: data), prevRow: prev, trackOutcome: true,
+            change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 
@@ -975,11 +1452,12 @@ public actor SyncEngine {
     /// rejects the delete.
     public func delete(_ entity: String, id: String) async throws {
         let prev = store.get(entity, id: id)
-        store.optimisticDelete(entity, id: id)
+        let change = ClientChange(entity: entity, row_id: id, kind: .delete)
         let opId = await mutations.add(
-            ClientChange(entity: entity, row_id: id, kind: .delete), prevRow: prev, trackOutcome: true,
+            change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
-            ownerPending: !currentOwner().known)
+            ownerPending: !currentOwner().known,
+            onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
 
@@ -994,77 +1472,121 @@ public actor SyncEngine {
     // MARK: - WebSocket
 
     private func deriveWsURL() -> URL {
-        if let override = config.wsURL { return override }
-        var components = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)!
-        let isHttps = components.scheme == "https"
-        components.scheme = isHttps ? "wss" : "ws"
-        components.path = ""
-        if let port = components.port {
-            // pylon dev convention: WS on port + 1.
-            components.port = port + 1
-        }
-        return components.url ?? config.baseURL
+        config.wsURL ?? Self.sameOriginWsURL(config.baseURL)
     }
 
-    /// Relay mode: `GET /api/sync/relay-token` → the relay ws URL (with
-    /// the `since` cursor) plus the signed blob. `nil` on any failure
-    /// (the caller backs off like a failed connect). The blob is
-    /// returned separately, NOT baked into the URL — it travels in the
-    /// `bearer.<blob>` subprotocol so the credential stays out of
-    /// proxy/CDN access logs. Mirrors the TS transport's getRelayTarget.
-    private func fetchRelayTarget() async -> (url: URL, blob: String)? {
-        guard let minted = try? await client.syncRelayToken() else { return nil }
+    /// `/api/sync/ws` on the origin of `baseURL`. The server accepts the
+    /// upgrade on its main port, so a proxy that forwards `/api/*` carries
+    /// the socket too. Same as the TS transport's `deriveWsUrl`.
+    static func sameOriginWsURL(_ baseURL: URL) -> URL {
+        // Start from the base URL's own components: `URL.host` returns an IPv6
+        // literal without brackets, and a URL built from it is invalid.
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true) else {
+            return baseURL
+        }
+        components.scheme = baseURL.scheme == "https" ? "wss" : "ws"
+        components.user = nil
+        components.password = nil
+        components.path = "/api/sync/ws"
+        components.query = nil
+        components.fragment = nil
+        return components.url ?? baseURL
+    }
+
+    /// Where a relay-mode socket connects. Mirrors the TS transport's
+    /// `getRelayTarget` results.
+    enum RelayTarget: Equatable {
+        /// The relay ws URL (with the `since` cursor) and the signed blob.
+        /// The blob travels in the `bearer.<blob>` subprotocol, not the
+        /// URL, so the credential stays out of proxy/CDN access logs.
+        case relay(url: URL, blob: String)
+        /// The server does not use a relay for this app: connect to the
+        /// server's own socket.
+        case origin
+        /// The token fetch failed: back off like a failed connect.
+        case retry
+    }
+
+    /// Relay mode: `GET /api/sync/relay-token`. A 404 selects the server's
+    /// socket for the rest of this engine's life.
+    func fetchRelayTarget() async -> RelayTarget {
+        if relayUnavailable { return .origin }
+        let minted: PylonClient.RelayTokenResponse
+        do {
+            minted = try await client.syncRelayToken()
+        } catch PylonError.http(status: 404, _, _) {
+            relayUnavailable = true
+            return .origin
+        } catch {
+            return .retry
+        }
         let sep = minted.url.contains("?") ? "&" : "?"
         guard let url = URL(string: "\(minted.url)\(sep)since=\(cursor.last_seq)") else {
-            return nil
+            return .retry
         }
-        return (url, minted.token)
+        return .relay(url: url, blob: minted.token)
     }
 
     private func connectWs() async {
-        guard running else { return }
+        guard running, !suspended else { return }
+        transportGeneration &+= 1
+        let generation = transportGeneration
+        // The engine may stop or go to the background, or start another
+        // attempt, during each await.
+        func current() -> Bool { running && !suspended && generation == transportGeneration }
         // Re-auth before (re)opening the socket: detect a tenant/token change
         // that happened while it was closed (sign-out→in, org switch) so we
         // open with fresh credentials + a reset replica instead of streaming
         // the old identity's rows.
-        await refreshResolvedSession()
+        let sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+        guard current() else { return }
         let url: URL
         let token: String?
-        if config.relay {
-            // Relay mode: mint a fresh signed connect target for THIS
-            // attempt. The blob rides the bearer subprotocol (the
-            // factory prefixes `bearer.`), so the machine session token
-            // never reaches the relay and the blob never hits the URL.
-            guard let target = await fetchRelayTarget() else {
-                wsConnected = false
-                scheduleReconnect()
-                return
-            }
-            url = target.url
-            token = target.blob
-        } else {
+        // Relay mode: mint a fresh signed connect target for THIS attempt.
+        // The blob rides the bearer subprotocol (the factory prefixes
+        // `bearer.`), so the machine session token never reaches the relay
+        // and the blob never hits the URL.
+        switch config.relay ? await fetchRelayTarget() : .origin {
+        case let .relay(relayURL, blob):
+            url = relayURL
+            token = blob
+        case .origin:
             url = deriveWsURL()
             token = await client.currentToken()
+        case .retry:
+            guard current() else { return }
+            wsConnected = false
+            scheduleReconnect()
+            return
         }
-        transportGeneration &+= 1
-        let generation = transportGeneration
+        guard current() else { return }
+        // A second connect (foreground and network recovery at once)
+        // replaces the first socket; close it so only one stays open.
+        receiveTask?.cancel()
+        receiveTask = nil
+        ws?.close()
         let socket = webSocketFactory(url, token)
         ws = socket
         do {
             try await socket.connect()
-            wsConnected = true
         } catch {
-            wsConnected = false
-            if generation == transportGeneration { scheduleReconnect() }
+            if generation == transportGeneration {
+                wsConnected = false
+                if running { scheduleReconnect() }
+            }
             return
         }
+        guard current() else {
+            socket.close()
+            return
+        }
+        wsConnected = true
+        openConnection(generation: generation)
         // Sweep rows that changed while disconnected — the WS only delivers
         // LIVE events, so a delete/update that landed during the outage is
         // otherwise missed. Skip right after a cold snapshot (already
         // authoritative). Debounced, so cheap on rapid reconnects.
-        if !lastPullStartedFromZero {
-            Task { [weak self] in await self?.reconcile() }
-        }
+        sweepAfterConnect(sessionRead: sessionRead)
         // Stable-window timer: only reset reconnectAttempts after the
         // socket has been alive for 5s. Mirrors the TS engine's logic to
         // prevent a 1008-then-disconnect loop from clearing the backoff.
@@ -1098,6 +1620,7 @@ public actor SyncEngine {
     /// and does not schedule its own reconnect.
     private func cycleTransport() {
         guard running else { return }
+        closeConnection()
         switch config.transport {
         case .websocket:
             guard ws != nil else { return }
@@ -1129,6 +1652,10 @@ public actor SyncEngine {
     private func consume(socket: PylonWebSocket, generation: UInt64) async {
         do {
             for try await message in socket.messages() {
+                // A buffered frame from a closed connection: its fence is
+                // gone, and the frame could move the cursor past a change
+                // the replica lacks.
+                guard generation == transportGeneration else { break }
                 switch message {
                 case .text(let text):
                     await handleTextFrame(text)
@@ -1145,10 +1672,10 @@ public actor SyncEngine {
         // A cycled socket (identity flip) already has a successor; only
         // the current generation drives a reconnect.
         guard generation == transportGeneration else { return }
+        if socket.closedForResync { resyncAfterReconnect = true }
         wsConnected = false
-        if running {
-            scheduleReconnect()
-        }
+        closeConnection()
+        scheduleReconnect()
     }
 
     // MARK: - SSE transport (fallback)
@@ -1165,45 +1692,290 @@ public actor SyncEngine {
     }
 
     private func connectSse() async {
-        guard running else { return }
-        await refreshResolvedSession()
-        let url = deriveSseURL()
-        let token = await client.currentToken()
+        guard running, !suspended else { return }
         transportGeneration &+= 1
         let generation = transportGeneration
-        let stream = SSEStream(url: url, token: token)
+        // The engine may stop or go to the background, or start another
+        // attempt, during each await.
+        func current() -> Bool { running && !suspended && generation == transportGeneration }
+        let sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+        guard current() else { return }
+        let url = deriveSseURL()
+        let token = await client.currentToken()
+        guard current() else { return }
+        sseTask?.cancel()
+        sseStream?.close()
+        let stream = sseStreamFactory(url, token)
         sseStream = stream
+        openConnection(generation: generation)
         stream.connect()
-        if !lastPullStartedFromZero {
-            Task { [weak self] in await self?.reconcile() }
-        }
+        sweepAfterConnect(sessionRead: sessionRead)
         sseTask = Task { [weak self] in
             guard let self else { return }
             await self.consumeSse(stream: stream, generation: generation)
         }
     }
 
-    private func consumeSse(stream: SSEStream, generation: UInt64) async {
+    private func consumeSse(stream: PylonEventStream, generation: UInt64) async {
         do {
             for try await event in stream.messages() {
+                // See `consume(socket:generation:)`.
+                guard generation == transportGeneration else { break }
                 await handleTextFrame(event)
             }
         } catch {
             // Connection ended with an error — fall through to backoff.
         }
         guard generation == transportGeneration else { return }
-        if running {
-            // Same exponential backoff as the WS path so SSE clients
-            // don't form a second reconnect wave on server restart.
-            reconnectAttempts += 1
-            let delay = computeBackoff(attempts: reconnectAttempts, baseDelay: config.reconnectBaseDelay)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard let self else { return }
-                await self.pull()
-                await self.connectSse()
+        // The server ends a stream it cannot deliver to; the stream end
+        // carries no reason, so every end counts.
+        resyncAfterReconnect = true
+        sseStream = nil
+        closeConnection()
+        // Same exponential backoff as the WS path so SSE clients don't form
+        // a second reconnect wave on server restart.
+        scheduleReconnect()
+    }
+
+    // MARK: - Connection fence
+
+    /// The connection is open. Reconcile the rows that changed while it
+    /// was down, unless the last pull read a whole snapshot.
+    ///
+    /// After `resyncAfterReconnect`, the sweep is a full reconcile, even
+    /// right after a snapshot or another sweep: a pull does not bring back
+    /// a lost `sync-reconcile` frame. A lost `session-changed` frame is
+    /// covered by the session read before the connect; when that read
+    /// failed, the flag stays for the next connection.
+    private func sweepAfterConnect(sessionRead: Bool) {
+        if resyncAfterReconnect {
+            if sessionRead { resyncAfterReconnect = false }
+            Task { [weak self] in await self?.reconcile(nil, ignoringInterval: true) }
+        } else if !lastPullStartedFromZero {
+            Task { [weak self] in await self?.reconcile() }
+        }
+    }
+
+    /// A connection opened: hold its frames, wait for `sync-ready`, then
+    /// pull and release them.
+    private func openConnection(generation: UInt64) {
+        endSyncReadyWait()
+        connectionOpen = true
+        connectionOrdered = false
+        connectionReadyAt = nil
+        connectionHold = ConnectionHold(generation: generation)
+        scheduleLiveCatchUp(generation: generation)
+        Task { [weak self] in await self?.runConnectionPull(generation: generation, waitForReady: true) }
+    }
+
+    /// The connection closed: drop the fence. Held events are above the
+    /// cursor; the next connection's pull delivers them.
+    private func closeConnection() {
+        connectionOpen = false
+        connectionOrdered = false
+        liveCatchUpTask?.cancel()
+        liveCatchUpTask = nil
+        connectionReadyAt = nil
+        connectionHold = nil
+        endSyncReadyWait()
+    }
+
+    private func endSyncReadyWait(generation: UInt64? = nil) {
+        guard let waiter = syncReadyWaiter else { return }
+        if let generation, waiter.generation != generation { return }
+        syncReadyWaiter = nil
+        waiter.continuation.resume()
+    }
+
+    private func connectionIsCurrent(_ generation: UInt64) -> Bool {
+        running && connectionOpen && generation == transportGeneration
+    }
+
+    /// Pull until a pull that started after `sync-ready` (or after the wait
+    /// for it ran out) has succeeded, then apply the held frames.
+    private func runConnectionPull(generation: UInt64, waitForReady: Bool) async {
+        if waitForReady {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                syncReadyWaiter = (generation, continuation)
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: SyncEngine.syncReadyTimeoutNanos)
+                    await self?.endSyncReadyWait(generation: generation)
+                }
             }
         }
+        while true {
+            guard connectionIsCurrent(generation) else { return }
+            let mark = pullStarts
+            // A pull started from here on starts after the mark. Another
+            // pull that started after it and succeeded counts too.
+            if lastSucceededPullStart <= mark { await pull() }
+            guard connectionIsCurrent(generation) else { return }
+            if lastSucceededPullStart <= mark {
+                // The held events are above the cursor; a later pull reads
+                // them from the log.
+                connectionHold = nil
+                // A pull still out may have read the log before the
+                // dropped frames: only one numbered after them lifts it.
+                requireCatchUp(after: pullStarts)
+                // A pull that lost the hold to a newer one schedules no
+                // retry; make sure one is coming.
+                if pullHoldOwner == nil, pullRetryTask == nil { schedulePullRetry() }
+                return
+            }
+            // `sync-ready` arrived while that pull ran, so the pull may have
+            // started before the server registered the connection.
+            if let readyAt = connectionReadyAt, readyAt > mark { continue }
+            break
+        }
+        guard let hold = connectionHold, hold.generation == generation else { return }
+        connectionHold = nil
+        if hold.overflowed {
+            requireCatchUp(after: pullStarts)
+            await pull()
+            return
+        }
+        // Events the pull already applied are below the cursor and skipped.
+        for change in hold.events {
+            guard await applyLiveEvent(change) else { break }
+        }
+    }
+
+    /// Pull every `liveCatchUpInterval` to 1.5 times that while the
+    /// connection `generation` is open.
+    private func scheduleLiveCatchUp(generation: UInt64) {
+        liveCatchUpTask?.cancel()
+        liveCatchUpTask = nil
+        guard let base = Self.liveCatchUpBase(config.liveCatchUpInterval) else { return }
+        liveCatchUpTask = Task { [weak self] in
+            while true {
+                let wait = base + Double.random(in: 0...(base * 0.5))
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                guard !Task.isCancelled, let self,
+                      await self.runLiveCatchUp(generation) else { return }
+            }
+        }
+    }
+
+    /// Pull if the connection `generation` is still open and the app is in
+    /// the foreground. The check and the pull's start run in one actor
+    /// turn. Returns false when the connection is gone.
+    private func runLiveCatchUp(_ generation: UInt64) async -> Bool {
+        guard connectionIsCurrent(generation), !suspended else { return false }
+        await pull()
+        return true
+    }
+
+    /// The largest `liveCatchUpInterval`, in seconds (about 16 days), so
+    /// the delay with jitter fits in nanoseconds. Parity with the TS cap.
+    private static let liveCatchUpMaxSeconds: TimeInterval = 1_431_655
+
+    /// `liveCatchUpInterval`, capped. `nil`: off (zero, negative, or not a
+    /// finite number). Parity with the TS engine.
+    private static func liveCatchUpBase(_ configured: TimeInterval) -> TimeInterval? {
+        guard configured.isFinite, configured > 0 else { return nil }
+        return min(configured, liveCatchUpMaxSeconds)
+    }
+
+    /// A live change skipped a number on a connection that does not keep
+    /// the order: the change in between may be lost. Stop applying live
+    /// changes until a pull that starts now succeeds. Jumps before that
+    /// pull starts share it.
+    private func onLiveGap() {
+        let mark = pullStarts
+        if catchUpRequired && catchUpAfter >= mark { return }
+        requireCatchUp(after: mark)
+        guard pullHoldOwner == nil else { return }
+        startCatchUpPull()
+    }
+
+    /// The open connection's `sync-ready` frame.
+    private func onSyncReady(ordered: Bool) {
+        guard connectionOpen, connectionReadyAt == nil else { return }
+        connectionOrdered = ordered
+        connectionReadyAt = pullStarts
+        if syncReadyWaiter != nil {
+            endSyncReadyWait()
+            return
+        }
+        // A fence still up re-pulls on its own (see `runConnectionPull`).
+        if connectionHold != nil { return }
+        // The wait ran out and the fence came down before the server
+        // registered the connection. A change committed in between reached
+        // neither that pull nor this connection: fence again and pull.
+        let generation = transportGeneration
+        connectionHold = ConnectionHold(generation: generation)
+        Task { [weak self] in await self?.runConnectionPull(generation: generation, waitForReady: false) }
+    }
+
+    /// Stop applying live frames until a pull started after pull number
+    /// `mark` succeeds.
+    private func requireCatchUp(after mark: Int) {
+        catchUpRequired = true
+        catchUpAfter = max(catchUpAfter, mark)
+    }
+
+    /// Hold a live change while the connection is being set up. Returns
+    /// false when no fence is up. Mutates the stored hold in place, so the
+    /// events array is not copied per frame.
+    private func holdForConnection(_ change: ChangeEvent, bytes: Int) -> Bool {
+        guard connectionHold != nil else { return false }
+        if connectionHold!.overflowed { return true }
+        connectionHold!.events.append(change)
+        connectionHold!.bytes += bytes
+        if connectionHold!.events.count > SyncEngine.connectionHoldMaxEvents
+            || connectionHold!.bytes > SyncEngine.connectionHoldMaxBytes {
+            connectionHold!.overflowed = true
+            connectionHold!.events = []
+            connectionHold!.bytes = 0
+        }
+        return true
+    }
+
+    /// A live frame could not be read. Later frames must not move the
+    /// cursor past it: stop applying them and catch up through a pull that
+    /// starts after it. One catch-up pull at a time: a pull already out
+    /// starts the next when it lands (see `pull()`).
+    private func onMalformedFrame() {
+        if connectionHold != nil {
+            connectionHold!.overflowed = true
+            connectionHold!.events = []
+        }
+        requireCatchUp(after: pullStarts)
+        guard pullHoldOwner == nil else { return }
+        startCatchUpPull()
+    }
+
+    /// Start the catch-up pull unless one is already out.
+    private func startCatchUpPull() {
+        guard running, !suspended, catchUpPullTask == nil else { return }
+        catchUpPullTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.runPull()
+            await self.endCatchUpPull(outcome)
+        }
+    }
+
+    /// The catch-up pull finished without lifting the fence (it lost the
+    /// hold to another pull, or started too early), and no other pull or
+    /// retry is out. After a success, start another now; after a failure
+    /// that lost the hold, retry with backoff.
+    private func endCatchUpPull(_ outcome: PullOutcome) {
+        catchUpPullTask = nil
+        guard catchUpRequired, pullHoldOwner == nil, pullRetryTask == nil,
+              lastSucceededPullStart <= catchUpAfter else { return }
+        if outcome.ok {
+            startCatchUpPull()
+        } else if outcome.lostHold {
+            // It failed after losing the hold, so it scheduled no retry.
+            // Other failures follow the pull's error policy.
+            schedulePullRetry()
+        }
+    }
+
+    /// Tests: frames passed to `handleTextFrame` come from a connection
+    /// that keeps the order, so a skipped number is not a lost change.
+    func assumeOrderedConnection() {
+        connectionOrdered = true
     }
 
     // Internal (not private) so tests can inject a live frame mid-pull —
@@ -1211,11 +1983,29 @@ public actor SyncEngine {
     func handleTextFrame(_ text: String) async {
         guard let data = text.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(WSEnvelope.self, from: data) else {
+            // A typed message whose fields have other shapes is skipped, as
+            // before. Anything else may be a change.
+            let object = text.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            let typed = (object as? [String: Any])?["type"] is String
+            if !typed || looksLikeChange(object) { onMalformedFrame() }
+            return
+        }
+        if parsed.type == "sync-ready" {
+            onSyncReady(ordered: parsed.ordered == 1)
+            return
+        }
+        // Change-shaped, but not a whole change; or neither a change nor a
+        // typed message.
+        if parsed.toChangeEvent() == nil,
+           (parsed.seq != nil && parsed.entity != nil && parsed.kind != nil) || parsed.type == nil {
+            onMalformedFrame()
             return
         }
         if let change = parsed.toChangeEvent() {
             // Reset fence (see `resetDepth`).
             if resetDepth > 0 { return }
+            // Connection fence (see `connectionHold`).
+            if holdForConnection(change, bytes: data.count) { return }
             // Pull fence: while a pull is in flight, hold live frames so
             // they can't advance the cursor past rows the pull hasn't
             // delivered yet (see `pullHold`). Replayed after the pull.
@@ -1223,6 +2013,8 @@ public actor SyncEngine {
                 pullHold?.append(change)
                 return
             }
+            // Catch-up fence (see `catchUpRequired`).
+            if catchUpRequired { return }
             await applyLiveEvent(change)
         } else if parsed.type == "presence" {
             store.notify()
@@ -1265,13 +2057,24 @@ public actor SyncEngine {
     /// for the writer and reach disk in the next transaction (group
     /// commit), so a burst of frames costs one SQLite transaction per
     /// write in flight instead of two per frame.
-    private func applyLiveEvent(_ change: ChangeEvent) async {
+    ///
+    /// Returns false when the change skipped a number on a connection that
+    /// does not keep the order: the changes from it on arrive through the
+    /// catch-up pull.
+    @discardableResult
+    private func applyLiveEvent(_ change: ChangeEvent) async -> Bool {
+        if !connectionOrdered && change.seq > cursor.last_seq + 1 {
+            onLiveGap()
+            return false
+        }
         if change.seq > cursor.last_seq {
             noteTouchedForReconcile([change])
             let rows = store.applyChangesInMemory([change])
             cursor = SyncCursor(last_seq: change.seq)
+            store.releaseAcked(change.seq)
             await persistInOrder(rows, cursor: cursor, wait: false)
         }
+        return true
     }
 
     /// Queue rows (+ cursor) for the writer. `wait: true` returns once
@@ -1324,22 +2127,32 @@ public actor SyncEngine {
     }
 
     private func scheduleReconnect() {
-        guard running else { return }
+        guard running, !suspended else { return }
         reconnectAttempts += 1
         let delay = computeBackoff(attempts: reconnectAttempts, baseDelay: config.reconnectBaseDelay)
-        Task { [weak self] in
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard let self else { return }
-            await self.pull()
-            await self.connectWs()
+            guard !Task.isCancelled, let self else { return }
+            await self.reconnectAfterBackoff()
         }
     }
 
+    private func reconnectAfterBackoff() async {
+        reconnectTask = nil
+        guard running, !suspended else { return }
+        await pull()
+        await connectTransport()
+    }
+
     private func startPolling() {
+        guard running, !suspended else { return }
         let interval = config.pollInterval
+        pollTask?.cancel()
         pollTask = Task { [weak self] in
-            while let self, await self.running {
+            while let self, await self.isLive {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                if Task.isCancelled { return }
                 // Push then pull, like the TS `performPollTick`. No
                 // reconcile here: a full per-entity refetch every tick
                 // re-downloaded every table on every poll.
@@ -1367,7 +2180,9 @@ public actor SyncEngine {
         await refreshResolvedSession(replicaAlreadyReset: false)
     }
 
-    private func refreshResolvedSession(replicaAlreadyReset: Bool) async {
+    /// Returns false when /api/auth/me could not be read.
+    @discardableResult
+    private func refreshResolvedSession(replicaAlreadyReset: Bool) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
             let next = try await client.me()
@@ -1417,7 +2232,7 @@ public actor SyncEngine {
                     store.notify()
                 }
                 if !(await mutations.pending().isEmpty) { Task { await self.push() } }
-                return
+                return true
             }
             replicaUserId = next.userId
             replicaUserKnown = true
@@ -1452,7 +2267,7 @@ public actor SyncEngine {
                     resolvedSession = next
                     store.notify()
                 }
-                return
+                return true
             }
             // Record the tenant before any await so a refresh that runs
             // during the reset sees no second flip.
@@ -1475,8 +2290,10 @@ public actor SyncEngine {
                     await reconcile()
                 }
             }
+            return true
         } catch {
             // /api/auth/me failures are transient — let the next pull retry.
+            return false
         }
     }
 
@@ -1549,6 +2366,8 @@ public actor SyncEngine {
 
     private func runIdentityRetry() async {
         identityRetryScheduled = false
+        // enterForeground refreshes the session.
+        guard !suspended else { return }
         await refreshResolvedSession()
         if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { scheduleIdentityRetry() }
     }
@@ -1572,6 +2391,7 @@ public actor SyncEngine {
         defer { resetDepth -= 1 }
         cursor = SyncCursor()
         store.clearAll()
+        cancelReconcileRetry()
         // Drop writes queued for the old replica and let an in-flight batch
         // finish BEFORE clearing disk, so none of it lands after the wipe.
         pendingWrites = []
@@ -1732,6 +2552,15 @@ public actor SyncEngine {
 
 /// Internal type used to peek at WebSocket frames before deciding whether
 /// they're sync `ChangeEvent`s or control messages.
+/// A JSON object with a numeric `seq` and string `entity` and `kind`.
+private func looksLikeChange(_ object: Any?) -> Bool {
+    guard let dict = object as? [String: Any] else { return false }
+    return dict["seq"] is NSNumber && dict["entity"] is String && dict["kind"] is String
+}
+
+/// A pull stopped paging before the server's last page.
+private struct PullStoppedEarly: Error {}
+
 private struct WSEnvelope: Decodable {
     let seq: Int64?
     let entity: String?
@@ -1740,6 +2569,8 @@ private struct WSEnvelope: Decodable {
     let data: [String: JSONValue]?
     let timestamp: String?
     let type: String?
+    /// `sync-ready` only: 1 when changes arrive in number order.
+    let ordered: Int?
 
     func toChangeEvent() -> ChangeEvent? {
         guard let seq, let entity, let row_id, let kind else { return nil }

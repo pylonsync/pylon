@@ -43,7 +43,7 @@ PYLON_SYNC_RELAY_PUBLIC_WS_URL=<wss url> # default: derived from the relay URL
 PYLON_SYNC_RELAY_TOKEN_TTL_SECS=900      # relay auth blob lifetime
 ```
 
-With both set, the machine does three things:
+With both set, and when the relay can run the app's read rules (see [Limits](#limits)), the machine does three things:
 
 - **Pushes its manifest to the DO at boot.** The DO compiles its `PolicyEngine` from the manifest. Until the manifest arrives, the DO delivers nothing (it fails closed).
 - **Pushes every committed change event.** Each push is batched, HMAC-signed, and fire-and-forget with one retry. The disk log stays the source of truth, so a dropped push degrades to a catch-up read, never data loss.
@@ -55,7 +55,7 @@ With both set, the machine does three things:
 init({ baseUrl, relay: true });
 ```
 
-That is the whole client change (TS and Swift both take `relay: true`). Before each socket attempt, the engine fetches a fresh token from `/api/sync/relay-token` and dials the relay with that token and its current cursor. The DO replays the ring tail past that cursor before sending live frames. Everything else (pull, push, mutations, auth) still talks to `baseUrl`.
+That is the whole client change (TS and Swift both take `relay: true`). Before each socket attempt, the engine fetches a fresh token from `/api/sync/relay-token` and dials the relay with that token and its current cursor. The DO replays the ring tail past that cursor before sending live frames. Everything else (pull, push, mutations, auth) still talks to `baseUrl`. When `/api/sync/relay-token` answers 404 (no relay is configured, or the relay cannot run the app's read rules), the engine connects to the server's own socket instead and keeps using it until the page reloads. Other errors are retried against the relay.
 
 ## Security model
 
@@ -72,8 +72,23 @@ That is the whole client change (TS and Swift both take `relay: true`). Before e
 ## Limits
 
 - **Change events only.** Rooms, CRDT row subscriptions, and reactive queries use the machine's own WS. Apps that use those features keep the direct connection.
-- **`exists(...)` read policies deny at the relay.** The DO has no database to resolve them against, so it fails closed. Apps whose synced entities use `exists()` in read policies are not relay-eligible yet.
+- **Some read rules cannot run at the relay.** The relay is not used when a synced entity has:
+  - a read rule that uses `exists(...)`. The DO has no database to resolve it.
+  - a read rule that reads an `encrypted()` field. The DO receives encrypted fields as ciphertext.
+  - a `syncScope`. The DO checks read rules only.
+
+  The server then sends no events to the relay, and `/api/sync/relay-token` answers 404. Clients with `relay: true` sync over the server's own WebSocket. At boot, the server logs a `[sync-relay] not used` warning that names each rule. The DO also refuses such a manifest and delivers nothing.
+
+  The server also sends a signed `POST /sync/disable` to the DO at boot and every minute after. The DO then drops its stored manifest, closes the app's client sockets with code `4409`, and refuses new client sockets and event pushes with 409. A client that gets `4409` reconnects, gets 404 from `/api/sync/relay-token`, and moves to the server's socket. The DO accepts sockets again after it accepts a new manifest.
+- **No events before the manifest.** The server sends no events until the DO accepts its manifest. Clients get the events of that time from `/api/sync/pull`.
+- **Rolling deploys.** Each batch of events names the manifest its server wrote it under. The DO delivers a batch only while it holds that manifest, so every event is filtered with the read rules of the server that wrote it. A batch for another manifest gets 409, and its server sends its manifest and the batch again. A new manifest empties the DO's replay ring, and a client whose cursor is older than the dropped events catches up from `/api/sync/pull`. A server also sends its manifest again every minute, and a server the relay cannot run sends `disable` every minute. While replicas on two releases run, the DO switches between their manifests. After the last old replica stops, the next refresh (one minute, when the request succeeds) leaves the new release's state.
+
+  While a replica that does not use the relay runs beside one that does, a client connected to the relay can miss a live event written on the first replica, then apply a later one from the second. The client's cursor then passes the missed event, and a pull does not return it. A reconcile restores the row.
 - **Deep history stays on the machine.** A reconnect cursor older than the DO's ring closes with code `4410`. The engine's normal `/api/sync/pull` catch-up (which runs on every reconnect anyway) covers the gap.
+- **Delivery order.** Each server sends the relay only its own events, so one server's event 12 can arrive before another server's event 11. The DO sends events to clients in number order: an event waits until every lower number has arrived. When a number does not arrive within one second, or more than 2,048 events wait, the DO closes every client socket with code `4410` and does not send the events that waited. Clients reconnect and read them from `/api/sync/pull`. An event that arrives after the second but before the DO acts on it is delivered in order. A failed send to one socket closes that socket with `4410`. The DO's `sync-ready` frame is `{"type":"sync-ready","ordered":1}` once it keeps this order.
+- **Lost events.** A server that drops events before the relay accepts them (its queue to the relay is full, an event cannot be sealed, or a batch fails twice) sends the highest dropped number as `head`, in its next batch or alone. The DO treats the numbers up to `head` that it has not received like a missing number: if they do not arrive within one second, it closes every client socket with `4410`. Clients also pull every 60 to 90 seconds while connected.
+- **Restarts.** The DO stores its order, the waiting events and the one-second deadline, so a restart keeps the deadline. A server with an in-memory change log numbers changes from 1 again after it restarts. Each batch carries the log's epoch; when it changes, the DO drops its order and ring and closes every client socket with `4410`. Before its first batch, such a server takes a run number from the DO (`POST /sync/run`); numbers increase with each request, and every batch carries it. The DO refuses with 410 a batch from a lower run than the highest one it accepted, or from an epoch it replaced, so a stopped server's last batches do not undo the change, even when one arrives after the new server started. A relay on an older release answers 404, and the server sends its batches without a run number. Two servers with in-memory change logs for one app are not supported: each numbers changes on its own. At start, a server sends its epoch and its log's head before its first change. The DO then drops the previous run's events at once, and treats numbers up to the head that it never received as missing.
+- **When the order starts.** A new DO, or one whose manifest changed, starts the order at the first batch it accepts and closes the client sockets opened before that batch with `4410`. A manifest change also drops the events that wait, because they were sent under the old read rules. Servers number changes in commit order, so every event below the first batch's lowest number is already committed, and a client that connects after it gets those events from its pull.
 - Role changes made mid-connection take effect when the blob expires, not immediately.
 
 ## Design

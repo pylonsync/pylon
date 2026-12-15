@@ -77,12 +77,12 @@ impl EntityWriter {
     }
 
     /// Set `fields` (a JSON object) on row `id` of `entity`, when `fence`
-    /// still holds: the check and the write are one transaction (on
-    /// Postgres with the shard's placement row share-locked, on SQLite with
-    /// the database's write lock from the start), so a run that lost the
-    /// shard (its lease lapsed, or another machine or run took it) never
-    /// writes after the one that has it. With no fence (no shard
-    /// directory), it is [`Self::update`].
+    /// still holds: the check, the write, and its change-log row are one
+    /// transaction (on Postgres with the shard's placement row
+    /// share-locked, on SQLite with the database's write lock from the
+    /// start), so a run that lost the shard (its lease lapsed, or another
+    /// machine or run took it) never writes after the one that has it.
+    /// With no fence (no shard directory), it is [`Self::update`].
     pub fn update_fenced(
         &self,
         entity: &str,
@@ -90,20 +90,9 @@ impl EntityWriter {
         fields: &serde_json::Value,
         fence: Option<Fence<'_>>,
     ) -> Result<(), WriteError> {
-        match (fence, self.runtime.pg_backend()) {
-            (Some(fence), Some(pg)) => self.update_in_fence(pg, entity, id, fields, fence),
-            (Some(fence), None) => self.update_in_sqlite_fence(entity, id, fields, fence),
-            (None, _) => self.update(entity, id, fields),
-        }
-    }
-
-    fn update_in_sqlite_fence(
-        &self,
-        entity: &str,
-        id: &str,
-        fields: &serde_json::Value,
-        fence: Fence<'_>,
-    ) -> Result<(), WriteError> {
+        let Some(fence) = fence else {
+            return self.update(entity, id, fields);
+        };
         if self
             .runtime
             .manifest()
@@ -113,126 +102,26 @@ impl EntityWriter {
         {
             return Err(WriteError::Refused(format!("no entity \"{entity}\"")));
         }
-        let conn = self
-            .runtime
-            .lock_conn_pub()
-            .map_err(|e| WriteError::Store(format!("{}: {}", e.code, e.message)))?;
-        crate::begin_write(&conn).map_err(|e| {
-            WriteError::from(pylon_http::DataError {
-                code: crate::sqlite_write_code(&e, "BEGIN_FAILED").into(),
-                message: format!("Failed to start transaction: {e}"),
-            })
-        })?;
-        let tx_store = crate::datastore::TxStore::new(&self.runtime, &conn);
-        let written = (|| -> Result<(), WriteError> {
-            if !tx_store.check_shard_fence(fence.shard, fence.machine, fence.epoch)? {
-                return Err(WriteError::Refused(format!(
-                    "shard {} is no longer held here under lease {}",
-                    fence.shard, fence.epoch
-                )));
-            }
-            // Plugins run as on the entity API; change events are held
-            // until the commit.
-            let hooked = crate::datastore::HookEnforcingDataStore::new(
-                &tx_store,
-                Arc::clone(&self.plugins.0),
-                pylon_auth::AuthContext::admin(),
-            );
-            if !hooked.update(entity, id, fields)? {
-                return Err(WriteError::Refused("no such row".into()));
-            }
-            Ok(())
-        })();
-        if let Err(e) = written {
-            let _ = self.runtime.rollback_write(&conn);
-            return Err(e);
-        }
-        if let Err(e) = conn.execute_batch("COMMIT") {
-            let _ = self.runtime.rollback_write(&conn);
-            return Err(WriteError::from(pylon_http::DataError {
-                code: crate::sqlite_write_code(&e, "COMMIT_FAILED").into(),
-                message: format!("Failed to commit: {e}"),
-            }));
-        }
-        let pending = tx_store.take_pending();
-        // The change log and the broadcast take the write connection again.
-        drop(tx_store);
-        drop(conn);
-        self.publish(pending);
-        Ok(())
-    }
-
-    /// Append committed changes to the change log and broadcast them.
-    fn publish(&self, pending: Vec<pylon_sync::ChangeEvent>) {
-        for ev in pending {
-            let stored = self.change_log.append_with_prev(
-                &ev.entity,
-                &ev.row_id,
-                ev.kind.clone(),
-                ev.data.clone(),
-                ev.prev_data.clone(),
-            );
-            pylon_router::broadcast_change_with_crdt(
-                self.notifier.as_ref(),
-                self.runtime.as_ref(),
-                stored.seq,
-                &ev.entity,
-                &ev.row_id,
-                ev.kind.clone(),
-                ev.data.as_ref(),
-                ev.prev_data.as_ref(),
-            );
-        }
-    }
-
-    fn update_in_fence(
-        &self,
-        pg: &crate::PgBackend,
-        entity: &str,
-        id: &str,
-        fields: &serde_json::Value,
-        fence: Fence<'_>,
-    ) -> Result<(), WriteError> {
-        if self
-            .runtime
-            .manifest()
-            .entities
-            .iter()
-            .all(|e| e.name != entity)
-        {
-            return Err(WriteError::Refused(format!("no entity \"{entity}\"")));
-        }
-        let crdt_hook: Arc<dyn pylon_storage::pg_tx_store::PgCrdtHook> =
-            Arc::new(crate::pg_loro_store::PgCrdtHookImpl {
-                crdt: Arc::clone(&pg.crdt),
-                manifest: self.runtime.manifest_arc(),
-            });
-        let plugins = Arc::clone(&self.plugins.0);
-        let pending = pg
-            .store
-            .with_transaction_crdt(crdt_hook, |inner: &dyn DataStore| {
-                if !inner.check_shard_fence(fence.shard, fence.machine, fence.epoch)? {
+        let (_, events) =
+            pylon_router::write_logged(self.runtime.as_ref(), &self.change_log, |tx| {
+                if !tx.check_shard_fence(fence.shard, fence.machine, fence.epoch)? {
                     return Err(WriteError::Refused(format!(
                         "shard {} is no longer held here under lease {}",
                         fence.shard, fence.epoch
                     )));
                 }
-                // Plugins run as on the entity API; change events are held
-                // until the commit.
-                let buffered =
-                    crate::datastore::PgBufferedTxStore::new(inner, self.runtime.as_ref());
+                // Plugins run as on the entity API.
                 let hooked = crate::datastore::HookEnforcingDataStore::new(
-                    &buffered,
-                    plugins,
+                    tx,
+                    Arc::clone(&self.plugins.0),
                     pylon_auth::AuthContext::admin(),
                 );
                 if !hooked.update(entity, id, fields)? {
                     return Err(WriteError::Refused("no such row".into()));
                 }
-                drop(hooked);
-                Ok(buffered.take_pending())
+                Ok(())
             })?;
-        self.publish(pending);
+        pylon_router::broadcast_events(self.notifier.as_ref(), self.runtime.as_ref(), &events);
         Ok(())
     }
 

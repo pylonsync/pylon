@@ -108,7 +108,8 @@ Stack0 Cloud runs on Fly Machines. Every dashboard setting maps to a real infras
 Cloud copies each release and secret update to all application machines.
 The managed relay sends changes, presence, session changes, and CRDT frames
 between them. See [Horizontal scaling](/operations/scaling) for the data and
-runtime model.
+runtime model. Browsers connect to the relay only when it can run the app's
+read rules; see [Sync relay limits](/operations/sync-relay#limits).
 
 Jobs and workflows use the project's shared Postgres database. A replica
 can recover work after another replica stops. Job execution is at least once,

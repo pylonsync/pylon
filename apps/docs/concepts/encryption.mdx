@@ -204,11 +204,18 @@ working until they're rewritten.
    ```bash
    curl -X POST https://<app>/api/admin/encryption/rotate \
      -H "Authorization: Bearer $PYLON_ADMIN_TOKEN"
-   # {"rows_scanned":1200,"rotated":1200,"skipped_changed":0,"failed":0}
+   # {"rows_scanned":1200,"rotated":1260,"skipped_changed":0,"failed":0,"log_events_scanned":30}
    ```
 
 4. When a pass reports `"rotated":0` and `"failed":0`, every value uses
    the new key. Remove `PYLON_ENCRYPTION_PREVIOUS_KEYS` and redeploy.
+
+The change log, the sync relay and the cluster bus between machines
+also hold encrypted values as ciphertext. A logged event that no
+configured key decrypts is not served: `/api/sync/pull` from before it
+answers 503 `CHANGE_LOG_UNREADABLE` until the key is configured again. A rotation pass
+re-encrypts the values in the change log too, and `log_events_scanned`
+counts the logged events it checked.
 
 A pass replaces a value only if it still holds the ciphertext it read,
 so it never overwrites a concurrent write. Values no configured key can

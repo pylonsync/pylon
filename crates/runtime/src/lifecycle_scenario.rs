@@ -33,14 +33,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pylon_kernel::{AppManifest, ManifestEntity, ManifestField};
-use pylon_sync::{ChangeEvent, ChangeLog, ChangeRecord, PullError, SyncCursor};
+use pylon_sync::{ChangeEvent, ChangeLog, PullError, SyncCursor};
 use tempfile::TempDir;
 
 use crate::Runtime;
-
-/// Generous flush bound. The persister commits in sub-millisecond
-/// batches; 5s only ever trips if something is genuinely wedged.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A booted Pylon stack backed by a real on-disk SQLite database,
 /// drivable through restart / reload / reconnect transitions.
@@ -79,14 +75,15 @@ impl LifecycleHarness {
     fn open(db_path: &str, manifest: &AppManifest) -> (Arc<Runtime>, Arc<ChangeLog>) {
         let runtime =
             Arc::new(Runtime::open(db_path, manifest.clone()).expect("open file-backed runtime"));
-        let change_log = crate::server::build_persistent_change_log(&runtime);
+        let change_log =
+            crate::server::build_persistent_change_log(&runtime).expect("build the change log");
         (runtime, change_log)
     }
 
-    /// Simulate a clean process restart: flush the persister so every
-    /// enqueued event is on disk, drop the old runtime + change log,
+    /// Simulate a process restart: drop the old runtime + change log,
     /// reopen against the same file, and rebuild the change log (which
-    /// re-runs bootstrap + hydrate-from-disk + per-entity seeding).
+    /// re-runs bootstrap + hydrate-from-disk + per-entity seeding). No
+    /// barrier first: each event committed with its write.
     fn restart(&mut self) {
         self.restart_with_manifest(self.manifest.clone());
     }
@@ -97,36 +94,33 @@ impl LifecycleHarness {
     /// (no duplicates), while entities new to the manifest (or with
     /// rows present but no events) ARE seeded.
     fn restart_with_manifest(&mut self, manifest: AppManifest) {
-        // Barrier: block until the background persister has committed
-        // everything appended so far. Without this the drop below could
-        // race the worker and lose the tail — the exact bug the flush
-        // primitive closes on real shutdown.
-        assert!(
-            self.change_log.flush(FLUSH_TIMEOUT),
-            "persister flush timed out — possible deadlock or wedged write_conn"
-        );
-        // Reassigning the fields drops the old `Arc<ChangeLog>` (tearing
-        // down its persister thread) and the old runtime. Build the new
-        // pair first so we never leave a field uninitialised.
+        // Reassigning the fields drops the old `Arc<ChangeLog>` (and its
+        // prune thread) and the old runtime. Build the new pair first so
+        // we never leave a field uninitialised.
         let (runtime, change_log) = Self::open(&self.db_path, &manifest);
         self.manifest = manifest;
         self.change_log = change_log;
         self.runtime = runtime;
     }
 
-    /// Mutate: insert a row into storage AND append the Insert to the
-    /// change log — exactly the two effects the mutation pipeline has.
-    /// Returns the minted seq.
+    /// Mutate: insert a row and log the Insert in one transaction, as
+    /// the mutation pipeline does. Returns the event's number.
     fn insert(&self, entity: &str, id: &str, fields: serde_json::Value) -> u64 {
         let mut row = fields;
         row.as_object_mut()
             .expect("row must be an object")
             .insert("id".into(), serde_json::Value::String(id.into()));
-        let stored_id = self.runtime.insert(entity, &row).expect("storage insert");
-        assert_eq!(stored_id, id, "explicit id should round-trip");
-        self.change_log
-            .record(entity, id, ChangeRecord::Insert { row })
-            .seq
+        let (_, events) = pylon_router::write_logged(
+            self.runtime.as_ref(),
+            &self.change_log,
+            |tx| -> Result<_, pylon_http::DataError> {
+                let stored_id = tx.insert(entity, &row)?;
+                assert_eq!(stored_id, id, "explicit id should round-trip");
+                Ok(())
+            },
+        )
+        .expect("logged insert");
+        events[0].seq
     }
 
     /// Insert a row into storage ONLY — no change-log event. Models a
@@ -161,6 +155,9 @@ impl LifecycleHarness {
                     panic!(
                         "unexpected ResyncRequired (oldest_seq={oldest_seq}) pulling from cursor={cursor}"
                     );
+                }
+                Err(PullError::Store(e)) => {
+                    panic!("unexpected store error {e:?} pulling from cursor={cursor}");
                 }
             }
         }
@@ -485,11 +482,10 @@ fn new_entity_added_across_restart_is_seeded() {
     assert_eq!(h.visible_ids("Message", 0), vec![hid(1)]);
 }
 
-/// Durability via explicit flush: once `flush()` returns, the events
-/// are on disk and survive a restart. Proves the flush barrier actually
-/// commits (not just acks) before returning.
+/// An event is durable when its write commits: it survives a restart
+/// with no barrier in between.
 #[test]
-fn flush_makes_events_durable() {
+fn committed_events_survive_restart() {
     let mut h = LifecycleHarness::boot(chat_manifest());
     h.insert(
         "Message",
@@ -497,14 +493,11 @@ fn flush_makes_events_durable() {
         serde_json::json!({"body": "durable", "channel": "c"}),
     );
 
-    // Explicit flush — must report success.
-    assert!(h.change_log.flush(FLUSH_TIMEOUT), "flush should succeed");
-
     h.restart();
     assert_eq!(
         h.visible_ids("Message", 0),
         vec![hid(1)],
-        "flushed event must survive restart"
+        "committed event must survive restart"
     );
 }
 

@@ -21,6 +21,7 @@
 // RFC 6455 §1.9. Native clients can still use Authorization: Bearer.
 
 import type { ChangeEvent } from "../types";
+import { parseLiveFrame } from "./frame";
 import { ReconnectBackoff } from "./reconnect";
 import type { Transport, TransportHost } from "./types";
 
@@ -28,6 +29,10 @@ const STABLE_CONNECTION_MS = 5_000;
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+
+/** The server's close code for "resync required": it could not deliver a
+ *  change or a control frame to this connection. */
+export const RESYNC_REQUIRED_CLOSE = 4410;
 
 export class WebSocketTransport implements Transport {
   private readonly host: TransportHost;
@@ -38,6 +43,9 @@ export class WebSocketTransport implements Transport {
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private resolvingRelay = false;
+  /** Numbers relay-target lookups. `stop()` moves it on, so a lookup
+   *  that answers after a stop (or a lost leadership) opens nothing. */
+  private relayAttempt = 0;
   private readonly backoff: ReconnectBackoff;
 
   constructor(host: TransportHost) {
@@ -59,13 +67,20 @@ export class WebSocketTransport implements Transport {
     // credential out of proxy/CDN access logs.
     if (this.host.getRelayTarget) {
       this.resolvingRelay = true;
+      const attempt = ++this.relayAttempt;
+      const current = () => attempt === this.relayAttempt;
       this.host
         .getRelayTarget()
         .then((target) => {
+          if (!current()) return;
           this.resolvingRelay = false;
-          if (!this.host.isRunning() || this.ws) return;
+          if (!this.host.isRunning() || !this.host.isLeader() || this.ws) return;
           if (!target) {
             this.scheduleReconnect();
+            return;
+          }
+          if (target === "origin") {
+            this.connectTo(this.host.wsUrl ?? this.deriveWsUrl(), this.host.getToken());
             return;
           }
           this.connectTo(target.url, target.blob);
@@ -74,6 +89,7 @@ export class WebSocketTransport implements Transport {
           // getRelayTarget shouldn't reject (the engine's impl catches
           // to null), but a custom host might — never wedge on a stuck
           // resolvingRelay flag.
+          if (!current()) return;
           this.resolvingRelay = false;
           this.scheduleReconnect();
         });
@@ -159,33 +175,25 @@ export class WebSocketTransport implements Transport {
         this.host.onBinaryFrame(new Uint8Array(event.data));
         return;
       }
-      try {
-        const msg = JSON.parse(event.data as string) as Record<string, unknown>;
-        // Keepalive ack: already cleared pongTimer above.
-        if (msg.type === "pong") {
+      const frame = parseLiveFrame(event.data as string);
+      switch (frame.kind) {
+        case "change":
+          // Through the host's apply queue, in order with pull() output.
+          this.host.onChangeEvent(frame.change);
           return;
-        }
-        // Change event sniff: `seq + entity + kind` is the canonical
-        // wire shape. Route through onChangeEvent so the host applies
-        // through its shared apply queue (preserves seq order with
-        // pull() output).
-        if (
-          typeof msg.seq === "number" &&
-          msg.seq > 0 &&
-          typeof msg.entity === "string" &&
-          typeof msg.kind === "string"
-        ) {
-          this.host.onChangeEvent(msg as unknown as ChangeEvent);
+        case "message":
+          // Keepalive ack: already cleared pongTimer above.
+          if (frame.message.type === "pong") return;
+          this.host.onJsonMessage(frame.message);
           return;
-        }
-        this.host.onJsonMessage(msg);
-      } catch {
-        // Ignore malformed messages.
+        case "malformed":
+          this.host.onMalformedFrame();
+          return;
       }
     };
 
-    ws.onclose = () => {
-      this.handleDrop(ws);
+    ws.onclose = (event) => {
+      this.handleDrop(ws, (event as CloseEvent).code === RESYNC_REQUIRED_CLOSE);
     };
 
     ws.onerror = () => {
@@ -209,7 +217,8 @@ export class WebSocketTransport implements Transport {
         /* socket may already be torn down */
       }
     }
-    // A relay-target resolution in flight must not re-open after stop.
+    // A relay-target lookup in flight must not open a socket after stop.
+    this.relayAttempt++;
     this.resolvingRelay = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -281,7 +290,7 @@ export class WebSocketTransport implements Transport {
     }
   }
 
-  private handleDrop(ws: WebSocket): void {
+  private handleDrop(ws: WebSocket, resyncRequired = false): void {
     if (this.ws !== ws) return;
     this.ws = null;
     // Detach handlers before calling close() so a half-open socket
@@ -302,7 +311,7 @@ export class WebSocketTransport implements Transport {
     if (this.host.isRunning()) {
       this.host.setStatus("reconnecting");
     }
-    this.host.onDisconnected();
+    this.host.onDisconnected({ resyncRequired });
     this.scheduleReconnect();
   }
 

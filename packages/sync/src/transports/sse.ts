@@ -13,6 +13,7 @@
 // loop here too — close on error, jittered backoff, pull-on-reconnect.
 
 import type { ChangeEvent } from "../types";
+import { parseLiveFrame } from "./frame";
 import { ReconnectBackoff } from "./reconnect";
 import type { Transport, TransportHost } from "./types";
 
@@ -36,29 +37,26 @@ export class SseTransport implements Transport {
     try {
       const es = new EventSource(sseUrl);
       this.es = es;
+      // A replaced stream's events belong to a closed connection.
       es.onopen = () => {
+        if (this.es !== es) return;
         this.host.setStatus("connected");
         this.backoff.reset();
         this.host.onConnected();
       };
       es.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as Record<string, unknown>;
-          if (
-            typeof msg.seq === "number" &&
-            msg.seq > 0 &&
-            typeof msg.entity === "string" &&
-            typeof msg.kind === "string"
-          ) {
-            this.host.onChangeEvent(msg as unknown as ChangeEvent);
+        if (this.es !== es) return;
+        const frame = parseLiveFrame(event.data as string);
+        switch (frame.kind) {
+          case "change":
+            this.host.onChangeEvent(frame.change);
             return;
-          }
-          // Non-change envelopes are rare on SSE (no reactive queries,
-          // no row-revoked typically) but route through anyway so
-          // future protocol additions don't get silently dropped.
-          this.host.onJsonMessage(msg);
-        } catch {
-          // Ignore malformed events.
+          case "message":
+            this.host.onJsonMessage(frame.message);
+            return;
+          case "malformed":
+            this.host.onMalformedFrame();
+            return;
         }
       };
       es.onerror = () => {
@@ -70,7 +68,9 @@ export class SseTransport implements Transport {
         if (this.es === es) this.es = null;
         if (!this.host.isRunning()) return;
         this.host.setStatus("reconnecting");
-        this.host.onDisconnected();
+        // The server ends a stream it cannot deliver to; the stream end
+        // carries no reason, so every end counts.
+        this.host.onDisconnected({ resyncRequired: true });
         this.scheduleReconnect();
       };
     } catch {

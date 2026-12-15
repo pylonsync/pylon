@@ -11,6 +11,7 @@ use pylon_policy::PolicyEngine;
 use pylon_sync::{ChangeKind, ChangeLog};
 use std::cell::RefCell;
 
+mod logged_write;
 pub mod merge;
 pub mod mutate;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,10 +30,16 @@ pub use routes::sync::{
 /// The declarative function auth gate, re-exported for the runtime's SSE
 /// fast path — `/api/fn/:name` with `Accept: text/event-stream` bypasses
 /// the router dispatch, so it must run the exact same gate itself.
-pub use routes::crdt::{apply_crdt_update, CrdtApplied, CrdtApplyDeps, CrdtApplyError};
+pub use routes::crdt::{
+    apply_crdt_update, publish_crdt_merge, CrdtApplied, CrdtApplyDeps, CrdtApplyError,
+};
 pub use routes::functions::{check_fn_auth, fn_auth_denial, fn_auth_error, FnAuthGate};
 pub use routes::rooms::{check_room_access, row_room, RoomDenied};
 
+pub use logged_write::{
+    broadcast_events, transact_logged, write_logged, ChangeRecorder, RecordingStore, StoreResolver,
+    TransactError, TransactWrite, Transacted, CHANGE_CAPTURE_FAILED,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use org_resync::{resync_federated_orgs, OrgResync, ResyncError};
 
@@ -2380,19 +2387,7 @@ pub(crate) fn emit_change_seq_header(ctx: &RouterContext, seq: u64) {
     ctx.add_response_header("X-Pylon-Change-Seq", seq.to_string());
 }
 
-pub(crate) fn broadcast_change(
-    notifier: &dyn ChangeNotifier,
-    seq: u64,
-    entity: &str,
-    row_id: &str,
-    kind: ChangeKind,
-    data: Option<&serde_json::Value>,
-) {
-    broadcast_change_event(notifier, seq, entity, row_id, kind, data, None);
-}
-
-/// Variant of `broadcast_change` that also threads the pre-update
-/// row snapshot through. For Update events whose visibility flips
+/// Broadcast a change with the pre-update row snapshot. For Update events whose visibility flips
 /// across the read-policy boundary, the per-subscriber filter uses
 /// `prev_data` to synthesize a Delete tombstone for clients whose
 /// policy passed pre but denies post. Insert/Delete events ignore
@@ -2470,6 +2465,20 @@ pub fn broadcast_change_with_crdt(
     prev_data: Option<&serde_json::Value>,
 ) {
     broadcast_change_event(notifier, seq, entity, row_id, kind.clone(), data, prev_data);
+    broadcast_crdt_frame(notifier, store, seq, entity, row_id, &kind, data);
+}
+
+/// The CRDT half of [`broadcast_change_with_crdt`]: the row's document
+/// frame, when the entity replicates its CRDT and a subscriber wants it.
+pub fn broadcast_crdt_frame(
+    notifier: &dyn ChangeNotifier,
+    store: &dyn DataStore,
+    seq: u64,
+    entity: &str,
+    row_id: &str,
+    kind: &ChangeKind,
+    data: Option<&serde_json::Value>,
+) {
     let manifest = store.manifest();
     if matches!(kind, ChangeKind::Delete)
         || !supports_crdt_replication(manifest, &manifest.auth.user, entity)
@@ -2659,24 +2668,10 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
     // read policies on subscribers degrade to entity-level only,
     // which is acceptable for purge — clients see "this user is
     // gone," not the row payload.
-    let snapshot = ctx.store.get_by_id("User", user_id).ok().flatten();
-    if let Ok(true) = ctx.store.delete("User", user_id) {
-        deleted += 1;
-        let event = ctx.change_log.record(
-            "User",
-            user_id,
-            pylon_sync::ChangeRecord::Delete {
-                snapshot: snapshot.clone(),
-            },
-        );
-        broadcast_change(
-            ctx.notifier,
-            event.seq,
-            "User",
-            user_id,
-            event.kind.clone(),
-            event.data.as_ref(),
-        );
+    match purge_row(ctx, "User", user_id) {
+        Ok(true) => deleted += 1,
+        Ok(false) => {}
+        Err(e) => errors.push(format!("delete User/{user_id}: {}", e.message)),
     }
 
     // Referencing rows.
@@ -2703,31 +2698,10 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
             let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            // Snapshot before the delete so the change event carries
-            // the row state row-scoped read policies need to evaluate
-            // delivery. Matches the pipeline's pre-delete snapshot
-            // invariant. (Same documented bypass-policy rationale as
-            // the User delete above.)
-            let snap = ctx.store.get_by_id(&ent.name, id).ok().flatten();
-            match ctx.store.delete(&ent.name, id) {
-                Ok(true) => {
-                    deleted += 1;
-                    let event = ctx.change_log.record(
-                        &ent.name,
-                        id,
-                        pylon_sync::ChangeRecord::Delete {
-                            snapshot: snap.clone(),
-                        },
-                    );
-                    broadcast_change(
-                        ctx.notifier,
-                        event.seq,
-                        &ent.name,
-                        id,
-                        event.kind.clone(),
-                        event.data.as_ref(),
-                    );
-                }
+            // Same documented bypass-policy rationale as the User delete
+            // above.
+            match purge_row(ctx, &ent.name, id) {
+                Ok(true) => deleted += 1,
                 Ok(false) => {}
                 Err(e) => errors.push(format!("delete {}/{}: {}", ent.name, id, e.message)),
             }
@@ -2749,6 +2723,16 @@ pub(crate) fn gdpr_purge(ctx: &RouterContext, user_id: &str) -> (u16, String) {
         "purged_at": pylon_kernel::util::now_iso(),
     });
     (200, resp.to_string())
+}
+
+/// Delete one row for a GDPR purge, with no policy or plugin hooks, and
+/// log a Delete that carries the pre-delete row: row-scoped read rules on
+/// subscribers need it to decide delivery. `Ok(false)` when the row is
+/// already gone.
+fn purge_row(ctx: &RouterContext, entity: &str, id: &str) -> Result<bool, DataError> {
+    let (deleted, events) = write_logged(ctx.store, ctx.change_log, |tx| tx.delete(entity, id))?;
+    broadcast_events(ctx.notifier, ctx.store, &events);
+    Ok(deleted)
 }
 
 /// Project a User-entity row down to the safe-for-client field set,
@@ -2826,6 +2810,29 @@ pub fn is_replicated_entity(manifest: &pylon_kernel::AppManifest, entity: &str) 
         .is_some_and(|e| e.sync && !e.name.starts_with('_'))
 }
 
+/// Why the sync relay cannot filter this app's changes as the server
+/// does (see [`pylon_policy::PolicyEngine::relay_limits`]), for every
+/// entity whose changes reach clients. Empty when it can.
+pub fn relay_limits(
+    manifest: &pylon_kernel::AppManifest,
+    engine: &pylon_policy::PolicyEngine,
+) -> Vec<String> {
+    manifest
+        .entities
+        .iter()
+        .filter(|entity| is_replicated_entity(manifest, &entity.name))
+        .flat_map(|entity| {
+            let encrypted: Vec<String> = entity
+                .fields
+                .iter()
+                .filter(|field| field.encrypted)
+                .map(|field| field.name.clone())
+                .collect();
+            engine.relay_limits(&entity.name, &encrypted)
+        })
+        .collect()
+}
+
 /// Raw CRDT history cannot apply field-level projection. Keep private
 /// entities on JSON replication, including documents saved under older schemas.
 pub fn supports_crdt_replication(
@@ -2840,6 +2847,66 @@ pub fn supports_crdt_replication(
                 && definition.sync
                 && !definition.has_private_fields()
         })
+}
+
+#[cfg(test)]
+mod credential_projection_tests {
+    use super::*;
+
+    #[test]
+    fn store_failures_map_to_their_cause() {
+        assert_eq!(store_failure_status("ENTITY_NOT_FOUND"), 404);
+        assert_eq!(store_failure_status("INVALID_ID"), 400);
+        assert_eq!(store_failure_status("SQLITE_BUSY"), 503);
+        assert_eq!(store_failure_status("PG_TX_QUERY_FAILED"), 503);
+        assert_eq!(store_failure_status("CHANGE_LOG_WRITE_FAILED"), 500);
+        assert_eq!(store_failure_status(CHANGE_CAPTURE_FAILED), 500);
+    }
+
+    /// Credential fields declared without `serverOnly`, and listed in
+    /// `expose`, still never reach a client: on the owned, borrowed and
+    /// large-row projection paths.
+    #[test]
+    fn credential_fields_never_leave_the_server() {
+        let mut fields = vec!["email", "totpSecret", "totpBackupCodes", "password_hash"];
+        let filler: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+        fields.extend(filler.iter().map(String::as_str));
+        let manifest: pylon_kernel::AppManifest = serde_json::from_value(serde_json::json!({
+            "manifest_version": 1, "name": "t", "version": "1",
+            "entities": [{
+                "name": "User",
+                "fields": fields.iter().map(|name| serde_json::json!({
+                    "name": name, "type": "string", "optional": true, "unique": false
+                })).collect::<Vec<_>>(),
+                "indexes": []
+            }],
+            "routes": [], "queries": [], "actions": [], "policies": []
+        }))
+        .unwrap();
+        let mut auth_user = manifest.auth.user.clone();
+        auth_user.expose = vec![
+            "email".into(),
+            "totpSecret".into(),
+            "totpBackupCodes".into(),
+        ];
+        for width in [4, fields.len()] {
+            let mut row = serde_json::Map::new();
+            row.insert("id".into(), "u1".into());
+            for name in &fields[..width] {
+                row.insert((*name).into(), "value".into());
+            }
+            let row = serde_json::Value::Object(row);
+            for projected in [
+                project_row_for_replication(&manifest, &auth_user, "User", row.clone()),
+                project_row_for_replication_ref(&manifest, &auth_user, "User", &row),
+            ] {
+                assert_eq!(projected["email"], "value", "{projected}");
+                for secret in ["totpSecret", "totpBackupCodes", "password_hash"] {
+                    assert!(projected.get(secret).is_none(), "{secret} in {projected}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3283,24 +3350,17 @@ fn is_privileged_user_field(
     entity_def: Option<&pylon_kernel::ManifestEntity>,
     field_name: &str,
 ) -> bool {
-    matches!(
-        field_name,
-        "passwordHash"
-            | "password_hash"
-            | "emailVerified"
-            | "email_verified"
-            | "totpSecret"
-            | "totp_secret"
-            | "totpVerified"
-            | "totp_verified"
-            | "totpBackupCodes"
-            | "totp_backup_codes"
-    ) || manifest
-        .auth
-        .user
-        .admin_field
-        .as_deref()
-        .is_some_and(|af| !af.is_empty() && af == field_name)
+    CREDENTIAL_USER_FIELDS.contains(&field_name)
+        || matches!(
+            field_name,
+            "emailVerified" | "email_verified" | "totpVerified" | "totp_verified"
+        )
+        || manifest
+            .auth
+            .user
+            .admin_field
+            .as_deref()
+            .is_some_and(|af| !af.is_empty() && af == field_name)
         || manifest.auth.user.hide.iter().any(|h| h == field_name)
         || field_name.starts_with('_')
         || entity_def.is_some_and(|def| {
@@ -3368,10 +3428,44 @@ pub fn is_public_field(manifest: &pylon_kernel::AppManifest, entity: &str, field
         && (entity != manifest.auth.user.entity || public_user_field(field, &manifest.auth.user))
 }
 
+/// The HTTP status for a store error code: 404 for a missing row or
+/// entity, 400 for input the store rejected, 503 for a busy or
+/// unreachable database or change log (a retry can succeed), and 500 for
+/// anything else.
+pub(crate) fn store_failure_status(code: &str) -> u16 {
+    match code {
+        "ENTITY_NOT_FOUND" | "ROW_NOT_FOUND" | "NOT_FOUND" | "RELATION_NOT_FOUND" => 404,
+        "FIELD_TOO_LONG" | "UNKNOWN_FIELD" | "UNKNOWN_COLUMN" | "VECTOR_INVALID"
+        | "READONLY_FIELD" | "FORBIDDEN_FIELD" => 400,
+        code if code.starts_with("INVALID_") || code.starts_with("PG_INVALID_") => 400,
+        // PG_TX_QUERY_FAILED: a lost connection, deadlock, lock timeout or
+        // overload (`pylon_storage::pg_tx_store::classify_pg_error`).
+        "SQLITE_BUSY"
+        | "MUTATION_BUSY"
+        | "PG_TX_QUERY_FAILED"
+        | "PG_POOL_TIMEOUT"
+        | "PG_CONNECT_FAILED"
+        | "CHANGE_LOG_CLOSED"
+        | "SYNC_LOG_UNAVAILABLE" => 503,
+        _ => 500,
+    }
+}
+
+/// `User` fields that hold credentials. No client reads them, whatever
+/// the field's flags or the `expose` list say.
+const CREDENTIAL_USER_FIELDS: [&str; 6] = [
+    "passwordHash",
+    "password_hash",
+    "totpSecret",
+    "totp_secret",
+    "totpBackupCodes",
+    "totp_backup_codes",
+];
+
 fn public_user_field(field: &str, config: &pylon_kernel::ManifestAuthUserConfig) -> bool {
     field == "id"
         || ((config.expose.is_empty() || config.expose.iter().any(|name| name == field))
-            && field != "passwordHash"
+            && !CREDENTIAL_USER_FIELDS.contains(&field)
             && !field.starts_with('_')
             && !config.hide.iter().any(|name| name == field))
 }
@@ -3978,15 +4072,21 @@ mod auth_gate_tests {
     // without wiring up a real runtime.
     // -----------------------------------------------------------------------
 
-    struct StubDataStore {
+    pub(crate) struct StubDataStore {
         manifest: AppManifest,
         user_row: Option<serde_json::Value>,
+        /// Whether the row an insert writes (`stub-id`) reads back.
+        inserts_readable: bool,
+        /// Reads of the row an insert writes.
+        pub(crate) insert_reads: std::sync::atomic::AtomicUsize,
     }
     impl StubDataStore {
-        fn empty(manifest: AppManifest) -> Self {
+        pub(crate) fn empty(manifest: AppManifest) -> Self {
             Self {
                 manifest,
                 user_row: None,
+                inserts_readable: true,
+                insert_reads: Default::default(),
             }
         }
 
@@ -3994,6 +4094,17 @@ mod auth_gate_tests {
             Self {
                 manifest,
                 user_row: Some(user_row),
+                inserts_readable: true,
+                insert_reads: Default::default(),
+            }
+        }
+
+        /// A store whose inserted row cannot be read back.
+        pub(crate) fn unreadable_inserts(manifest: AppManifest) -> Self {
+            Self {
+                inserts_readable: false,
+                insert_reads: Default::default(),
+                ..Self::empty(manifest)
             }
         }
     }
@@ -4013,6 +4124,13 @@ mod auth_gate_tests {
             entity: &str,
             id: &str,
         ) -> Result<Option<serde_json::Value>, pylon_http::DataError> {
+            if id == "stub-id" {
+                self.insert_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if id == "stub-id" && self.inserts_readable {
+                return Ok(Some(serde_json::json!({ "id": "stub-id" })));
+            }
             let user_entity = &self.manifest.auth.user.entity;
             Ok(self.user_row.as_ref().and_then(|row| {
                 (entity == user_entity
@@ -9152,7 +9270,7 @@ mod user_projection_tests {
 mod consolidation_tests {
     use super::*;
     use crate::mutate::{apply_mutation, MutationCtx, MutationOp};
-    use auth_gate_tests::{empty_manifest, with_ctx, with_ctx_hooks};
+    use auth_gate_tests::{empty_manifest, with_ctx};
     use pylon_auth::AuthContext;
     use pylon_sync::{ChangeKind, ChangeLog};
 
@@ -9495,42 +9613,80 @@ mod consolidation_tests {
         assert_eq!(snapshot["ownerId"], "u1");
     }
 
-    /// Insert and Update events that the pipeline emits MUST carry
-    /// the full post-write row (insert/update) or pre-delete snapshot
-    /// (delete), not just the caller's partial payload. With the
-    /// StubDataStore, `get_by_id` returns None so the pipeline takes
-    /// the "reread missed" branch and emits seq=0 — but the after-
-    /// hook still fires with the hook_data fallback. This pins the
-    /// pipeline's after-hook-on-missing-reread contract.
+    /// An insert whose row cannot be read back fails: its change event
+    /// cannot carry the row as stored, and a write is never committed
+    /// without its event. No hook runs after it and nothing is broadcast.
+    /// A transact insert reads its row once, for its event; the
+    /// after-hook uses that row. A second read could fail on a store
+    /// without transactions after the insert is stored.
     #[test]
-    fn insert_fires_after_hook_with_payload_when_reread_misses() {
+    fn transact_reads_an_inserted_row_once() {
+        let store = auth_gate_tests::StubDataStore::empty(empty_manifest());
+        let done = crate::transact_logged(
+            &store,
+            &ChangeLog::new(),
+            &[serde_json::json!({"op": "insert", "entity": "Post", "data": {"title": "t"}})],
+        )
+        .unwrap_or_else(|_| panic!("the transact must succeed"));
+        assert_eq!(done.writes.len(), 1);
+        assert_eq!(
+            done.writes[0].row,
+            Some(serde_json::json!({"id": "stub-id"}))
+        );
+        assert_eq!(
+            store
+                .insert_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn insert_whose_row_cannot_be_read_back_fails() {
+        struct CapturingNotifier {
+            events: std::sync::Mutex<Vec<pylon_sync::ChangeEvent>>,
+        }
+        impl ChangeNotifier for CapturingNotifier {
+            fn notify(&self, event: &pylon_sync::ChangeEvent) {
+                self.events.lock().unwrap().push(event.clone());
+            }
+            fn notify_presence(&self, _: &str) {}
+        }
         let hooks = PipelineHooks::new();
         let admin = AuthContext::admin();
-        with_ctx_hooks(true, &admin, &hooks, |ctx| {
-            let mctx = MutationCtx::from_router(ctx);
-            let outcome = apply_mutation(
-                &mctx,
-                MutationOp::Insert {
-                    entity: "Post",
-                    data: &serde_json::json!({"title": "Hello"}),
-                },
-            )
-            .expect("insert succeeds for admin");
-            // StubDataStore mints id="stub-id" + returns None on
-            // get_by_id, so post_row stays None and seq stays 0.
-            assert_eq!(outcome.row_id, "stub-id");
-            assert!(outcome.row.is_none());
-        });
+        let store = auth_gate_tests::StubDataStore::unreadable_inserts(empty_manifest());
+        let policy_engine = PolicyEngine::from_manifest(store.manifest());
+        let change_log = ChangeLog::new();
+        let notifier = CapturingNotifier {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let mctx = MutationCtx {
+            store: &store,
+            change_log: &change_log,
+            notifier: &notifier,
+            policy: &policy_engine,
+            plugin_hooks: &hooks,
+            auth: &admin,
+            bypass_policy: false,
+        };
+        let err = apply_mutation(
+            &mctx,
+            MutationOp::Insert {
+                entity: "Post",
+                data: &serde_json::json!({"title": "Hello"}),
+            },
+        )
+        .err()
+        .expect("the insert must fail");
         assert!(
-            hooks
-                .before_insert
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= 1,
+            matches!(&err, crate::mutate::MutationError::Store { code, .. } if code == crate::CHANGE_CAPTURE_FAILED),
+            "{err:?}"
         );
-        assert!(
-            hooks.after_insert.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "after_insert must fire from the hook_data fallback when reread misses",
+        assert_eq!(
+            hooks.after_insert.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
+        assert!(notifier.events.lock().unwrap().is_empty());
     }
 
     /// `/api/sync/push` partial-failure batch maps per-op results
@@ -9976,20 +10132,21 @@ mod privileged_user_write_tests {
             Ok((true, Vec::new()))
         }
 
-        fn crdt_apply_update(
+        fn crdt_apply_update_logged(
             &self,
             _entity: &str,
             _id: &str,
             _update: &[u8],
             _authorize: &dyn Fn(&serde_json::Value) -> Result<(), pylon_http::DataError>,
-        ) -> Result<Vec<u8>, pylon_http::DataError> {
+            _prepare: &dyn Fn(&mut [pylon_sync::ChangeEvent]),
+        ) -> Result<(Vec<u8>, Vec<pylon_sync::ChangeEvent>), pylon_http::DataError> {
             if let Some((code, msg)) = self.crdt_error {
                 return Err(pylon_http::DataError {
                     code: code.to_string(),
                     message: msg.to_string(),
                 });
             }
-            Ok(vec![1, 2, 3])
+            Ok((vec![1, 2, 3], Vec::new()))
         }
     }
 

@@ -76,7 +76,9 @@ export interface TestServerOptions {
 
 /** Subscribers attached to WS connections — receive every change
  *  event we append to the log, plus session-changed envelopes. */
-export type ServerSubscriber = (msg: Record<string, unknown>) => void;
+/** Gets each frame for a socket: an object, or raw text for a frame the
+ *  server sends corrupted (`corruptNextBroadcast`). */
+export type ServerSubscriber = (msg: Record<string, unknown> | string) => void;
 
 export class TestServer {
   private sessions = new Map<string, ServerSession>();
@@ -250,15 +252,17 @@ export class TestServer {
   private nextPushOutcome:
     | { kind: "network" }
     | { kind: "status"; status: number }
+    | { kind: "inFlight" }
     | null = null;
   primeNextPushOutcome(
-    o: { kind: "network" } | { kind: "status"; status: number },
+    o: { kind: "network" } | { kind: "status"; status: number } | { kind: "inFlight" },
   ): void {
     this.nextPushOutcome = o;
   }
   consumeNextPushOutcome():
     | { kind: "network" }
     | { kind: "status"; status: number }
+    | { kind: "inFlight" }
     | null {
     const o = this.nextPushOutcome;
     this.nextPushOutcome = null;
@@ -562,6 +566,32 @@ export class TestServer {
 
   // ---- WS push ------------------------------------------------------------
 
+  /** Runs after a pull's answer is read and before it is sent. */
+  afterPull: (() => void | Promise<void>) | null = null;
+
+  /** Send the next change broadcast as cut-off text. */
+  corruptNextBroadcast = false;
+  /** Delta pulls report more pages without moving the cursor. */
+  stuckPulls = false;
+
+  /** Replace the hook that runs before `/api/sync/pull` answers. */
+  setBeforePull(hook: BeforePullHook | undefined): void {
+    this.beforePullHook = hook;
+  }
+
+  /** Send `sync-ready` once a socket is registered. Older servers do
+   *  not. */
+  sendsSyncReady = true;
+  /** `sync-ready` carries `ordered: 1`. Older servers and relays send
+   *  the frame without it. */
+  syncReadyOrdered = true;
+  /** The next logged change reaches no socket, as if lost on the way.
+   *  A pull still returns it. */
+  dropNextBroadcast = false;
+  /** While set, a new socket opens but is not registered for fan-out
+   *  (and gets no `sync-ready`) until the promise resolves. */
+  registrationGate: Promise<void> | null = null;
+
   subscribe(userId: string, sub: ServerSubscriber): () => void {
     let set = this.subscribers.get(userId);
     if (!set) {
@@ -619,6 +649,10 @@ export class TestServer {
       | Row
       | undefined;
     if (!dataForVisibility) return;
+    if (this.dropNextBroadcast) {
+      this.dropNextBroadcast = false;
+      return;
+    }
     for (const [userId, subs] of this.subscribers) {
       const session = Array.from(this.sessions.values()).find(
         (s) => s.userId === userId,
@@ -641,8 +675,11 @@ export class TestServer {
         ev.kind === "delete"
           ? ev
           : ({ ...ev, data: this.project(ev.entity, ev.data as Row) } as ChangeEvent);
+      const corrupt = this.corruptNextBroadcast;
+      this.corruptNextBroadcast = false;
       for (const sub of subs) {
-        sub(projected as unknown as Record<string, unknown>);
+        if (corrupt) sub(JSON.stringify(projected).slice(0, 12));
+        else sub(projected as unknown as Record<string, unknown>);
       }
     }
   }

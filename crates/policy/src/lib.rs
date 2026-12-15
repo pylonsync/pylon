@@ -37,6 +37,36 @@ pub trait PolicyDataResolver: Send + Sync {
     fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool;
 }
 
+thread_local! {
+    /// Set only inside [`with_scoped_resolver`]: the resolver `exists(...)`
+    /// uses on this thread in place of the engine's own.
+    static SCOPED_RESOLVER: std::cell::Cell<Option<*const (dyn PolicyDataResolver + 'static)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `exists(...)` in every policy check on this thread
+/// answered by `resolver`. A write transaction uses it so a write rule's
+/// `exists(...)` reads through the transaction: on SQLite the outer store
+/// would take the write connection the transaction holds, and on
+/// Postgres it would take a second pool connection and miss the
+/// transaction's own writes. Nests; the previous resolver is restored on
+/// return and on panic.
+pub fn with_scoped_resolver<R>(resolver: &dyn PolicyDataResolver, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*const (dyn PolicyDataResolver + 'static)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED_RESOLVER.with(|cell| cell.set(self.0));
+        }
+    }
+    // SAFETY: the pointer is only read by `PolicyEngine::resolver` on this
+    // thread while `f` runs, and `Restore` removes it before `resolver`'s
+    // borrow ends. The engine never keeps the reference past one check.
+    let erased: *const (dyn PolicyDataResolver + 'static) =
+        unsafe { std::mem::transmute(resolver as *const dyn PolicyDataResolver) };
+    let _restore = Restore(SCOPED_RESOLVER.with(|cell| cell.replace(Some(erased))));
+    f()
+}
+
 // ---------------------------------------------------------------------------
 // Per-scan `exists(...)` memoization
 // ---------------------------------------------------------------------------
@@ -352,6 +382,55 @@ impl PolicyEngine {
     /// false, every caller's read and scope checks give the same result on
     /// both rows, so the sync paths never need `pre` to send a Delete to a
     /// caller who could see the row before the update and cannot after it.
+    /// Why the sync relay cannot decide who sees `entity_name`'s changes as
+    /// this server does; empty when it can. The relay has no database (so
+    /// `exists(...)` cannot resolve, and a negated one would grant
+    /// access), receives `encrypted` fields as ciphertext, and checks read
+    /// rules but not sync scopes. A read rule that does not compile counts
+    /// too.
+    pub fn relay_limits(&self, entity_name: &str, encrypted: &[String]) -> Vec<String> {
+        let mut limits = Vec::new();
+        if self.sync_scopes.contains_key(entity_name) {
+            limits.push(format!("{entity_name} has a sync scope"));
+        }
+        let mut paths = Vec::new();
+        for policy in self.entity_policies_for(entity_name) {
+            let expr = Self::expr_for(policy, EntityAction::Read);
+            if expr.is_empty() {
+                continue;
+            }
+            let Some(Ok(ast)) = self.compiled.get(expr) else {
+                limits.push(format!("policy {} does not compile", policy.name));
+                continue;
+            };
+            if ast_contains_exists(ast) {
+                limits.push(format!("policy {} uses exists()", policy.name));
+            }
+            paths.clear();
+            ast.row_paths(&mut paths);
+            let mut fields: Vec<&str> = Vec::new();
+            for path in &paths {
+                match path.first() {
+                    Some(field) if encrypted.contains(field) => fields.push(field),
+                    // The whole row, encrypted fields included.
+                    None if !encrypted.is_empty() => {
+                        fields.extend(encrypted.iter().map(String::as_str))
+                    }
+                    _ => {}
+                }
+            }
+            fields.sort_unstable();
+            fields.dedup();
+            for field in fields {
+                limits.push(format!(
+                    "policy {} reads the encrypted field {entity_name}.{field}",
+                    policy.name
+                ));
+            }
+        }
+        limits
+    }
+
     pub fn update_can_change_visibility(
         &self,
         entity_name: &str,
@@ -584,6 +663,11 @@ impl PolicyEngine {
     }
 
     fn resolver(&self) -> Option<&dyn PolicyDataResolver> {
+        if let Some(scoped) = SCOPED_RESOLVER.with(|cell| cell.get()) {
+            // SAFETY: see `with_scoped_resolver`; the pointer is live for
+            // the whole scope, which encloses this check.
+            return Some(unsafe { &*scoped });
+        }
         self.resolver
             .get()
             .map(|a| a.as_ref() as &dyn PolicyDataResolver)
@@ -5466,5 +5550,63 @@ mod visibility_change_tests {
         // A row field inside exists(...).
         assert!(engine("exists(Member where org == data.orgId)", None)
             .update_can_change_visibility("Draft", &pre, &post));
+    }
+}
+
+#[cfg(test)]
+mod relay_limit_tests {
+    use super::*;
+    use pylon_kernel::{AppManifest, ManifestEntity, ManifestPolicy};
+
+    fn limits(read: &str, scope: Option<&str>) -> Vec<String> {
+        let manifest = AppManifest {
+            entities: vec![ManifestEntity {
+                name: "Doc".into(),
+                sync: true,
+                sync_scope: scope.map(str::to_string),
+                ..Default::default()
+            }],
+            policies: vec![ManifestPolicy {
+                name: "docs".into(),
+                entity: Some("Doc".into()),
+                allow: read.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        PolicyEngine::from_manifest(&manifest).relay_limits("Doc", &["ownerId".to_string()])
+    }
+
+    #[test]
+    fn rules_the_relay_evaluates_as_the_server_have_no_limits() {
+        assert!(limits("auth.userId == data.authorId", None).is_empty());
+        assert!(limits("auth.userId != null", None).is_empty());
+    }
+
+    #[test]
+    fn rules_the_relay_cannot_evaluate_are_named() {
+        assert_eq!(
+            limits("auth.userId != data.ownerId", None),
+            ["policy docs reads the encrypted field Doc.ownerId"]
+        );
+        assert_eq!(
+            limits("!exists(Ban where userId == auth.userId)", None),
+            ["policy docs uses exists()"]
+        );
+        assert_eq!(
+            limits("exists(Member where org == data.ownerId)", None),
+            [
+                "policy docs uses exists()",
+                "policy docs reads the encrypted field Doc.ownerId"
+            ]
+        );
+        assert_eq!(
+            limits("true", Some("data.roomId == auth.tenantId")),
+            ["Doc has a sync scope"]
+        );
+        assert_eq!(
+            limits("data.ownerId ==", None),
+            ["policy docs does not compile"]
+        );
     }
 }
