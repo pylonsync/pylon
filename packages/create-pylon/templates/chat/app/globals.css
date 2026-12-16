@@ -4,6 +4,7 @@
 
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "shadcn/tailwind.css";
 
 /* Tailwind v4 scans these globs for class names. Add an @source line when you
    put markup in another directory. */
@@ -241,16 +242,17 @@
   }
 }
 
-/* Delete button on your own messages: shown on hover or keyboard focus with a
-   mouse, always shown on touch screens (which have no hover). Hidden, it takes
-   no taps. */
+/* The actions button on your own messages: shown on hover, on keyboard focus,
+   or while its menu is open with a mouse; always shown on touch screens (which
+   have no hover). Hidden, it takes no taps. */
 @media (hover: hover) {
-  .delete-action {
+  .message-action {
     opacity: 0;
     pointer-events: none;
   }
-  .group\/msg:hover .delete-action,
-  .delete-action:focus-visible {
+  .group\/msg:hover .message-action,
+  .message-action:focus-visible,
+  .message-action[aria-expanded="true"] {
     opacity: 1;
     pointer-events: auto;
   }

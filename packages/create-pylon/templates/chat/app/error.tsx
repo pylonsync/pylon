@@ -1,4 +1,4 @@
-import React from "react";
+import { useState } from "react";
 import { type ErrorBoundaryProps } from "@pylonsync/react";
 import { Button } from "@/components/ui/button";
 
@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 // `{ message, digest }` only — the stack stays in the dev overlay
 // (PYLON_DEV_MODE) and the server logs, never in the page.
 export default function Error({ error, reset }: ErrorBoundaryProps) {
-  const [tries, setTries] = React.useState(0);
+  const [tries, setTries] = useState(0);
   return (
     <div className="mx-auto flex min-h-dvh max-w-md flex-col justify-center gap-6 px-6">
       <section>
