@@ -101,6 +101,7 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "createdBy",
     "orgId",
     "tenantId",
+    "tenant_id",
     "workspaceId",
     "email",
     "phone",
@@ -1006,6 +1007,22 @@ mod tests {
             read_open[0].message.contains("allows read on"),
             "{}",
             read_open[0].message
+        );
+
+        // A snake-case tenant field is a tenant field too (TenantScopePlugin
+        // reads both names), so insert stays flagged.
+        let with_snake_tenant = manifest(
+            vec![entity_with("Note", vec![owner.clone(), field("tenant_id")])],
+            vec![policy_with(
+                "note_access",
+                "Note",
+                &[("insert", "auth.userId != null")],
+            )],
+        );
+        let snake = pyl011(&with_snake_tenant);
+        assert!(
+            snake.iter().any(|f| f.message.contains("insert")),
+            "{snake:?}"
         );
 
         // A tenant field that is not an owner field keeps insert flagged: a
