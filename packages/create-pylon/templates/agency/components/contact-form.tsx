@@ -136,7 +136,7 @@ export function ContactForm({
               value={projectType}
               placeholder="Choose a type"
               options={options(projectTypes)}
-              className="bg-background"
+              triggerClassName="bg-background"
               clearLabel="Clear the project type"
               onValueChange={setProjectType}
             />
@@ -149,7 +149,7 @@ export function ContactForm({
             value={budget}
             placeholder="Choose a budget"
             options={options(budgets)}
-            className="bg-background"
+            triggerClassName="bg-background"
             clearLabel="Clear the budget"
             onValueChange={setBudget}
           />
