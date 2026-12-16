@@ -5,6 +5,8 @@ import { expect, test } from "bun:test";
 import deletePost from "../functions/deletePost";
 import likePost from "../functions/likePost";
 import savePost from "../functions/savePost";
+import unlikePost from "../functions/unlikePost";
+import unsavePost from "../functions/unsavePost";
 
 type Row = Record<string, unknown> & { id: string };
 type Handler = (ctx: unknown, args: Record<string, unknown>) => Promise<any>;
@@ -92,5 +94,23 @@ for (const [name, fn, entity] of [
     const second = await run(fn, ctx, { postId });
     expect(second.id).toBe(first.id);
     expect(table(entity)).toEqual([expect.objectContaining({ postId, userId: "u1" })]);
+  });
+}
+
+for (const [name, fn, entity] of [
+  ["unlikePost", unlikePost, "Like"],
+  ["unsavePost", unsavePost, "Save"],
+] as const) {
+  test(`${name} removes only the caller's row, under the post lock`, async () => {
+    const { ctx, db, table, locks } = fakeCtx();
+    const postId = await db.insert("Post", { authorId: "u2" });
+    await db.insert(entity, { postId, userId: "u1" });
+    await db.insert(entity, { postId, userId: "u2" });
+    await run(fn, ctx, { postId });
+    expect(table(entity)).toEqual([expect.objectContaining({ postId, userId: "u2" })]);
+    expect(locks).toEqual([`post:${postId}`]);
+    // A second call finds nothing and changes nothing.
+    await run(fn, ctx, { postId });
+    expect(table(entity)).toHaveLength(1);
   });
 }

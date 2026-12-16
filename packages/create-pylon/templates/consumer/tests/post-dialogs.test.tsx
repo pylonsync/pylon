@@ -71,26 +71,39 @@ describe("the delete confirmation", () => {
   });
 });
 
+/**
+ * Run `action` with `navigator.clipboard` set to `value`, then put it back.
+ * Happy DOM defines the clipboard on the prototype, so with no own property
+ * before, the temporary one is deleted.
+ */
+async function withClipboard(value: unknown, action: () => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    await action();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as { clipboard?: unknown }).clipboard;
+  }
+}
+
 describe("copy link", () => {
   test("copyText is false when the browser has no clipboard", async () => {
-    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
-    try {
+    await withClipboard(undefined, async () => {
       expect(await copyText("https://example.com/p/1")).toBe(false);
-    } finally {
-      if (original) Object.defineProperty(navigator, "clipboard", original);
-    }
+    });
   });
 
   test("copyText is false when the browser refuses", async () => {
-    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = () => Promise.reject(new Error("denied"));
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    try {
+    await withClipboard({ writeText }, async () => {
       expect(await copyText("https://example.com/p/1")).toBe(false);
-    } finally {
-      if (original) Object.defineProperty(navigator, "clipboard", original);
-    }
+    });
+  });
+
+  test("the tests above leave the browser's clipboard in place", () => {
+    expect(Object.getOwnPropertyDescriptor(navigator, "clipboard")).toBeUndefined();
+    expect(navigator.clipboard).toBeDefined();
   });
 
   test("the fallback shows the link in a field the person can select", async () => {

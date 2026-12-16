@@ -6,8 +6,19 @@ import { useAuth } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
 import type { Comment, Follow, Like, Post, Profile, Save } from "@/lib/social";
-import { indexSocial, type DeleteTarget, type PostHandlers, type Social } from "@/lib/social-view";
+import { indexSocial, isPostPath, type DeleteTarget, type PostHandlers, type Social } from "@/lib/social-view";
 import { copyText, usePostDialogs } from "@/components/social/post-dialogs";
+import { createMarkQueue } from "@/lib/mark-queue";
+
+const FUNCTIONS = {
+  Like: { on: "likePost", off: "unlikePost" },
+  Save: { on: "savePost", off: "unsavePost" },
+} as const;
+
+// One queue for the tab: the requests for a post go out in tap order.
+const marks = createMarkQueue((kind, postId, on) =>
+  callFn(FUNCTIONS[kind][on ? "on" : "off"], { postId }),
+);
 
 /**
  * Everything the screens read, joined once. Each `db.useQuery` is live, so a
@@ -43,35 +54,39 @@ export function useSocial(): Social {
 }
 
 /**
- * The writes behind every post control. Likes and saves are inserted by
- * `likePost` and `savePost`, which check under the post's lock that the post
- * exists. Comments go through `addComment`, which also checks the length.
- * Unlikes, unsaves, and follows write rows directly (the policies in app.ts
- * check the ids).
+ * The writes behind every post control.
+ *
+ * - Likes and saves go through `likePost`/`unlikePost` and
+ *   `savePost`/`unsavePost`, one request at a time per post (lib/mark-queue.ts).
+ *   The functions take the post's lock, and `likePost`/`savePost` check that the post exists.
+ * - Comments go through `addComment`, which also checks the length.
+ * - Follows write rows directly. The policies in app.ts check the ids.
  */
 export function usePostHandlers(social: Social): PostHandlers {
   const dialogs = usePostDialogs();
   return {
     onToggleLike(postId) {
-      const mine = social.myLikes.get(postId);
-      if (mine) background("The like did not change", () => db.delete("Like", mine.id));
-      else if (social.me) background("The like did not save", () => callFn("likePost", { postId }));
+      if (!social.me) return;
+      const liked = marks.wanted("Like", postId) ?? social.myLikes.has(postId);
+      background(liked ? "The like did not change" : "The like did not save", () =>
+        marks.set("Like", postId, !liked),
+      );
     },
     onLike(postId) {
-      if (social.me && !social.myLikes.has(postId)) {
-        background("The like did not save", () => callFn("likePost", { postId }));
-      }
+      if (!social.me || (marks.wanted("Like", postId) ?? social.myLikes.has(postId))) return;
+      background("The like did not save", () => marks.set("Like", postId, true));
     },
     onToggleSave(postId) {
-      const mine = social.mySaves.get(postId);
-      if (mine) {
+      if (!social.me) return;
+      const saved = marks.wanted("Save", postId) ?? social.mySaves.has(postId);
+      if (saved) {
         background("The post is still saved", async () => {
-          await db.delete("Save", mine.id);
+          await marks.set("Save", postId, false);
           toast("Removed from saved");
         });
-      } else if (social.me) {
+      } else {
         background("The post did not save", async () => {
-          await callFn("savePost", { postId });
+          await marks.set("Save", postId, true);
           toast("Saved", { description: "Your profile shows your saved posts." });
         });
       }
@@ -103,7 +118,7 @@ export function useDeleteTarget(): (target: DeleteTarget) => Promise<void> {
       ? reportFailure("The post was not deleted", async () => {
           await callFn("deletePost", { postId: target.id });
           toast("Post deleted");
-          if (window.location.pathname === `/p/${target.id}`) router.push("/");
+          if (isPostPath(window.location.pathname, target.id)) router.push("/");
         })
       : reportFailure("The comment was not deleted", async () => {
           await db.delete("Comment", target.id);

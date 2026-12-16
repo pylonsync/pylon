@@ -131,3 +131,8 @@ export interface PostHandlers {
   onComment: (postId: string, text: string) => Promise<void>;
   onToggleFollow: (userId: string) => void;
 }
+
+/** True when `pathname` is the page of post `postId`, with or without a trailing slash. */
+export function isPostPath(pathname: string, postId: string): boolean {
+  return pathname.replace(/\/+$/, "") === `/p/${postId}`;
+}
