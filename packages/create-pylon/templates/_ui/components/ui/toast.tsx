@@ -73,7 +73,7 @@ function ToastTitle({
 }: React.ComponentProps<typeof ToastPrimitive.ToastTitle>) {
   return (
     <ToastPrimitive.ToastTitle
-      className={cn("text-sm font-medium", className)}
+      className={cn("line-clamp-3 text-sm font-medium [overflow-wrap:anywhere]", className)}
       {...props}
     />
   )
@@ -85,7 +85,10 @@ function ToastDescription({
 }: React.ComponentProps<typeof ToastPrimitive.ToastDescription>) {
   return (
     <ToastPrimitive.ToastDescription
-      className={cn("text-sm text-muted-foreground select-text", className)}
+      className={cn(
+        "line-clamp-4 text-sm text-muted-foreground select-text [overflow-wrap:anywhere]",
+        className
+      )}
       {...props}
     />
   )

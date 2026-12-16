@@ -45,7 +45,9 @@ these hand edits again:
 - `sidebar.tsx`: the desktop sidebar container is `inert` while it is
   collapsed off screen, so its controls leave the tab order.
 - `toast.tsx`: `ToastDescription` has `select-text`, so a user can copy a
-  link or code from a toast.
+  link or code from a toast. The title and description wrap long unbroken
+  text. The title shows at most 3 lines and the description 4, so a long value cannot
+  cover a phone screen.
 - `sidebar.tsx`: `SidebarMenuSkeleton` takes its width from `useId`. The
   generated one uses `Math.random()`, so server and client render
   different widths.
