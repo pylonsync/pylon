@@ -21,15 +21,20 @@ export interface ArchiveTarget {
 /**
  * Ask before a product is archived. The page holds `target`, not the row, so
  * the question stays open if the row leaves the list while the archive runs,
- * and stays open with the error when the archive fails.
+ * and stays open with the error when the archive fails. The title shows the
+ * product's live name, so a rename from a teammate shows at once. The name in
+ * `target` is the fallback when the row is gone.
  */
 export function ArchiveProductDialog({
   target,
+  nameOf,
   onTargetChange,
   onArchive,
 }: {
   /** The product to archive, or null when the dialog is closed. */
   target: ArchiveTarget | null;
+  /** The live name of a product, or undefined when its row is gone. */
+  nameOf: (productId: string) => string | undefined;
   onTargetChange: (target: ArchiveTarget | null) => void;
   /** Rejects when the archive fails. */
   onArchive: (productId: string) => Promise<void>;
@@ -64,7 +69,7 @@ export function ArchiveProductDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle className="[overflow-wrap:anywhere]">
-            Archive {shown?.name}?
+            Archive {shown ? (nameOf(shown.id) ?? shown.name) : ""}?
           </AlertDialogTitle>
           <AlertDialogDescription>
             The product leaves the stock list and the totals. Its movements stay in the ledger.

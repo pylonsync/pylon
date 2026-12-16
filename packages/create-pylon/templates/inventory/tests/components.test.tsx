@@ -97,6 +97,47 @@ describe("MovementDialog", () => {
     expect(gone).toEqual(["gone"]);
   });
 
+  // A movement request is in flight when a teammate archives its product.
+  async function archiveDuringRecord(outcome: "commits" | "refused") {
+    const gone: string[] = [];
+    const closes: boolean[] = [];
+    let settle: () => void = () => {};
+    const onRecord = () =>
+      new Promise<void>((resolve, reject) => {
+        settle = outcome === "commits" ? resolve : () => reject(new Error("The product is archived."));
+      });
+    const dialog = (list: typeof products) => (
+      <MovementDialog
+        open
+        products={list}
+        currentLevel={() => 0}
+        defaultProductId="p1"
+        onOpenChange={(next) => closes.push(next)}
+        onProductGone={() => gone.push("gone")}
+        onRecord={onRecord}
+      />
+    );
+    const view = render(dialog(products));
+    fireEvent.change(screen.getByLabelText("Quantity"), { target: { value: "3" } });
+    await submit(/^Record$/);
+    view.rerender(dialog(products.filter((p) => p.id !== "p1")));
+    // The answer is not in yet, so nothing is reported.
+    expect(gone).toEqual([]);
+    await act(async () => settle());
+    return { gone, closes };
+  }
+
+  test("a movement that commits before the archive is not reported as lost", async () => {
+    const { gone, closes } = await archiveDuringRecord("commits");
+    expect(gone).toEqual([]);
+    expect(closes).toEqual([false]);
+  });
+
+  test("a movement refused after the archive reports the loss once", async () => {
+    const { gone } = await archiveDuringRecord("refused");
+    expect(gone).toEqual(["gone"]);
+  });
+
   const level = (id: string) => (id === "p1" ? 12 : 0);
   const open = (onRecord: (draft: MovementDraft) => void, defaultProductId?: string) =>
     render(
@@ -257,6 +298,23 @@ describe("ProductForm", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "House Blend, 1kg" } });
     await submit(/^save$/i);
     expect(saved).toEqual([{ name: "House Blend, 1kg" }]);
+  });
+
+  test("an untouched field with saved spaces is not sent", async () => {
+    const saved: Partial<ProductDraft>[] = [];
+    const spaced = {
+      id: "p1",
+      sku: " SKU-1 ",
+      name: "Lids",
+      category: " Paper ",
+      unitCostCents: 100,
+      unitPriceCents: 200,
+      reorderPoint: 3,
+    } as unknown as Product;
+    render(<ProductForm product={spaced} submitLabel="Save" onSubmit={(d) => saved.push(d)} onCancel={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Lids, 12oz" } });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ name: "Lids, 12oz" }]);
   });
 });
 
@@ -421,6 +479,7 @@ describe("ArchiveProductDialog", () => {
         />
         <ArchiveProductDialog
           target={target}
+          nameOf={(id) => rows.find((row) => row.id === id)?.name}
           onTargetChange={setTarget}
           onArchive={async (id) => {
             setRows((list) => list.filter((row) => row.id !== id));
@@ -464,6 +523,18 @@ describe("ArchiveProductDialog", () => {
     expect(screen.queryByRole("button", { name: "Actions for House Blend" })).toBeNull();
     expect(screen.getByText("Archive House Blend?")).toBeDefined();
     expect(screen.getByRole("button", { name: /^archive$/i })).toBeDefined();
+  });
+  test("shows a teammate's rename, and the opened name once the row is gone", () => {
+    const target = { id: "p1", name: "House Blend" };
+    const dialog = (live: string | undefined) => (
+      <ArchiveProductDialog target={target} nameOf={() => live} onTargetChange={() => {}} onArchive={async () => {}} />
+    );
+    const view = render(dialog("House Blend"));
+    expect(screen.getByText("Archive House Blend?")).toBeDefined();
+    view.rerender(dialog("House Blend, decaf"));
+    expect(screen.getByText("Archive House Blend, decaf?")).toBeDefined();
+    view.rerender(dialog(undefined));
+    expect(screen.getByText("Archive House Blend?")).toBeDefined();
   });
 });
 

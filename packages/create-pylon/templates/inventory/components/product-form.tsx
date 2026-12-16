@@ -21,12 +21,15 @@ export interface ProductDraft {
 const dollars = (cents: number | null | undefined) =>
   cents ? (Number(cents) / 100).toFixed(2) : "";
 
-/** A saved product in the shape the form submits. */
+/**
+ * A saved product in the shape the form submits, normalized the same way as
+ * a submit, so a field the person did not touch never counts as a change.
+ */
 function draftOf(product: Product): ProductDraft {
   return {
-    sku: product.sku,
-    name: product.name,
-    category: product.category || null,
+    sku: product.sku.trim(),
+    name: product.name.trim(),
+    category: product.category?.trim() || null,
     unitCostCents: Number(product.unitCostCents) || 0,
     unitPriceCents: Number(product.unitPriceCents) || 0,
     reorderPoint: Number(product.reorderPoint) || 0,

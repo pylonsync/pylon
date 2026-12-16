@@ -47,17 +47,21 @@ export function MovementForm({
   onProductGone?: () => void;
 }) {
   const [productId, setProductId] = useState(defaultProductId ?? "");
-  const productGone = productId !== "" && !products.some((p) => p.id === productId);
-  const onGone = useRef(onProductGone);
-  onGone.current = onProductGone;
-  // Once per loss: a draft for a product that takes no movements cannot be saved.
-  useEffect(() => {
-    if (productGone) onGone.current?.();
-  }, [productGone]);
   const [reason, setReason] = useState("received");
   const [count, setCount] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  // True after the server records the movement. A later archive does not undo it.
+  const recorded = useRef(false);
+  const productGone = productId !== "" && !products.some((p) => p.id === productId);
+  const onGone = useRef(onProductGone);
+  onGone.current = onProductGone;
+  // Once per loss: a draft for a product that takes no movements cannot be saved.
+  // While a request runs, wait for its answer: the movement can commit before
+  // the archive. Report the loss only if the movement was not recorded.
+  useEffect(() => {
+    if (productGone && !busy && !recorded.current) onGone.current?.();
+  }, [productGone, busy]);
   const [error, setError] = useState<string | null>(null);
 
   const isCount = reason === "count";
@@ -85,6 +89,7 @@ export function MovementForm({
     setError(null);
     try {
       await onSubmit({ productId, delta, reason, note: note.trim() });
+      recorded.current = true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "The movement was not recorded. Try again.");
     } finally {

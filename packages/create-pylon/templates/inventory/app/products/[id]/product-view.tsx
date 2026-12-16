@@ -145,6 +145,7 @@ function ProductDetail({ data, productId }: { data: WorkspaceData; productId: st
 
       <ArchiveProductDialog
         target={archiving}
+        nameOf={(id) => (current?.id === id ? current.name : undefined)}
         onTargetChange={setArchiving}
         onArchive={() => setArchived(true)}
       />

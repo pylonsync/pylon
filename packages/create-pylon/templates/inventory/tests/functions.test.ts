@@ -61,8 +61,20 @@ describe("removeTeammate", () => {
       { User: [{ id: "u2", email: "sam@team.test" }], Invite: invites },
       { maxLimit: 3, userId: "u1" },
     );
-    tables.User.push({ id: "u1", email: OWNERS[0] });
-    await removeTeammate.handler(ctx, { userId: "u2" });
+    tables.User.push({ id: "u1", email: "owner@fixture.test" });
+    // A fixed owner list, so the test does not depend on the app's own owners.
+    await withOwners(["owner@fixture.test"], () => removeTeammate.handler(ctx, { userId: "u2" }));
     expect(tables.Invite).toEqual([]);
   });
 });
+
+/** Run `action` with OWNERS set to `owners`, then put the app's list back. */
+async function withOwners<T>(owners: string[], action: () => Promise<T>): Promise<T> {
+  const saved = [...OWNERS];
+  OWNERS.splice(0, OWNERS.length, ...owners);
+  try {
+    return await action();
+  } finally {
+    OWNERS.splice(0, OWNERS.length, ...saved);
+  }
+}

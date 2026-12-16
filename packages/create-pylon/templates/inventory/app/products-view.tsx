@@ -187,6 +187,7 @@ function Products({
 
       <ArchiveProductDialog
         target={archiving}
+        nameOf={(id) => data.products.find((p) => p.id === id)?.name}
         onTargetChange={setArchiving}
         onArchive={(id) => {
           const product = data.products.find((p) => p.id === id);
