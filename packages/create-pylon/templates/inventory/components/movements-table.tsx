@@ -70,7 +70,7 @@ export function MovementsTable({
       hideBelow: "sm",
       className: "w-44",
       cell: (row) => {
-        const name = actorName(row.actorId);
+        const name = actorName(row.actorId) ?? row.actorName ?? null;
         return name ? (
           <span className="flex min-w-0 items-center gap-2">
             <PersonAvatar name={name} size="sm" />

@@ -83,6 +83,9 @@ const Movement = entity(
     reason: field.string(),
     note: field.string().optional(),
     actorId: field.id("User").readonly().optional(),
+    // The recorder's name when the movement was recorded, set by
+    // recordMovement. It names the movement after the person is removed.
+    actorName: field.string().readonly().optional(),
     createdAt: field.datetime().defaultNow(),
   },
   {

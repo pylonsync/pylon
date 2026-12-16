@@ -13,6 +13,7 @@ import { FilterTabs } from "@/components/filter-tabs";
 import { SummaryBar } from "@/components/summary-bar";
 import { ProductsTable } from "@/components/products-table";
 import { ProductActions } from "@/components/product-actions";
+import { ArchiveProductDialog, type ArchiveTarget } from "@/components/archive-product-dialog";
 import { ProductDialog, type ProductDraft } from "@/components/product-dialog";
 import { RequireAuth } from "@/components/require-auth";
 import { STOCK_TABS, inStockTab, stockState, stockTabCounts, type Product } from "@/lib/stock";
@@ -47,10 +48,10 @@ function Products({
   initialFilter?: string;
 }) {
   const router = useRouter();
-  // `undefined` is closed, `null` is a new product, a product is an edit.
-  const [editing, setEditing] = useState<Product | null | undefined>(
-    openNew ? null : undefined,
-  );
+  // `undefined` is closed, `null` is a new product, an id is an edit.
+  const [editing, setEditing] = useState<string | null | undefined>(openNew ? null : undefined);
+  const [archiving, setArchiving] = useState<ArchiveTarget | null>(null);
+  const editingProduct = editing ? data.products.find((p) => p.id === editing) : undefined;
   const [tab, setTab] = useState(initialFilter === "reorder" ? "reorder" : "all");
 
   // ⌘K "New product" and "Needs reorder" navigate here while the list may
@@ -93,10 +94,13 @@ function Products({
     )
     .sort((a, b) => a.sku.localeCompare(b.sku));
 
-  async function save(draft: ProductDraft) {
+  async function save(draft: Partial<ProductDraft>) {
     if (editing) {
-      await db.update("Product", editing.id, { ...draft });
-      toast("Product saved", { description: draft.name });
+      if (!editingProduct) throw new Error("The product is no longer available.");
+      // Only the changed fields. Nothing changed means nothing to write.
+      if (Object.keys(draft).length === 0) return;
+      await db.update("Product", editingProduct.id, draft);
+      toast("Product saved", { description: draft.name ?? editingProduct.name });
     } else {
       await db.insert("Product", { ...draft, archived: false });
       toast("Product created", { description: `${draft.sku} · ${draft.name}` });
@@ -147,8 +151,8 @@ function Products({
             name={product.name}
             archived={Boolean(product.archived)}
             onRecordMovement={() => data.recordMovement(product.id)}
-            onEdit={() => setEditing(product)}
-            onArchive={() => setArchived(product, true)}
+            onEdit={() => setEditing(product.id)}
+            onArchive={() => setArchiving({ id: product.id, name: product.name })}
             onRestore={() => void setArchived(product, false).catch(() => {})}
           />
         )}
@@ -181,9 +185,19 @@ function Products({
         }
       />
 
+      <ArchiveProductDialog
+        target={archiving}
+        onTargetChange={setArchiving}
+        onArchive={(id) => {
+          const product = data.products.find((p) => p.id === id);
+          return product ? setArchived(product, true) : Promise.resolve();
+        }}
+      />
+
       <ProductDialog
-        open={editing !== undefined}
-        product={editing ?? undefined}
+        // Closes if the product being edited is gone.
+        open={editing === null || editingProduct !== undefined}
+        product={editingProduct}
         onOpenChange={(open) => {
           if (!open) setEditing(undefined);
         }}

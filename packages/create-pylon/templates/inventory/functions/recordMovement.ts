@@ -53,21 +53,24 @@ export default mutation<
       throw ctx.error("INVALID_ARGS", "The product is archived. Restore it to record a movement.");
     }
 
-    // On-hand is the sum of every movement. A query without $limit stops at
-    // the default limit, so read the ledger in pages.
+    // On-hand is the sum of every movement. Read the ledger in pages. The
+    // server can return fewer rows than $limit (PYLON_QUERY_MAX_LIMIT), so a
+    // short page is not the last one: stop only on an empty page. Movements
+    // are never deleted and new ones wait for this lock, so offsets hold.
     let current = 0;
-    for (let offset = 0; ; offset += PAGE) {
+    for (let offset = 0; ; ) {
       const rows = await ctx.db.query("Movement", {
         productId: args.productId,
         $order: { id: "asc" },
         $limit: PAGE,
         $offset: offset,
       });
+      if (rows.length === 0) break;
       for (const row of rows) {
         const value = Number(row.delta);
         if (Number.isFinite(value)) current += Math.trunc(value);
       }
-      if (rows.length < PAGE) break;
+      offset += rows.length;
     }
 
     // A "count" movement is the correction mechanism, so it's allowed to go
@@ -79,6 +82,11 @@ export default mutation<
       );
     }
 
+    // The name is stored with the movement, so the ledger still says who
+    // recorded it after that person leaves the team.
+    const actor = await ctx.db.get("User", ctx.auth.userId);
+    const actorName = String(actor?.displayName || actor?.email || "") || null;
+
     // The Movement policy denies client inserts, so this uses the server-trust
     // surface. The checks above are the gate.
     await ctx.db.unsafe.insert("Movement", {
@@ -87,6 +95,7 @@ export default mutation<
       reason: args.reason,
       note: args.note?.trim() || null,
       actorId: ctx.auth.userId,
+      actorName,
       createdAt: new Date().toISOString(),
     });
 

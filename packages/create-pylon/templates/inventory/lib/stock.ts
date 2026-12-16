@@ -36,6 +36,8 @@ export interface Movement {
   note?: string | null;
   createdAt?: string | null;
   actorId?: string | null;
+  /** The recorder's name at the time. It outlives the User row. */
+  actorName?: string | null;
 }
 
 export interface Reason {

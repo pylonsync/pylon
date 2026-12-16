@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -35,6 +35,7 @@ export function MovementForm({
   defaultProductId,
   onSubmit,
   onCancel,
+  onProductGone,
 }: {
   products: PickerProduct[];
   /** On-hand for a product, so a stock count can be turned into a delta. */
@@ -42,8 +43,17 @@ export function MovementForm({
   defaultProductId?: string;
   onSubmit: (draft: MovementDraft) => void | Promise<void>;
   onCancel: () => void;
+  /** The chosen product left `products`, for example because it was archived. */
+  onProductGone?: () => void;
 }) {
   const [productId, setProductId] = useState(defaultProductId ?? "");
+  const productGone = productId !== "" && !products.some((p) => p.id === productId);
+  const onGone = useRef(onProductGone);
+  onGone.current = onProductGone;
+  // Once per loss: a draft for a product that takes no movements cannot be saved.
+  useEffect(() => {
+    if (productGone) onGone.current?.();
+  }, [productGone]);
   const [reason, setReason] = useState("received");
   const [count, setCount] = useState("");
   const [note, setNote] = useState("");

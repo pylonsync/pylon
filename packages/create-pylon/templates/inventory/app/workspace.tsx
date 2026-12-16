@@ -107,12 +107,9 @@ export function Workspace({
   const seeded = useRef(false);
 
   const productList = products ?? [];
-  const movementProductArchived = Boolean(
-    movementFor && productList.find((product) => product.id === movementFor)?.archived,
-  );
-  useEffect(() => {
-    if (movementProductArchived) setMovementFor(undefined);
-  }, [movementProductArchived]);
+  // The movement picker's list. Memoized, so typing in the dialog does not
+  // rebuild the picker's labels.
+  const activeProducts = useMemo(() => productList.filter((p) => !p.archived), [productList]);
   const movementList = movements ?? [];
 
   // A brand-new workspace gets a realistic shelf once, so the app never opens
@@ -230,15 +227,16 @@ export function Workspace({
       {children(data)}
 
       <MovementDialog
-        // Closes if its product is archived while it is open: an archived
-        // product takes no movements.
-        open={movementFor !== undefined && !movementProductArchived}
-        products={productList.filter((product) => !product.archived)}
+        open={movementFor !== undefined}
+        products={activeProducts}
         currentLevel={(id) => levels.get(id) ?? 0}
         defaultProductId={movementFor || undefined}
         onOpenChange={(open) => {
           if (!open) setMovementFor(undefined);
         }}
+        onProductGone={() =>
+          toast("The product was archived", { description: "The movement was not recorded." })
+        }
         onRecord={record}
       />
 

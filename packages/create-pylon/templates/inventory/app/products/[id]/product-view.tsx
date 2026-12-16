@@ -12,6 +12,7 @@ import { EmptyState } from "@/components/empty-state";
 import { CategoryTile } from "@/components/category-tile";
 import { MovementHistory } from "@/components/movement-history";
 import { ProductActions } from "@/components/product-actions";
+import { ArchiveProductDialog, type ArchiveTarget } from "@/components/archive-product-dialog";
 import { ProductDialog, type ProductDraft } from "@/components/product-dialog";
 import { ProductFacts } from "@/components/product-facts";
 import { RequireAuth } from "@/components/require-auth";
@@ -21,7 +22,10 @@ export function ProductView({ productId }: { productId: string }) {
   return (
     <RequireAuth>
       <Workspace pathname="/">
-        {(data) => <ProductDetail data={data} productId={productId} />}
+        {(data) => (
+          // Keyed by id: moving to another product starts with closed dialogs.
+          <ProductDetail key={productId} data={data} productId={productId} />
+        )}
       </Workspace>
     </RequireAuth>
   );
@@ -29,6 +33,7 @@ export function ProductView({ productId }: { productId: string }) {
 
 function ProductDetail({ data, productId }: { data: WorkspaceData; productId: string }) {
   const [editing, setEditing] = useState(false);
+  const [archiving, setArchiving] = useState<ArchiveTarget | null>(null);
   const product = data.products.find((p) => p.id === productId);
 
   if (!product) {
@@ -54,9 +59,11 @@ function ProductDetail({ data, productId }: { data: WorkspaceData; productId: st
   const quantity = data.levels.get(current.id) ?? 0;
   const archived = Boolean(current.archived);
 
-  async function save(draft: ProductDraft) {
-    await db.update("Product", current.id, { ...draft });
-    toast("Product saved", { description: draft.name });
+  async function save(draft: Partial<ProductDraft>) {
+    // Only the changed fields. Nothing changed means nothing to write.
+    if (Object.keys(draft).length === 0) return;
+    await db.update("Product", current.id, draft);
+    toast("Product saved", { description: draft.name ?? current.name });
   }
 
   /** Rejects when the write fails, so the archive dialog stays open. */
@@ -92,7 +99,7 @@ function ProductDetail({ data, productId }: { data: WorkspaceData; productId: st
           archived={archived}
           onRecordMovement={() => data.recordMovement(current.id)}
           onEdit={() => setEditing(true)}
-          onArchive={() => setArchived(true)}
+          onArchive={() => setArchiving({ id: current.id, name: current.name })}
           onRestore={() => void setArchived(false).catch(() => {})}
         />
       </PageHeader>
@@ -135,6 +142,12 @@ function ProductDetail({ data, productId }: { data: WorkspaceData; productId: st
           </section>
         </div>
       </div>
+
+      <ArchiveProductDialog
+        target={archiving}
+        onTargetChange={setArchiving}
+        onArchive={() => setArchived(true)}
+      />
 
       <ProductDialog
         open={editing}

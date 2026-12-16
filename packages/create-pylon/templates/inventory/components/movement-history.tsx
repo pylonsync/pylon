@@ -62,7 +62,7 @@ export function MovementHistory({
         </TableHeader>
         <TableBody>
           {rows.map(({ movement, after }) => {
-            const actor = actorName(movement.actorId);
+            const actor = actorName(movement.actorId) ?? movement.actorName ?? null;
             return (
               <TableRow key={movement.id}>
                 <TableCell className="pl-4 font-medium">

@@ -105,8 +105,14 @@ The screens use the shadcn components in `components/ui` (on ui-sdk):
   key (`components/movement-dialog.tsx`). The product picker is a combobox
   that finds a product by name or SKU.
 - Each product row has a menu: record a movement, edit, archive. Archive asks
-  first. An archived product takes no movements: `setProductArchived` and
-  `recordMovement` take the same per-product lock.
+  first (`components/archive-product-dialog.tsx`, held by the page). An
+  archived product takes no movements: `setProductArchived` and
+  `recordMovement` take the same per-product lock. If a teammate archives the
+  product in an open movement dialog, the dialog closes.
+- An edit saves only the fields you changed, so it does not undo a
+  teammate's change to another field.
+- Each movement stores the name of the person who recorded it, so the ledger
+  still names them after they leave the team.
 - Tabs filter the stock list by level and the ledger by reason, with counts.
 
 `/internal/design` shows the design tokens and `/internal/components` shows

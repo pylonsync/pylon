@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import {
   Combobox,
   ComboboxContent,
@@ -32,10 +33,14 @@ export function ProductPicker({
   onValueChange: (productId: string) => void;
   invalid?: boolean;
 }) {
-  const label = (productId: string) => {
-    const product = products.find((p) => p.id === productId);
-    return product ? `${product.sku} · ${product.name}` : "";
-  };
+  // One pass builds every label. A lookup per item would scan the list again
+  // for each product, on every keystroke in the dialog.
+  const labels = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const product of products) byId.set(product.id, `${product.sku} · ${product.name}`);
+    return byId;
+  }, [products]);
+  const label = (productId: string) => labels.get(productId) ?? "";
   return (
     <Combobox<string>
       value={value === "" ? null : value}
@@ -52,19 +57,22 @@ export function ProductPicker({
       <ComboboxContent>
         <ComboboxEmpty>No product matches.</ComboboxEmpty>
         <ComboboxList>
-          {products.map((product) => (
-            <ComboboxItem
-              key={product.id}
-              value={product.id}
-              label={label(product.id)}
-              keywords={[product.sku]}
-            >
-              <span className="w-16 shrink-0 font-mono text-xs text-muted-foreground">
-                {product.sku}
-              </span>
-              <span className="truncate">{product.name}</span>
-            </ComboboxItem>
-          ))}
+          {products.map((product) => {
+            const productId = product.id;
+            return (
+              <ComboboxItem
+                key={productId}
+                value={productId}
+                label={labels.get(productId)}
+                keywords={[product.sku]}
+              >
+                <span className="w-16 shrink-0 font-mono text-xs text-muted-foreground">
+                  {product.sku}
+                </span>
+                <span className="truncate">{product.name}</span>
+              </ComboboxItem>
+            );
+          })}
         </ComboboxList>
       </ComboboxContent>
     </Combobox>

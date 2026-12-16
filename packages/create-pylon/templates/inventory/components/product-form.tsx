@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group";
+import { changedFields } from "@/lib/changes";
 import { parseAmount, parseCount, type Product } from "@/lib/stock";
 
 /** A product as the form submits it. Money is in cents, counts in whole units. */
@@ -20,9 +21,25 @@ export interface ProductDraft {
 const dollars = (cents: number | null | undefined) =>
   cents ? (Number(cents) / 100).toFixed(2) : "";
 
+/** A saved product in the shape the form submits. */
+function draftOf(product: Product): ProductDraft {
+  return {
+    sku: product.sku,
+    name: product.name,
+    category: product.category || null,
+    unitCostCents: Number(product.unitCostCents) || 0,
+    unitPriceCents: Number(product.unitPriceCents) || 0,
+    reorderPoint: Number(product.reorderPoint) || 0,
+  };
+}
+
 /**
  * The fields of a product, for a new one or an edit. Money and counts are
  * parsed here, so everything after the form is integers.
+ *
+ * A new product submits every field. An edit submits only the fields that
+ * differ from the values the form opened with, so a save does not undo a
+ * teammate's change to another field.
  */
 export function ProductForm({
   product,
@@ -33,9 +50,13 @@ export function ProductForm({
   /** The product to edit. Omit it for a new product. */
   product?: Product;
   submitLabel: string;
-  onSubmit: (draft: ProductDraft) => void | Promise<void>;
+  /** Every field for a new product; only the changed fields for an edit. */
+  onSubmit: (draft: Partial<ProductDraft>) => void | Promise<void>;
   onCancel: () => void;
 }) {
+  // The values the edit opened with. Later changes to `product` from sync
+  // do not move this, so a teammate's change is not counted as this edit.
+  const [opened] = useState(() => (product ? draftOf(product) : null));
   const [sku, setSku] = useState(product?.sku ?? "");
   const [name, setName] = useState(product?.name ?? "");
   const [category, setCategory] = useState(product?.category ?? "");
@@ -61,14 +82,15 @@ export function ProductForm({
     setBusy(true);
     setError(null);
     try {
-      await onSubmit({
+      const draft: ProductDraft = {
         sku: sku.trim(),
         name: name.trim(),
         category: category.trim() || null,
         unitCostCents: costCents ?? 0,
         unitPriceCents: priceCents ?? 0,
         reorderPoint: reorderPoint ?? 0,
-      });
+      };
+      await onSubmit(opened ? changedFields(opened, draft) : draft);
     } catch (err) {
       setError(saveError(err));
     } finally {

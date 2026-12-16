@@ -15,6 +15,10 @@ export type { MovementDraft };
 /**
  * Record a movement, in a dialog. The form unmounts when the dialog closes,
  * so each open starts empty, with `defaultProductId` chosen when it is given.
+ *
+ * `products` holds the products that take movements. If the chosen product
+ * leaves it (a teammate archives it), the dialog closes and calls
+ * `onProductGone`.
  */
 export function MovementDialog({
   open,
@@ -22,6 +26,7 @@ export function MovementDialog({
   currentLevel,
   defaultProductId,
   onOpenChange,
+  onProductGone,
   onRecord,
 }: {
   open: boolean;
@@ -29,6 +34,7 @@ export function MovementDialog({
   currentLevel: (productId: string) => number;
   defaultProductId?: string;
   onOpenChange: (open: boolean) => void;
+  onProductGone?: () => void;
   onRecord: (draft: MovementDraft) => void | Promise<void>;
 }) {
   return (
@@ -46,6 +52,10 @@ export function MovementDialog({
             currentLevel={currentLevel}
             defaultProductId={defaultProductId}
             onCancel={() => onOpenChange(false)}
+            onProductGone={() => {
+              onOpenChange(false);
+              onProductGone?.();
+            }}
             onSubmit={async (draft) => {
               await onRecord(draft);
               onOpenChange(false);

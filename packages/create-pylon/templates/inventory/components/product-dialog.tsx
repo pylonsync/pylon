@@ -26,7 +26,8 @@ export function ProductDialog({
   /** The product to edit. Omit it for a new product. */
   product?: Product;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: ProductDraft) => void | Promise<void>;
+  /** Every field for a new product; only the changed fields for an edit. */
+  onSave: (draft: Partial<ProductDraft>) => void | Promise<void>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -41,6 +42,8 @@ export function ProductDialog({
         </DialogHeader>
         {open ? (
           <ProductForm
+            // A different product gets a fresh form, with its own values.
+            key={product?.id ?? "new"}
             product={product}
             submitLabel={product ? "Save changes" : "Create product"}
             onCancel={() => onOpenChange(false)}

@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StockLevel } from "../components/stock-level";
 import { MovementDialog, type MovementDraft } from "../components/movement-dialog";
 import { MovementHistory } from "../components/movement-history";
 import { ProductForm, saveError, type ProductDraft } from "../components/product-form";
 import { ProductActions } from "../components/product-actions";
+import { ArchiveProductDialog, type ArchiveTarget } from "../components/archive-product-dialog";
 import { ProductsTable } from "../components/products-table";
+import { ProductPicker } from "../components/product-picker";
 import { EmptyState } from "../components/empty-state";
 import type { Movement, Product } from "../lib/stock";
 
@@ -69,6 +72,31 @@ async function submit(name: RegExp) {
 }
 
 describe("MovementDialog", () => {
+  test("closes when the chosen product is archived, not when another one is", async () => {
+    const closes: boolean[] = [];
+    const gone: string[] = [];
+    const dialog = (list: typeof products) => (
+      <MovementDialog
+        open
+        products={list}
+        currentLevel={() => 0}
+        defaultProductId="p1"
+        onOpenChange={(next) => closes.push(next)}
+        onProductGone={() => gone.push("gone")}
+        onRecord={() => {}}
+      />
+    );
+    const view = render(dialog(products));
+    await pickProduct("PKG", "Lids");
+    // The product the dialog opened with leaves the list. The person chose
+    // another one, so the dialog stays open.
+    view.rerender(dialog(products.filter((p) => p.id !== "p1")));
+    expect(closes).toEqual([]);
+    view.rerender(dialog([]));
+    expect(closes).toEqual([false]);
+    expect(gone).toEqual(["gone"]);
+  });
+
   const level = (id: string) => (id === "p1" ? 12 : 0);
   const open = (onRecord: (draft: MovementDraft) => void, defaultProductId?: string) =>
     render(
@@ -209,6 +237,27 @@ describe("ProductForm", () => {
     expect((screen.getByLabelText("Unit cost") as HTMLInputElement).value).toBe("9.40");
     expect((screen.getByLabelText("Reorder at") as HTMLInputElement).value).toBe("12");
   });
+
+  test("an edit sends only the fields the person changed", async () => {
+    // A teammate changes the cost while this form is open. Saving a new name
+    // must not write the cost the form opened with.
+    const product: Product = { id: "p1", sku: "CFE-001", name: "House Blend", unitCostCents: 940 };
+    const saved: Array<Partial<ProductDraft>> = [];
+    const view = render(
+      <ProductForm product={product} submitLabel="Save" onSubmit={(d) => void saved.push(d)} onCancel={() => {}} />,
+    );
+    view.rerender(
+      <ProductForm
+        product={{ ...product, unitCostCents: 1000 }}
+        submitLabel="Save"
+        onSubmit={(d) => void saved.push(d)}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "House Blend, 1kg" } });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ name: "House Blend, 1kg" }]);
+  });
 });
 
 describe("MovementHistory", () => {
@@ -226,9 +275,37 @@ describe("MovementHistory", () => {
     expect(rows[1].textContent).toContain("20");
   });
 
+  test("names a removed teammate from the movement", () => {
+    const movements: Movement[] = [
+      { id: "m1", productId: "p1", delta: 3, reason: "received", actorId: "gone", actorName: "Dana Lee" },
+    ];
+    render(<MovementHistory movements={movements} quantity={3} actorName={() => null} />);
+    expect(screen.getByText("Dana Lee")).toBeDefined();
+  });
+
   test("says so when there are no movements", () => {
     render(<MovementHistory movements={[]} quantity={0} actorName={() => null} />);
     expect(screen.getByText("No movements")).toBeDefined();
+  });
+});
+
+describe("ProductPicker", () => {
+  test("labels each product once per render, not once per product per product", () => {
+    let reads = 0;
+    const many = Array.from({ length: 1000 }, (_, index) => {
+      const id = `p${index}`;
+      return {
+        get id() {
+          reads += 1;
+          return id;
+        },
+        sku: `SKU-${index}`,
+        name: `Product ${index}`,
+      };
+    });
+    render(<ProductPicker products={many} value="p999" onValueChange={() => {}} />);
+    // A lookup per item scans the list again: about 500,000 reads.
+    expect(reads).toBeLessThan(10_000);
   });
 });
 
@@ -315,54 +392,78 @@ describe("saveError", () => {
   });
 });
 
-describe("ProductActions", () => {
-  test("archive asks first, then archives", async () => {
-    let archived = 0;
-    render(
-      <ProductActions
-        name="House Blend"
-        archived={false}
-        onRecordMovement={() => {}}
-        onEdit={() => {}}
-        onArchive={async () => {
-          archived += 1;
-        }}
-        onRestore={() => {}}
-      />,
+describe("ArchiveProductDialog", () => {
+  // The list removes an archived row at once, before the server answers. The
+  // confirmation is held by the page, not the row, so it outlives the row.
+  function Page({ archive }: { archive: (id: string) => Promise<void> }) {
+    const [rows, setRows] = useState<Product[]>([
+      { id: "p1", sku: "CFE-001", name: "House Blend" },
+      { id: "p2", sku: "PKG-011", name: "Lids" },
+    ]);
+    const [target, setTarget] = useState<ArchiveTarget | null>(null);
+    return (
+      <>
+        <ProductsTable
+          products={rows}
+          levels={new Map()}
+          empty={null}
+          onOpen={() => {}}
+          actions={(product) => (
+            <ProductActions
+              name={product.name}
+              archived={false}
+              onRecordMovement={() => {}}
+              onEdit={() => {}}
+              onArchive={() => setTarget({ id: product.id, name: product.name })}
+              onRestore={() => {}}
+            />
+          )}
+        />
+        <ArchiveProductDialog
+          target={target}
+          onTargetChange={setTarget}
+          onArchive={async (id) => {
+            setRows((list) => list.filter((row) => row.id !== id));
+            await archive(id);
+          }}
+        />
+      </>
     );
+  }
+
+  async function askToArchive(name: string) {
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Actions for House Blend" }));
+      fireEvent.click(screen.getByRole("button", { name: `Actions for ${name}` }));
     });
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: /archive product/i }));
     });
-    expect(archived).toBe(0);
+  }
+
+  test("asks first, then archives and closes", async () => {
+    const archived: string[] = [];
+    render(<Page archive={async (id) => void archived.push(id)} />);
+    await askToArchive("House Blend");
+    expect(archived).toEqual([]);
     expect(screen.getByText("Archive House Blend?")).toBeDefined();
     await submit(/^archive$/i);
-    await waitFor(() => expect(archived).toBe(1));
+    expect(archived).toEqual(["p1"]);
+    await waitFor(() => expect(screen.queryByText("Archive House Blend?")).toBeNull());
   });
 
-  test("a failed archive keeps the dialog open", async () => {
+  test("stays open when the archive fails after the row has left the list", async () => {
     render(
-      <ProductActions
-        name="House Blend"
-        archived={false}
-        onRecordMovement={() => {}}
-        onEdit={() => {}}
-        onArchive={async () => {
+      <Page
+        archive={async () => {
           throw new Error("Network error");
         }}
-        onRestore={() => {}}
       />,
     );
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Actions for House Blend" }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: /archive product/i }));
-    });
+    await askToArchive("House Blend");
     await submit(/^archive$/i);
+    expect(screen.queryByRole("button", { name: "Actions for House Blend" })).toBeNull();
     expect(screen.getByText("Archive House Blend?")).toBeDefined();
     expect(screen.getByRole("button", { name: /^archive$/i })).toBeDefined();
   });
 });
+
