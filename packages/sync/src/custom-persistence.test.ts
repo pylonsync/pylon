@@ -559,6 +559,9 @@ test("a follower that leads and cannot read the stored queue keeps showing its c
       }
       return json({});
     }) as typeof fetch;
+    // The old leader stops first, as it does when its tab closes; otherwise
+    // it would send its own copy of `op-offline`.
+    leader.stop();
     tab.hooks.onLatePromote();
     await until(() => ctl.reads > 1);
     await new Promise((r) => setTimeout(r, 50));

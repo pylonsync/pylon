@@ -1796,13 +1796,15 @@ export class SyncEngine {
         if (!this.isMultiTabLeader) return;
         if (this._synced) this.broadcastToTabs({ type: "synced" });
         // A tab that opens after startup drops its own /api/auth/me
-        // answer and waits for the leader's session, so send it. Send it
-        // only when it is known for the current token: after a sign-in or
-        // sign-out the cached session belongs to the previous token, and
-        // the leader broadcasts the new one when its next pull sees the
-        // token change.
+        // answer and waits for the leader's session, so send it. After a
+        // sign-in or sign-out the cached session belongs to the previous
+        // token; then fetch the session for the current token, which
+        // broadcasts it when it resolves. A failed fetch is tried again on
+        // the next request from a tab.
         if (this.session.hasObserved() && this.sessionToken === this.currentToken()) {
           this.broadcastToTabs({ type: "session", resolved: this.resolvedSession() });
+        } else {
+          this.refreshSessionIfStale().catch(() => {});
         }
       },
       onSessionReceived: (resolved: ResolvedSession) => {

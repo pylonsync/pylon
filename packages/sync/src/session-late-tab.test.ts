@@ -60,3 +60,28 @@ test("a tab opened right after a sign-in gets the new identity, not the cached o
   await late.start();
   expect(await resolvedUser(late)).toBe("u2");
 });
+
+test("a tab opened after the leader's session fetch failed still gets the new identity", async () => {
+  env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab-3" });
+  await env.start();
+  const serve = globalThis.fetch;
+  let failures = 1;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me") && failures > 0) {
+      failures -= 1;
+      return new Response("", { status: 503 });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+
+  // The leader's next pull sees the new token; its session fetch fails.
+  env.signIn({ userId: "u3" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(failures).toBe(0);
+  expect(env.engine.resolvedSession().userId).not.toBe("u3");
+
+  late = openTab(env, "late-tab-3");
+  await late.start();
+  expect(await resolvedUser(late)).toBe("u3");
+});
