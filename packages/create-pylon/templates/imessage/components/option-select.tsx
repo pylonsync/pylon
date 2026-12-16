@@ -30,6 +30,7 @@ export function OptionSelect<T extends string = string>({
   size,
   className,
   triggerClassName,
+  disabled,
   clearLabel,
   "aria-label": ariaLabel,
 }: {
@@ -41,6 +42,8 @@ export function OptionSelect<T extends string = string>({
   size?: "sm" | "default";
   className?: string;
   triggerClassName?: string;
+  /** Blocks the select and its clear button. */
+  disabled?: boolean;
   /** The clear button's label, such as "Clear company". */
   clearLabel?: string;
   "aria-label"?: string;
@@ -50,6 +53,7 @@ export function OptionSelect<T extends string = string>({
       value={value === "" ? null : value}
       items={options}
       placeholder={placeholder}
+      disabled={disabled}
       onValueChange={(next) => onValueChange((next ?? "") as T | "")}
     >
       <SelectTrigger
@@ -79,6 +83,7 @@ export function OptionSelect<T extends string = string>({
           variant="ghost"
           size={size === "sm" ? "icon-sm" : "icon"}
           aria-label={clearLabel}
+          disabled={disabled}
           onClick={() => onValueChange("")}
         >
           <X />
