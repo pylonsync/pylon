@@ -1256,6 +1256,47 @@ fn accept_invites_for_verified_email(ctx: &RouterContext, user_id: &str, email: 
     for m in ctx.orgs.accept_pending_for_verified_email(user_id, email) {
         audit_invite_accept(ctx, user_id, &m.org_id, "verified_email");
     }
+    consume_signup_invites(ctx, email);
+}
+
+/// Delete the rows for `email` in the `auth.signup.invites` entity. An
+/// invite lets one account be created; after that, the account is the
+/// access. A store error keeps the rows and is logged.
+fn consume_signup_invites(ctx: &RouterContext, email: &str) {
+    let manifest = ctx.store.manifest();
+    let Some(entity) = manifest
+        .auth
+        .signup
+        .as_ref()
+        .and_then(|s| s.invite_entity.as_deref())
+    else {
+        return;
+    };
+    let email = email.to_lowercase();
+    let rows = match ctx
+        .store
+        .query_filtered(entity, &serde_json::json!({ "email": email }))
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                "[auth] signup: could not read the {entity} invites for {}: {e}",
+                redact_email(&email)
+            );
+            return;
+        }
+    };
+    for row in rows {
+        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Err(e) = ctx.store.delete(entity, id) {
+            tracing::warn!(
+                "[auth] signup: could not delete the {entity} invite for {}: {e}",
+                redact_email(&email)
+            );
+        }
+    }
 }
 
 /// Record an accepted invite. `method` names the route that accepted it.

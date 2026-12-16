@@ -232,6 +232,14 @@ fn allowed_and_invited_emails_sign_up_with_a_code_and_read_team_data() {
     )
     .unwrap();
     sign_in_with_code(port, "friend@gmail.test");
+    // The invite is used up: the account is the access from now on.
+    let left = rt
+        .query_filtered(
+            "Invite",
+            &serde_json::json!({ "email": "friend@gmail.test" }),
+        )
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
 
     let (status, body) = request(
         port,

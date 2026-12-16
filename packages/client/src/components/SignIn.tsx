@@ -330,6 +330,9 @@ function PasswordPanel({
 				setCodeSent(err.message);
 				setCode("");
 			} else {
+				// The server replaces the code before it sends the email, so
+				// after a failed send the code on screen no longer works.
+				if (codeSent && errorCode(err) === "EMAIL_SEND_FAILED") restartCodeStep();
 				setError(messageFromError(err));
 			}
 		} finally {
@@ -380,6 +383,8 @@ function PasswordPanel({
 						required
 						autoComplete="one-time-code"
 						inputMode="numeric"
+						// A new code replaces this field when it arrives.
+						disabled={pending}
 					/>
 					<button
 						type="button"
@@ -536,6 +541,12 @@ function Divider({ label }: { label: string }) {
 			<span className="h-px flex-1 bg-[var(--pylon-rule,#e5e7eb)]" />
 		</div>
 	);
+}
+
+function errorCode(err: unknown): string | undefined {
+	return err && typeof err === "object" && "code" in err && typeof err.code === "string"
+		? err.code
+		: undefined;
 }
 
 function messageFromError(err: unknown): string {
