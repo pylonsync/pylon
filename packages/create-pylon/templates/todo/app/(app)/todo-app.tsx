@@ -1,11 +1,12 @@
 "use client";
 
-import { db } from "@pylonsync/react";
+import { db, useOutbox } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
-import { sortTodos, type Todo } from "@/lib/todos";
+import { OutboxNotice } from "@/components/outbox-notice";
+import { isQueued, preview, sortTodos, type Todo } from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -25,6 +26,9 @@ export function TodoApp() {
 function LiveTodos() {
   const { data, loading } = db.useQuery<Todo>("Todo");
   const todos = sortTodos(data ?? []);
+  const outbox = useOutbox();
+  const queued = (kind: string, ids: string[]) => isQueued(db.sync.outbox().pending, kind, ids);
+  const LATER = "The change syncs when the connection comes back.";
 
   async function add(title: string) {
     try {
@@ -46,7 +50,8 @@ function LiveTodos() {
   async function rename(todo: Todo, title: string) {
     try {
       await db.update("Todo", todo.id, { title });
-      toast("Todo saved", { description: title });
+      if (queued("update", [todo.id])) toast("Todo saved on this device", { description: LATER });
+      else toast("Todo saved", { description: preview(title) });
     } catch (err) {
       toast.error("The todo was not saved", { description: message(err) });
       throw err;
@@ -56,7 +61,8 @@ function LiveTodos() {
   async function remove(todo: Todo) {
     try {
       await db.delete("Todo", todo.id);
-      toast("Todo deleted", { description: todo.title });
+      if (queued("delete", [todo.id])) toast("Todo deleted on this device", { description: LATER });
+      else toast("Todo deleted", { description: preview(todo.title) });
     } catch (err) {
       toast.error("The todo was not deleted", { description: message(err) });
       throw err;
@@ -66,7 +72,9 @@ function LiveTodos() {
   async function clearDone(done: Todo[]) {
     try {
       await Promise.all(done.map((todo) => db.delete("Todo", todo.id)));
-      toast(`${done.length} ${done.length === 1 ? "todo" : "todos"} deleted`);
+      const label = `${done.length} ${done.length === 1 ? "todo" : "todos"} deleted`;
+      if (queued("delete", done.map((t) => t.id))) toast(`${label} on this device`, { description: LATER });
+      else toast(label);
     } catch (err) {
       toast.error("Some todos were not deleted", { description: message(err) });
       throw err;
@@ -76,6 +84,13 @@ function LiveTodos() {
   return (
     <div className="flex flex-col gap-5">
       <TodoComposer onAdd={add} />
+      <OutboxNotice
+        pending={outbox.pending}
+        failed={outbox.failed}
+        // A retry the server refuses again goes back to the failed list.
+        onRetry={(id) => void outbox.retry(id).catch(() => {})}
+        onDismiss={outbox.dismiss}
+      />
       {loading && todos.length === 0 ? (
         <TodoListSkeleton />
       ) : (

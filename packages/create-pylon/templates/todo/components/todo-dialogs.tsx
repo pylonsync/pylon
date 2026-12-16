@@ -70,6 +70,8 @@ function EditTodoForm({
     setBusy(true);
     try {
       await onSave(value);
+    } catch {
+      // The caller shows the error. The draft stays for another try.
     } finally {
       setBusy(false);
     }
@@ -110,6 +112,7 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
+  quote,
   action,
   pendingAction,
   onConfirm,
@@ -118,6 +121,8 @@ export function ConfirmDialog({
   onOpenChange: (open: boolean) => void;
   title: string;
   description: ReactNode;
+  /** Text the person typed, shown above the description and cut to a few lines. */
+  quote?: string;
   action: string;
   pendingAction: string;
   onConfirm: () => Promise<void>;
@@ -126,9 +131,16 @@ export function ConfirmDialog({
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
-        <AlertDialogHeader>
+        <AlertDialogHeader className="min-w-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription className="break-words">{description}</AlertDialogDescription>
+          <AlertDialogDescription>
+            {/* A title can be a pasted paragraph, so the quote is cut to a
+                few lines and the buttons stay on screen. */}
+            {quote !== undefined ? (
+              <span className="mb-1 line-clamp-4 [overflow-wrap:anywhere]">“{quote}”</span>
+            ) : null}
+            <span className="block [overflow-wrap:anywhere]">{description}</span>
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>

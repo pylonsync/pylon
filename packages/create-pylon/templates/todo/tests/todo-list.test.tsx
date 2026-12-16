@@ -77,3 +77,81 @@ test("clear done asks first, then deletes the done todos", async () => {
   });
   await waitFor(() => expect(cleared).toEqual([["b"]]));
 });
+
+const noop = {
+  onToggle: () => {},
+  onRename: async () => {},
+  onDelete: async () => {},
+  onClearDone: async () => {},
+};
+
+test("clear done skips a todo that another tab marked active while the dialog was open", async () => {
+  const cleared: string[][] = [];
+  const list: Todo[] = [
+    { id: "a", title: "Buy milk", done: true },
+    { id: "b", title: "Call Sam", done: true },
+  ];
+  const onClearDone = async (done: Todo[]) => {
+    cleared.push(done.map((t) => t.id));
+  };
+  const { rerender } = render(<TodoList {...noop} todos={list} onClearDone={onClearDone} />);
+  fireEvent.click(screen.getByRole("button", { name: "Clear done" }));
+  await screen.findByText("Delete 2 done todos?");
+  rerender(<TodoList {...noop} todos={[{ ...list[0], done: false }, list[1]]} onClearDone={onClearDone} />);
+  expect(await screen.findByText("Delete 1 done todo?")).toBeDefined();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  });
+  await waitFor(() => expect(cleared).toEqual([["b"]]));
+});
+
+test("a delete that finishes late does not close an edit dialog opened since", async () => {
+  let finish: () => void = () => {};
+  const list: Todo[] = [
+    { id: "a", title: "Buy milk", done: false },
+    { id: "b", title: "Call Sam", done: false },
+  ];
+  let rows = list;
+  let rerenderList: (rows: Todo[]) => void = () => {};
+  const onDelete = (todo: Todo) => {
+    // db.delete removes the row at once.
+    rows = rows.filter((t) => t.id !== todo.id);
+    rerenderList(rows);
+    return new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  };
+  const { rerender } = render(<TodoList {...noop} todos={rows} onDelete={onDelete} />);
+  rerenderList = (next) => rerender(<TodoList {...noop} todos={next} onDelete={onDelete} />);
+
+  fireEvent.click(screen.getAllByRole("button", { name: /Actions for Buy milk/ })[0]);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  await act(async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  });
+  // The delete is in flight. The dialog stays open, so a refusal can be retried.
+  expect(screen.getByRole("alertdialog")).toBeDefined();
+  await act(async () => finish());
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  fireEvent.click(screen.getAllByRole("button", { name: /Actions for Call Sam/ })[0]);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  expect(await screen.findByRole("dialog")).toBeDefined();
+});
+
+test("a refused rename keeps the draft and leaves no unhandled rejection", async () => {
+  const onRename = async () => {
+    throw new Error("POLICY_DENIED");
+  };
+  render(<TodoList {...noop} todos={[{ id: "a", title: "Buy milk", done: false }]} onRename={onRename} />);
+  fireEvent.click(screen.getAllByRole("button", { name: /Actions for Buy milk/ })[0]);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  const input = (await screen.findByLabelText("Title")) as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "Buy oat milk" } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  });
+  expect(screen.getByRole("dialog")).toBeDefined();
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Buy oat milk");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDefined();
+});

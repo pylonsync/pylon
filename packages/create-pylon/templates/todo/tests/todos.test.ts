@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countTodos, filterTodos, sortTodos, type Todo } from "../lib/todos";
+import { countTodos, filterTodos, isQueued, preview, sortTodos, type Todo } from "../lib/todos";
 
 const todos: Todo[] = [
   { id: "b", title: "Call Sam", done: true, createdAt: "2026-01-02T00:00:00Z" },
@@ -16,4 +16,23 @@ test("filters split the list into active and done", () => {
 
 test("sort uses sortKey, then creation time", () => {
   expect(sortTodos(todos).map((t) => t.id)).toEqual(["c", "a", "b"]);
+});
+
+test("a new todo the server has not stamped yet sorts last, not first", () => {
+  const pending: Todo = { id: "new", title: "Just added", done: false };
+  expect(sortTodos([...todos, pending]).map((t) => t.id)).toEqual(["c", "a", "b", "new"]);
+});
+
+test("a write still queued on this device is not reported as synced", () => {
+  const pending = [{ kind: "delete", rowId: "a" }];
+  expect(isQueued(pending, "delete", ["a", "b"])).toBe(true);
+  expect(isQueued(pending, "update", ["a"])).toBe(false);
+  expect(isQueued([], "delete", ["a"])).toBe(false);
+});
+
+test("a toast preview cuts a long title and keeps a short one", () => {
+  expect(preview("Buy milk")).toBe("Buy milk");
+  const cut = preview("Paragraph ".repeat(400));
+  expect(Array.from(cut).length).toBeLessThanOrEqual(80);
+  expect(cut.endsWith("…")).toBe(true);
 });

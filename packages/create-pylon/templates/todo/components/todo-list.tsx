@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCheck, ListTodo } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ItemGroup } from "@/components/ui/item";
@@ -35,15 +35,45 @@ export function TodoList({
   onClearDone: (done: Todo[]) => Promise<void>;
 }) {
   const [filter, setFilter] = useState<TodoFilter>("all");
-  // The target stays set while its dialog closes, so the text does not
-  // change during the close animation.
-  const [target, setTarget] = useState<Todo | null>(null);
-  const [dialog, setDialog] = useState<"edit" | "delete" | "clear" | null>(null);
-  // The done todos when Clear done was chosen: the dialog deletes these.
-  const [clearList, setClearList] = useState<Todo[]>([]);
   const counts = countTodos(todos);
+  const byId = (id: string | null) => (id === null ? undefined : todos.find((t) => t.id === id));
+
+  // Each dialog stores the id it was opened for. A save or delete that
+  // finishes closes its dialog only if the dialog still belongs to that id,
+  // so a late answer cannot close a dialog the person opened since.
+  const [editId, setEditId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  // The ids that Clear done was opened with.
+  const [clearIds, setClearIds] = useState<string[] | null>(null);
+  // The id or ids whose delete is in flight. db.delete removes the rows at
+  // once, so the dialog stays open on this, not on the rows.
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [clearing, setClearing] = useState<Todo[] | null>(null);
+  // The last todo shown in the edit and delete dialogs, so the text does not
+  // change during the close animation.
+  const [shown, setShown] = useState<Todo | null>(null);
+
+  const closeIf = (setter: (fn: (cur: string | null) => string | null) => void, id: string | null) =>
+    setter((cur) => (cur === id ? null : cur));
+
   // The edit and delete dialogs close when another tab deletes their todo.
-  const targetExists = target !== null && todos.some((t) => t.id === target.id);
+  const editTodo = byId(editId);
+  const deleteTodo = byId(deleteId);
+  // Clear done deletes only the todos that are still done. Another tab can
+  // mark one active while the dialog is open.
+  const clearNow = clearIds ? todos.filter((t) => t.done && clearIds.includes(t.id)) : [];
+  const clearList = clearing ?? clearNow;
+
+  // A dialog whose todos are gone forgets its ids, so a row that comes back
+  // later does not open it again.
+  const editGone = editId !== null && editTodo === undefined;
+  const deleteGone = deleteId !== null && deleteTodo === undefined && deleting !== deleteId;
+  const clearGone = clearIds !== null && clearing === null && clearNow.length === 0;
+  useEffect(() => {
+    if (editGone) setEditId(null);
+    if (deleteGone) setDeleteId(null);
+    if (clearGone) setClearIds(null);
+  }, [editGone, deleteGone, clearGone]);
 
   return (
     <>
@@ -64,10 +94,11 @@ export function TodoList({
             ))}
           </TabsList>
           {counts.done > 0 ? (
-            <Button variant="ghost" size="sm" onClick={() => {
-                setClearList(filterTodos(todos, "done"));
-                setDialog("clear");
-              }}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setClearIds(filterTodos(todos, "done").map((t) => t.id))}
+            >
               <CheckCheck />
               Clear done
             </Button>
@@ -93,12 +124,12 @@ export function TodoList({
                       todo={todo}
                       onToggle={(next) => onToggle(todo, next)}
                       onEdit={() => {
-                        setTarget(todo);
-                        setDialog("edit");
+                        setShown(todo);
+                        setEditId(todo.id);
                       }}
                       onDelete={() => {
-                        setTarget(todo);
-                        setDialog("delete");
+                        setShown(todo);
+                        setDeleteId(todo.id);
                       }}
                     />
                   ))}
@@ -110,36 +141,60 @@ export function TodoList({
       </Tabs>
 
       <EditTodoDialog
-        title={target?.title ?? ""}
-        open={targetExists && dialog === "edit"}
-        onOpenChange={(open) => setDialog(open ? "edit" : null)}
+        title={editTodo?.title ?? shown?.title ?? ""}
+        open={editTodo !== undefined}
+        onOpenChange={(open) => {
+          if (!open) closeIf(setEditId, editId);
+        }}
         onSave={async (title) => {
-          if (!target) return;
-          await onRename(target, title);
-          setDialog(null);
+          if (!editTodo) return;
+          const id = editTodo.id;
+          await onRename(editTodo, title);
+          closeIf(setEditId, id);
         }}
       />
 
       <ConfirmDialog
-        open={targetExists && dialog === "delete"}
-        onOpenChange={(open) => setDialog(open ? "delete" : null)}
+        open={deleteTodo !== undefined || (deleting !== null && deleting === deleteId)}
+        onOpenChange={(open) => {
+          if (!open) closeIf(setDeleteId, deleteId);
+        }}
         title="Delete this todo?"
-        description={`“${target?.title ?? ""}” is removed from every device. You cannot undo this.`}
+        quote={deleteTodo?.title ?? shown?.title ?? ""}
+        description="The todo is removed from every device. You cannot undo this."
         action="Delete"
         pendingAction="Deleting…"
         onConfirm={async () => {
-          if (target) await onDelete(target);
+          const todo = deleteTodo;
+          if (!todo) return;
+          setDeleting(todo.id);
+          try {
+            await onDelete(todo);
+          } finally {
+            setDeleting(null);
+          }
         }}
       />
 
       <ConfirmDialog
-        open={dialog === "clear"}
-        onOpenChange={(open) => setDialog(open ? "clear" : null)}
+        open={clearIds !== null && (clearing !== null || clearNow.length > 0)}
+        onOpenChange={(open) => {
+          if (!open) setClearIds(null);
+        }}
         title={`Delete ${clearList.length} done ${clearList.length === 1 ? "todo" : "todos"}?`}
         description="The done todos are removed from every device. You cannot undo this."
         action="Delete"
         pendingAction="Deleting…"
-        onConfirm={() => onClearDone(clearList)}
+        onConfirm={async () => {
+          const list = clearNow;
+          if (list.length === 0) return;
+          setClearing(list);
+          try {
+            await onClearDone(list);
+          } finally {
+            setClearing(null);
+          }
+        }}
       />
     </>
   );
