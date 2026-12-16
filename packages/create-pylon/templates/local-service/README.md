@@ -18,14 +18,20 @@ and watch it grey out in another without refreshing.
 
 ## How the realtime works
 
-- `app/booking-widget.tsx` subscribes to the public, PII-free `BookedSlot`
+- `app/(marketing)/booking-widget.tsx` subscribes to the public, PII-free `BookedSlot`
   projection with `db.useQuery`, so taken times grey out live across every tab.
 - `functions/createBooking.ts` is a public **mutation** that re-checks the slot
   is still free (under a per-day advisory lock) before writing — so even a
   dead-heat double-click can't double-book. It writes the `Booking` (with the
   customer's details) and the `BookedSlot` (just the time range).
 - `functions/cancelBooking.ts` deletes the `BookedSlot`, which frees the time
-  on every open picker instantly.
+  on every open picker instantly. It and `functions/confirmBooking.ts` lock the
+  booking first (`lib/booking-lock.ts`), so a cancelled booking cannot be
+  confirmed.
+- The functions write `Booking` and `BookedSlot` with `ctx.db.unsafe`, because
+  the policies deny client writes. Each one checks the caller or the input
+  first. Run `pylon dev` with `PYLON_STRICT_FN_POLICIES=1` to check that every
+  other write passes the entity policies.
 
 ## Privacy
 
@@ -38,8 +44,10 @@ leak its customers' contact details, and this is how that's guaranteed.
 
 ## The owner dashboard
 
-`/dashboard` shows upcoming bookings grouped by day, with confirm/cancel and the
-customer's contact details — updating live as bookings land and cancel.
+`/dashboard` shows bookings grouped by day in four tabs (Upcoming, To confirm,
+Past, Cancelled), each with its count. A row menu opens the booking in a side
+sheet with the customer's contact details, confirms it, or cancels it after a
+confirmation dialog. The list updates live as bookings arrive and cancel.
 
 Set `PYLON_OWNER_EMAIL` in `.env` (see `.env.example`) to the email you'll sign
 in with, then create that account at `/login`. Only that account can see
@@ -69,9 +77,10 @@ location, and FAQ content live in **`lib/site.config.ts`**. Editing or
 generating that file updates both the site and booking engine. Services and
 hours stay in config rather than a separate database.
 
-The tab icon is `app/icon.svg` (with `public/favicon.ico` for browsers that
-request `/favicon.ico`). Both carry this brand's letter and colors; replace
-them when you rename the brand.
+The tab icon is `app/icon.svg`, with `public/favicon.ico` for browsers that
+request `/favicon.ico` and `app/apple-icon.png` for the iOS home screen. All
+three carry this brand's mark and colors. Replace them when you rename the
+brand.
 
 ## Layout
 
@@ -83,6 +92,8 @@ lib/booking.ts               shared booking-row types
 lib/hours.ts                 weekly hours rows + directions link
 lib/demo.ts                  demo bookings + the dev-only gate
 lib/owner.ts                 owner-email gate (PYLON_OWNER_EMAIL)
+lib/booking-lock.ts          the per-booking lock confirm and cancel take
+lib/report-failure.ts        shows a failed dashboard action in a toast
 functions/createBooking.ts   public mutation: re-check + book (race-safe)
 functions/bookingsForOwner.ts  owner-only query: bookings + customer PII
 functions/{confirm,cancel}Booking.ts  owner-only mutations
@@ -91,7 +102,11 @@ app/(marketing)/page.tsx     the landing page (server-rendered)
 app/(marketing)/booking-widget.tsx  client island: live slot picker + booking form
 app/login/page.tsx           owner sign-in
 app/dashboard/               owner dashboard (auth-gated, live)
-app/globals.css              Tailwind entrypoint (compiled by Pylon)
+app/globals.css              Tailwind entrypoint and design tokens
+components/ui/               the shadcn kit on ui-sdk (do not edit by hand)
+components/booking/          service, day, and time pickers; booking form
+components/dashboard/        stat cards, booking tabs and list, sheet, dialogs
+lib/bookings-view.ts         dashboard tabs, stats, and day groups (pure)
 ```
 
 ## Deploy

@@ -4,93 +4,112 @@
 
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "shadcn/tailwind.css";
 
 /* Tailwind v4 scans these globs for class names. Add more @source lines if you
-   put markup elsewhere. The @pylonsync/client line lets its components
-   (EnsureGuest, auth helpers) keep any classes they ship. */
+   put markup elsewhere. */
 @source "../app/**/*.{tsx,ts,jsx,js}";
 @source "../components/**/*.{tsx,ts,jsx,js}";
 @source "../lib/**/*.{tsx,ts,jsx,js}";
-@source "../node_modules/@pylonsync/client/**/*.{tsx,ts,jsx,js}";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Design tokens (`/internal/design` shows every token) + the marketing brand accent. The
-   three brand vars are defaults — app/layout.tsx overrides them from
-   lib/site.config.ts on <html>, so re-theming the whole page is one edit there. */
+/* ---------------------------------------------------------------------------
+   Design tokens. `/internal/design` shows every token.
+
+   The site looks like a barbershop price board: a cream page, near-black
+   type, square corners, and one deep-red accent. The five palette colors
+   below are defaults. app/layout.tsx sets them on <html> from
+   lib/site.config.ts, so a rebrand is one edit there. The shadcn tokens are
+   made from these five, so the kit components follow a rebrand.
+--------------------------------------------------------------------------- */
 :root {
-  --radius: 0.625rem;
-  --brand: #4f46e5;
-  --brand-soft: #eef2ff;
-  --paper: #fafafa;
-  /* The marketing pages: a cream poster, near-black type. Set from lib/site.config.ts. */
+  --brand: #9b1c1c;
+  --brand-soft: #f6dcd7;
+  --paper: #ebe4d6;
   --ink: #161412;
   --cream: #f4efe6;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.141 0.005 285.823);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.141 0.005 285.823);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.141 0.005 285.823);
-  --primary: oklch(0.21 0.006 285.885);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.967 0.001 286.375);
-  --secondary-foreground: oklch(0.21 0.006 285.885);
-  --muted: oklch(0.967 0.001 286.375);
-  --muted-foreground: oklch(0.552 0.016 285.938);
-  --accent: oklch(0.967 0.001 286.375);
-  --accent-foreground: oklch(0.21 0.006 285.885);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.92 0.004 286.32);
-  --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.705 0.015 286.067);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.141 0.005 285.823);
-  --sidebar-primary: oklch(0.21 0.006 285.885);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.967 0.001 286.375);
-  --sidebar-accent-foreground: oklch(0.21 0.006 285.885);
-  --sidebar-border: oklch(0.92 0.004 286.32);
-  --sidebar-ring: oklch(0.705 0.015 286.067);
 }
 
+:root {
+  /* Square corners, like a printed board. */
+  --radius: 0rem;
+
+  --background: var(--cream);
+  --foreground: var(--ink);
+  --card: var(--cream);
+  --card-foreground: var(--ink);
+  --popover: var(--cream);
+  --popover-foreground: var(--ink);
+
+  --primary: var(--brand);
+  --primary-foreground: var(--cream);
+  --secondary: var(--ink);
+  --secondary-foreground: var(--cream);
+  --muted: var(--paper);
+  --muted-foreground: color-mix(in oklab, var(--ink) 68%, var(--cream));
+  --accent: var(--paper);
+  --accent-foreground: var(--ink);
+  --destructive: oklch(0.5 0.19 27);
+
+  --border: color-mix(in oklab, var(--ink) 30%, var(--cream));
+  --input: color-mix(in oklab, var(--ink) 40%, var(--cream));
+  --ring: var(--brand);
+
+  --chart-1: var(--brand);
+  --chart-2: var(--ink);
+  --chart-3: color-mix(in oklab, var(--brand) 55%, var(--cream));
+  --chart-4: color-mix(in oklab, var(--ink) 55%, var(--cream));
+  --chart-5: var(--paper);
+
+  --sidebar: var(--cream);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--brand);
+  --sidebar-primary-foreground: var(--cream);
+  --sidebar-accent: var(--paper);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+}
+
+/* The same board in negative: cream type on ink. Add `class="dark"` to
+   <html> in app/layout.tsx to use it. */
 .dark {
-  --background: oklch(0.141 0.005 285.823);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.21 0.006 285.885);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.21 0.006 285.885);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.92 0.004 286.32);
-  --primary-foreground: oklch(0.21 0.006 285.885);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.274 0.006 286.033);
-  --muted-foreground: oklch(0.705 0.015 286.067);
-  --accent: oklch(0.274 0.006 286.033);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.552 0.016 285.938);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.21 0.006 285.885);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.274 0.006 286.033);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.552 0.016 285.938);
+  --background: var(--ink);
+  --foreground: var(--cream);
+  --card: color-mix(in oklab, var(--ink) 92%, var(--cream));
+  --card-foreground: var(--cream);
+  --popover: color-mix(in oklab, var(--ink) 92%, var(--cream));
+  --popover-foreground: var(--cream);
+
+  --primary: color-mix(in oklab, var(--brand) 80%, white);
+  --primary-foreground: var(--cream);
+  --secondary: var(--cream);
+  --secondary-foreground: var(--ink);
+  --muted: color-mix(in oklab, var(--ink) 85%, var(--cream));
+  --muted-foreground: color-mix(in oklab, var(--cream) 65%, var(--ink));
+  --accent: color-mix(in oklab, var(--ink) 85%, var(--cream));
+  --accent-foreground: var(--cream);
+  --destructive: oklch(0.65 0.19 25);
+
+  --border: color-mix(in oklab, var(--cream) 30%, var(--ink));
+  --input: color-mix(in oklab, var(--cream) 35%, var(--ink));
+  --ring: color-mix(in oklab, var(--brand) 80%, white);
+
+  --chart-1: color-mix(in oklab, var(--brand) 80%, white);
+  --chart-2: var(--cream);
+  --chart-3: color-mix(in oklab, var(--brand) 55%, var(--ink));
+  --chart-4: color-mix(in oklab, var(--cream) 55%, var(--ink));
+  --chart-5: var(--paper);
+
+  --sidebar: color-mix(in oklab, var(--ink) 92%, var(--cream));
+  --sidebar-foreground: var(--cream);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--cream);
+  --sidebar-accent: color-mix(in oklab, var(--ink) 85%, var(--cream));
+  --sidebar-accent-foreground: var(--cream);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 }
 
 @theme inline {
@@ -98,6 +117,7 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -116,16 +136,13 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-brand: var(--brand);
-  --color-brand-soft: var(--brand-soft);
-  --color-paper: var(--paper);
-  --color-ink: var(--ink);
-  --color-cream: var(--cream);
+
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -134,6 +151,12 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-brand: var(--brand);
+  --color-brand-soft: var(--brand-soft);
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-cream: var(--cream);
 }
 
 @layer base {
@@ -145,17 +168,13 @@
     border-color: var(--color-border, currentColor);
     outline-color: var(--color-ring);
   }
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
   body {
     background-color: var(--color-background);
     color: var(--color-foreground);
-    font-family: var(
-      --font-sans,
-      Inter,
-      ui-sans-serif,
-      system-ui,
-      -apple-system,
-      sans-serif
-    );
+    font-family: var(--font-sans, Inter, ui-sans-serif, system-ui, -apple-system, sans-serif);
     -webkit-font-smoothing: antialiased;
   }
   button {

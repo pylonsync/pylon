@@ -1,5 +1,7 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
+import { buttonVariants } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { siteConfig } from "@/lib/site.config";
 
 // `(marketing)` is a ROUTE GROUP: the parens segment is stripped from every
@@ -10,12 +12,11 @@ import { siteConfig } from "@/lib/site.config";
 // session cookie before any HTML is sent, so the owner sees "Dashboard" and
 // everyone else sees "Sign in" — no flash, no client fetch.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
   auth: PageAuth;
 }
 
-const NAV_LINK =
-  "hidden px-3 py-1.5 text-[13px] font-medium text-ink/70 transition-colors hover:text-ink sm:inline-flex";
+const NAV_LINK = cn(buttonVariants({ variant: "ghost" }), "hidden text-[13px] text-ink/70 hover:bg-transparent hover:text-ink sm:inline-flex");
 
 export default function MarketingLayout({ children, auth }: LayoutProps) {
   // A guest session (minted by <EnsureGuest> for the live picker) has a
@@ -39,10 +40,7 @@ export default function MarketingLayout({ children, auth }: LayoutProps) {
               Visit
             </a>
             {signedIn ? (
-              <Link
-                href="/dashboard"
-                className="inline-flex h-9 items-center bg-ink px-4 text-[13px] font-medium text-cream transition-opacity hover:opacity-90"
-              >
+              <Link href="/dashboard" className={cn(buttonVariants({ variant: "secondary", size: "lg" }), "px-4 hover:bg-ink/85")}>
                 Dashboard
               </Link>
             ) : (
@@ -50,10 +48,7 @@ export default function MarketingLayout({ children, auth }: LayoutProps) {
                 <Link href="/login" className={NAV_LINK}>
                   Sign in
                 </Link>
-                <a
-                  href="/#book"
-                  className="inline-flex h-9 items-center bg-brand px-4 text-[13px] font-medium text-cream transition-opacity hover:opacity-90"
-                >
+                <a href="/#book" className={cn(buttonVariants({ size: "lg" }), "px-4")}>
                   {siteConfig.hero.ctaLabel}
                 </a>
               </>

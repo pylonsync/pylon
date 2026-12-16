@@ -1,6 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
 import { siteConfig } from "../lib/site.config";
-import { rangesOverlap } from "../lib/slots";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -64,18 +63,19 @@ export default mutation<
     // bookings can't both pass the overlap check. Held until this tx commits.
     await ctx.db.advisoryLock(`booking_day:${startsAt.slice(0, 10)}`);
 
-    // Re-check overlap against existing busy slots (cross-user read → unsafe).
-    const busy = (await ctx.db.unsafe.list("BookedSlot")) as unknown as {
-      startsAt: string;
-      endsAt: string;
-    }[];
-    const conflict = busy.some((b) =>
-      rangesOverlap(startMs, endMs, Date.parse(b.startsAt), Date.parse(b.endsAt)),
-    );
+    // Re-check overlap: a busy slot that starts before this one ends and ends
+    // after this one starts. One such row is enough to refuse.
+    const conflict =
+      (
+        await ctx.db.unsafe.query("BookedSlot", {
+          startsAt: { $lt: endsAt },
+          endsAt: { $gt: startsAt },
+          $limit: 1,
+        })
+      ).length > 0;
     if (conflict) return { ok: false, reason: "taken" };
 
-    // Booking denies all client access by policy; createBooking is the only
-    // writer, so these go through the trusted `unsafe` surface.
+    // Booking and BookedSlot deny client writes. The checks above are the gate.
     const bookingId = await ctx.db.unsafe.insert("Booking", {
       serviceSlug: svc.slug,
       startsAt,
