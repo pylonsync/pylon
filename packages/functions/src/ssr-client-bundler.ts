@@ -1078,7 +1078,7 @@ async function navigate(href, opts) {
         }
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
-        window.scrollTo(0, 0);
+        if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
         didOptimistic = true;
       }
     } catch (e) {
@@ -1103,7 +1103,7 @@ async function navigate(href, opts) {
         if (navState.settled || myEpoch !== navEpoch) return;
         if (renderPendingPlaceholder(url.pathname, manifest, myEpoch)) {
           renderedPath = location.pathname + location.search;
-          window.scrollTo(0, 0);
+          if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
         }
       });
     }, PENDING_PLACEHOLDER_MS);
@@ -1234,8 +1234,9 @@ async function navigate(href, opts) {
     // covers back/forward, but pushState/replaceState fire no event.
     window.dispatchEvent(new Event("pylon:navigation"));
     renderedPath = location.pathname + location.search;
-    // After a successful nav, scroll to top (Next.js default).
-    window.scrollTo(0, 0);
+    // After a successful nav, scroll to top (Next.js default), unless the
+    // caller passed scroll: false.
+    if (!opts || opts.scroll !== false) if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
   }
 }
 
@@ -1310,7 +1311,7 @@ function renderFromClient(url, matched, route, myEpoch, opts, push) {
   }
   window.dispatchEvent(new Event("pylon:navigation"));
   renderedPath = location.pathname + location.search;
-  window.scrollTo(0, 0);
+  if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
 }
 
 function installNavHandlers() {
@@ -1335,7 +1336,12 @@ function installNavHandlers() {
     const seeds =
       typeof window !== "undefined" ? window.__pylonLinkSeeds : undefined;
     const seed = seeds ? seeds.get(link) : undefined;
-    navigate(href, seed != null ? { seed } : undefined);
+    // <Link scroll={false}> keeps the scroll position.
+    const keepScroll = link.getAttribute("data-pylon-scroll") === "false";
+    const navOpts = {};
+    if (seed != null) navOpts.seed = seed;
+    if (keepScroll) navOpts.scroll = false;
+    navigate(href, seed != null || keepScroll ? navOpts : undefined);
   });
   renderedPath = location.pathname + location.search;
   window.addEventListener("popstate", () => {

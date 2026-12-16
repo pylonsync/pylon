@@ -70,6 +70,20 @@ function Layout({ children }: { children?: React.ReactNode }) {
             href,
           ),
         ),
+        // Query-only links that keep the scroll position (<Link scroll={false}>).
+        ...["/fast", "/slow"].map((href) =>
+          React.createElement(
+            "a",
+            {
+              key: href + "-keep",
+              href: href + "?task=1",
+              "data-pylon-link": "",
+              "data-pylon-scroll": "false",
+              id: "to" + href.slice(1) + "keep",
+            },
+            href + "?task=1",
+          ),
+        ),
       ),
       React.createElement("main", { id: "page" }, children),
     ),
@@ -435,6 +449,19 @@ async function defaultFlow() {
   report.forward1 = observe();
   await traverse("forward");
   report.forward2 = observe();
+  click("tofastkeep");
+  await settle();
+  report.keepFast = observe();
+  click("toslowkeep");
+  await settle();
+  report.keepSlow = observe();
+  await win.__pylon.navigate("/fast?task=2", { push: true, scroll: false });
+  await settle();
+  report.keepRouter = observe();
+  // The deploy steps below start on /slow.
+  click("toslow");
+  await settle();
+  observe();
   report.prefetch = await prefetchTiming();
   report.deploy = await afterDeploy();
 }

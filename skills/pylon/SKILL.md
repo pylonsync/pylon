@@ -569,7 +569,9 @@ ctx.requireMember(orgId, { role })     // assert org membership/role — throws 
 // ---- query ctx — ctx.db is a READ-ONLY reader (no scheduler, no writes) ----
 ctx.db.get(entity, id)                 // => row | null
 ctx.db.list(entity)                    // => row[]
-ctx.db.query(entity, filter)           // => row[]   filter: { field: value, $gt, $lt, $in, $like, $order, $limit }
+ctx.db.query(entity, filter)           // => row[]   filter: { field: value, $gt, $lt, $in, $like, $order, $limit, $offset }
+                                       //   $order: { createdAt: "desc" } for one field; [{ startsAt: "asc" }, { id: "asc" }] for two or more.
+                                       //   A multi-field OBJECT ({ a: "asc", b: "asc" }) fails with INVALID_ORDER: object key order is not kept. Same rule for useQuery's orderBy.
 ctx.db.count(entity, filter?)          // => number  counted in SQL, no rows loaded, no 10,000 cap ($order/$limit ignored). Use this, never `(await query(...)).length`. Not on serverData. (≥0.22.74)
 ctx.db.lookup(entity, field, value)    // => row | null
 ctx.db.search(entity, spec)            // => { hits, facetCounts, total }  (needs `.search({...})` on the entity)
@@ -842,7 +844,7 @@ function PostList({ promise }: { promise: Promise<Post[]> }) {
 
 ### Navigation, images, metadata
 
-- `import { Link, Image } from "@pylonsync/react"` — `<Link href>` = client-side nav; `<Image src width height>` = a built-in optimizer (emits `srcset`; pass `priority` for LCP).
+- `import { Link, Image } from "@pylonsync/react"` — `<Link href>` = client-side nav (it scrolls to the top; pass `scroll={false}`, or `router.push(href, { scroll: false })`, for a URL change that opens a sheet or dialog in place, such as `?task=`); `<Image src width height>` = a built-in optimizer (emits `srcset`; pass `priority` for LCP).
 - **`<Image>` `quality` and `w` are allowlists, not ranges.** An off-list value snaps to the nearest allowed one and the server logs it (`pylon dev` prints to the console) — the image renders, but NOT at the value you asked for. Bounding the set is what stops anyone minting unlimited cache entries.
   - `quality`: **50, 75, 90** (default 75). `quality={80}` is the usual mistake — it silently becomes 75.
   - `w`: `16,32,48,64,96,128,256,384` + `640,750,828,1080,1200,1920,2048,3840`.

@@ -6,7 +6,8 @@
 //     route) render with no page fetch;
 //   - /slow fetches its page, as before;
 //   - back and forward add no history entries and fetch only /slow;
-//   - every navigation resets the scroll, like a fetched one;
+//   - every navigation resets the scroll, like a fetched one, unless it
+//     passes scroll: false;
 //   - after a deploy, a click moves the page to the new build once instead
 //     of a full page load of the old build per click, and an offline page
 //     keeps its screen;
@@ -66,6 +67,17 @@ describe("instant client navigation", () => {
     expect(slow.pathname).toBe("/slow");
     expect(slow.scrolls).toEqual([0]);
     expect(slow.title).toBe("Slow");
+  });
+
+  test("a navigation with scroll: false keeps the scroll position", () => {
+    const { keepFast, keepSlow, keepRouter } = report;
+    // A client route, a fetched route, and router.push(href, { scroll: false }).
+    expect([keepFast.pathname, keepFast.heading]).toEqual(["/fast", "fast /fast"]);
+    expect(keepFast.scrolls).toEqual([]);
+    expect(keepSlow.pageFetches).toEqual(["/slow?task=1"]);
+    expect(keepSlow.scrolls).toEqual([]);
+    expect(keepRouter.pathname).toBe("/fast");
+    expect(keepRouter.scrolls).toEqual([]);
   });
 
   test("back and forward re-render without new history entries, fetching only /slow", () => {

@@ -370,12 +370,22 @@ export function notFound(): never {
   throw new NotFoundError();
 }
 
+/** Options for `router.push` and `router.replace`. */
+export interface NavigateOptions {
+  /**
+   * Scroll to the top of the page after the navigation. Default true. Set
+   * `false` when the navigation changes only part of the page, such as a
+   * `?task=` param that opens a sheet.
+   */
+  scroll?: boolean;
+}
+
 /** Imperative navigation handle (Next-style `useRouter`). */
 export interface PylonRouter {
   /** Navigate to `href`, pushing a new history entry. */
-  push(href: string): void;
+  push(href: string, options?: NavigateOptions): void;
   /** Navigate to `href`, replacing the current history entry. */
-  replace(href: string): void;
+  replace(href: string, options?: NavigateOptions): void;
   /** Go back one history entry. */
   back(): void;
   /** Go forward one history entry. */
@@ -399,11 +409,11 @@ export interface PylonRouter {
 export function useRouter(): PylonRouter {
   return useMemo<PylonRouter>(
     () => ({
-      push(href) {
-        void window.__pylon?.navigate(href, { push: true });
+      push(href, options) {
+        void window.__pylon?.navigate(href, { push: true, scroll: options?.scroll });
       },
-      replace(href) {
-        void window.__pylon?.navigate(href, { replace: true });
+      replace(href, options) {
+        void window.__pylon?.navigate(href, { replace: true, scroll: options?.scroll });
       },
       back() {
         if (typeof window !== "undefined") window.history.back();
