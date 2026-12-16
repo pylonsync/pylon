@@ -241,11 +241,13 @@ export function money(cents: number | null | undefined): string {
  * which costs far more than a lenient parser.
  */
 export function parseDuration(input: string): number | null {
-  const text = input.trim().toLowerCase().replace(/\s+/g, "");
+  // Spaces are allowed only around the units ("1h 30m"). Nothing is stripped
+  // from inside a number, so "1 5" is invalid rather than 15.
+  const text = input.trim().toLowerCase();
   if (!text) return null;
 
-  // "1h30" / "1h30m" / "2h" / "45m"
-  const hm = text.match(/^(\d+(?:\.\d+)?)h(?:(\d+)m?)?$/);
+  // "1h30" / "1h30m" / "1h 30m" / "2h" / "45m"
+  const hm = text.match(/^(\d+(?:\.\d+)?)\s*h(?:\s*(\d+)\s*m?)?$/);
   if (hm) {
     const hours = Number(hm[1]);
     const mins = hm[2] ? Number(hm[2]) : 0;
@@ -253,7 +255,7 @@ export function parseDuration(input: string): number | null {
     return Math.round(hours * 60 + mins);
   }
 
-  const m = text.match(/^(\d+)m$/);
+  const m = text.match(/^(\d+)\s*m$/);
   if (m) return Number(m[1]);
 
   // A bare number is minutes — the unit a timesheet field is usually in.
@@ -263,6 +265,29 @@ export function parseDuration(input: string): number | null {
   }
 
   return null;
+}
+
+/**
+ * Read a plain decimal: digits with commas between groups of three, and an
+ * optional decimal part. "1,240.5" is 1240.5; "1,5" and "1.2.3" are null.
+ * Nothing is stripped from the middle of the text, so a stray character makes
+ * the value invalid instead of a different number.
+ */
+function readDecimal(text: string): number | null {
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?$|^\.\d+$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", ""));
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Parse a typed hourly rate in dollars into cents: "165", "$165.50" or
+ * "1,200". Returns null for anything else, such as "1,5" or "16a5".
+ */
+export function parseRate(input: string): number | null {
+  let text = input.trim();
+  if (text.startsWith("$")) text = text.slice(1).trimStart();
+  const value = readDecimal(text);
+  return value === null ? null : Math.round(value * 100);
 }
 
 export interface Portfolio {

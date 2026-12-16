@@ -35,7 +35,9 @@ export default mutation<
     const task = await ctx.db.get("Task", args.taskId);
     if (!task) throw ctx.error("NOT_FOUND", "Task not found.");
 
-    const id = await ctx.db.insert("TimeEntry", {
+    // The TimeEntry policy denies client inserts, so this uses the
+    // server-trust surface. The checks above are the gate.
+    const id = await ctx.db.unsafe.insert("TimeEntry", {
       taskId: args.taskId,
       projectId: task.projectId,
       minutes,

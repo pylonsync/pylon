@@ -60,7 +60,8 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
 
     for (const entry of seed.entries) {
       const task = tasks.get(entry.task);
-      await ctx.db.insert("TimeEntry", {
+      // The TimeEntry policy denies client inserts. Seed rows are server data.
+      await ctx.db.unsafe.insert("TimeEntry", {
         ...entry.row,
         taskId: task?.id ?? null,
         projectId: projectIds.get(entry.project) ?? null,

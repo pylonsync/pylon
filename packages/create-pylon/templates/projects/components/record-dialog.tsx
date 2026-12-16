@@ -1,15 +1,17 @@
-import React, { useEffect, useState } from "react";
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select } from "@/components/ui/select";
+import { OptionSelect, type Option } from "@/components/option-select";
 
 export interface FieldSpec {
   name: string;
@@ -17,45 +19,36 @@ export interface FieldSpec {
   type?: "text" | "email" | "tel";
   placeholder?: string;
   required?: boolean;
-  /** Renders a picker instead of a text input. */
-  options?: Array<{ value: string; label: string }>;
+  /** Shows a select in place of a text input. */
+  options?: Option[];
 }
 
 /**
- * A create dialog driven by a field list — used for companies and contacts,
- * which differ only in their fields. Deals get their own dialog because value,
- * stage and close date need real layout rather than a stack of text inputs.
+ * A create or edit form built from a field list. A record with a few text
+ * fields, such as a client, uses it.
  */
-export function RecordDialog({
-  open,
-  title,
+export function RecordForm({
   fields,
+  initial,
   submitLabel,
-  onOpenChange,
-  onCreate,
+  onSubmit,
+  onCancel,
 }: {
-  open: boolean;
-  title: string;
   fields: FieldSpec[];
+  /** The saved values, for an edit. */
+  initial?: Record<string, string>;
   submitLabel: string;
-  onOpenChange: (open: boolean) => void;
-  onCreate: (values: Record<string, string>) => void | Promise<void>;
+  onSubmit: (values: Record<string, string>) => void | Promise<void>;
+  onCancel: () => void;
 }) {
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [values, setValues] = useState<Record<string, string>>(initial ?? {});
   const [busy, setBusy] = useState(false);
+  const set = (name: string, value: string) => setValues((v) => ({ ...v, [name]: value }));
 
-  useEffect(() => {
-    if (!open) return;
-    setValues({});
-    setBusy(false);
-  }, [open]);
-
-  const missing = fields.some(
-    (field) => field.required && !(values[field.name] ?? "").trim(),
-  );
+  const missing = fields.some((field) => field.required && !(values[field.name] ?? "").trim());
   const canSubmit = !missing && !busy;
 
-  async function submit(event: React.FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault();
     if (!canSubmit) return;
     setBusy(true);
@@ -65,60 +58,100 @@ export function RecordDialog({
         const clean = value.trim();
         if (clean) trimmed[key] = clean;
       }
-      await onCreate(trimmed);
-      onOpenChange(false);
+      await onSubmit(trimmed);
+    } catch {
+      // The form stays open with what was typed. The caller shows the error.
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-        </DialogHeader>
-        <form onSubmit={submit} className="grid gap-4">
-          {fields.map((field, index) => (
-            <div key={field.name} className="space-y-1.5">
-              <Label htmlFor={`record-${field.name}`}>{field.label}</Label>
+    <form onSubmit={submit} className="grid gap-6">
+      <FieldGroup>
+        {fields.map((field, index) => {
+          const id = `record-${field.name}`;
+          return (
+            <Field key={field.name}>
+              <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
               {field.options ? (
-                <Select
-                  id={`record-${field.name}`}
+                <OptionSelect
+                  id={id}
                   value={values[field.name] ?? ""}
-                  onValueChange={(value) =>
-                    setValues((v) => ({ ...v, [field.name]: value }))}
-                  items={[
-                    { value: "", label: "—" },
-                    ...field.options.map((option) => ({
-                      value: option.value,
-                      label: option.label,
-                    })),
-                  ]}
+                  placeholder="None"
+                  clearLabel={field.required ? undefined : `Clear ${field.label.toLowerCase()}`}
+                  options={field.options}
+                  onValueChange={(value) => set(field.name, value)}
                 />
               ) : (
                 <Input
-                  id={`record-${field.name}`}
+                  id={id}
                   autoFocus={index === 0}
+                  required={field.required}
                   type={field.type ?? "text"}
                   placeholder={field.placeholder}
                   value={values[field.name] ?? ""}
-                  onChange={(event) =>
-                    setValues((v) => ({ ...v, [field.name]: event.target.value }))
-                  }
+                  onChange={(event) => set(field.name, event.target.value)}
                 />
               )}
-            </div>
-          ))}
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!canSubmit}>
-              {busy ? "Saving…" : submitLabel}
-            </Button>
-          </DialogFooter>
-        </form>
+            </Field>
+          );
+        })}
+      </FieldGroup>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={!canSubmit}>
+          {busy ? "Saving…" : submitLabel}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * `RecordForm` in a dialog. Each open starts from `initial`, or with empty
+ * fields.
+ */
+export function RecordDialog({
+  open,
+  title,
+  description,
+  fields,
+  initial,
+  submitLabel,
+  onOpenChange,
+  onCreate,
+}: {
+  open: boolean;
+  title: string;
+  description?: string;
+  fields: FieldSpec[];
+  initial?: Record<string, string>;
+  submitLabel: string;
+  onOpenChange: (open: boolean) => void;
+  onCreate: (values: Record<string, string>) => void | Promise<void>;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          {description ? <DialogDescription>{description}</DialogDescription> : null}
+        </DialogHeader>
+        {open ? (
+          <RecordForm
+            fields={fields}
+            initial={initial}
+            submitLabel={submitLabel}
+            onCancel={() => onOpenChange(false)}
+            onSubmit={async (values) => {
+              await onCreate(values);
+              onOpenChange(false);
+            }}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

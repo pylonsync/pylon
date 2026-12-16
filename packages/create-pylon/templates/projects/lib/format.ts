@@ -43,3 +43,31 @@ export function duration(minutes: number): string {
   }
   return `${Math.floor(abs / 1440)}d`;
 }
+
+/** "2026-12-18" for the local day of an ISO time, the form a date picker uses. */
+export function toDateInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+/**
+ * The ISO time for a picked day, at local noon. Noon keeps the day the same
+ * in every time zone a teammate is likely to be in.
+ */
+export function fromDateInput(value: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T12:00:00`);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** "Dec 18", or "" for no date. */
+export function shortDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
