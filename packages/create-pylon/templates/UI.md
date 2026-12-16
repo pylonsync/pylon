@@ -27,9 +27,25 @@ these hand edits again:
 - `button.tsx` and `badge.tsx`: the `destructive` variant is solid
   (`bg-destructive text-white`). The generated variant is red text on a red
   tint.
-- `dialog.tsx`: `DialogContent` has `max-h-[calc(100dvh-2rem)]` and
-  `overflow-y-auto`, so a long form scrolls on a short screen and its
-  buttons stay reachable.
+- `dialog.tsx` and `alert-dialog.tsx`: the content has
+  `max-h-[calc(100dvh-2rem)]`, `overflow-y-auto` and
+  `[overflow-wrap:anywhere]`, so a long form or a long unbroken name scrolls
+  or wraps on a short screen and the buttons stay reachable.
+- `input-group.tsx`: the group dims only when its input
+  (`data-slot=input-group-control`) is disabled. The generated group dims
+  when any child is disabled, such as a send button with no text.
+- `dropdown-menu.tsx`: `DropdownMenuContent` is at least as wide as its
+  trigger and grows to fit its items (`w-auto
+  min-w-[max(8rem,var(--anchor-width))]`). The generated menu is exactly the
+  trigger's width, so a menu from an icon button wraps every item.
+- `sheet.tsx`: a left or right sheet gets `w-3/4 sm:max-w-sm` as plain
+  classes, so a caller's `className="w-full sm:max-w-md"` replaces them.
+  The generated classes carry a `data-[side=…]:` prefix that outranks a plain
+  class.
+- `sidebar.tsx`: the desktop sidebar container is `inert` while it is
+  collapsed off screen, so its controls leave the tab order.
+- `toast.tsx`: `ToastDescription` has `select-text`, so a user can copy a
+  link or code from a toast.
 - `sidebar.tsx`: `SidebarMenuSkeleton` takes its width from `useId`. The
   generated one uses `Math.random()`, so server and client render
   different widths.
@@ -90,6 +106,17 @@ A form stays on the page only when the form is the page:
   `DropdownMenuGroup`.
 - `Select` takes `items` (value to label) so the trigger shows the label, and
   `value={null}` for no choice.
+- A `DropdownMenuRadioItem` keeps the menu open. Pass `closeOnSelect` to
+  close it on a choice.
+- `Card` has no `render` prop. Wrap it in a `<section>` when it needs to be a
+  landmark.
+- `ButtonGroup` rounds only its outer corners and has no pill shape. For a
+  round stepper, use a `div` with ghost icon `Button`s.
+- An `Input type="url"` rejects a site-relative path such as
+  `/api/files/…`. Use `type="text"` with `inputMode="url"` for a field that
+  can hold one.
+- Do not put a popup (`Popover`, `Select`, a menu) inside a `<p>`: its
+  content renders a `<div>`, which is a hydration error inside a `<p>`.
 - `AlertDialogAction` does not close the dialog. Control `open`, and close it
   when the async action finishes.
 - `Command` filters by itself. With your own search, pass `filter={false}`

@@ -85,7 +85,7 @@ function ToastDescription({
 }: React.ComponentProps<typeof ToastPrimitive.ToastDescription>) {
   return (
     <ToastPrimitive.ToastDescription
-      className={cn("text-sm text-muted-foreground", className)}
+      className={cn("text-sm text-muted-foreground select-text", className)}
       {...props}
     />
   )
