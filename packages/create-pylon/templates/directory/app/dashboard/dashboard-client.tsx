@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { CircleAlert } from "lucide-react";
@@ -16,14 +16,16 @@ import { SubmissionSheet } from "@/components/dashboard/submission-sheet";
 import type { OwnerSubmissionsResult, SubmissionRow, SubmissionStatus } from "@/lib/directory";
 import { reportFailure } from "@/lib/report-failure";
 
-// The curator's review queue. Liveness rides the public Listing table:
-// `db.useQuery("Listing")` re-renders when listings change (approving a
-// submission creates one), and that same signal fetches the owner-gated
-// `submissionsForOwner` again, so the queue stays current without a reload,
-// while submitter PII only travels through the gated call.
+// The curator's review queue. Submission rows are private, so the queue loads
+// through the owner-gated `submissionsForOwner`, and submitter PII travels only
+// through that call. Two live signals load it again: the public Listing table
+// (approving a submission adds a listing) and the QueueSignal row, whose
+// version changes when a submission arrives or is decided in any tab.
 export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   const { data: listings } = db.useQuery<{ id: string }>("Listing");
+  const { data: signal } = db.useQuery<{ id: string; version: number }>("QueueSignal");
   const liveCount = listings.length;
+  const queueVersion = signal[0]?.version ?? 0;
 
   const [submissions, setSubmissions] = useState<SubmissionRow[] | null>(null);
   const [denied, setDenied] = useState(false);
@@ -31,65 +33,71 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [tab, setTab] = useState<SubmissionStatus>("new");
   const [openId, setOpenId] = useState<string | null>(null);
-  const [rejecting, setRejecting] = useState<SubmissionRow | null>(null);
-  const [seedDone, setSeedDone] = useState(false);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const seedTried = useRef(false);
 
-  async function load() {
+  async function load(): Promise<void> {
     try {
       const result = await callFn<OwnerSubmissionsResult>("submissionsForOwner", {});
       if (!result.authorized) {
         setDenied(true);
-      } else {
-        setSubmissions(result.submissions);
-        setDenied(false);
-        setError(null);
+        return;
       }
+      // In `pylon dev` an empty queue gets demo submissions
+      // (functions/seedDemo.ts) once, before it shows. Only the owner gets
+      // here, so a non-owner never calls seedDemo. On a deploy it writes nothing.
+      if (!seedTried.current) {
+        seedTried.current = true;
+        if (result.submissions.length === 0) {
+          const seeded = await reportFailure("The demo data did not load", () =>
+            callFn<{ seeded: boolean }>("seedDemo", {}),
+          ).catch(() => null);
+          if (seeded?.seeded) return load();
+        }
+      }
+      setSubmissions(result.submissions);
+      setDenied(false);
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }
 
-  // In `pylon dev` an empty queue gets demo submissions (functions/seedDemo.ts)
-  // before the first load. On a deploy, or for a non-owner, the call writes
-  // nothing.
   useEffect(() => {
-    void reportFailure("The demo data did not load", () => callFn("seedDemo", {}))
-      .catch(() => {})
-      .finally(() => setSeedDone(true));
-  }, []);
-
-  useEffect(() => {
-    if (!seedDone) return;
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveCount, seedDone]);
+  }, [liveCount, queueVersion]);
 
-  async function approve(submission: SubmissionRow) {
+  // Run one decision. On success, close the sheet only if it still shows this
+  // submission. Success or failure, load the queue again: a CONFLICT means
+  // another tab decided it first.
+  async function decide(submission: SubmissionRow, run: () => Promise<void>) {
     setBusyId(submission.id);
     try {
-      await reportFailure("The approval failed", async () => {
-        await callFn("approveSubmission", { submissionId: submission.id });
-        await load();
-        setOpenId(null);
-        toast(`${submission.name} is live`, { description: "The listing is in the directory now." });
-      });
+      await run();
+      setOpenId((current) => (current === submission.id ? null : current));
     } finally {
-      setBusyId(null);
+      setBusyId((current) => (current === submission.id ? null : current));
+      void load();
     }
   }
 
-  async function reject(submission: SubmissionRow) {
-    setBusyId(submission.id);
-    try {
-      await reportFailure("The rejection failed", async () => {
+  function approve(submission: SubmissionRow) {
+    return decide(submission, () =>
+      reportFailure("The approval failed", async () => {
+        await callFn("approveSubmission", { submissionId: submission.id });
+        toast(`${submission.name} is live`, { description: "The listing is in the directory now." });
+      }),
+    );
+  }
+
+  function reject(submission: SubmissionRow) {
+    return decide(submission, () =>
+      reportFailure("The rejection failed", async () => {
         await callFn("rejectSubmission", { submissionId: submission.id });
-        await load();
-        setOpenId(null);
         toast(`${submission.name} is rejected`);
-      });
-    } finally {
-      setBusyId(null);
-    }
+      }),
+    );
   }
 
   let body;
@@ -110,7 +118,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
     const open = submissions.find((s) => s.id === openId) ?? null;
     // Only a new submission can be rejected, so the dialog closes when the
     // submission is decided in another tab.
-    const rejectable = submissions.find((s) => s.id === rejecting?.id && s.status === "new") ?? null;
+    const rejectable = submissions.find((s) => s.id === rejectingId && s.status === "new") ?? null;
     body = (
       <div className="flex flex-col gap-8">
         <QueueStats pending={count("new")} approved={count("approved")} live={liveCount} />
@@ -121,7 +129,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
           onValueChange={setTab}
           onOpen={(s) => setOpenId(s.id)}
           onApprove={(s) => void approve(s).catch(() => {})}
-          onReject={setRejecting}
+          onReject={(s) => setRejectingId(s.id)}
         />
         <SubmissionSheet
           submission={open}
@@ -130,12 +138,13 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
             if (!next) setOpenId(null);
           }}
           onApprove={(s) => void approve(s).catch(() => {})}
-          onReject={setRejecting}
+          onReject={(s) => setRejectingId(s.id)}
         />
         <RejectDialog
           name={rejectable?.name ?? null}
           onOpenChange={(next) => {
-            if (!next) setRejecting(null);
+            // Clear the target only if it is still the one this dialog shows.
+            if (!next) setRejectingId((current) => (current === rejectable?.id ? null : current));
           }}
           onReject={async () => {
             if (rejectable) await reject(rejectable);

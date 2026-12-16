@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { touchQueue } from "../lib/queue-signal";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const URL_RE = /^https?:\/\/.+/i;
@@ -58,6 +59,7 @@ export default mutation<
       status: "new",
       createdAt: new Date().toISOString(),
     });
+    await touchQueue(ctx.db.unsafe);
     return { ok: true };
   },
 });

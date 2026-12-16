@@ -34,7 +34,7 @@ export function SubmissionList({
             <div className="flex flex-wrap items-baseline gap-x-2">
               <Button
                 variant="link"
-                className="h-auto p-0 text-[15px] font-semibold text-foreground"
+                className="h-auto max-w-full min-w-0 shrink p-0 text-left text-[15px] font-semibold whitespace-normal text-foreground [overflow-wrap:anywhere]"
                 onClick={() => onOpen(submission)}
               >
                 {submission.name}

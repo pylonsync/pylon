@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
+import { touchQueue } from "../lib/queue-signal";
 
 // rejectSubmission — owner-only. Marks a submission rejected (it never becomes
 // a public Listing). Kept (not deleted) so the owner has a record; a real app
@@ -20,6 +21,7 @@ export default mutation<{ submissionId: string }, { ok: boolean }>({
     if (sub.status === "rejected") return { ok: true }; // idempotent
     if (sub.status === "approved") throw ctx.error("CONFLICT", "This submission is approved. Its listing is in the directory.");
     await ctx.db.unsafe.update("Submission", args.submissionId, { status: "rejected" });
+    await touchQueue(ctx.db.unsafe);
     return { ok: true };
   },
 });

@@ -32,7 +32,7 @@ export function RejectDialog({
     <AlertDialog open={name !== null} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Reject {name}?</AlertDialogTitle>
+          <AlertDialogTitle className="[overflow-wrap:anywhere]">Reject {name}?</AlertDialogTitle>
           <AlertDialogDescription>
             The submission moves to Rejected. It does not go into the directory, and you cannot
             approve it later.

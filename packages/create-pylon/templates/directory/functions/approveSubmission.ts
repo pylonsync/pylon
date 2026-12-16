@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
+import { touchQueue } from "../lib/queue-signal";
 
 // approveSubmission — owner-only. Turns a pending Submission into a PUBLIC
 // Listing (copying only the PII-free fields — the submitter's name/email stay
@@ -44,6 +45,7 @@ export default mutation<{ submissionId: string }, { ok: boolean }>({
       createdAt: new Date().toISOString(),
     });
     await ctx.db.unsafe.update("Submission", args.submissionId, { status: "approved" });
+    await touchQueue(ctx.db.unsafe);
     return { ok: true };
   },
 });

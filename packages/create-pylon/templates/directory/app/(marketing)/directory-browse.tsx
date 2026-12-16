@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { Toaster } from "@/components/ui/toast";
@@ -16,6 +16,7 @@ import {
 } from "@/components/directory/browse-controls";
 import { BrowseSkeleton } from "@/components/directory/listing-skeleton";
 import { ListingList } from "@/components/directory/listing-list";
+import { useLocalVotes } from "@/components/directory/use-local-votes";
 
 // The browse island: search box, category tabs, sort, and the list.
 // `db.useSearch("Listing", …)` is a LIVE faceted full-text search: it re-runs
@@ -40,12 +41,22 @@ export function DirectoryBrowse() {
   );
 }
 
-function BrowseInner() {
+const sendVote = (id: string) => reportFailure("The vote did not count", () => callFn("upvote", { listingId: id }));
+
+type CategoryCounts = { counts: Record<string, number>; total: number };
+
+/** The browse list. Exported for tests; the page renders DirectoryBrowse. */
+export function BrowseInner() {
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [category, setCategory] = useState(ALL_CATEGORIES);
   const [sort, setSort] = useState<SortKey>("votes");
-  const votes = useLocalVotes();
+  const votes = useLocalVotes(sendVote);
+  // The count on every category tab. With no category chosen, the main search
+  // gives them. With a category chosen, EveryCategoryCounts runs a second
+  // search with no category filter.
+  const [tabCounts, setTabCounts] = useState<CategoryCounts>({ counts: {}, total: 0 });
+  const filteredByCategory = category !== ALL_CATEGORIES;
 
   // Seed the directory from config on first visit (idempotent on the server).
   useEffect(() => {
@@ -61,22 +72,18 @@ function BrowseInner() {
 
   const search = db.useSearch<ListingRow>("Listing", {
     query: debounced,
-    filters: category === ALL_CATEGORIES ? {} : { category },
+    filters: filteredByCategory ? { category } : {},
     facets: ["category"],
     sort: SORT_FIELDS[sort],
     pageSize: 100,
   });
 
-  // Facet counts follow the filters, so a second search with no category
-  // filter gives the count of every tab while one category is chosen.
-  const everyCategory = db.useSearch<ListingRow>("Listing", {
-    query: debounced,
-    filters: {},
-    facets: ["category"],
-    pageSize: 1,
-  });
+  useEffect(() => {
+    if (filteredByCategory || search.loading || search.error) return;
+    setTabCounts({ counts: search.facetCounts.category ?? {}, total: search.total });
+  }, [filteredByCategory, search.loading, search.error, search.facetCounts, search.total]);
 
-  const counts = everyCategory.facetCounts.category ?? {};
+  const counts = tabCounts.counts;
   const categories = useMemo(() => {
     const live = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
     // Keep the chosen tab while a search leaves it with no results.
@@ -90,7 +97,7 @@ function BrowseInner() {
         <CategoryTabs
           categories={categories}
           counts={counts}
-          total={everyCategory.total}
+          total={tabCounts.total}
           value={category}
           onChange={setCategory}
         />
@@ -114,54 +121,21 @@ function BrowseInner() {
           setCategory(ALL_CATEGORIES);
         }}
       />
+      {filteredByCategory ? <EveryCategoryCounts query={debounced} onCounts={setTabCounts} /> : null}
       <Toaster />
     </div>
   );
 }
 
-// Votes this browser has cast. localStorage keeps them, so the arrow stays
-// pressed after a reload. The count itself comes from the live search.
-function useLocalVotes() {
-  const [voted, setVoted] = useState<Set<string>>(() => new Set());
-
+/**
+ * Facet counts follow the filters, so while one category is chosen this
+ * search, with no category filter, gives the count of every tab.
+ */
+function EveryCategoryCounts({ query, onCounts }: { query: string; onCounts: (counts: CategoryCounts) => void }) {
+  const search = db.useSearch<ListingRow>("Listing", { query, filters: {}, facets: ["category"], pageSize: 1 });
   useEffect(() => {
-    try {
-      const ids = Object.keys(localStorage)
-        .filter((key) => key.startsWith("voted:"))
-        .map((key) => key.slice("voted:".length));
-      setVoted(new Set(ids));
-    } catch {
-      // Storage is off (private mode): votes are not remembered.
-    }
-  }, []);
-
-  const mark = useCallback((id: string, on: boolean) => {
-    setVoted((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-    try {
-      if (on) localStorage.setItem(`voted:${id}`, "1");
-      else localStorage.removeItem(`voted:${id}`);
-    } catch {
-      // Storage is off: the vote still counts on the server.
-    }
-  }, []);
-
-  const vote = useCallback(
-    async (id: string) => {
-      if (voted.has(id)) return;
-      mark(id, true);
-      try {
-        await reportFailure("The vote did not count", () => callFn("upvote", { listingId: id }));
-      } catch {
-        mark(id, false);
-      }
-    },
-    [voted, mark],
-  );
-
-  return { has: (id: string) => voted.has(id), vote };
+    if (search.loading || search.error) return;
+    onCounts({ counts: search.facetCounts.category ?? {}, total: search.total });
+  }, [search.loading, search.error, search.facetCounts, search.total, onCounts]);
+  return null;
 }

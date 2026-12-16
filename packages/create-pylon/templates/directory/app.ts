@@ -17,7 +17,7 @@ import {
 // backed, no search service. The realtime hook is live upvotes: tap the arrow
 // and the count ticks up for EVERYONE with the page open (no refresh).
 //
-// Three entities:
+// Four entities:
 //   • Listing    — an approved, public entry: name, what it is, the link, a
 //                  category + tags, and a live vote count. PII-free, so it's
 //                  PUBLIC-READ and indexed for search. Only functions write it.
@@ -25,6 +25,8 @@ import {
 //                  email (PII) alongside the proposed entry, so it denies ALL
 //                  client reads/writes. The owner reviews submissions and
 //                  approves them into public Listings; the email never leaks.
+//   • QueueSignal — one row whose version changes when a submission arrives
+//                  or is decided. The dashboard watches it to reload the queue.
 //   • User       — the curator/owner's account for the moderation dashboard.
 // ---------------------------------------------------------------------------
 
@@ -79,6 +81,13 @@ const Submission = entity(
   { indexes: [{ name: "by_created", fields: ["createdAt"], unique: false }] },
 );
 
+// The review queue's change signal (lib/queue-signal.ts). No PII: a number and
+// a time.
+const QueueSignal = entity("QueueSignal", {
+  version: field.int().default(0),
+  updatedAt: field.datetime().defaultNow(),
+});
+
 // The curator's account. Email/password auth is built in against "User"
 // (passwordHash is server-only). The dashboard is gated to PYLON_OWNER_EMAIL.
 const User = entity(
@@ -120,6 +129,16 @@ const submissionPolicy = policy({
   allowDelete: "false",
 });
 
+// Signed-in sessions read the signal. Only functions write it.
+const queueSignalPolicy = policy({
+  name: "queue_signal_read",
+  entity: "QueueSignal",
+  allowRead: "auth.userId != null",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
 const userPolicy = policy({
   name: "user_self",
   entity: "User",
@@ -137,13 +156,13 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [Listing, Submission, User],
+  entities: [Listing, Submission, QueueSignal, User],
   // seedListings / submitListing / upvote (public) + submissionsForOwner /
   // approveSubmission / rejectSubmission (owner-gated) live in functions/ and
   // are discovered automatically.
   queries: fns.queries,
   actions: fns.actions,
-  policies: [listingPolicy, submissionPolicy, userPolicy],
+  policies: [listingPolicy, submissionPolicy, queueSignalPolicy, userPolicy],
   auth: auth(),
   // Self-hosted Inter (next/font parity): the build fetches the woff2, serves it
   // same-origin (no third-party request, no FOUT), preloads it, and synthesizes a

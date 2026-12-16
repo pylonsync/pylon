@@ -35,7 +35,7 @@ export function SubmissionSheet({
         {submission ? (
           <>
             <SheetHeader>
-              <SheetTitle>{submission.name}</SheetTitle>
+              <SheetTitle className="[overflow-wrap:anywhere]">{submission.name}</SheetTitle>
               <SheetDescription>{submission.tagline || "No description."}</SheetDescription>
             </SheetHeader>
             <dl className="grid flex-1 content-start gap-4 overflow-y-auto px-4 text-sm">
@@ -89,9 +89,9 @@ export function SubmissionSheet({
 
 function Detail({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid gap-1">
+    <div className="grid min-w-0 gap-1">
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="whitespace-pre-wrap">{children}</dd>
+      <dd className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</dd>
     </div>
   );
 }
