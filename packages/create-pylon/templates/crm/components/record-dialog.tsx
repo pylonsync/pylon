@@ -56,6 +56,8 @@ export function RecordForm({
         if (clean) trimmed[key] = clean;
       }
       await onSubmit(trimmed);
+    } catch {
+      // The form stays open with what was typed. The caller shows the error.
     } finally {
       setBusy(false);
     }

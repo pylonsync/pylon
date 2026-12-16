@@ -10,8 +10,12 @@ and realtime sync from one process on one port.
 __RUN_DEV__
 ```
 
-Open http://localhost:4321 and create an account. The first sign-in seeds a demo
-pipeline so the board isn't empty; delete `functions/seedWorkspace.ts` and
+Open http://localhost:4321 and create your account with the email in
+`OWNERS` in `lib/team.ts` (create-pylon wrote yours there). Sign-up sends a
+code to that email; a dev server fills in the code for you. Then invite your
+team from the Team page.
+
+The first sign-in seeds a demo pipeline so the board isn't empty; delete `functions/seedWorkspace.ts` and
 `lib/seed.ts` once you have real customers.
 
 The deals are spread across you and four demo teammates. Each is a User
@@ -55,27 +59,35 @@ links are in `components/nav.tsx`. Every nav count comes from `navCounts` in
 ## Layout
 
 ```
-app.ts                    entities + policies
+app.ts                    entities, policies, invite-only sign-up
 app/
   page.tsx                "/" — the pipeline board
-  pipeline-view.tsx       board container
-  workspace.tsx           app shell — the ONLY place that touches `db`
-  companies/, contacts/   list views
-  deals/[id]/             deal detail + activity timeline
-  login/                  email/password auth
-components/               presentational — props in, callbacks out
-  ui/                     primitives built on @ui-sdk/react
+  workspace.tsx           reads every entity and passes the rows down
+  *-view.tsx              each page's screen: reads from the workspace, writes
+                          through server functions or db, shows toasts
+  companies/, contacts/   list pages
+  deals/[id]/             deal page: details, stage, activity, delete
+  team/                   members and invites
+  internal/design/        this app's tokens (the rest of /internal is the kit)
+components/               props in, callbacks out; no db calls
+  ui/                     the shadcn ui-sdk kit (npx shadcn add)
+  team/                   Team page tables, invite dialog, row menu
 lib/pipeline.ts           stages, money, metrics — pure
 lib/search.ts             ⌘K ranking — pure
+lib/team.ts               who may sign up (OWNERS, TEAM_DOMAINS)
 functions/                server functions
 tests/                    pure logic + component tests
 ```
 
-The data boundary lives in exactly one module (`app/workspace.tsx`). Everything
-under `components/` takes data as props and reports changes through callbacks,
-which is why the component tests render them with fixtures and mock nothing.
+Components under `components/` take data as props and report changes through
+callbacks, so the component tests render them with fixtures and mock nothing.
 
 ## Access
+
+Sign-up is invite-only. An account is created only for an email in `OWNERS`,
+at a domain in `TEAM_DOMAINS` (both in `lib/team.ts`), or invited from the Team
+page, and only after the person enters the code sent to that email. An owner
+can remove a member on the Team page.
 
 Every entity is readable and writable by any **signed-in** user, and by nobody
 else — a shared pipeline is the point of a team CRM. `ownerId` records who

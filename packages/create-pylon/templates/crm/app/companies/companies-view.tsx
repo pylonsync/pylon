@@ -5,6 +5,7 @@ import { db } from "@pylonsync/react";
 import { Building2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
@@ -135,13 +136,14 @@ export function CompaniesView() {
                 { name: "industry", label: "Industry", placeholder: "Logistics" },
                 { name: "size", label: "Size", placeholder: "50-200" },
               ]}
-              onCreate={async (values) => {
-                // A plain policy-checked insert — no server function needed,
-                // because there's nothing to validate beyond the field types
-                // and nothing to stamp that the policy doesn't already gate.
-                await db.insert("Company", values);
-                toast("Company created", { description: values.name });
-              }}
+              onCreate={(values) =>
+                // A plain policy-checked insert: there is nothing to validate
+                // beyond the field types, so no server function.
+                reportFailure("The company was not created", async () => {
+                  await db.insert("Company", values);
+                  toast("Company created", { description: values.name });
+                })
+              }
             />
           </>
         );

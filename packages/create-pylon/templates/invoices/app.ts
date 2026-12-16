@@ -8,6 +8,7 @@ import {
   discoverFunctions,
   font,
 } from "@pylonsync/sdk";
+import { OWNERS, TEAM_DOMAINS } from "./lib/team";
 
 // ---------------------------------------------------------------------------
 // Billfold (the invoices template) — billing for a small business: clients, invoices with line items,
@@ -22,6 +23,7 @@ import {
 //   • LineItem — description, quantity, unit price. Belongs to one invoice.
 //   • Payment  — an amount received against an invoice.
 //   • User     — a team member (email/password).
+//   • Invite   — an email a member invited. It may then create an account.
 //
 // MONEY IS INTEGER CENTS. Floating-point dollars is how an invoice ends up a
 // penny off after tax, and a penny on a bill is a support ticket. Quantities
@@ -31,12 +33,16 @@ import {
 // passing; deriving it means no nightly job has to flip a column, and the
 // number on screen always matches the line items you can see.
 //
-// TRUST MODEL: an internal tool for ONE business. Every entity is readable and
-// writable by any SIGNED-IN user and by nobody else. There is no client portal —
-// adding one means a separate, narrower policy for that client's own invoices,
-// NOT loosening these.
+// TRUST MODEL: an internal tool for ONE business. Sign-up is invite-only (see
+// `signup` below and lib/team.ts), and guest sessions are off, so every
+// signed-in user is a member. Every entity is readable and writable by any
+// signed-in user and by nobody else. There is no client portal — adding one
+// means a separate, narrower policy for that client's own invoices, NOT
+// loosening these.
 // ---------------------------------------------------------------------------
 
+// Signed-in members. With sign-up limited, the runtime refuses guest sessions,
+// so a session with a userId belongs to someone who was invited.
 const TEAM = "auth.userId != null";
 
 const Client = entity(
@@ -119,6 +125,19 @@ const User = entity(
   { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
 );
 
+// The Team page writes invites through `inviteTeammate`, which lowercases the
+// email and skips people who already have an account. Sign-up compares the
+// lowercase email with this table.
+const Invite = entity(
+  "Invite",
+  {
+    email: field.string().max(320),
+    invitedBy: field.id("User").owner(),
+    createdAt: field.datetime().defaultNow(),
+  },
+  { indexes: [{ name: "by_email", fields: ["email"], unique: true }] },
+);
+
 const teamPolicy = (name: string, entityName: string) =>
   policy({
     name,
@@ -138,6 +157,24 @@ const userPolicy = policy({
   allowDelete: "false",
 });
 
+// Members see pending invites and can withdraw one. New invites go through
+// `inviteTeammate`, so the client cannot write a mixed-case email that sign-up
+// would never match.
+const invitePolicy = policy({
+  name: "invite_team",
+  entity: "Invite",
+  allowRead: TEAM,
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: TEAM,
+});
+
+if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {
+  throw new Error(
+    "Nobody can sign up: add your email to OWNERS in lib/team.ts, then invite your team from the Team page.",
+  );
+}
+
 // Every non-internal function in functions/ becomes a manifest entry —
 // this is what makes them show up in /api/manifest, the OpenAPI spec,
 // and `pylon codegen`.
@@ -146,7 +183,7 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [Client, Invoice, LineItem, Payment, User],
+  entities: [Client, Invoice, LineItem, Payment, User, Invite],
   queries: fns.queries,
   actions: fns.actions,
   policies: [
@@ -155,8 +192,13 @@ const manifest = buildManifest({
     teamPolicy("line_item_team", "LineItem"),
     teamPolicy("payment_team", "Payment"),
     userPolicy,
+    invitePolicy,
   ],
-  auth: auth(),
+  // Invite-only: an account is created only for OWNERS, TEAM_DOMAINS, or an
+  // email with an Invite row, and only once the person proves the email.
+  auth: auth({
+    signup: { allow: [...OWNERS, ...TEAM_DOMAINS], invites: "Invite" },
+  }),
   fonts: [
     font({
       family: "Hanken Grotesk",

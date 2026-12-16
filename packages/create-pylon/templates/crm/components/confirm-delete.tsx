@@ -17,7 +17,8 @@ import { Button } from "@/components/ui/button";
 
 /**
  * A delete button that asks first. `onDelete` runs only after the person
- * confirms; the dialog stays open until it finishes.
+ * confirms; the dialog stays open until it finishes, and stays open if it
+ * throws.
  */
 export function ConfirmDelete({
   title,
@@ -54,6 +55,8 @@ export function ConfirmDelete({
               try {
                 await onDelete();
                 setOpen(false);
+              } catch {
+                // The dialog stays open. The caller shows the error.
               } finally {
                 setPending(false);
               }

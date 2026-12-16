@@ -1,0 +1,70 @@
+import { MailPlus } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { DataTable, type ColumnDef } from "@/components/data-table";
+import { EmptyState } from "@/components/empty-state";
+import { relativeTime } from "@/lib/format";
+
+export interface PendingInvite {
+  id: string;
+  email: string;
+  invitedByName: string | null;
+  createdAt?: string | null;
+}
+
+/** Invites with no account yet. Withdraw deletes an invite. */
+export function InvitesTable({
+  invites,
+  onWithdraw,
+  action,
+}: {
+  invites: PendingInvite[];
+  onWithdraw: (invite: PendingInvite) => void;
+  /** Shown in the empty state, such as the invite button. */
+  action?: React.ReactNode;
+}) {
+  const columns: ColumnDef<PendingInvite>[] = [
+    {
+      key: "email",
+      header: "Email",
+      cell: (row) => <span className="block truncate font-medium">{row.email}</span>,
+    },
+    {
+      key: "by",
+      header: "Invited by",
+      hideBelow: "sm",
+      cell: (row) => <span className="text-muted-foreground">{row.invitedByName ?? "—"}</span>,
+    },
+    {
+      key: "when",
+      header: "Sent",
+      hideBelow: "md",
+      className: "w-28",
+      cell: (row) => <span className="text-muted-foreground">{relativeTime(row.createdAt)}</span>,
+    },
+    {
+      key: "actions",
+      header: "",
+      className: "w-28 text-right",
+      cell: (row) => (
+        <Button size="sm" variant="ghost" onClick={() => onWithdraw(row)}>
+          Withdraw
+        </Button>
+      ),
+    },
+  ];
+  return (
+    <DataTable
+      rows={invites}
+      columns={columns}
+      label="Invited"
+      empty={
+        <EmptyState
+          icon={<MailPlus />}
+          title="No open invites"
+          description="An invite stays here until the person creates an account."
+          action={action}
+        />
+      }
+    />
+  );
+}

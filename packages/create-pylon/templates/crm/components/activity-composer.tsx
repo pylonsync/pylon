@@ -28,6 +28,8 @@ export function ActivityComposer({
     try {
       await onLog(kind, text);
       setBody("");
+    } catch {
+      // The text stays. The caller shows the error.
     } finally {
       setBusy(false);
     }
@@ -56,7 +58,14 @@ export function ActivityComposer({
             onValueChange={(next) => setKind(next || "note")}
             className="w-32"
           />
-          <InputGroupButton type="submit" variant="default" size="sm" disabled={!body.trim() || busy}>
+          {/* aria-disabled, not disabled: a disabled control dims the whole InputGroup. */}
+          <InputGroupButton
+            type="submit"
+            variant="default"
+            size="sm"
+            aria-disabled={!body.trim() || busy}
+            className="aria-disabled:opacity-50"
+          >
             {busy ? "Saving…" : "Log"}
           </InputGroupButton>
         </InputGroupAddon>

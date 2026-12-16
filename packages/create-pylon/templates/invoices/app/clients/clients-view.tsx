@@ -1,14 +1,15 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState } from "react";
 import { db } from "@pylonsync/react";
 import { Plus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
 import { RecordDialog } from "@/components/record-dialog";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { money, totals } from "@/lib/billing";
 import { RequireAuth } from "@/components/require-auth";
 import { Workspace, type ClientRow } from "../workspace";
@@ -38,7 +39,7 @@ export function ClientsView() {
             className: "w-[60%] md:w-[34%]",
             cell: (row) => (
               <span className="flex min-w-0 items-center gap-2.5">
-                <Avatar name={row.name} shape="square" />
+                <PersonAvatar name={row.name} shape="square" />
                 <span className="min-w-0">
                   <span className="block truncate font-medium">{row.name}</span>
                   <span className="block truncate text-[12px] text-muted-foreground md:hidden">
@@ -109,8 +110,8 @@ export function ClientsView() {
               empty={
                 <EmptyState
                   icon={<Users />}
-                  title="No clients yet"
-                  description="Who you bill. Their address appears on the invoice, so add it once here."
+                  title="No clients"
+                  description="A client is who you bill. The address you add here shows on each invoice."
                   action={
                     <Button size="sm" onClick={() => setOpen(true)}>
                       <Plus />
@@ -124,7 +125,7 @@ export function ClientsView() {
             <RecordDialog
               open={open}
               title="New client"
-              submitLabel="Create client"
+              submitLabel="Add client"
               onOpenChange={setOpen}
               fields={[
                 { name: "name", label: "Name", required: true, placeholder: "Northwind Logistics" },
@@ -133,7 +134,15 @@ export function ClientsView() {
                 { name: "taxId", label: "Tax ID", placeholder: "VAT / company number" },
               ]}
               onCreate={async (values) => {
-                await db.insert("Client", values);
+                try {
+                  await db.insert("Client", values);
+                  toast("Client added", { description: values.name });
+                } catch (err) {
+                  toast("The client was not added", {
+                    description: err instanceof Error ? err.message : undefined,
+                  });
+                  throw err;
+                }
               }}
             />
           </>

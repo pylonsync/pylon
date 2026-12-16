@@ -10,7 +10,12 @@ frontend, API, auth, and realtime sync from one process on one port.
 __RUN_DEV__
 ```
 
-Open http://localhost:4321 and create an account. The first sign-in seeds a
+Open http://localhost:4321 and create your account with the email in
+`OWNERS` in `lib/team.ts` (create-pylon wrote yours there). Sign-up sends a
+code to that email; a dev server fills in the code for you. Then invite your
+team from the Team page.
+
+The first sign-in seeds a
 realistic queue — including one urgent ticket already past its first-response
 window, so the breach state is visible rather than theoretical. Delete
 `functions/seedWorkspace.ts` and `lib/seed.ts` once real tickets arrive.
@@ -37,9 +42,9 @@ same write → sync → re-render path your own actions take, so two people don'
 start the same reply.
 
 **Internal notes are a first-class mode.** Sending one to the customer by
-mistake is the expensive error here, so the composer changes colour and label,
-the note stays marked in the thread, and — deliberately — an internal note does
-**not** stop the SLA clock. A team that could clear its SLA by talking to itself
+mistake is the expensive error here, so the composer has a Reply / Internal
+note switch, a note has a dashed border in the composer and in the thread,
+and — deliberately — an internal note does **not** stop the SLA clock. A team that could clear its SLA by talking to itself
 would have an SLA worth nothing.
 
 ## Brand and layout
@@ -53,8 +58,8 @@ accent colour is `--brand` at the top of `app/globals.css`, and the typeface
 
 The frame is `components/app-shell.tsx`. From 768px up the sidebar is a fixed
 rail; below that it opens as a drawer from the menu button in each page header,
-tables drop their lower-priority columns (`hideBelow` in
-`components/data-table.tsx`), and boards scroll one column at a time. The nav
+and tables drop their lower-priority columns (`hideBelow` in
+`components/data-table.tsx`). The nav
 links are in `components/nav.tsx`. Every nav count comes from `navCounts` in
 `app/workspace.tsx`, and page headers and tabs read the same numbers.
 
@@ -68,10 +73,13 @@ app/
   workspace.tsx           app shell — the ONLY place that touches `db`
   tickets/[id]/           ticket detail + thread
   customers/              customer list
-  login/                  email/password auth
+  team/                   members and invites
+  internal/design/        the design tokens page
 components/               presentational — props in, callbacks out
-  ui/                     primitives built on @ui-sdk/react
+  ui/                     the shadcn kit on @ui-sdk/react (do not edit)
+  team/                   the Team page tables and invite dialog
 lib/tickets.ts            statuses, priority, SLA, queue order — pure
+lib/team.ts               who may sign up (OWNERS, TEAM_DOMAINS)
 lib/format.ts             time + initials — pure
 functions/                server functions
 tests/                    pure logic + component tests
@@ -81,7 +89,20 @@ The data boundary lives in exactly one module (`app/workspace.tsx`). Everything
 under `components/` takes data as props and reports changes through callbacks,
 which is why the component tests render them with fixtures and mock nothing.
 
+## Screens
+
+The screens use the shadcn components in `components/ui` (on `@ui-sdk/react`).
+A new ticket opens in a dialog, ticket properties are selects in a side column
+(a sheet on a phone), the queue is a table with status tabs, and ⌘K opens the
+command menu. `/internal/components` shows every kit component and
+`/internal/design` shows the tokens in `app/globals.css`.
+
 ## Access
+
+Sign-up is invite-only. An account is created only for an email in `OWNERS`,
+at a domain in `TEAM_DOMAINS` (both in `lib/team.ts`), or invited from the Team
+page, and only after the person enters the code sent to that email. An owner
+can remove an agent on the Team page; their tickets go back to the queue.
 
 Every entity is readable and writable by any **signed-in** user, and by nobody
 else — a shared queue is the point of a team helpdesk.

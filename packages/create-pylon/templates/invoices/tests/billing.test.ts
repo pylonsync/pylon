@@ -12,6 +12,7 @@ import {
   nextNumber,
   parseAmount,
   parseQuantity,
+  parseTaxRate,
   quantity,
   summarize,
   totals,
@@ -249,6 +250,20 @@ describe("parseQuantity", () => {
     expect(parseQuantity("abc")).toBeNull();
     expect(parseQuantity("-1")).toBeNull();
     expect(parseQuantity("")).toBeNull();
+  });
+});
+
+describe("parseTaxRate", () => {
+  test("reads a percentage into basis points", () => {
+    expect(parseTaxRate("8.75")).toBe(875);
+    expect(parseTaxRate("20%")).toBe(2000);
+    expect(parseTaxRate("")).toBe(0);
+  });
+
+  test("rejects nonsense, negatives, and more than 100", () => {
+    expect(parseTaxRate("abc")).toBeNull();
+    expect(parseTaxRate("-5")).toBeNull();
+    expect(parseTaxRate("101")).toBeNull();
   });
 });
 

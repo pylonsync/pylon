@@ -1,4 +1,4 @@
-import React from "react";
+import { type ReactNode } from "react";
 import { type Metadata } from "@pylonsync/react";
 
 export const metadata: Metadata = {
@@ -33,6 +33,16 @@ const COLORS = [
   { token: "stage-negotiation", swatch: "bg-stage-negotiation" },
   { token: "stage-won", swatch: "bg-stage-won" },
   { token: "stage-lost", swatch: "bg-stage-lost" },
+  { token: "sidebar", swatch: "bg-sidebar" },
+  { token: "sidebar-primary", swatch: "bg-sidebar-primary" },
+  { token: "sidebar-accent", swatch: "bg-sidebar-accent" },
+  { token: "sidebar-border", swatch: "bg-sidebar-border" },
+  { token: "sidebar-ring", swatch: "bg-sidebar-ring" },
+  { token: "chart-1", swatch: "bg-chart-1" },
+  { token: "chart-2", swatch: "bg-chart-2" },
+  { token: "chart-3", swatch: "bg-chart-3" },
+  { token: "chart-4", swatch: "bg-chart-4" },
+  { token: "chart-5", swatch: "bg-chart-5" },
 ];
 
 const TYPE_SCALE = [
@@ -79,7 +89,7 @@ function Section({
   /** The section id from `sections.ts`. */
   id: string;
   title: string;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <section id={id} className="flex scroll-mt-10 flex-col gap-3">

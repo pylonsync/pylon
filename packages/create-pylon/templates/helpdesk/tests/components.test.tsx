@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-// This project uses the classic JSX transform, so .tsx tests import React.
-import React from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { TicketList } from "../components/ticket-list";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { TicketTable } from "../components/ticket-table";
+import { TicketForm } from "../components/ticket-form";
 import { Thread } from "../components/thread";
 import { SlaIndicator } from "../components/sla-indicator";
 import type { Ticket } from "../lib/tickets";
@@ -34,12 +33,11 @@ const tickets: Ticket[] = [
   },
 ];
 
-describe("TicketList", () => {
+describe("TicketTable", () => {
   test("puts the breached ticket at the top", () => {
-    // The queue's whole job is to answer "what next" — newest-first would bury
-    // the overdue one.
+    // The queue answers "what next". Newest first would bury the overdue one.
     render(
-      <TicketList
+      <TicketTable
         tickets={tickets}
         customerName={noName}
         assigneeName={noName}
@@ -47,27 +45,28 @@ describe("TicketList", () => {
         onSelect={() => {}}
       />,
     );
-    const rows = screen.getAllByRole("button");
+    const rows = within(screen.getByRole("table")).getAllByRole("row").slice(1);
     expect(within(rows[0]).getByText("Export is timing out")).toBeDefined();
   });
 
   test("marks a ticket with no agent as unassigned", () => {
     render(
-      <TicketList
-        tickets={tickets}
+      <TicketTable
+        tickets={[tickets[0]]}
         customerName={noName}
         assigneeName={noName}
         now={NOW}
         onSelect={() => {}}
       />,
     );
+    // Once in the phone line under the subject, once in the agent column.
     expect(screen.getAllByText("Unassigned").length).toBe(2);
   });
 
   test("selecting a row reports its id", () => {
     const picked: string[] = [];
     render(
-      <TicketList
+      <TicketTable
         tickets={tickets}
         customerName={noName}
         assigneeName={noName}
@@ -77,6 +76,41 @@ describe("TicketList", () => {
     );
     fireEvent.click(screen.getByText("Mobile layout is off"));
     expect(picked).toEqual(["calm"]);
+  });
+
+  test("shows the empty state when no ticket matches", () => {
+    render(
+      <TicketTable
+        tickets={[]}
+        customerName={noName}
+        assigneeName={noName}
+        now={NOW}
+        empty={<p>No tickets</p>}
+        onSelect={() => {}}
+      />,
+    );
+    expect(screen.getByText("No tickets")).toBeDefined();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+});
+
+describe("TicketForm", () => {
+  const customers = [{ id: "c1", name: "Dana Whitfield" }];
+
+  test("needs a subject and a report before it submits", async () => {
+    const drafts: unknown[] = [];
+    render(<TicketForm customers={customers} onSubmit={(d) => drafts.push(d)} onCancel={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "Export fails" } });
+    const create = screen.getByRole("button", { name: "Create ticket" }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Report"), { target: { value: "It spins" } });
+    expect(create.disabled).toBe(false);
+    fireEvent.click(create);
+    await waitFor(() =>
+      expect(drafts).toEqual([
+        { subject: "Export fails", body: "It spins", customerId: "", priority: "normal" },
+      ]),
+    );
   });
 });
 
@@ -146,8 +180,7 @@ describe("Thread", () => {
         onSend={() => {}}
       />,
     );
-    // Scoped to the message: the composer's toggle carries the same label, so a
-    // bare getByText would match twice and throw.
+    // Scoped to the message: the composer's toggle has the same label.
     const notes = screen
       .getAllByRole("article")
       .filter((article) => within(article).queryByText("Internal note"));
@@ -155,7 +188,7 @@ describe("Thread", () => {
     expect(within(notes[0]).getByText("Their MX is wrong")).toBeDefined();
   });
 
-  test("sends a public reply by default", () => {
+  test("sends a public reply by default", async () => {
     const sent: Array<[string, boolean]> = [];
     render(
       <Thread
@@ -170,10 +203,12 @@ describe("Thread", () => {
       target: { value: "On it" },
     });
     fireEvent.click(screen.getByRole("button", { name: /send reply/i }));
-    expect(sent).toEqual([["On it", false]]);
+    await waitFor(() => expect(sent).toEqual([["On it", false]]));
+    // A sent reply clears the box.
+    await waitFor(() => expect((screen.getByLabelText("Reply") as HTMLTextAreaElement).value).toBe(""));
   });
 
-  test("the internal toggle switches the composer and the flag", () => {
+  test("the internal toggle switches the composer and the flag", async () => {
     // Sending an internal note to the customer is the expensive mistake here,
     // so the mode has to be visible AND actually carried through.
     const sent: Array<[string, boolean]> = [];
@@ -186,12 +221,15 @@ describe("Thread", () => {
         onSend={(body, internal) => sent.push([body, internal])}
       />,
     );
-    fireEvent.click(screen.getByLabelText("Internal note"));
+    fireEvent.click(screen.getByRole("button", { name: "Internal note" }));
     fireEvent.change(screen.getByLabelText("Internal note", { selector: "textarea" }), {
       target: { value: "MX is broken" },
     });
     fireEvent.click(screen.getByRole("button", { name: /add note/i }));
-    expect(sent).toEqual([["MX is broken", true]]);
+    await waitFor(() => expect(sent).toEqual([["MX is broken", true]]));
+    await waitFor(() =>
+      expect((screen.getByLabelText("Internal note", { selector: "textarea" }) as HTMLTextAreaElement).value).toBe(""),
+    );
   });
 
   test("an empty reply is not sent", () => {

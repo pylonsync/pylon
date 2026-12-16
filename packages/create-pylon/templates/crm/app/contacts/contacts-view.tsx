@@ -5,6 +5,7 @@ import { db } from "@pylonsync/react";
 import { Plus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
@@ -154,10 +155,12 @@ export function ContactsView() {
                 { name: "email", label: "Email", type: "email", placeholder: "dana@northwind.co" },
                 { name: "phone", label: "Phone", type: "tel", placeholder: "+1 555 0100" },
               ]}
-              onCreate={async (values) => {
-                await db.insert("Contact", values);
-                toast("Contact created", { description: values.name });
-              }}
+              onCreate={(values) =>
+                reportFailure("The contact was not created", async () => {
+                  await db.insert("Contact", values);
+                  toast("Contact created", { description: values.name });
+                })
+              }
             />
           </>
         );

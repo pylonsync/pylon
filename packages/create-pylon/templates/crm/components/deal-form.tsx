@@ -48,6 +48,8 @@ export function DealForm({
         stage,
         closeDate,
       });
+    } catch {
+      // The form stays open with what was typed. The caller shows the error.
     } finally {
       setBusy(false);
     }

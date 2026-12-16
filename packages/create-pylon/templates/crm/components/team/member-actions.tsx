@@ -69,6 +69,8 @@ export function MemberActions({
                 try {
                   await onRemove();
                   setConfirming(false);
+                } catch {
+                  // The dialog stays open. The caller shows the error.
                 } finally {
                   setPending(false);
                 }

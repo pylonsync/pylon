@@ -4,6 +4,7 @@ import { Link, callFn, useRouter } from "@pylonsync/react";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { reportFailure } from "@/lib/report-failure";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { ActivityTimeline } from "@/components/activity-timeline";
@@ -66,11 +67,13 @@ function Deal({ data, dealId }: { data: WorkspaceData; dealId: string }) {
         <ConfirmDelete
           title="Delete this deal?"
           description={`"${deal.title}" and its activity are deleted for everyone.`}
-          onDelete={async () => {
-            await callFn("deleteDeal", { dealId: deal.id });
-            toast("Deal deleted", { description: deal.title });
-            router.push("/");
-          }}
+          onDelete={() =>
+            reportFailure("The deal was not deleted", async () => {
+              await callFn("deleteDeal", { dealId: deal.id });
+              toast("Deal deleted", { description: deal.title });
+              router.push("/");
+            })
+          }
         />
       </PageHeader>
 
@@ -106,12 +109,14 @@ function Deal({ data, dealId }: { data: WorkspaceData; dealId: string }) {
                 activities={activities}
                 ownerName={data.ownerName}
                 onLog={(kind, body) =>
-                  callFn("logActivity", {
-                    kind,
-                    body,
-                    dealId: deal.id,
-                    ...(deal.companyId ? { companyId: deal.companyId } : {}),
-                  })
+                  reportFailure("The activity was not logged", () =>
+                    callFn("logActivity", {
+                      kind,
+                      body,
+                      dealId: deal.id,
+                      ...(deal.companyId ? { companyId: deal.companyId } : {}),
+                    }),
+                  )
                 }
               />
             </section>
@@ -124,7 +129,11 @@ function Deal({ data, dealId }: { data: WorkspaceData; dealId: string }) {
               owner={data.ownerName(deal.ownerId)}
               company={company}
               contact={contact}
-              onStageChange={(stage) => void callFn("moveDeal", { dealId: deal.id, stage })}
+              onStageChange={(stage) =>
+                void reportFailure("The stage did not change", () =>
+                  callFn("moveDeal", { dealId: deal.id, stage }),
+                ).catch(() => {})
+              }
             />
           </aside>
         </div>

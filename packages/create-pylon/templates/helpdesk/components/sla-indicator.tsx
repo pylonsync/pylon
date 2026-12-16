@@ -1,4 +1,3 @@
-import React from "react";
 import { cn } from "@/lib/utils";
 import { duration } from "@/lib/format";
 import { sla, type Ticket } from "@/lib/tickets";

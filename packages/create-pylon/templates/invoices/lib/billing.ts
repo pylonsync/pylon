@@ -269,6 +269,19 @@ export function parseQuantity(input: string): number | null {
 }
 
 /**
+ * Parse a typed tax rate into basis points: "8.75" or "8.75%" is 875, and an
+ * empty field is 0. Returns null for anything that is not a rate from 0 to 100.
+ */
+export function parseTaxRate(input: string): number | null {
+  const cleaned = input.replace(/[%\s]/g, "");
+  if (cleaned === "") return 0;
+  if (!/^\d*\.?\d*$/.test(cleaned) || cleaned === ".") return null;
+  const value = Number(cleaned);
+  if (!Number.isFinite(value) || value > 100) return null;
+  return Math.round(value * 100);
+}
+
+/**
  * The next invoice number, continuing whatever series is already there.
  *
  * Derived from the existing numbers rather than a stored counter: a counter in

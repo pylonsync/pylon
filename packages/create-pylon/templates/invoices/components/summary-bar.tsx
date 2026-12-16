@@ -1,4 +1,3 @@
-import React from "react";
 import { money, summarize, type Invoice, type LineItem, type Payment } from "@/lib/billing";
 
 /**
@@ -50,16 +49,18 @@ function Metric({
 }) {
   return (
     <div className="min-w-0 bg-background px-4 py-2.5 md:px-5 md:py-3.5">
-      <dt className="truncate text-[12px] text-muted-foreground">{label}</dt>
-      <dd
-        className={
-          "tabular mt-1 text-[18px] font-semibold leading-none tracking-[-0.02em] md:text-[22px]" +
-          (alarming ? " text-destructive" : "")
-        }
-      >
-        {value}
+      <dt className="truncate text-xs text-muted-foreground">{label}</dt>
+      <dd className="mt-1">
+        <span
+          className={
+            "tabular block text-lg font-semibold leading-none tracking-tight md:text-[22px]" +
+            (alarming ? " text-destructive" : "")
+          }
+        >
+          {value}
+        </span>
+        <span className="mt-1 block truncate text-xs text-muted-foreground md:mt-1.5">{hint}</span>
       </dd>
-      <p className="mt-1 truncate text-[11.5px] text-muted-foreground md:mt-1.5">{hint}</p>
     </div>
   );
 }
