@@ -1,0 +1,156 @@
+"use client";
+
+import { useState, type FormEvent, type ReactNode } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+
+/**
+ * Edit the title of a todo. The form unmounts when the dialog closes, so each
+ * open starts from the saved title.
+ */
+export function EditTodoDialog({
+  title,
+  open,
+  onOpenChange,
+  onSave,
+}: {
+  title: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSave: (title: string) => Promise<void>;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Edit todo</DialogTitle>
+          <DialogDescription>The change syncs to every open tab.</DialogDescription>
+        </DialogHeader>
+        {open ? <EditTodoForm initial={title} onSave={onSave} /> : null}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditTodoForm({
+  initial,
+  onSave,
+}: {
+  initial: string;
+  onSave: (title: string) => Promise<void>;
+}) {
+  const [title, setTitle] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const value = title.trim();
+  const canSave = value.length > 0 && value !== initial && !busy;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!canSave) return;
+    setBusy(true);
+    try {
+      await onSave(value);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="grid gap-6">
+      <FieldGroup>
+        <Field>
+          <FieldLabel htmlFor="todo-title">Title</FieldLabel>
+          <Input
+            id="todo-title"
+            autoFocus
+            required
+            autoComplete="off"
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+        </Field>
+      </FieldGroup>
+      <DialogFooter>
+        <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>
+        <Button type="submit" disabled={!canSave}>
+          {busy ? "Saving…" : "Save"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+/**
+ * Ask before an action that cannot be undone. The dialog stays open until
+ * `onConfirm` finishes. If it rejects, the dialog stays open and the caller
+ * reports the error.
+ */
+export function ConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  action,
+  pendingAction,
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description: ReactNode;
+  action: string;
+  pendingAction: string;
+  onConfirm: () => Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription className="break-words">{description}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={pending}
+            onClick={async () => {
+              setPending(true);
+              try {
+                await onConfirm();
+                onOpenChange(false);
+              } catch {
+                // The caller reports the error.
+              } finally {
+                setPending(false);
+              }
+            }}
+          >
+            {pending ? pendingAction : action}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
