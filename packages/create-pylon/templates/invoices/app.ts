@@ -154,12 +154,14 @@ const teamPolicy = (name: string, entityName: string) =>
   });
 
 // Members edit an invoice's client, dates, tax rate and notes directly. They
-// delete a draft only through `deleteDraft`, which deletes its lines with it.
+// create an invoice only through `createInvoice`, which starts it as a draft
+// with the next number, and delete a draft only through `deleteDraft`, which
+// deletes its lines with it.
 const invoicePolicy = policy({
   name: "invoice_team",
   entity: "Invoice",
   allowRead: TEAM,
-  allowInsert: TEAM,
+  allowInsert: "false",
   allowUpdate: TEAM,
   allowDelete: "false",
 });

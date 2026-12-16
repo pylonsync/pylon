@@ -15,6 +15,9 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
   auth: "user",
   args: {},
   async handler(ctx) {
+    // `createInvoice` takes the same lock, so a draft made during the seed
+    // cannot take a seeded number.
+    await ctx.db.advisoryLock("invoice-number");
     const existing = await ctx.db.query("Invoice", { $limit: 1 });
     if (existing.length > 0) return { seeded: false };
 
@@ -27,9 +30,11 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       clientIds.set(client.key, id as string);
     }
 
+    // The Invoice, LineItem and Payment policies deny client inserts. The
+    // empty-books check above is the gate for these server-trust inserts.
     const invoiceIds = new Map<string, string>();
     for (const invoice of seed.invoices) {
-      const id = await ctx.db.insert("Invoice", {
+      const id = await ctx.db.unsafe.insert("Invoice", {
         ...invoice.row,
         clientId: clientIds.get(invoice.client) ?? null,
         ownerId: me,
@@ -37,8 +42,6 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       invoiceIds.set(invoice.key, id as string);
     }
 
-    // The LineItem and Payment policies deny client writes. The empty-books
-    // check above is the gate for these server-trust inserts.
     for (const line of seed.lines) {
       await ctx.db.unsafe.insert("LineItem", {
         ...line.row,

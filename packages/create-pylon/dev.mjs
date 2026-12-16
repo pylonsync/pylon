@@ -126,9 +126,14 @@ function fullSync() {
   walk(srcDir, srcDir);
   if (hasFrontend) walk(uiDir, uiDir);
 }
+// Installed packages and the dev database are never template files. A path
+// with either directory in it is not copied, and its deletion is not mirrored.
+const IGNORED_DIRS = new Set(["node_modules", ".pylon"]);
+const isIgnored = (rel) => rel.split(sep).some((part) => IGNORED_DIRS.has(part));
+
 function walk(dir, baseDir) {
   for (const name of readdirSync(dir)) {
-    if (name === "node_modules" || name === ".pylon") continue;
+    if (IGNORED_DIRS.has(name)) continue;
     const full = join(dir, name);
     if (statSync(full).isDirectory()) walk(full, baseDir);
     else syncFile(relative(baseDir, full), baseDir);
@@ -157,9 +162,7 @@ let timer = null;
 const pending = new Set();
 function onChange(baseDir) {
   return (_event, filename) => {
-    if (!filename) return;
-    const base = filename.split(sep).pop();
-    if (base === "node_modules" || base === ".pylon") return;
+    if (!filename || isIgnored(filename)) return;
     pending.add(join(baseDir, filename));
     clearTimeout(timer);
     timer = setTimeout(() => {
