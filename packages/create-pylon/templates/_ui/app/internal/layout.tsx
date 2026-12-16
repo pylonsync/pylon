@@ -29,6 +29,10 @@ import {
 // this app. The product does not link to these pages and search engines do
 // not index them. To restrict them to signed-in staff, read the `auth` prop
 // here and call `response.notFound()`.
+//
+// The gallery chrome wraps only `/internal/design` and `/internal/components`.
+// Another page under `/internal`, such as a full-screen stress view, renders
+// as it is.
 export const metadata: Metadata = {
   title: "Internal",
   robots: "noindex, nofollow",
@@ -39,7 +43,12 @@ interface InternalLayoutProps {
   pathname: string;
 }
 
+const GALLERY = ["/internal/design", "/internal/components"];
+
 export default function InternalLayout({ children, pathname }: InternalLayoutProps) {
+  if (!GALLERY.some((page) => pathname === page || pathname.startsWith(`${page}/`))) {
+    return <>{children}</>;
+  }
   return (
     <SidebarProvider>
       <InternalSidebar pathname={pathname} />
