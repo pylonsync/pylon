@@ -1,6 +1,8 @@
 // An in-memory stand-in for a mutation ctx (db + scheduler + env), enough to
 // run lib/store.ts against. Supports the filter shapes the app uses:
-// equality, { $gte }, { $gt }, { $lt }, { $in }, $order, $limit.
+// equality, { $gte }, { $gt }, { $lt }, { $in }, $order, $limit. Pass
+// `defaultLimit` to cap a query without $limit, as the server does. `log`
+// records each advisory lock and each get, in order.
 
 type Row = Record<string, unknown> & { id: string };
 
@@ -21,16 +23,21 @@ function matches(row: Row, filter: Record<string, unknown>): boolean {
   return true;
 }
 
-export function fakeCtx(env: Record<string, string> = {}) {
+export function fakeCtx(env: Record<string, string> = {}, options: { defaultLimit?: number } = {}) {
   const tables = new Map<string, Row[]>();
   let seq = 0;
   const scheduled: { delayMs: number; fn: string; args: Record<string, unknown> }[] = [];
+  const log: string[] = [];
   const table = (name: string) => {
     if (!tables.has(name)) tables.set(name, []);
     return tables.get(name)!;
   };
   const db = {
+    async advisoryLock(key: string) {
+      log.push(`lock ${key}`);
+    },
     async get(entity: string, id: string) {
+      log.push(`get ${entity} ${id}`);
       return table(entity).find((r) => r.id === id) ?? null;
     },
     async lookup(entity: string, field: string, value: string) {
@@ -51,6 +58,7 @@ export function fakeCtx(env: Record<string, string> = {}) {
         });
       }
       if (typeof filter.$limit === "number") rows = rows.slice(0, filter.$limit);
+      else if (options.defaultLimit !== undefined) rows = rows.slice(0, options.defaultLimit);
       return rows;
     },
     async insert(entity: string, data: Record<string, unknown>) {
@@ -84,5 +92,7 @@ export function fakeCtx(env: Record<string, string> = {}) {
     },
     async cancel() {},
   };
-  return { ctx: { db, scheduler, env } as never, tables, scheduled, table };
+  const auth = { async elevate() {} };
+  const error = (code: string, message: string) => Object.assign(new Error(message), { code });
+  return { ctx: { db, scheduler, env, auth, error } as never, tables, scheduled, table, log };
 }

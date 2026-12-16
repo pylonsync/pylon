@@ -15,6 +15,8 @@ export function appBaseUrl(env: Env): string {
       // Fall through to the local default.
     }
   }
-  const port = Number.parseInt(env.PYLON_PORT ?? "", 10);
-  return `http://127.0.0.1:${Number.isFinite(port) && port > 0 && port < 65536 ? port : 4321}`;
+  // Digits only: parseInt would read "80x" as 80.
+  const text = (env.PYLON_PORT ?? "").trim();
+  const port = /^\d{1,5}$/.test(text) ? Number(text) : 0;
+  return `http://127.0.0.1:${port > 0 && port < 65536 ? port : 4321}`;
 }

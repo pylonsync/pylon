@@ -1,9 +1,9 @@
-import React from "react";
+import type { ReactNode } from "react";
 
 // Document shell. Fonts (Geist, Geist Mono) are declared in app.ts and
 // self-hosted by the build; Tailwind is compiled from app/globals.css. Both
 // are injected into <head> by the runtime.
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <head>

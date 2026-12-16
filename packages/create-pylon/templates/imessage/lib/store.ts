@@ -124,13 +124,29 @@ export async function ensureSettings(ctx: WriteCtx): Promise<SettingsRow> {
   return { ...s, id };
 }
 
+/**
+ * Serialize every write to one contact and to its conversation, messages,
+ * notes and reminders. clearDemo deletes a contact with all of these, and a
+ * send checks the contact's status before it writes. Take the lock before
+ * the contact is read, and read the contact again after it.
+ */
+export async function lockContact(ctx: WriteCtx, contactId: string): Promise<void> {
+  await ctx.db.advisoryLock(`contact:${contactId}`);
+}
+
+/** Lock the contact with this handle and return it, or create it. */
 export async function getOrCreateContact(
   ctx: WriteCtx,
   handle: string,
   defaults: { status?: ContactStatus; displayName?: string | null; demo?: boolean } = {},
 ): Promise<ContactRow> {
-  const existing = await ctx.db.lookup("Contact", "handle", handle);
-  if (existing) return toContact(existing);
+  const found = await ctx.db.lookup("Contact", "handle", handle);
+  if (found) {
+    await lockContact(ctx, String(found.id));
+    // clearDemo can delete the contact before the lock is free.
+    const existing = await ctx.db.get("Contact", String(found.id));
+    if (existing) return toContact(existing);
+  }
   const kind = normalizeHandle(handle)?.kind ?? "phone";
   const now = new Date().toISOString();
   const row = {
@@ -239,6 +255,8 @@ export interface QueueOutboundInput {
  *   relay    → status "queued"; the relay collects it on its next sync.
  *   dry run  → status "dry_run"; nothing is sent.
  *   none     → status "failed" with the reason.
+ * The caller holds the contact's lock (lockContact) and has checked the
+ * contact after taking it.
  */
 export async function queueOutbound(ctx: WriteCtx, input: QueueOutboundInput): Promise<string> {
   const transport = selectedTransport(ctx.env);
@@ -311,7 +329,7 @@ export async function ingestInbound(
       return { status: "dropped" };
     }
   }
-  const contact = existingContact ? toContact(existingContact) : await getOrCreateContact(ctx, handle);
+  const contact = await getOrCreateContact(ctx, handle);
   const counts = await answeredInLastHour(ctx, contact.id);
   // A sender who is not on the allowlist cannot fill the database: past the
   // hourly cap their texts are not stored at all.

@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { MAX_RATE_LIMIT, MIN_RATE_LIMIT } from "../lib/setup";
 import { ensureSettings } from "../lib/store";
 
 function validTimezone(tz: string): boolean {
@@ -36,8 +37,8 @@ export default mutation({
       patch.unknownSenderReply = reply;
     }
     if (args.rateLimitPerHour !== undefined) {
-      if (args.rateLimitPerHour < 1 || args.rateLimitPerHour > 500) {
-        throw ctx.error("INVALID_ARGS", "The hourly limit must be between 1 and 500");
+      if (args.rateLimitPerHour < MIN_RATE_LIMIT || args.rateLimitPerHour > MAX_RATE_LIMIT) {
+        throw ctx.error("INVALID_ARGS", `The hourly limit must be between ${MIN_RATE_LIMIT} and ${MAX_RATE_LIMIT}`);
       }
       patch.rateLimitPerHour = args.rateLimitPerHour;
     }

@@ -1,6 +1,8 @@
 import { mutation } from "@pylonsync/functions";
 import { TURN_STALE_MS } from "../lib/store";
 
+const BATCH = 200;
+
 // Every five minutes (app.ts crons):
 //   - release turns whose worker died so the conversation can answer again,
 //     and mark their texts failed;
@@ -18,15 +20,20 @@ export default mutation({
     let released = 0;
     for (const conversation of running) {
       if (String(conversation.turnStartedAt ?? "") > cutoff) continue;
-      const stuck = await ctx.db.query("Message", {
-        conversationId: String(conversation.id),
-        status: "processing",
-      });
-      for (const m of stuck) {
-        await ctx.db.update("Message", String(m.id), {
-          status: "failed",
-          detail: "The reply took too long and was abandoned",
+      // Each update moves the row out of "processing"; loop until none are left.
+      for (;;) {
+        const stuck = await ctx.db.query("Message", {
+          conversationId: String(conversation.id),
+          status: "processing",
+          $limit: BATCH,
         });
+        for (const m of stuck) {
+          await ctx.db.update("Message", String(m.id), {
+            status: "failed",
+            detail: "The reply took too long and was abandoned",
+          });
+        }
+        if (stuck.length < BATCH) break;
       }
       await ctx.db.update("Conversation", String(conversation.id), {
         turnState: "idle",

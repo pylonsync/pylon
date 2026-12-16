@@ -1,5 +1,7 @@
 import { mutation, v } from "@pylonsync/functions";
-import { queueOutbound, toContact, toConversation } from "../lib/store";
+import { lockContact, queueOutbound, toContact, toConversation } from "../lib/store";
+
+const BATCH = 200;
 
 // Close a turn claimed by beginTurn: settle its inbound texts, store the
 // reply bubbles and queue them for delivery, record the agent run, and
@@ -16,25 +18,36 @@ export default mutation({
     chunks: v.optional(v.array(v.string())),
   },
   async handler(ctx, args) {
+    const found = await ctx.db.get("Conversation", args.conversationId);
+    if (!found) return { ok: false };
+    // The send check below must see a block or STOP that is being written now.
+    await lockContact(ctx, String(found.contactId));
     const row = await ctx.db.get("Conversation", args.conversationId);
     if (!row) return { ok: false };
     const conversation = toConversation(row);
     // A sweep may have taken the turn over; a stale finisher must not clobber it.
     if (conversation.turnId !== args.turnId) return { ok: false };
 
-    const turnMessages = await ctx.db.query("Message", {
-      conversationId: conversation.id,
-      turnId: args.turnId,
-    });
-    const now = new Date().toISOString();
-    for (const m of turnMessages) {
-      if (m.direction !== "in" || m.status !== "processing") continue;
-      await ctx.db.update("Message", String(m.id), {
-        status: args.outcome,
-        detail: args.outcome === "answered" ? null : (args.detail ?? null),
-        agentRunId: args.runId ?? null,
+    // Each update moves the row out of "processing", so the next batch
+    // starts after it. A query without $limit stops at the default limit.
+    for (;;) {
+      const turnMessages = await ctx.db.query("Message", {
+        conversationId: conversation.id,
+        turnId: args.turnId,
+        direction: "in",
+        status: "processing",
+        $limit: BATCH,
       });
+      for (const m of turnMessages) {
+        await ctx.db.update("Message", String(m.id), {
+          status: args.outcome,
+          detail: args.outcome === "answered" ? null : (args.detail ?? null),
+          agentRunId: args.runId ?? null,
+        });
+      }
+      if (turnMessages.length < BATCH) break;
     }
+    const now = new Date().toISOString();
 
     const contactRow = await ctx.db.get("Contact", conversation.contactId);
     const contact = contactRow ? toContact(contactRow) : null;

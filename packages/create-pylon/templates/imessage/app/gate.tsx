@@ -1,4 +1,4 @@
-import React from "react";
+import type { ReactNode } from "react";
 import type { PageProps } from "@pylonsync/react";
 import { SignOutAndRetry } from "./sign-out";
 
@@ -8,14 +8,14 @@ import { SignOutAndRetry } from "./sign-out";
  * admin via PYLON_ADMIN_EMAILS) gets an explanation and no data: every entity
  * policy denies non-admins as well, so this is presentation, not the fence.
  */
-export function ownerGate({ auth, response }: Pick<PageProps, "auth" | "response">): React.ReactNode | null {
+export function ownerGate({ auth, response }: Pick<PageProps, "auth" | "response">): ReactNode | null {
   if (!auth.user_id || auth.user_id.startsWith("guest_")) {
     response.redirect("/login");
     return <></>;
   }
   if (!auth.is_admin) {
     return (
-      <main className="flex min-h-[100dvh] items-center justify-center px-4">
+      <main className="flex min-h-dvh items-center justify-center px-4">
         <div className="max-w-[420px] text-center">
           <h1 className="text-[22px] font-semibold tracking-[-0.02em]">This dashboard belongs to its owner</h1>
           <p className="mt-2 text-[14px] leading-relaxed text-muted-foreground">
