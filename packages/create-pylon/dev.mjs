@@ -73,7 +73,8 @@ function substitute(text) {
     .replaceAll("__APP_NAME_KEBAB__", APP)
     .replaceAll("__APP_NAME_SNAKE__", APP.replaceAll("-", "_"))
     .replaceAll("__PYLON_VERSION__", PKG_VERSION)
-    .replaceAll("__RUN_DEV__", "pylon dev");
+    .replaceAll("__RUN_DEV__", "pylon dev")
+    .replaceAll("__OWNER_EMAIL__", process.env.PYLON_OWNER_EMAIL ?? "owner@example.com");
 }
 
 const TEXT_EXT = new Set([
@@ -96,8 +97,13 @@ const TEXT_EXT = new Set([
 // fails with `document is not defined` — a spurious failure the real
 // `create-pylon` scaffold never has. Keep this rename set in sync with
 // bin/create-pylon.js.
-function syncFile(rel) {
-  const from = join(srcDir, rel);
+// The shared shadcn kit (templates/_ui) is copied over every frontend
+// template, the same as create-pylon does.
+const uiDir = join(TEMPLATES, "_ui");
+const hasFrontend = existsSync(join(srcDir, "app"));
+
+function syncFile(rel, baseDir = srcDir) {
+  const from = join(baseDir, rel);
   if (!existsSync(from) || statSync(from).isDirectory()) return;
   const destRel =
     rel === "gitignore"
@@ -118,14 +124,15 @@ function syncFile(rel) {
 // Initial full copy: walk every template file through syncFile (which applies
 // substitution + the gitignore rename). Empty dirs are irrelevant.
 function fullSync() {
-  walk(srcDir);
+  walk(srcDir, srcDir);
+  if (hasFrontend) walk(uiDir, uiDir);
 }
-function walk(dir) {
+function walk(dir, baseDir) {
   for (const name of readdirSync(dir)) {
     if (name === "node_modules" || name === ".pylon") continue;
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full);
-    else syncFile(relative(srcDir, full));
+    if (statSync(full).isDirectory()) walk(full, baseDir);
+    else syncFile(relative(baseDir, full), baseDir);
   }
 }
 
@@ -159,6 +166,8 @@ const watcher = watch(srcDir, { recursive: true }, (_event, filename) => {
     for (const rel of pending) {
       try {
         syncFile(rel);
+        // A template file never replaces a kit file.
+        if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
         console.log(`[tpl-dev] synced ${rel}`);
       } catch {
         /* file may have been removed mid-write; ignore */

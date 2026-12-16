@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = resolve(HERE, "..", "bin", "create-pylon.js");
 
-function runScaffold({ name, template, cwd, templatesDir, platforms }) {
+function runScaffold({ name, template, cwd, templatesDir, platforms, ownerEmail }) {
 	// Pass EVERY flag the scaffolder would otherwise prompt for (name positional,
 	// --template, --bun for the package manager) so the run is fully
 	// non-interactive; --skip-install keeps it offline. input:"" is a belt-and-
@@ -45,6 +45,7 @@ function runScaffold({ name, template, cwd, templatesDir, platforms }) {
 			"--bun",
 			"--skip-install",
 			...(platforms ? ["--platforms", platforms] : []),
+			...(ownerEmail ? ["--owner-email", ownerEmail] : []),
 		],
 		{ cwd, env, encoding: "utf8", input: "" },
 	);
@@ -831,35 +832,124 @@ test("the tinted-chip check catches the patterns it is for", () => {
 	}
 });
 
-// Every template with a frontend ships the same UI base: primitives built on
-// ui-sdk, the `/internal/design` and `/internal/components` reference pages,
-// and the agent rules that tell an agent to reuse and compose components.
+// Every template with a frontend ships the same UI base: the shadcn kit on
+// ui-sdk from `templates/_ui`, copied in at scaffold time, the
+// `/internal/design` and `/internal/components` reference pages, and screens
+// built from kit components. These tests check the scaffolded tree.
 const TEMPLATES_DIR = resolve(HERE, "..", "templates");
+const KIT_DIR = join(TEMPLATES_DIR, "_ui");
 const FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR).filter(
 	(name) =>
 		existsSync(join(TEMPLATES_DIR, name, "app.ts")) &&
 		existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
 );
 
+/** Every file under `dir`, as paths relative to it. */
+function filesUnder(dir, base = dir) {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) return entry.name === "node_modules" ? [] : filesUnder(path, base);
+		return [path.slice(base.length + 1)];
+	});
+}
+
+const KIT_UI = filesUnder(join(KIT_DIR, "components", "ui"));
+
 test("there are frontend templates to check", () => {
 	assert.ok(FRONTEND_TEMPLATES.length >= 20, `found ${FRONTEND_TEMPLATES.length}`);
+	assert.ok(KIT_UI.length >= 50, `the kit has ${KIT_UI.length} components`);
 });
 
-for (const name of FRONTEND_TEMPLATES) {
-	const root = join(TEMPLATES_DIR, name);
-	const read = (...parts) => readFileSync(join(root, ...parts), "utf8");
+test("templates do not keep their own copy of the kit", () => {
+	const own = FRONTEND_TEMPLATES.filter(
+		(name) =>
+			existsSync(join(TEMPLATES_DIR, name, "components", "ui")) ||
+			existsSync(join(TEMPLATES_DIR, name, "components.json")),
+	);
+	assert.deepEqual(own, [], "edit templates/_ui instead");
+});
 
-	test(`${name}: depends on ui-sdk and on no other component library`, () => {
+test("the kit is not copied into a template with no web frontend", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "create-pylon-kit-"));
+	const res = runScaffold({ name: "app", template: "mobile", cwd });
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(!existsSync(join(cwd, "app", "components.json")));
+});
+
+const SCAFFOLD_ROOT = mkdtempSync(join(tmpdir(), "create-pylon-ui-"));
+
+for (const name of FRONTEND_TEMPLATES) {
+	const root = join(SCAFFOLD_ROOT, name);
+	const read = (...parts) => readFileSync(join(root, ...parts), "utf8");
+	const sources = () => {
+		assert.ok(existsSync(join(root, "package.json")), "the scaffold step did not run");
+		return filesUnder(root).filter((file) => /\.(tsx?|css)$/.test(file) && !file.startsWith("components/ui/"));
+	};
+
+	test(`${name}: scaffolds`, () => {
+		const res = runScaffold({
+			name,
+			template: name,
+			cwd: SCAFFOLD_ROOT,
+			ownerEmail: "owner@team.test",
+		});
+		assert.equal(res.status, 0, res.stderr);
+	});
+
+	test(`${name}: has the kit, unchanged, and its dependencies`, () => {
+		for (const file of KIT_UI) {
+			assert.equal(
+				read("components", "ui", file),
+				readFileSync(join(KIT_DIR, "components", "ui", file), "utf8"),
+				`components/ui/${file} differs from the kit`,
+			);
+		}
+		const config = JSON.parse(read("components.json"));
+		assert.equal(config.style, "ui-sdk-nova");
 		const pkg = JSON.parse(read("package.json"));
 		const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-		assert.ok(deps["@ui-sdk/react"], "missing @ui-sdk/react");
-		assert.ok(deps["@ui-sdk/core"], "missing @ui-sdk/core");
+		for (const dep of ["@ui-sdk/react", "@ui-sdk/core", "cn", "class-variance-authority", "lucide-react", "recharts", "tw-animate-css", "shadcn"]) {
+			assert.ok(deps[dep], `missing ${dep}`);
+		}
 		const other = Object.keys(deps).filter(
-			(dep) => dep === "radix-ui" || dep.startsWith("@radix-ui/"),
+			(dep) =>
+				dep === "radix-ui" ||
+				dep.startsWith("@radix-ui/") ||
+				dep.startsWith("@base-ui") ||
+				dep === "clsx" ||
+				dep === "tailwind-merge",
 		);
-		assert.deepEqual(other, []);
-		assert.ok(!existsSync(join(root, "components.json")), "components.json is shadcn config");
-		assert.match(read("app", "globals.css"), /@layer ui-sdk;[\s\S]*@import "tailwindcss"/);
+		assert.deepEqual(other, [], "the kit covers these");
+		assert.equal(JSON.parse(read("tsconfig.json")).compilerOptions.jsx, "react-jsx");
+		const css = read("app", "globals.css");
+		assert.match(
+			css,
+			/@layer ui-sdk;[\s\S]*@import "tailwindcss";[\s\S]*@import "tw-animate-css";[\s\S]*@import "shadcn\/tailwind.css";/,
+		);
+		for (const token of ["sidebar", "sidebar-accent", "chart-1", "chart-5"]) {
+			assert.match(css, new RegExp(`--color-${token}:`), `globals.css maps no --color-${token}`);
+		}
+	});
+
+	test(`${name}: screens use the kit, not ui-sdk or native controls`, () => {
+		const problems = [];
+		for (const file of sources()) {
+			const src = read(file);
+			if (/from "@ui-sdk\//.test(src)) problems.push(`${file}: imports ui-sdk; use components/ui`);
+			if (/\bwindow\.confirm\(|\bconfirm\(/.test(src)) problems.push(`${file}: confirm(); use AlertDialog`);
+			if (/\b(alert|prompt)\(["'`]/.test(src)) problems.push(`${file}: alert()/prompt()`);
+			if (/<select[\s>]/.test(src)) problems.push(`${file}: <select>; use Select or NativeSelect`);
+			if (/<(button|input|textarea)[\s>]/.test(src) && !file.startsWith("app/internal/"))
+				problems.push(`${file}: raw <button>/<input>/<textarea>; use Button, Input, Textarea`);
+		}
+		assert.deepEqual(problems, []);
+	});
+
+	test(`${name}: no placeholder is left`, () => {
+		assert.ok(existsSync(join(root, "package.json")), "the scaffold step did not run");
+		const left = filesUnder(root).filter((file) => /__[A-Z_]+__/.test(read(file)));
+		assert.deepEqual(left, []);
 	});
 
 	test(`${name}: ships the internal design and components pages`, () => {
@@ -867,27 +957,28 @@ for (const name of FRONTEND_TEMPLATES) {
 			["app", "internal", "layout.tsx"],
 			["app", "internal", "sections.ts"],
 			["app", "internal", "design", "page.tsx"],
+			["app", "internal", "design", "sections.ts"],
 			["app", "internal", "components", "page.tsx"],
 		]) {
 			assert.ok(existsSync(join(root, ...file)), `missing ${file.join("/")}`);
 		}
-		// The layout is a sidebar with a link to each page.
 		const layout = read("app", "internal", "layout.tsx");
-		assert.match(layout, /<aside/);
-		assert.match(layout, /href="\/internal\/design"/);
-		assert.match(layout, /href="\/internal\/components"/);
+		assert.match(layout, /<Sidebar\b/);
+		assert.match(layout, /\/internal\/design/);
+		assert.match(layout, /\/internal\/components/);
 		assert.match(read("app", "robots.ts"), /"\/internal\/"|disallow: "\/"/);
 	});
 
 	test(`${name}: the gallery shows every component in components/ui`, () => {
-		const gallery = read("app", "internal", "components", "page.tsx");
+		const galleryDir = join(root, "app", "internal", "components");
+		const gallery = filesUnder(galleryDir)
+			.map((file) => readFileSync(join(galleryDir, file), "utf8"))
+			.join("\n");
 		const sections = read("app", "internal", "sections.ts");
-		const missing = readdirSync(join(root, "components", "ui"))
-			.filter((file) => file.endsWith(".tsx"))
+		const missing = KIT_UI.filter((file) => file.endsWith(".tsx"))
 			.map((file) => file.replace(/\.tsx$/, ""))
 			.filter((component) => !gallery.includes(`"@/components/ui/${component}"`));
 		assert.deepEqual(missing, [], "components with no Showcase");
-		// Each Showcase id has a sidebar entry.
 		for (const [, id] of gallery.matchAll(/<Showcase\s+id="([^"]+)"/g)) {
 			assert.ok(sections.includes(`id: "${id}"`), `sections.ts has no entry for "${id}"`);
 		}
@@ -902,8 +993,6 @@ for (const name of FRONTEND_TEMPLATES) {
 			.filter((token) => !page.includes(`"bg-${token}"`));
 		assert.deepEqual([...new Set(missing)], []);
 	});
-
-
 }
 
 test("generated iOS consumer sends upload credentials only to the API origin", { skip: process.platform !== "darwin" }, () => {

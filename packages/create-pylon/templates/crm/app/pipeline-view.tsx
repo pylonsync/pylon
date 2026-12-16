@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { callFn, useRouter } from "@pylonsync/react";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Kbd } from "@/components/kbd";
+import { Kbd } from "@/components/ui/kbd";
+import { toast } from "@/components/ui/toast";
 import { PageHeader } from "@/components/page-header";
 import { MetricsBar } from "@/components/metrics-bar";
 import { PipelineBoard } from "@/components/pipeline-board";
@@ -49,7 +50,7 @@ export function PipelineView({
             <Button size="sm" onClick={() => setDialogOpen(true)} title="New deal (c)">
               <Plus />
               New deal
-              <Kbd className="ml-0.5 hidden border-primary-foreground/25 bg-primary-foreground/10 text-primary-foreground/75 md:inline-flex">
+              <Kbd className="ml-0.5 hidden bg-primary-foreground/15 text-primary-foreground/80 md:inline-flex">
                 C
               </Kbd>
             </Button>
@@ -90,6 +91,7 @@ export function PipelineView({
                   ? { closeDate: new Date(draft.closeDate).toISOString() }
                   : {}),
               });
+              toast("Deal created", { description: draft.title });
             }}
           />
         </>

@@ -36,6 +36,7 @@ import {
 	writeFileSync,
 	renameSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -175,30 +176,40 @@ const TEMPLATE_REGISTRY = {
 			"Sales CRM — companies, contacts, and deals on a LIVE pipeline board: drag a deal and it moves on every teammate's board instantly. ⌘K search, activity timeline, weighted forecast, dense keyboard-first UI. Seeds a demo pipeline on first sign-in. One SSR app.",
 		platforms: [],
 		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
 	},
 	helpdesk: {
 		blurb:
 			"Support inbox — tickets triaged by priority and SLA, a LIVE queue that reorders as breaches approach, shared threads with internal notes, and assignment that lands on every agent's screen at once. ⌘K search. Seeds a demo queue on first sign-in. One SSR app.",
 		platforms: [],
 		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
 	},
 	invoices: {
 		blurb:
 			"Invoicing — clients, line items, and payments, with totals and ageing DERIVED rather than stored (integer cents throughout). Recording a payment flips the balance and status on every open tab. ⌘K search. Seeds a demo book, including an overdue and a part-paid invoice. One SSR app.",
 		platforms: [],
 		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
 	},
 	inventory: {
 		blurb:
 			"Stock control — products plus an APPEND-ONLY movement ledger; on-hand is the sum of the ledger, never a mutable counter, so concurrent receipts can't lose units and every level is explainable. Reorder flags, valuation at cost, live across tabs. Seeds a demo shelf. One SSR app.",
 		platforms: [],
 		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
 	},
 	projects: {
 		blurb:
 			"Client project delivery — a LIVE task board (drag and it moves on every teammate's board), plus time logged as an APPEND-ONLY ledger so concurrent entries can't be lost and every billed hour traces to who logged it. Budget tracking, billable rollups. Seeds two demo projects. One SSR app.",
 		platforms: [],
 		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
 	},
 	"ai-chat": {
 		blurb:
@@ -254,12 +265,14 @@ const resolveTemplate = (name) =>
 const args = argv.slice(2);
 
 // Flags that take a value. `--flag value` and `--flag=value` are both accepted.
-const VALUE_FLAGS = ["--template", "--platforms"];
+const VALUE_FLAGS = ["--template", "--platforms", "--owner-email"];
 
 const flags = {
 	pm: pickValue(args, "--bun", "--pnpm", "--yarn", "--npm")?.replace(/^--/, ""),
 	template: takeValue(args, "--template"),
 	platforms: takeValue(args, "--platforms"),
+	// The email that may sign up to an invite-only template (teamOnly).
+	ownerEmail: takeValue(args, "--owner-email") ?? process.env.PYLON_OWNER_EMAIL,
 	skipInstall: args.includes("--skip-install"),
 	// --skill: install the Pylon skill and the design skills into the new
 	// project. Off by default.
@@ -380,6 +393,9 @@ ${tmplLines.join("\n")}
   --platforms <list>     comma list: ${PLATFORMS_AVAILABLE.join(",")}
                          native apps for the mobile and consumer templates; every other
                          template is a single full-stack app and ignores it
+  --owner-email <email>  for crm, helpdesk, invoices, inventory and projects: the email
+                         that may sign up first. Teammates join by invite. Default: asks,
+                         suggesting \`git config user.email\`
   --bun|--pnpm|--yarn|--npm
   --skip-install         scaffold only, don't run install
   --skill                add the Pylon skill and the design skills (break-ui, fix-layout-shift,
@@ -507,6 +523,28 @@ if (!flags.pm) {
 		flags.pm = def;
 	}
 }
+// Invite-only templates need one email that may sign up, or nobody can.
+const OWNER_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+if (templateEntry?.teamOnly && !flags.ownerEmail) {
+	const suggested = gitUserEmail();
+	if (isInteractive) {
+		const ans = (
+			await ask(
+				`Your email (it can sign up; invite teammates in the app)${suggested ? ` [${suggested}]` : ""}: `,
+			)
+		).trim();
+		flags.ownerEmail = ans || suggested;
+	} else {
+		flags.ownerEmail = suggested;
+	}
+}
+if (flags.ownerEmail) {
+	flags.ownerEmail = flags.ownerEmail.trim().toLowerCase();
+	if (!OWNER_EMAIL_RE.test(flags.ownerEmail)) {
+		console.error(`\nError: --owner-email "${flags.ownerEmail}" is not an email address.\n`);
+		exit(1);
+	}
+}
 rl.close();
 
 // Unified templates own no platforms — they ARE the whole app. For
@@ -596,6 +634,9 @@ const SUBS = {
 	__PYLON_VERSION__: PYLON_VERSION,
 	__WORKSPACE_DEP__: workspaceDepSpec,
 	__RUN_DEV__: flags.pm === "npm" ? "npm run dev" : `${flags.pm} run dev`,
+	// Empty when no email is known: the app then stops at codegen and says
+	// to add one to lib/team.ts.
+	__OWNER_EMAIL__: flags.ownerEmail ?? "",
 };
 
 // Filenames that contain placeholders get renamed AFTER copy. Keeps
@@ -689,6 +730,9 @@ if (isUnified) {
 	// `pylon dev` (frontend + API, one port). The template ships its own
 	// package.json — no monorepo root, no turbo, no workspaces.
 	mustCopy(flags.template);
+	// Every template with a web frontend gets the same shadcn component kit
+	// (ui-sdk base): components/ui, hooks, lib/utils.ts and components.json.
+	if (existsSync(join(TEMPLATES, flags.template, "app"))) mustCopy("_ui");
 } else {
 	mustCopy("_root");
 	mustCopy(`backend/${flags.template}`);
@@ -1042,6 +1086,19 @@ ${skillLine}${agentsLine}Docs: https://docs.pylonsync.com
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** `git config user.email`, or undefined. */
+function gitUserEmail() {
+	try {
+		const out = execFileSync("git", ["config", "user.email"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return OWNER_EMAIL_RE.test(out) ? out.toLowerCase() : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 function detectPackageManager() {
 	const ua = process.env.npm_config_user_agent ?? "";

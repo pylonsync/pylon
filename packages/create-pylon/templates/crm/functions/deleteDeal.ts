@@ -1,0 +1,28 @@
+import { mutation, v } from "@pylonsync/functions";
+
+const BATCH = 200;
+
+/**
+ * Delete a deal and every activity logged on it, in one transaction.
+ *
+ * The activity rows point at the deal by id, so deleting the deal alone would
+ * leave them behind with a dangling `dealId`.
+ */
+export default mutation<{ dealId: string }, { ok: true; activities: number }>({
+  auth: "user",
+  args: { dealId: v.id("Deal") },
+  async handler(ctx, args) {
+    const deal = await ctx.db.get("Deal", args.dealId);
+    if (!deal) throw ctx.error("NOT_FOUND", "Deal not found.");
+
+    let activities = 0;
+    for (;;) {
+      const rows = await ctx.db.query("Activity", { dealId: args.dealId, $limit: BATCH });
+      for (const row of rows) await ctx.db.delete("Activity", String(row.id));
+      activities += rows.length;
+      if (rows.length < BATCH) break;
+    }
+    await ctx.db.delete("Deal", args.dealId);
+    return { ok: true, activities } as const;
+  },
+});

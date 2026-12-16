@@ -51,6 +51,13 @@ export interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  createdAt?: string | null;
+}
+export interface InviteRow {
+  id: string;
+  email: string;
+  invitedBy?: string | null;
+  createdAt?: string | null;
 }
 
 export interface WorkspaceData {
@@ -58,6 +65,11 @@ export interface WorkspaceData {
   contacts: ContactRow[];
   deals: DealRow[];
   activities: ActivityRow[];
+  /** Everyone with an account, and the emails invited to make one. */
+  users: UserRow[];
+  invites: InviteRow[];
+  /** The signed-in member's id. */
+  userId: string | null;
   companyName: (id: string | null | undefined) => string | null;
   ownerName: (id: string | null | undefined) => string | null;
   /**
@@ -98,6 +110,7 @@ export function Workspace({
   const { data: deals } = db.useQuery<DealRow>("Deal");
   const { data: activities } = db.useQuery<ActivityRow>("Activity");
   const { data: users } = db.useQuery<UserRow>("User");
+  const { data: invites } = db.useQuery<InviteRow>("Invite");
 
   // Whoever is signed in, named from the synced User row rather than an
   // SSR prop — see the note on useAuth above.
@@ -187,6 +200,7 @@ export function Workspace({
     "/": dealList.filter(isOpen).length,
     "/companies": companyList.length,
     "/contacts": contactList.length,
+    "/team": (users ?? []).length,
   };
 
   const data: WorkspaceData = {
@@ -194,6 +208,9 @@ export function Workspace({
     contacts: contactList,
     deals: dealList,
     activities: activities ?? [],
+    users: users ?? [],
+    invites: invites ?? [],
+    userId: userId ?? null,
     companyName: (id) => byId.companyById.get(id ?? "")?.name ?? null,
     ownerName: (id) => {
       const user = byId.userById.get(id ?? "");
@@ -233,6 +250,11 @@ export function Workspace({
             id: "go-contacts",
             label: "Go to Contacts",
             run: () => router.push("/contacts"),
+          },
+          {
+            id: "go-team",
+            label: "Invite a teammate",
+            run: () => router.push("/team"),
           },
         ]}
         placeholder="Search deals, companies, contacts…"

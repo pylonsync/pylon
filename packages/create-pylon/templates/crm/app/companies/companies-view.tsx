@@ -4,11 +4,12 @@ import React, { useState } from "react";
 import { db } from "@pylonsync/react";
 import { Building2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { PageHeader } from "@/components/page-header";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
 import { RecordDialog } from "@/components/record-dialog";
-import { Avatar } from "@/components/avatar";
+import { PersonAvatar } from "@/components/person-avatar";
 import { isOpen, money, relativeTime } from "@/lib/pipeline";
 import { RequireAuth } from "@/components/require-auth";
 import { Workspace, type CompanyRow, type DealRow } from "../workspace";
@@ -34,7 +35,7 @@ export function CompaniesView() {
             className: "w-[46%] md:w-[26%]",
             cell: (row) => (
               <span className="flex min-w-0 items-center gap-2.5">
-                <Avatar name={row.name} shape="square" />
+                <PersonAvatar name={row.name} shape="square" />
                 <span className="min-w-0">
                   <span className="block truncate font-medium">{row.name}</span>
                   <span className="block truncate text-[12px] text-muted-foreground md:hidden">
@@ -139,6 +140,7 @@ export function CompaniesView() {
                 // because there's nothing to validate beyond the field types
                 // and nothing to stamp that the policy doesn't already gate.
                 await db.insert("Company", values);
+                toast("Company created", { description: values.name });
               }}
             />
           </>
