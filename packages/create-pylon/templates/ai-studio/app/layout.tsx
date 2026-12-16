@@ -1,11 +1,11 @@
-import React from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { siteConfig } from "@/lib/site.config";
 
 // The root layout is only the document shell: <html>, <head>, <body>, and the
 // theme variables. The app shell (top bar) lives in the `(studio)` route-group
 // layout, so /login — outside the group — renders bare with its own chrome.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
 }
 
 export default function RootLayout({ children }: LayoutProps) {
@@ -19,7 +19,7 @@ export default function RootLayout({ children }: LayoutProps) {
           "--brand": colors.brand,
           "--brand-soft": colors.brandSoft,
           "--paper": colors.paper,
-        } as React.CSSProperties
+        } as CSSProperties
       }
     >
       <head>

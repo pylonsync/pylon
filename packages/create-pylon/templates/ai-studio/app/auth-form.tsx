@@ -1,12 +1,16 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState, type FormEvent } from "react";
 import {
   passwordLogin,
   passwordRegister,
   persistSession,
   ApiError,
 } from "@pylonsync/client";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 
 // The email/password form — one form, two modes. It calls the built-in auth API
 // directly (`passwordLogin` / `passwordRegister` POST to `/api/auth/password/*`),
@@ -24,7 +28,7 @@ export function AuthForm() {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  async function onSubmit(e: React.FormEvent) {
+  async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setPending(true);
@@ -44,57 +48,57 @@ export function AuthForm() {
 
   return (
     <div className="space-y-5">
-      <form onSubmit={onSubmit} className="space-y-4">
-        <label className="block">
-          <span className="mb-1.5 block text-[13px] font-medium text-zinc-700">Email</span>
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-            autoComplete="email"
-            placeholder="you@yourbusiness.com"
-            className="h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-brand focus:ring-2 focus:ring-brand/20"
-          />
-        </label>
-        <label className="block">
-          <span className="mb-1.5 block text-[13px] font-medium text-zinc-700">Password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            autoComplete={mode === "login" ? "current-password" : "new-password"}
-            placeholder={mode === "login" ? "Your password" : "At least 10 characters"}
-            className="h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-brand focus:ring-2 focus:ring-brand/20"
-          />
-        </label>
-        {error ? (
-          <p className="rounded-lg border border-red-200 bg-white px-3 py-2 text-[13px] leading-snug text-red-700">
-            {error}
-          </p>
-        ) : null}
-        <button
-          type="submit"
-          disabled={pending}
-          className="inline-flex h-10 w-full items-center justify-center rounded-lg bg-zinc-900 text-sm font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-60"
-        >
-          {pending ? "…" : mode === "login" ? "Sign in" : "Create account"}
-        </button>
+      <form onSubmit={onSubmit}>
+        <FieldGroup className="gap-4">
+          <Field>
+            <FieldLabel htmlFor="email">Email</FieldLabel>
+            <Input
+              id="email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+              autoComplete="email"
+              placeholder="you@example.com"
+            />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="password">Password</FieldLabel>
+            <Input
+              id="password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              placeholder={mode === "login" ? "Your password" : "At least 10 characters"}
+            />
+          </Field>
+          {error ? (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          ) : null}
+          <Button type="submit" size="lg" disabled={pending} className="w-full">
+            {pending ? "Signing in…" : mode === "login" ? "Sign in" : "Create account"}
+          </Button>
+        </FieldGroup>
       </form>
 
-      <p className="text-center text-[13px] text-zinc-500">
-        {mode === "login" ? "First time here?" : "Already have an account?"}{" "}
-        <button
-          type="button"
+      <p className="text-center text-[13.5px] text-muted-foreground">
+        {mode === "login" ? "New here?" : "Already have an account?"}{" "}
+        <Button
+          variant="link"
+          className="h-auto p-0 text-[13.5px]"
+          // A switch during a request would apply its answer to the other mode.
+          disabled={pending}
           onClick={() => {
             setMode(mode === "login" ? "register" : "login");
             setError(null);
           }}
-          className="font-medium text-zinc-900 underline underline-offset-2"
         >
           {mode === "login" ? "Create an account" : "Sign in"}
-        </button>
+        </Button>
       </p>
     </div>
   );
@@ -108,13 +112,13 @@ function messageFor(err: unknown): string {
       case "INVALID_CREDENTIALS":
         return "Wrong email or password.";
       case "USER_EXISTS":
-        return "That email is already registered — sign in instead.";
+        return "That email is already registered. Sign in instead.";
       case "WEAK_PASSWORD":
-        return "Pick a longer password — at least 10 characters.";
+        return "Use at least 10 characters.";
       case "PWNED_PASSWORD":
         return "That password has appeared in a known data breach. Choose a different one.";
       case "RATE_LIMITED":
-        return "Too many attempts — try again in a minute.";
+        return "Too many attempts. Try again in a minute.";
       default:
         return err.message;
     }

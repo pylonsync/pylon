@@ -1,10 +1,11 @@
-import React from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { BrandMark } from "@/components/studio/brand-mark";
 import { AuthForm } from "../auth-form";
 import { siteConfig } from "@/lib/site.config";
 
 export const metadata: Metadata = {
-  title: `Sign in — ${siteConfig.brand.name}`,
+  title: `Sign in to ${siteConfig.brand.name}`,
   robots: "noindex",
 };
 
@@ -18,23 +19,19 @@ export default function LoginPage({ auth, response }: PageProps) {
   if (auth.user_id && !auth.user_id.startsWith("guest_")) response.redirect("/");
   const { brand } = siteConfig;
   return (
-    <div className="flex min-h-screen items-center justify-center bg-white px-6 py-12">
-      <div className="w-full max-w-[400px] rounded-2xl border border-zinc-200/70 p-8">
-        <Link href="/" className="inline-flex">
-          <span className="flex size-9 items-center justify-center rounded-xl bg-zinc-900 text-base font-bold text-white">
-            {brand.letter}
-          </span>
-        </Link>
-        <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-zinc-900">
-          Sign in to {brand.name}
-        </h1>
-        <p className="mt-1 text-[13px] text-zinc-500">
-          Create an account or sign in to start generating.
-        </p>
-        <div className="mt-6">
+    <main className="flex min-h-dvh items-center justify-center bg-paper px-4 py-12">
+      <Card className="w-full max-w-[400px] gap-6 rounded-2xl py-7 shadow-sm">
+        <CardHeader className="px-7">
+          <Link href="/" className="inline-flex w-max" aria-label={`${brand.name} home`}>
+            <BrandMark className="size-9 rounded-xl text-base" />
+          </Link>
+          <CardTitle className="mt-4 text-[22px] font-semibold tracking-tight">Sign in to {brand.name}</CardTitle>
+          <CardDescription className="text-[13px]">Create an account or sign in to start generating.</CardDescription>
+        </CardHeader>
+        <CardContent className="px-7">
           <AuthForm />
-        </div>
-      </div>
-    </div>
+        </CardContent>
+      </Card>
+    </main>
   );
 }

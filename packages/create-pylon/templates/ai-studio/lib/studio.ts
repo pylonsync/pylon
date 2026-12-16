@@ -50,3 +50,21 @@ export function placeholderImage(prompt: string): string {
 </svg>`;
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
+
+// "just now" / "5m ago" / "3h ago" / "2d ago" from an ISO timestamp.
+export function relativeTime(iso: string, now = Date.now()): string {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 45) return "just now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+/** Narrows a stored kind to a known one; anything else reads as an image. */
+export function knownKind(kind: string): GenerationKind {
+  return kind === "audio" || kind === "video" ? kind : "image";
+}
