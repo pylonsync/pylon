@@ -2,7 +2,7 @@
 import React from "react";
 
 import { type ReactNode, useMemo } from "react";
-import { db, type Row } from "@pylonsync/react";
+import { db, type OrderSpec, type Row } from "@pylonsync/react";
 import { cn } from "../lib/cn";
 
 export interface EntityListColumn<T extends Row = Row> {
@@ -24,7 +24,7 @@ export interface EntityListProps<T extends Row = Row> {
 	/** Live filter clause passed straight to `db.useQuery`. */
 	where?: Record<string, unknown>;
 	/** Server-side ordering. */
-	orderBy?: Record<string, "asc" | "desc">;
+	orderBy?: OrderSpec;
 	/** Max rows. */
 	limit?: number;
 	/** Click handler — gets the row. */

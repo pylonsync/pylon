@@ -100,6 +100,17 @@ export const OUTBOX_CHANNEL = "$outbox";
 /** The store channel `syncProgress()` changes notify on. */
 export const SYNC_PROGRESS_CHANNEL = "$sync-progress";
 
+/** The direction of one sort field. */
+export type OrderDirection = "asc" | "desc";
+
+/**
+ * A query's `$order`: one field, `{ createdAt: "desc" }`, or several fields
+ * in priority order, `[{ startsAt: "asc" }, { id: "asc" }]`. The server
+ * rejects an object with more than one field (it does not keep an object's
+ * key order), so use the array form for two or more fields.
+ */
+export type OrderSpec = Record<string, OrderDirection> | Array<Record<string, OrderDirection>>;
+
 /** How far the current pull has got. See `SyncEngine.syncProgress()`. */
 export interface SyncProgress {
   /** A pull is running. */
@@ -6010,7 +6021,7 @@ export class SyncEngine {
   /** Load a page of data from an entity with cursor-based pagination. */
   async loadPage(
     entity: string,
-    options?: { limit?: number; offset?: number; order?: Record<string, "asc" | "desc"> }
+    options?: { limit?: number; offset?: number; order?: OrderSpec }
   ): Promise<{ data: Row[]; total: number; hasMore: boolean }> {
     const limit = options?.limit ?? 20;
     const offset = options?.offset ?? 0;
@@ -6041,7 +6052,7 @@ export class SyncEngine {
    * Create an infinite query that appends pages.
    * Returns an object with loadMore() and the current accumulated data.
    */
-  createInfiniteQuery(entity: string, options?: { pageSize?: number; order?: Record<string, "asc" | "desc"> }) {
+  createInfiniteQuery(entity: string, options?: { pageSize?: number; order?: OrderSpec }) {
     const pageSize = options?.pageSize ?? 20;
     let allRows: Row[] = [];
     let offset = 0;

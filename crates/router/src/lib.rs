@@ -2000,9 +2000,10 @@ pub(crate) fn handle_list(ctx: &RouterContext, entity: &str, url: &str) -> (u16,
             .unwrap_or("asc")
             .to_lowercase();
         let dir = if order == "desc" { "desc" } else { "asc" };
-        let mut order_obj = serde_json::Map::new();
-        order_obj.insert(sort_field.clone(), serde_json::Value::String(dir.into()));
-        filter.insert("$order".into(), serde_json::Value::Object(order_obj));
+        filter.insert(
+            "$order".into(),
+            serde_json::json!([{ sort_field.as_str(): dir }]),
+        );
     }
 
     // ---- Text search ------------------------------------------------
@@ -3511,10 +3512,10 @@ pub(crate) fn validate_public_filter(
     if let Some(fields) = filter.as_object() {
         for (field, value) in fields {
             if field == "$order" {
-                if let Some(order) = value.as_object() {
-                    for name in order.keys() {
-                        require_public_field(manifest, entity, name)?;
-                    }
+                let terms = pylon_kernel::query_order::parse_order(value)
+                    .map_err(|e| (400, json_error(e.code, &e.message)))?;
+                for term in &terms {
+                    require_public_field(manifest, entity, &term.field)?;
                 }
             } else if field == "$and" || field == "$or" {
                 if let Some(filters) = value.as_array() {

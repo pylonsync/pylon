@@ -2267,19 +2267,23 @@ pub mod live {
                         ));
                     }
                     "$order" => {
-                        if let Some(ord) = val.as_object() {
-                            let mut parts = Vec::new();
-                            for (col, dir) in ord {
-                                validate(col)?;
-                                let d = match dir.as_str().unwrap_or("asc") {
-                                    "desc" | "DESC" => "DESC",
-                                    _ => "ASC",
-                                };
-                                parts.push(format!("{} {d}", col_ref(col)));
+                        let terms = pylon_kernel::query_order::parse_order(val).map_err(|e| {
+                            StorageError {
+                                code: e.code.into(),
+                                message: e.message,
                             }
-                            if !parts.is_empty() {
-                                order_clause = format!(" ORDER BY {}", parts.join(", "));
-                            }
+                        })?;
+                        let mut parts = Vec::with_capacity(terms.len());
+                        for term in &terms {
+                            validate(&term.field)?;
+                            parts.push(format!(
+                                "{} {}",
+                                col_ref(&term.field),
+                                term.direction.sql()
+                            ));
+                        }
+                        if !parts.is_empty() {
+                            order_clause = format!(" ORDER BY {}", parts.join(", "));
                         }
                     }
                     "$limit" => {

@@ -14,6 +14,8 @@
 // `@pylonsync/functions` (`ssr-runtime.ts`); these mirror it. Keep them in
 // sync when the runtime props change.
 
+import type { QueryFilter } from "./hooks";
+
 /**
  * The resolved Pylon auth context for the request that rendered the page.
  * Safe to read in the component body — it is serialized into the hydration
@@ -124,10 +126,11 @@ export interface ServerData {
     field: string,
     value: string,
   ): Promise<T | null>;
-  /** Query with filters ($gt, $lt, $in, $like, $order, $limit, …). */
+  /** Query with filters ($gt, $lt, $in, $like, $order, $limit, …).
+   *  `$order` takes one field or an array of one-field objects. */
   query<T = Record<string, unknown>>(
     entity: string,
-    filter: Record<string, unknown>,
+    filter: QueryFilter,
   ): Promise<T[]>;
   /** Execute a graph query with nested relation includes. */
   queryGraph<T = Record<string, unknown>>(

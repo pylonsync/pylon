@@ -92,6 +92,25 @@ ctx.crdt.snapshot/since/apply(entity, id, ...)  // edit a row's live CRDT docume
 ctx.agents.run(name, { input, as, context })  // run an agent() as a named user (see Agents)
 ```
 
+### Query filters
+
+`ctx.db.query` and `ctx.db.count` take a filter object. A field takes a value (equality) or operators: `$gt`, `$gte`, `$lt`, `$lte`, `$not`, `$in`, `$like`. Three keys control the result:
+
+- `$order` sorts the rows.
+- `$limit` sets the maximum number of rows.
+- `$offset` skips rows.
+
+`count` ignores `$order`, `$limit` and `$offset`.
+
+Give `$order` one field as an object. Give two or more fields as an array of one-field objects, highest priority first:
+
+```ts
+await ctx.db.query("Event", { $order: { createdAt: "desc" }, $limit: 20 });
+await ctx.db.query("Session", { roomId, $order: [{ startsAt: "asc" }, { id: "asc" }] });
+```
+
+An object with more than one field fails with `INVALID_ORDER`. The server does not keep the key order of an object, so `{ startsAt: "asc", id: "asc" }` cannot tell which field sorts first. A direction other than `"asc"` or `"desc"` also fails with `INVALID_ORDER`.
+
 ### Signed file URLs
 
 `GET /api/files/<id>` serves a private file only to its owner (or an unscoped admin). A file uploaded with `visibility: "public"` needs no signed URL. When your app's own rules say someone else should see it — an organizer reviewing a member's upload — mint a signed URL from a function that enforces those rules:

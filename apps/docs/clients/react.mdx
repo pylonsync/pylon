@@ -60,6 +60,16 @@ const { data } = db.useQuery<Todo>("Todo", {
 });
 ```
 
+`orderBy` takes one field as an object. To sort by two or more fields, give an array of one-field objects, highest priority first:
+
+```tsx
+const { data: slots } = db.useQuery<Slot>("Slot", {
+  orderBy: [{ startsAt: "asc" }, { id: "asc" }],
+});
+```
+
+An `orderBy` object with more than one field throws an error. The server does not keep the key order of an object, so the client rejects it too.
+
 `where` takes a value (equality) or operators: `$gt`, `$gte`, `$lt`, `$lte`, `$not`, `$in`, `$like`. The query runs on the local replica and gives the same rows as the server:
 
 - Numbers compare as numbers.

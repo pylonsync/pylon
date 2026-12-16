@@ -530,10 +530,18 @@ fn client_queries_cannot_probe_private_fields() {
     for filter in [
         json!({"secret":"hidden"}),
         json!({"$order":{"secret":"asc"}}),
+        json!({"$order":[{"name":"asc"},{"secret":"asc"}]}),
     ] {
         let (status, body) = app.call("POST", "/api/query/Note", filter);
         assert_eq!(status, 403, "{body}");
     }
+    let (status, body) = app.call(
+        "POST",
+        "/api/query/Note",
+        json!({"$order":{"name":"asc","secret":"asc"}}),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("INVALID_ORDER"), "{body}");
     for path in [
         "/api/lookup/Note/secret/hidden",
         "/api/entities/Note?sort=secret",

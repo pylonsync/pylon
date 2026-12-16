@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { SyncEngine } from "@pylonsync/sync";
 import { useQuery, useQueryOne, useQueryRaw, useQueryOneRaw } from "./hooks";
+import type { OrderSpec } from "./queryFilter";
 
 afterEach(cleanup);
 
@@ -419,4 +420,26 @@ test("useQueryOne_tracks_single_row_without_stringify", () => {
     subscribeSpy.mockRestore();
     subscribeGlobalSpy.mockRestore();
   }
+});
+
+test("orderBy sorts by its array elements in order, and a multi-field object throws", () => {
+  const engine = new SyncEngine({ baseUrl: "http://test.invalid", multiTab: false, persist: false });
+  engine.store.optimisticInsertWithId("Slot", "a", { name: "a", startsAt: "2026-01-02" });
+  engine.store.optimisticInsertWithId("Slot", "b", { name: "b", startsAt: "2026-01-01" });
+  engine.store.optimisticInsertWithId("Slot", "c", { name: "c", startsAt: "2026-01-01" });
+  engine.store.optimisticInsertWithId("Slot", "d", { name: "a", startsAt: "2026-01-03" });
+  function OrderProbe({ orderBy }: { orderBy: OrderSpec }) {
+    const query = useQuery<{ id: string }>(engine, "Slot", { orderBy, limit: 3 });
+    return <div data-testid="ordered">{query.data.map((row) => row.id).join(",")}</div>;
+  }
+  const view = render(<OrderProbe orderBy={[{ startsAt: "asc" }, { name: "asc" }]} />);
+  expect(screen.getByTestId("ordered").textContent).toBe("b,c,a");
+  view.rerender(<OrderProbe orderBy={[{ name: "asc" }, { startsAt: "desc" }]} />);
+  expect(screen.getByTestId("ordered").textContent).toBe("d,a,b");
+  view.unmount();
+  const error = spyOn(console, "error").mockImplementation(() => {});
+  expect(() => render(<OrderProbe orderBy={{ startsAt: "asc", name: "asc" }} />)).toThrow(
+    "Use an array with one field per element",
+  );
+  error.mockRestore();
 });

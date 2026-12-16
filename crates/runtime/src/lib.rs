@@ -867,6 +867,29 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// The ` ORDER BY ...` clause for a filter's `$order`, or an empty string
+/// when it names no field. `col_ref` renders a validated column.
+fn order_by_clause(
+    order: &serde_json::Value,
+    entity: &ManifestEntity,
+    col_ref: impl Fn(&str) -> String,
+) -> Result<String, RuntimeError> {
+    let terms = pylon_kernel::query_order::parse_order(order).map_err(|e| RuntimeError {
+        code: e.code.into(),
+        message: e.message,
+    })?;
+    let mut parts = Vec::with_capacity(terms.len());
+    for term in &terms {
+        validate_column_name(&term.field, entity)?;
+        parts.push(format!("{} {}", col_ref(&term.field), term.direction.sql()));
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", parts.join(", "))
+    })
+}
+
 /// Validate that `name` is a known column on the given entity.
 /// Always allows "id" (the primary key). Returns an error listing valid
 /// columns when validation fails.
@@ -5745,20 +5768,7 @@ impl Runtime {
         for (key, val) in obj {
             match key.as_str() {
                 "$order" => {
-                    if let Some(o) = val.as_object() {
-                        let mut parts: Vec<String> = Vec::new();
-                        for (col, dir) in o {
-                            validate_column_name(col, ent)?;
-                            let d = match dir.as_str().unwrap_or("asc") {
-                                "desc" | "DESC" => "DESC",
-                                _ => "ASC",
-                            };
-                            parts.push(format!("{} {d}", quote_ident(col)));
-                        }
-                        if !parts.is_empty() {
-                            order_clause = format!(" ORDER BY {}", parts.join(", "));
-                        }
-                    }
+                    order_clause = order_by_clause(val, ent, quote_ident)?;
                 }
                 "$limit" => {
                     if let Some(n) = val.as_u64() {
@@ -7221,20 +7231,7 @@ fn build_filtered_sql_with_row_filter(
     for (key, val) in obj {
         match key.as_str() {
             "$order" => {
-                if let Some(order_obj) = val.as_object() {
-                    let mut parts: Vec<String> = Vec::new();
-                    for (col, dir) in order_obj {
-                        validate_column_name(col, ent)?;
-                        let d = match dir.as_str().unwrap_or("asc") {
-                            "desc" | "DESC" => "DESC",
-                            _ => "ASC",
-                        };
-                        parts.push(format!("{} {d}", col_ref(col)));
-                    }
-                    if !parts.is_empty() {
-                        order_clause = format!(" ORDER BY {}", parts.join(", "));
-                    }
-                }
+                order_clause = order_by_clause(val, ent, col_ref)?;
             }
             "$limit" => {
                 if let Some(n) = val.as_u64() {
@@ -10727,21 +10724,21 @@ mod tests {
     }
 
     #[test]
-    fn query_filtered_sanitizes_order_direction() {
+    fn query_filtered_rejects_an_unknown_order_direction() {
         let rt = Runtime::in_memory(test_manifest()).unwrap();
         rt.insert(
             "User",
             &serde_json::json!({"email": "a@b.com", "displayName": "A"}),
         )
         .unwrap();
-        // Even a malicious direction value should be normalized to ASC.
-        let rows = rt
+        let err = rt
             .query_filtered(
                 "User",
                 &serde_json::json!({"$order": {"email": "DROP TABLE User"}}),
             )
-            .unwrap();
-        assert_eq!(rows.len(), 1);
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ORDER");
+        assert_eq!(rt.list("User").unwrap().len(), 1);
     }
 
     #[test]

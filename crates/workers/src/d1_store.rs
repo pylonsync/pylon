@@ -314,19 +314,22 @@ impl<E: D1Executor> DataStore for D1DataStore<E> {
         for (k, v) in obj {
             match k.as_str() {
                 "$order" => {
-                    if let Some(o) = v.as_object() {
-                        let mut parts = Vec::new();
-                        for (col, dir) in o {
-                            self.validate_column(ent, col)?;
-                            let d = match dir.as_str().unwrap_or("asc") {
-                                "desc" | "DESC" => "DESC",
-                                _ => "ASC",
-                            };
-                            parts.push(format!("{} {d}", quote_ident(col)));
-                        }
-                        if !parts.is_empty() {
-                            order_clause = format!(" ORDER BY {}", parts.join(", "));
-                        }
+                    let terms =
+                        pylon_kernel::query_order::parse_order(v).map_err(|e| DataError {
+                            code: e.code.into(),
+                            message: e.message,
+                        })?;
+                    let mut parts = Vec::with_capacity(terms.len());
+                    for term in &terms {
+                        self.validate_column(ent, &term.field)?;
+                        parts.push(format!(
+                            "{} {}",
+                            quote_ident(&term.field),
+                            term.direction.sql()
+                        ));
+                    }
+                    if !parts.is_empty() {
+                        order_clause = format!(" ORDER BY {}", parts.join(", "));
                     }
                 }
                 "$limit" => {
@@ -629,5 +632,56 @@ mod tests {
             .insert("Lot", &serde_json::json!({"evil": "x"}))
             .unwrap_err();
         assert_eq!(err.code, "INVALID_COLUMN");
+    }
+
+    /// Records the SQL of every query.
+    struct RecordingExecutor {
+        sql: Mutex<Vec<String>>,
+    }
+
+    impl D1Executor for RecordingExecutor {
+        fn execute(&self, _sql: &str, _params: &[Value]) -> Result<u64, String> {
+            Ok(1)
+        }
+        fn query(&self, sql: &str, _params: &[Value]) -> Result<Vec<Value>, String> {
+            self.sql.lock().unwrap().push(sql.to_string());
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn d1_order_array_sorts_by_its_elements_in_order() {
+        let store = D1DataStore::new(
+            RecordingExecutor {
+                sql: Mutex::new(vec![]),
+            },
+            empty_manifest(),
+        );
+        store
+            .query_filtered(
+                "Lot",
+                &serde_json::json!({"$order": [{"title": "asc"}, {"id": "desc"}]}),
+            )
+            .unwrap();
+        let sql = store.executor.sql.lock().unwrap().pop().unwrap();
+        assert!(sql.contains(r#" ORDER BY "title" ASC, "id" DESC"#), "{sql}");
+    }
+
+    #[test]
+    fn d1_rejects_a_multi_field_order_object() {
+        let store = D1DataStore::new(
+            RecordingExecutor {
+                sql: Mutex::new(vec![]),
+            },
+            empty_manifest(),
+        );
+        let err = store
+            .query_filtered(
+                "Lot",
+                &serde_json::json!({"$order": {"title": "asc", "id": "desc"}}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ORDER");
+        assert!(store.executor.sql.lock().unwrap().is_empty());
     }
 }

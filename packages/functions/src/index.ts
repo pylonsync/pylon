@@ -131,4 +131,7 @@ export type {
   StoredFile,
   FileInfo,
   ReadFile,
+  OrderDirection,
+  OrderSpec,
+  QueryFilter,
 } from "./types";
