@@ -1,4 +1,3 @@
-import React from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
 import { ChatApp } from "../../chat-client";
 import { siteConfig } from "@/lib/site.config";

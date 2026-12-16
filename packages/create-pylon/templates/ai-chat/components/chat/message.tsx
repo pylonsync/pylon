@@ -1,10 +1,14 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { Check, Copy, RefreshCw, TriangleAlert } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { describeError, modelLabel } from "@/lib/chat";
+import { BrandMark } from "./brand-mark";
 import { Markdown } from "./markdown";
 import { ProviderSetup } from "./setup";
-import { AlertIcon, BrandMark, CheckIcon, CopyIcon, RefreshIcon } from "./icons";
 
 export function UserMessage({ content, pending }: { content: string; pending?: boolean }) {
   return (
@@ -100,13 +104,11 @@ function ThinkingDots() {
 function ErrorNote({ code }: { code?: string | null }) {
   const copy = describeError(code);
   return (
-    <div className="mt-2 flex gap-3 rounded-2xl border border-warn/20 bg-warn-soft px-4 py-3">
-      <AlertIcon size={18} className="mt-0.5 shrink-0 text-warn" />
-      <div>
-        <p className="text-[14px] font-medium text-ink">{copy.title}</p>
-        <p className="mt-0.5 text-[13.5px] leading-relaxed text-ink-2">{copy.body}</p>
-      </div>
-    </div>
+    <Alert className="mt-2 bg-warn-soft">
+      <TriangleAlert />
+      <AlertTitle>{copy.title}</AlertTitle>
+      <AlertDescription>{copy.body}</AlertDescription>
+    </Alert>
   );
 }
 
@@ -131,7 +133,7 @@ function MessageActions({
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      /* clipboard blocked */
+      toast("The reply was not copied", { description: "The browser blocked the clipboard. Select the text and copy it." });
     }
   }
 
@@ -141,12 +143,12 @@ function MessageActions({
     <div className="mt-2 flex h-8 items-center gap-0.5 text-ink-3">
       {content ? (
         <ActionButton label={copied ? "Copied" : "Copy"} onClick={copy}>
-          {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+          {copied ? <Check /> : <Copy />}
         </ActionButton>
       ) : null}
       {canRegenerate && onRegenerate ? (
         <ActionButton label={retry ? "Retry" : "Regenerate"} onClick={onRegenerate}>
-          <RefreshIcon size={16} />
+          <RefreshCw />
           {retry ? <span className="pr-1 text-[13px]">Retry</span> : null}
         </ActionButton>
       ) : null}
@@ -167,17 +169,18 @@ function ActionButton({
 }: {
   label: string;
   onClick: () => void;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="sm"
       onClick={onClick}
       aria-label={label}
       title={label}
-      className="press inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-lg px-1.5 transition-colors duration-200 hover:bg-hover hover:text-ink"
+      className="h-8 min-w-8 px-1.5 text-muted-foreground hover:text-foreground"
     >
       {children}
-    </button>
+    </Button>
   );
 }

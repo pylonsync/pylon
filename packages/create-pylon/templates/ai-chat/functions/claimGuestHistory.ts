@@ -2,6 +2,8 @@ import { mutation, v } from "@pylonsync/functions";
 import { hashClaimCode } from "../lib/claim";
 import { isGuestId } from "../lib/chat";
 
+const BATCH = 200;
+
 // Move a guest's conversations to the signed-in account. The code comes from
 // `prepareGuestClaim`, which only the guest session could call, so holding it
 // proves the caller was that guest. Each code works once.
@@ -23,17 +25,35 @@ export default mutation({
 
     // Reassigns rows owned by the guest id the claim proved. Owner fields are
     // readonly to clients; this server-side update is the one path that
-    // changes them.
-    const conversations = (await ctx.db.unsafe.query("Conversation", {
-      userId: claim.guestId,
-    })) as { id: string }[];
-    for (const c of conversations) {
-      await ctx.db.unsafe.update("Conversation", c.id, { userId });
+    // changes them. Each update moves the row off the guest id, so the next
+    // batch starts after it. A query without $limit stops at the default limit.
+    let moved = 0;
+    for (;;) {
+      const convos = (await ctx.db.unsafe.query("Conversation", {
+        userId: claim.guestId,
+        $limit: BATCH,
+      })) as { id: string }[];
+      for (const found of convos) {
+        // Serializes with the guest's own writes to the conversation
+        // (_beginTurn, deleteConversation), which check the owner after the
+        // same lock.
+        await ctx.db.advisoryLock(`conversation:${found.id}`);
+        const convo = (await ctx.db.unsafe.get("Conversation", found.id)) as { userId: string } | null;
+        if (convo?.userId !== claim.guestId) continue;
+        await ctx.db.unsafe.update("Conversation", found.id, { userId });
+        moved += 1;
+        for (;;) {
+          const rows = (await ctx.db.unsafe.query("Message", {
+            conversationId: found.id,
+            userId: claim.guestId,
+            $limit: BATCH,
+          })) as { id: string }[];
+          for (const row of rows) await ctx.db.unsafe.update("Message", row.id, { userId });
+          if (rows.length < BATCH) break;
+        }
+      }
+      if (convos.length < BATCH) break;
     }
-    const messages = (await ctx.db.unsafe.query("Message", { userId: claim.guestId })) as { id: string }[];
-    for (const m of messages) {
-      await ctx.db.unsafe.update("Message", m.id, { userId });
-    }
-    return { moved: conversations.length };
+    return { moved };
   },
 });

@@ -12,14 +12,19 @@ export default mutation({
   auth: "guest",
   args: { conversationId: v.string(), content: v.string() },
   async handler(ctx, args) {
+    // Serializes with _finishTurn, so the stop and the final text do not
+    // overwrite each other.
+    await ctx.db.advisoryLock(`conversation:${args.conversationId}`);
     // Message updates are denied to clients by policy; only the caller's own
     // streaming reply in this conversation is touched.
     const rows = (await ctx.db.unsafe.query("Message", {
       conversationId: args.conversationId,
       role: "assistant",
       status: "streaming",
+      userId: ctx.auth.userId,
+      $limit: 1,
     })) as { id: string; userId: string }[];
-    const msg = rows.find((m) => m.userId === ctx.auth.userId);
+    const msg = rows[0];
     if (!msg) return { ok: true, stopped: false };
     await ctx.db.unsafe.update("Message", msg.id, {
       status: "stopped",

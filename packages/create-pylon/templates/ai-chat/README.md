@@ -71,8 +71,9 @@ lib/site.config.ts         brand, prompt, suggestions, models, limits
 lib/chat.ts                history, titles, day groups, error copy (tested)
 lib/markdown.ts            Markdown parser for replies (tested)
 functions/respond.ts       streams a reply with ctx.llm.stream
-app/(chat)/chat-client.tsx the only file that talks to Pylon on the client
-components/chat/           sidebar, thread, composer, setup card
+app/(chat)/                chat-client.tsx and its hooks: the only client code that talks to Pylon
+components/chat/           sidebar, thread, composer, rename and delete dialogs, setup card
+components/ui/             the shadcn kit (see /internal/components)
 app/login/                 optional sign-in
 ```
 

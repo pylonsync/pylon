@@ -81,7 +81,7 @@ function Search() {
     return () => controller.abort();
   }, [debounced]);
 
-  return <input value={query} onChange={(e) => setQuery(e.target.value)} />;
+  return <Input value={query} onChange={(e) => setQuery(e.target.value)} />;
 }
 \`\`\`
 

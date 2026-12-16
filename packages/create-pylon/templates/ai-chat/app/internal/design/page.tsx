@@ -43,6 +43,16 @@ const COLORS = [
   { token: "brand", swatch: "bg-brand" },
   { token: "brand-soft", swatch: "bg-brand-soft" },
   { token: "paper", swatch: "bg-paper" },
+  { token: "sidebar", swatch: "bg-sidebar" },
+  { token: "sidebar-primary", swatch: "bg-sidebar-primary" },
+  { token: "sidebar-accent", swatch: "bg-sidebar-accent" },
+  { token: "sidebar-border", swatch: "bg-sidebar-border" },
+  { token: "sidebar-ring", swatch: "bg-sidebar-ring" },
+  { token: "chart-1", swatch: "bg-chart-1" },
+  { token: "chart-2", swatch: "bg-chart-2" },
+  { token: "chart-3", swatch: "bg-chart-3" },
+  { token: "chart-4", swatch: "bg-chart-4" },
+  { token: "chart-5", swatch: "bg-chart-5" },
 ];
 
 const TYPE_SCALE = [

@@ -1,11 +1,11 @@
-import React from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { siteConfig } from "@/lib/site.config";
 
 // The document shell: <html>, <head>, <body>, and the brand colors from
 // lib/site.config.ts as CSS variables. The paper and soft-brand colors apply
 // to the light theme; globals.css sets their dark values. Fonts are declared in app.ts and
 // injected into <head> by the runtime.
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({ children }: { children: ReactNode }) {
   const { colors } = siteConfig;
   return (
     <html
@@ -15,7 +15,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           "--brand": colors.brand,
           "--brand-soft-light": colors.brandSoft,
           "--paper-light": colors.paper,
-        } as React.CSSProperties
+        } as CSSProperties
       }
     >
       <head>
