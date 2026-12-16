@@ -37,17 +37,20 @@ export default query({
     }
 
     // Signup denies all client reads; this returns every row (owner-only), so
-    // it goes through the intentional cross-user read surface. A query
-    // without $limit stops at the default limit, so read the rows in pages.
+    // it goes through the intentional cross-user read surface. Read the rows
+    // in pages keyed by id. The server can return fewer rows than $limit
+    // while more match, so only an empty page ends the loop.
     const rows: SignupRow[] = [];
-    for (let offset = 0; ; offset += PAGE) {
+    let after = "";
+    for (;;) {
       const page = (await ctx.db.unsafe.query("Signup", {
+        ...(after ? { id: { $gt: after } } : {}),
         $order: { id: "asc" },
         $limit: PAGE,
-        $offset: offset,
       })) as unknown as SignupRow[];
+      if (page.length === 0) break;
       rows.push(...page);
-      if (page.length < PAGE) break;
+      after = page[page.length - 1].id;
     }
 
     const signups = rows

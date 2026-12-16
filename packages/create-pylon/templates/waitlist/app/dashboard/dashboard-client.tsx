@@ -13,6 +13,7 @@ import { UserMenu } from "@/components/dashboard/user-menu";
 import { WaitlistOverview } from "@/components/dashboard/waitlist-overview";
 import { signupsCsv } from "@/lib/format";
 import { reportFailure } from "@/lib/report-failure";
+import { requestDemoSignups } from "@/lib/seed-demo";
 import type { WaitlistStatsData, WaitlistStatsResult, SignupRow } from "@/lib/stats";
 
 // The owner's live dashboard, and the only part of it that calls Pylon.
@@ -33,7 +34,7 @@ export function WaitlistDashboard({ userEmail }: { userEmail: string }) {
   // In `pylon dev` an empty waitlist gets demo signups (functions/seedDemo.ts).
   // On a deploy the call returns without writing.
   useEffect(() => {
-    void reportFailure("The demo signups were not added", () => callFn("seedDemo", {})).catch(() => {});
+    void reportFailure("The demo signups were not added", () => requestDemoSignups()).catch(() => {});
   }, []);
 
   useEffect(() => {

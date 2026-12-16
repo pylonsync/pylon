@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import type { WaitlistConfig } from "@/lib/site.config";
+import { normalizeEmail } from "@/lib/email";
+import { requestDemoSignups } from "@/lib/seed-demo";
 import { publicCount } from "@/lib/stats";
 
 // The two client islands on the landing page: the email-capture form (in the
@@ -40,8 +42,14 @@ export function SignupForm({
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    const value = email.trim();
-    if (!value || status === "sending") return;
+    if (status === "sending") return;
+    // noValidate turns off the browser's own bubble, so the form checks the
+    // address with the server's rules and shows the error in the field.
+    const value = normalizeEmail(email);
+    if (!value) {
+      setError("Enter a valid email address.");
+      return;
+    }
     setStatus("sending");
     setError(null);
     try {
@@ -174,7 +182,7 @@ function useSeedWhenEmpty(empty: boolean) {
     sent.current = true;
     // The landing page has no toast area. A failed seed leaves the count at
     // zero and logs the reason; the dashboard shows the error in a toast.
-    void callFn("seedDemo", {}).catch((err: unknown) => console.warn("seedDemo failed", err));
+    void requestDemoSignups().catch((err: unknown) => console.warn("seedDemo failed", err));
   }, [empty]);
 }
 
