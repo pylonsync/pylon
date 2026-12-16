@@ -219,21 +219,49 @@ export function signedQuantity(delta: number): string {
   return value > 0 ? `+${value}` : value < 0 ? `−${Math.abs(value)}` : "0";
 }
 
-/** Parse a typed amount into cents. Returns null on anything unreadable. */
-export function parseAmount(input: string): number | null {
-  const cleaned = input.replace(/[$,\s]/g, "");
-  if (!cleaned || !/^-?\d*\.?\d*$/.test(cleaned) || cleaned === "." || cleaned === "-") {
-    return null;
-  }
-  const value = Number(cleaned);
-  if (!Number.isFinite(value)) return null;
-  return Math.round(value * 100);
+/**
+ * Read a plain decimal: digits with commas between groups of three, and an
+ * optional decimal part. "1,240.5" is 1240.5; "1,5" and "1.2.3" are null.
+ * Nothing is stripped from the middle of the text, so a stray character makes
+ * the value invalid instead of a different number.
+ */
+function readDecimal(text: string): number | null {
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?$|^\.\d+$/.test(text)) return null;
+  const value = Number(text.replaceAll(",", ""));
+  return Number.isFinite(value) ? value : null;
 }
 
-/** Parse a typed whole-unit count. Rejects fractions and nonsense. */
+/**
+ * Parse a typed amount into cents. Accepts "1,240.50", "$1240.5" and "-2.50".
+ * Returns null for anything else, such as "1,5" or "12a", so a bad keystroke
+ * cannot become a different price.
+ */
+export function parseAmount(input: string): number | null {
+  let text = input.trim();
+  let negative = false;
+  if (text.startsWith("-")) {
+    negative = true;
+    text = text.slice(1);
+  }
+  if (text.startsWith("$")) text = text.slice(1);
+  const value = readDecimal(text);
+  if (value === null) return null;
+  return Math.round((negative ? -value : value) * 100);
+}
+
+/**
+ * Parse a typed whole-unit count: "12", "1,200" or "-3". Rejects fractions and
+ * anything else, such as "1,2" or "1 2".
+ */
 export function parseCount(input: string): number | null {
-  const cleaned = input.replace(/[,\s]/g, "");
-  if (!cleaned || !/^-?\d+$/.test(cleaned)) return null;
-  const value = Number(cleaned);
-  return Number.isFinite(value) ? value : null;
+  let text = input.trim();
+  let negative = false;
+  if (text.startsWith("-")) {
+    negative = true;
+    text = text.slice(1);
+  }
+  if (text.includes(".")) return null;
+  const value = readDecimal(text);
+  if (value === null) return null;
+  return negative ? -value : value;
 }

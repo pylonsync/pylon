@@ -38,7 +38,8 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     }
 
     for (const movement of seed.movements) {
-      await ctx.db.insert("Movement", {
+      // The Movement policy denies client inserts. Seed rows are server data.
+      await ctx.db.unsafe.insert("Movement", {
         ...movement.row,
         productId: productIds.get(movement.product) ?? null,
         actorId: team[movement.actor] ?? me,

@@ -1,10 +1,10 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Coffee, Leaf, Milk, Package, Shirt, Wrench } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 // Icon per seeded category. An unknown category gets a box, so a new category
 // works without touching this file.
-const ICONS: Record<string, React.ReactNode> = {
+const ICONS: Record<string, ReactNode> = {
   Coffee: <Coffee />,
   Tea: <Leaf />,
   "Dairy & Alternatives": <Milk />,
