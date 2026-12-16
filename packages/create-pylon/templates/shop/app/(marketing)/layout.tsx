@@ -1,4 +1,4 @@
-import React from "react";
+import type { ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
 import { siteConfig } from "@/lib/site.config";
 import { CartButton } from "@/components/cart-button";
@@ -12,7 +12,7 @@ import { WRAP } from "@/components/marketing";
 // server-side from the session cookie before any HTML is sent, so the nav
 // shows "Dashboard" once the owner is signed in and "Sign in" otherwise.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
   auth: PageAuth;
 }
 
@@ -139,7 +139,7 @@ function SiteFooter() {
   );
 }
 
-function FooterColumn({ title, children }: { title: string; children: React.ReactNode }) {
+function FooterColumn({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div>
       <h3 className="text-[13px] font-medium text-warm-white">{title}</h3>

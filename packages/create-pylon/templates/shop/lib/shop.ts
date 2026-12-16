@@ -70,3 +70,93 @@ export function freeShippingRemaining(subtotalCents: number, terms: ShippingTerm
 export function shippingCents(subtotalCents: number, terms: ShippingTerms): number {
   return freeShippingRemaining(subtotalCents, terms) === 0 ? 0 : terms.flatCents;
 }
+
+// A row of the public Product entity, as the storefront and dashboard read it.
+export interface ProductRow {
+  id: string;
+  slug: string;
+  name: string;
+  priceCents: number;
+  description?: string | null;
+  image: string;
+  stock: number;
+}
+
+// One cart line, joined to its live product.
+export type CartEntry = { product: ProductRow; qty: number };
+
+export interface CartTotals {
+  count: number;
+  subtotal: number;
+  shipping: number;
+  total: number;
+  /** Cents still needed for free shipping. 0 when the order ships free. */
+  remaining: number;
+}
+
+export function cartTotals(entries: CartEntry[], terms: ShippingTerms): CartTotals {
+  const subtotal = entries.reduce((sum, e) => sum + e.product.priceCents * e.qty, 0);
+  const shipping = shippingCents(subtotal, terms);
+  return {
+    count: entries.reduce((sum, e) => sum + e.qty, 0),
+    subtotal,
+    shipping,
+    total: subtotal + shipping,
+    remaining: freeShippingRemaining(subtotal, terms),
+  };
+}
+
+// The owner dashboard's order tabs. A sale is paid, reserved, or fulfilled;
+// "pending" is an unpaid Stripe checkout that still holds its stock.
+export const ORDER_TABS = [
+  { value: "open", label: "To fulfill", statuses: ["paid", "reserved"] },
+  { value: "pending", label: "Awaiting payment", statuses: ["pending"] },
+  { value: "fulfilled", label: "Fulfilled", statuses: ["fulfilled"] },
+  { value: "cancelled", label: "Cancelled", statuses: ["cancelled"] },
+] as const;
+
+export type OrderTab = (typeof ORDER_TABS)[number]["value"];
+
+export function ordersByTab(orders: OrderRow[]): Record<OrderTab, OrderRow[]> {
+  const out = { open: [], pending: [], fulfilled: [], cancelled: [] } as Record<OrderTab, OrderRow[]>;
+  for (const tab of ORDER_TABS) {
+    out[tab.value] = orders.filter((o) => (tab.statuses as readonly string[]).includes(o.status));
+  }
+  return out;
+}
+
+export interface OrderStats {
+  toFulfill: number;
+  unitsSold: number;
+  revenueCents: number;
+}
+
+export function orderStats(orders: OrderRow[]): OrderStats {
+  const sales = orders.filter((o) => o.status === "paid" || o.status === "reserved" || o.status === "fulfilled");
+  return {
+    toFulfill: sales.filter((o) => o.status !== "fulfilled").length,
+    unitsSold: sales.reduce((sum, o) => sum + o.qty, 0),
+    revenueCents: sales.reduce((sum, o) => sum + o.qty * o.unitPriceCents, 0),
+  };
+}
+
+// A paid or reserved order is waiting to ship.
+export function canFulfill(status: string): boolean {
+  return status === "paid" || status === "reserved";
+}
+
+// Any order that is not cancelled can be cancelled; its units go back on the shelf.
+export function canCancel(status: string): boolean {
+  return status !== "cancelled";
+}
+
+/**
+ * Read a typed count of units: digits only, such as "12". Returns null for
+ * anything else. "1,5", "1e2" or "0x10" is refused, so a typo cannot become
+ * a different count.
+ */
+export function parseUnits(input: string): number | null {
+  const text = input.trim();
+  if (!/^\d{1,9}$/.test(text)) return null;
+  return Number(text);
+}

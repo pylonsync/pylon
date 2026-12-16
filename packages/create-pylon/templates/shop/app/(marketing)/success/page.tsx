@@ -1,4 +1,3 @@
-import React from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
 import { Check } from "lucide-react";
 import { WRAP, BUTTON_DARK } from "@/components/marketing";

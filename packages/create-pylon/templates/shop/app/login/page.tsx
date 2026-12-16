@@ -1,6 +1,5 @@
-import React from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
-import { AuthForm } from "../auth-form";
+import { AuthForm } from "@/components/auth-form";
 import { siteConfig } from "@/lib/site.config";
 
 export const metadata: Metadata = {
@@ -18,19 +17,15 @@ export default function LoginPage({ auth, response }: PageProps) {
   if (auth.user_id && !auth.user_id.startsWith("guest_")) response.redirect("/dashboard");
   const { brand } = siteConfig;
   return (
-    <div className="flex min-h-screen items-center justify-center bg-warm-white px-6 py-12">
-      <div className="w-full max-w-[400px] rounded-2xl border border-ink/10 bg-white p-8">
-        <Link href="/" className="inline-flex">
-          <span className="font-display flex size-9 items-center justify-center rounded-full bg-ink text-[18px] text-warm-white">
+    <div className="flex min-h-screen items-center justify-center bg-background px-6 py-12 text-foreground">
+      <div className="w-full max-w-[400px] rounded-2xl border bg-card p-8">
+        <Link href="/" aria-label={brand.name} className="inline-flex">
+          <span className="flex size-9 items-center justify-center rounded-full bg-ink font-display text-[18px] text-warm-white">
             {brand.letter}
           </span>
         </Link>
-        <h1 className="font-display mt-5 text-[26px] font-normal tracking-[-0.01em] text-ink">
-          {brand.name} dashboard
-        </h1>
-        <p className="mt-1 text-[13px] text-zinc-500">
-          Sign in to manage your orders and stock.
-        </p>
+        <h1 className="mt-5 font-display text-[26px] font-normal tracking-[-0.01em]">{brand.name} dashboard</h1>
+        <p className="mt-1 text-[13px] text-muted-foreground">Sign in to manage your orders and stock.</p>
         <div className="mt-6">
           <AuthForm />
         </div>

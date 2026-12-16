@@ -12,8 +12,10 @@ export default mutation<Record<string, never>, { seeded: boolean; count: number 
   auth: "public",
   async handler(ctx) {
     await ctx.db.advisoryLock("shop_seed_products");
-    const existing = await ctx.db.unsafe.list("Product");
-    if (existing.length > 0) return { seeded: false, count: existing.length };
+    const existing = await ctx.db.unsafe.count("Product");
+    if (existing > 0) return { seeded: false, count: existing };
+
+    // Product denies client writes. The empty-catalog check above is the gate.
 
     for (const p of siteConfig.products.items) {
       await ctx.db.unsafe.insert("Product", {

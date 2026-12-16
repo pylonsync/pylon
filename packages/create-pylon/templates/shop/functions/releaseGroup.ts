@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockOrderGroup, lockProducts, pendingLines, restoreStock } from "../lib/order-lock";
 
 // releaseGroup — return a cart's held stock to the shelf and mark its lines
 // "cancelled". Called when a Stripe Checkout Session expires or its payment
@@ -10,26 +11,19 @@ export default mutation<{ orderGroupId: string }, { ok: boolean; restored: numbe
   internal: true,
   args: { orderGroupId: v.string() },
   async handler(ctx, args) {
-    const rows = (await ctx.db.unsafe.list("Order")) as unknown as {
-      id: string;
-      orderGroupId: string;
-      productSlug: string;
-      qty: number;
-      status: string;
-    }[];
+    await lockOrderGroup(ctx, args.orderGroupId);
+    const lines = await pendingLines(ctx, args.orderGroupId);
+    await lockProducts(
+      ctx,
+      lines.map((line) => line.productSlug),
+    );
     let restored = 0;
-    for (const o of rows) {
-      if (o.orderGroupId !== args.orderGroupId || o.status !== "pending") continue;
-
-      await ctx.db.advisoryLock(`shop_product:${o.productSlug}`);
-      const product = (await ctx.db.unsafe.lookup("Product", "slug", o.productSlug)) as
-        | { id: string; stock: number }
-        | null;
-      if (product) {
-        await ctx.db.unsafe.update("Product", product.id, { stock: product.stock + o.qty });
-      }
-      await ctx.db.unsafe.update("Order", o.id, { status: "cancelled" });
-      restored += o.qty;
+    for (const line of lines) {
+      await restoreStock(ctx, line.productSlug, line.qty);
+      // Order denies client writes. This mutation is internal; its callers
+      // (the webhook and checkout) are the gate.
+      await ctx.db.unsafe.update("Order", line.id, { status: "cancelled" });
+      restored += line.qty;
     }
     return { ok: true, restored };
   },
