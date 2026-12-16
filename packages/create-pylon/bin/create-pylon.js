@@ -211,6 +211,14 @@ const TEMPLATE_REGISTRY = {
 		// Invite-only: lib/team.ts lists the owner email (--owner-email).
 		teamOnly: true,
 	},
+	"internal-tool": {
+		blurb:
+			"Internal tool for one team — invite-only sign-up, admin and member roles, and a request approval queue with a table, a detail sheet, an activity log, and approve and reject. Team and Settings pages. Seeds a demo queue on first sign-in. One SSR app.",
+		platforms: [],
+		unified: true,
+		// Invite-only: lib/team.ts lists the owner email (--owner-email).
+		teamOnly: true,
+	},
 	"ai-chat": {
 		blurb:
 			"AI chat — guests start chatting right away, replies stream through a server function (your key stays server-side), and history syncs across tabs and moves to the account on sign-in. Set ANTHROPIC_API_KEY or OPENAI_API_KEY to enable. One SSR app.",
@@ -400,7 +408,7 @@ ${tmplLines.join("\n")}
   --platforms <list>     comma list: ${PLATFORMS_AVAILABLE.join(",")}
                          native apps for the mobile and consumer templates; every other
                          template is a single full-stack app and ignores it
-  --owner-email <email>  for crm, helpdesk, invoices, inventory and projects: the email
+  --owner-email <email>  for crm, helpdesk, invoices, inventory, projects and internal-tool: the email
                          that may sign up first. Teammates join by invite. Default: asks,
                          suggesting \`git config user.email\`
   --bun|--pnpm|--yarn|--npm
@@ -429,6 +437,7 @@ Examples:
   npm create @pylonsync/pylon@latest my-app -- --template invoices     # invoicing — line items, payments, derived ageing
   npm create @pylonsync/pylon@latest my-app -- --template inventory    # stock control — append-only ledger, reorder flags
   npm create @pylonsync/pylon@latest my-app -- --template projects     # client delivery — task board, time tracking, budgets
+  npm create @pylonsync/pylon@latest my-app -- --template internal-tool # team-only internal tool — roles, approval queue
   npm create @pylonsync/pylon@latest my-app -- --template ai-chat      # streaming LLM chat + synced history
   npm create @pylonsync/pylon@latest my-app -- --template ai-studio    # generative media studio + live gallery
 `);
