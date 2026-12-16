@@ -3,7 +3,7 @@ import { MAX_DESCRIPTION, projectDescriptionForUpdate, normalizeProjectName } fr
 
 // updateProject — the reference example for a first-party server function, and
 // the core authoring loop end to end: entity → policy → FUNCTION → call it from
-// the client. The project dialog (app/dashboard/projects-client.tsx) saves
+// the client. The project dialog (app/dashboard/projects-view.tsx) saves
 // through this via `callFn("updateProject", …)`.
 //
 // Why a server function and not a direct client `db.update`? Two reasons the

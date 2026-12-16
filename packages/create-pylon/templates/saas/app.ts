@@ -37,7 +37,8 @@ const User = entity(
 // `/api/auth/orgs/*` routes (create/list orgs, members, invites) and
 // `/api/auth/select-org` (switch your active tenant). The framework writes
 // only the fields it manages; add your own (logo, plan, billingEmail…) freely.
-// The `@pylonsync/client` `<OrganizationSwitcher>` drives all of this for you.
+// The sidebar workspace switcher (components/dashboard/workspace-switcher.tsx)
+// calls these routes through `@pylonsync/client`.
 // ---------------------------------------------------------------------------
 const Org = entity(
   "Org",
@@ -52,8 +53,9 @@ const Org = entity(
     // First-run state. `onboardedAt` is stamped when the /onboarding wizard
     // finishes (the dashboard sends a fresh workspace back there until then);
     // `setupDismissedAt` hides the Overview's getting-started checklist.
-    onboardedAt: field.datetime().optional(),
-    setupDismissedAt: field.datetime().optional(),
+    // Only completeOnboarding and dismissSetup set them (`.readonly()`).
+    onboardedAt: field.datetime().readonly().optional(),
+    setupDismissedAt: field.datetime().readonly().optional(),
   },
   { indexes: [{ name: "by_created_by", fields: ["createdBy"], unique: false }] },
 );
@@ -116,8 +118,11 @@ const Project = entity(
     name: field.string(),
     description: field.string().optional(),
     // "active" | "archived" — archived projects stay in the workspace but drop
-    // out of the default view. Toggled from the Projects tab.
-    status: field.string().default("active"),
+    // out of the default view. Toggled from the Projects tab. Only archived
+    // projects fall outside the free plan's project cap, so only
+    // setProjectStatus changes it: `.readonly()` refuses client writes
+    // through HTTP and sync, and leaves ctx.db free.
+    status: field.string().default("active").readonly(),
     createdAt: field.datetime().defaultNow(),
   },
   { indexes: [{ name: "by_org", fields: ["orgId"], unique: false }] },

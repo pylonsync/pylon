@@ -29,7 +29,8 @@ app/(marketing)/layout.tsx      marketing nav + footer
 app/(marketing)/{products,solutions,resources,company,compare}/[slug]/   data-driven pages
 app/(auth)/                     /login, /signup, forgot/reset password
 app/onboarding/                 first-run wizard: workspace → invite → first project or samples → plan
-app/dashboard/                  overview, projects, projects/[id] (task board), members, billing, settings
+app/dashboard/                  overview, projects, projects/[id] (task board), members, billing, settings;
+                                each *-view.tsx makes the server calls for one page
 app/icon.svg, public/favicon.ico   the app icon
 app/{robots,sitemap,llms}.ts    /robots.txt, /sitemap.xml, /llms.txt
 functions/                      project + task mutations, seedWorkspace, onboarding, profile, Stripe handlers
@@ -39,23 +40,34 @@ lib/tasks.ts                    task statuses, priorities, validation, ordering
 lib/sample-workspace.ts         the sample projects and tasks seedWorkspace adds
 public/screenshots/             dashboard captures the landing page shows
 scripts/capture-screenshots.mjs regenerates public/screenshots from the running app
-components/                     dashboard shell, task board pieces, marketing pieces, primitives built on @ui-sdk/react
+components/dashboard/           the sidebar shell, workspace switcher, account menu
+components/{overview,projects,board,members,billing,settings}/   the parts of each dashboard page
+components/{auth,onboarding,site}/   the auth forms, the wizard steps, the marketing nav and FAQ
+components/ui/                  the shadcn kit on @ui-sdk/react (do not edit)
+app/internal/                   /internal/design (tokens) and /internal/components (gallery)
+app/internal/stress/            /internal/stress: the dashboard with fixture data sets (dev only)
+app/globals.css                 Tailwind entry point and design tokens
 ```
+
+Screens use the kit in `components/ui`. A component in `components/` takes
+props and holds no `db` calls, so the tests render it with plain data. Create
+and edit forms open in a dialog.
 
 ## How it works
 
-**The landing page** (`app/(marketing)/page.tsx`) is server-rendered React — view source and
-the copy + SEO `<head>` are in the HTML, so it's fully indexable. It reads the
-session during the render, so the call-to-action is "Get started" for visitors
-and "Open dashboard" once you're signed in — no flash, no client fetch.
+**The landing page** (`app/(marketing)/page.tsx`) renders on the server, so
+the copy and the SEO `<head>` are in the HTML. It reads the session during the
+render, so the button says "Get started" to visitors and "Open dashboard" to
+signed-in people, with no flash and no client fetch.
 
 **Auth** is built in: `/login` + `/signup` POST to `/api/auth/password/*`, the
 server sets an HttpOnly session cookie, and `/dashboard` redirects anonymous
 visitors with a real 3xx before any HTML (works with JS off).
 
 **Multi-tenancy** is a framework primitive. Declaring `Org` / `OrgMember` /
-`OrgInvite` lights up `/api/auth/orgs/*` + `/api/auth/select-org`, driven by
-`<OrganizationSwitcher>` from `@pylonsync/client`. Your data lives in
+`OrgInvite` turns on `/api/auth/orgs/*` and `/api/auth/select-org`. The workspace
+switcher in the sidebar (`components/dashboard/workspace-switcher.tsx`) calls
+them through `listOrgs`, `createOrg`, and `selectOrg`. Your data lives in
 tenant-scoped entities (`Project`, `Task`), gated by policy:
 
 ```ts
@@ -80,7 +92,7 @@ another workspace or skip the free plan's project cap.
   footer, and the `[slug]` pages all follow. The quote and the "vs" pages are
   placeholders; replace them or delete them.
 - **Replace the sample data:** edit `lib/sample-workspace.ts`, or remove the
-  "Start with sample projects" option in `app/onboarding/onboarding-client.tsx`.
+  "Start with sample projects" option in `components/onboarding/project-step.tsx`.
 - **Refresh the screenshots:** after you change the dashboard, run
   `pylon dev`, then `node scripts/capture-screenshots.mjs` (it needs
   Playwright: `npm i -D playwright && npx playwright install chromium`). Use a
@@ -91,10 +103,10 @@ another workspace or skip the free plan's project cap.
   `ctx.requireMember`, as `functions/createTask.ts` does.
 - **Add a route:** drop `app/about/page.tsx` and visit `/about`.
 - **Change prices or the free cap:** edit `lib/plans.ts`. The pricing page, the
-  Billing tab, and the server-side cap in `functions/createProject.ts` all read it.
+  Billing page, and the server-side cap in `functions/createProject.ts` all read it.
 - **Enable billing:** set `STRIPE_SECRET_KEY`, `STRIPE_PRICE_PRO`, and
-  `STRIPE_PRICE_PRO_ANNUAL` (see `.env.example`); the Billing tab then runs real
-  Stripe Checkout (with the trial) + Customer Portal, kept in sync by the
+  `STRIPE_PRICE_PRO_ANNUAL` (see `.env.example`); the Billing page then runs
+  Stripe Checkout (with the trial) and the Customer Portal, kept in sync by the
   `/api/fn/stripeWebhook` handler.
 
 ## Deploy

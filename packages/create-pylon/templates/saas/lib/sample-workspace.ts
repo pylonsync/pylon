@@ -4,7 +4,7 @@ import { isoDay } from "./tasks";
 // The sample projects `seedWorkspace` adds to a new workspace, so the first
 // dashboard a person sees has real rows to click through. Replace them with
 // your own domain's data, or delete this file and the "Start with sample
-// projects" button in app/onboarding/onboarding-client.tsx.
+// projects" button in components/onboarding/project-step.tsx.
 //
 // Two projects are active and one is archived, so a free workspace still has
 // room for one project of its own under FREE_PROJECT_LIMIT (lib/plans.ts).

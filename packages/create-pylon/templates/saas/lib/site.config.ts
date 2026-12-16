@@ -273,7 +273,7 @@ export const siteConfig: SiteConfig = {
         "Invite people by email. Owners and admins manage members and billing, and members work on projects and tasks. A workspace's data is visible only to its members.",
       screenshot: "/screenshots/members.png",
       screenshotAlt: "The members page with four members and two pending invitations",
-      crop: { left: 0.3, top: 0.07, width: 0.54, ratio: 16 / 10 },
+      crop: { left: 0.3, top: 0.07, width: 0.57, ratio: 16 / 10 },
       onLanding: true,
       features: [
         { title: "Email invites", body: "Invitees get a link that adds them to the workspace." },

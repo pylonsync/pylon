@@ -1,15 +1,15 @@
-import React, { use } from "react";
+import { use } from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
-import { Board } from "../../board-client";
-import type { Project } from "../../projects-client";
+import type { Project } from "@/lib/projects";
 import { isoDay, type TaskRow } from "@/lib/tasks";
+import { BoardView } from "../../board-view";
 
 export const metadata: Metadata = {
   title: "Project — Acme",
   robots: "noindex",
 };
 
-// `/dashboard/projects/:id` — one project's task board. The Project read
+// `/dashboard/projects/:id`: one project's task board. The Project read
 // policy only returns rows from the active workspace, so an id from another
 // workspace resolves to null and becomes a real 404.
 export default function ProjectBoardPage({ auth, params, response, serverData }: PageProps<{ id: string }>) {
@@ -25,5 +25,5 @@ export default function ProjectBoardPage({ auth, params, response, serverData }:
     return null;
   }
   const tasks = use(tasksPromise).filter((t) => t.orgId === auth.tenant_id);
-  return <Board tenantId={auth.tenant_id} project={project} tasks={tasks} today={isoDay(new Date())} />;
+  return <BoardView tenantId={auth.tenant_id} project={project} tasks={tasks} today={isoDay(new Date())} />;
 }

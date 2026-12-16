@@ -8,6 +8,7 @@ export default mutation<{ taskId: string }, { ok: true }>({
     const task = await ctx.db.unsafe.get("Task", args.taskId);
     if (!task) throw ctx.error("NOT_FOUND", "Task not found.");
     await ctx.requireMember(String(task.orgId));
+    // The Task policy denies client writes; the membership check is the gate.
     await ctx.db.unsafe.delete("Task", args.taskId);
     return { ok: true };
   },

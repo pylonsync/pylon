@@ -1,4 +1,3 @@
-import React from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
 import { isoDay } from "@/lib/tasks";
 import { isDataset } from "@/lib/stress-data";

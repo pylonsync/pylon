@@ -1,8 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { listOrgs } from "@pylonsync/client";
 import { db } from "@pylonsync/react";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 
 // Org-less safety net. A new account goes through /onboarding, so this only
 // renders when a user lost their active workspace (left or deleted their last
@@ -27,7 +29,7 @@ export function ProvisionWorkspace() {
           setError(
             err instanceof Error
               ? err.message
-              : "Couldn't set up your workspace.",
+              : "The workspace did not open.",
           );
         }
       }
@@ -43,34 +45,23 @@ export function ProvisionWorkspace() {
   }
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-4 bg-zinc-50 px-6 text-center">
+    <div className="flex min-h-svh flex-col items-center justify-center gap-4 bg-muted/40 px-6 text-center">
       {error ? (
         <>
-          <p className="max-w-sm text-sm text-red-700">{error}</p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="inline-flex h-9 items-center rounded-lg bg-zinc-900 px-4 text-[13px] font-medium text-white transition-colors hover:bg-zinc-700"
-          >
-            Try again
-          </button>
+          <p role="alert" className="max-w-sm text-sm text-destructive">
+            {error}
+          </p>
+          <Button onClick={() => window.location.reload()}>Try again</Button>
         </>
       ) : (
         <>
-          <span
-            aria-hidden
-            className="size-5 animate-spin rounded-full border-2 border-zinc-300 border-t-zinc-900"
-          />
-          <p className="text-sm text-zinc-500">Setting up your workspace…</p>
+          <Spinner className="size-5 text-muted-foreground" />
+          <p className="text-sm text-muted-foreground">Opening your workspace…</p>
         </>
       )}
-      <button
-        type="button"
-        onClick={signOut}
-        className="mt-1 text-[13px] text-zinc-400 underline underline-offset-2 transition-colors hover:text-zinc-600"
-      >
+      <Button variant="link" size="sm" className="text-muted-foreground" onClick={() => void signOut()}>
         Wrong account? Sign out
-      </button>
+      </Button>
     </div>
   );
 }

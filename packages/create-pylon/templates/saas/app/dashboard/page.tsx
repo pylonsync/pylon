@@ -1,12 +1,12 @@
-import React, { use } from "react";
+import { use } from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
-import { ProvisionWorkspace } from "./provision-workspace";
-import { Overview } from "./overview-client";
-import type { Project } from "./projects-client";
-import type { OrgMemberRow, Subscription } from "./dashboard-client";
-import type { SetupState } from "@/components/setup-checklist";
+import type { SetupState } from "@/components/overview/setup-checklist";
 import { firstName } from "@/lib/names";
+import type { Project } from "@/lib/projects";
 import { isoDay, type TaskRow } from "@/lib/tasks";
+import { isActiveSubscription, type OrgMemberRow, type Subscription } from "@/lib/workspace";
+import { OverviewView } from "./overview-view";
+import { ProvisionWorkspace } from "./provision-workspace";
 
 export const metadata: Metadata = {
   title: "Overview — Acme",
@@ -64,9 +64,7 @@ export default function DashboardPage({ auth, response, serverData }: PageProps)
   const memberCount = use(membersPromise).filter((m) => m.orgId === auth.tenant_id).length;
   // Plan from the workspace's Stripe subscription (Free until one exists).
   // Scoped to the active tenant by the plugin's read policy.
-  const active = use(subsPromise).find((s) =>
-    ["active", "trialing", "past_due"].includes(s.status),
-  );
+  const active = use(subsPromise).find((s) => s.referenceId === auth.tenant_id && isActiveSubscription(s));
   const plan = active ? active.plan : "free";
   // Getting-started checklist, derived from real rows so it ticks itself off.
   const pendingInvites = use(invitesPromise).filter(
@@ -82,7 +80,7 @@ export default function DashboardPage({ auth, response, serverData }: PageProps)
         canDismiss: manages,
       };
   return (
-    <Overview
+    <OverviewView
       tenantId={auth.tenant_id}
       userId={auth.user_id!}
       firstName={firstName({ displayName: me?.displayName, email: me?.email })}

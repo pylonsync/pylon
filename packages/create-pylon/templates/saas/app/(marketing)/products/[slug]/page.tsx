@@ -1,4 +1,3 @@
-import React from "react";
 import { Link, type Metadata, type PageProps } from "@pylonsync/react";
 import { ArrowRight } from "lucide-react";
 import { WRAP, FeatureList, PrimaryButton, ProductShot, SecondaryButton } from "@/components/marketing";
@@ -16,7 +15,7 @@ export function generateMetadata({ params }: PageProps): Metadata {
   };
 }
 
-// `/products/:slug` — one template, every product. An unknown slug becomes a
+// `/products/:slug`: one template, every product. An unknown slug becomes a
 // real 404 (via `response.notFound`) before any HTML is sent. Add a product
 // in lib/site.config.ts and its page exists.
 export default function ProductPage({ params, auth, response }: PageProps) {
@@ -29,15 +28,15 @@ export default function ProductPage({ params, auth, response }: PageProps) {
   const others = PRODUCTS.filter((p) => p.slug !== product.slug);
 
   return (
-    <div className="bg-white text-zinc-900">
+    <div>
       <section className={`${WRAP} pb-16 pt-16 sm:pt-24`}>
-        <span className="flex size-10 items-center justify-center rounded-xl bg-white text-zinc-700 shadow-[0_0_0_1px_rgba(0,0,0,0.07),0_2px_4px_-1px_rgba(0,0,0,0.06)]">
+        <span className="flex size-10 items-center justify-center rounded-xl bg-background shadow-xs ring-1 ring-foreground/10">
           <product.icon className="size-5" strokeWidth={1.75} />
         </span>
-        <h1 className="mt-6 max-w-3xl text-balance text-[2.5rem] font-semibold leading-[1.05] tracking-[-0.035em] text-zinc-950 sm:text-[3.25rem]">
+        <h1 className="mt-6 max-w-3xl text-balance text-[2.5rem] font-semibold leading-[1.05] tracking-[-0.035em] sm:text-[3.25rem]">
           {product.headline}
         </h1>
-        <p className="mt-5 max-w-xl text-[17px] leading-relaxed text-zinc-500">{product.summary}</p>
+        <p className="mt-5 max-w-xl text-[17px] leading-relaxed text-muted-foreground">{product.summary}</p>
         <div className="mt-8 flex flex-wrap items-center gap-3">
           <PrimaryButton href={signedIn ? "/dashboard" : "/signup"}>
             {signedIn ? "Open dashboard" : "Get started"}
@@ -55,20 +54,20 @@ export default function ProductPage({ params, auth, response }: PageProps) {
         </div>
       </section>
 
-      <section className="border-t border-zinc-200/70 bg-zinc-50/70">
+      <section className="border-t bg-muted/50">
         <div className={`${WRAP} py-16`}>
-          <h2 className="text-[1.5rem] font-semibold tracking-[-0.02em] text-zinc-950">More in {siteConfig.brand.name}</h2>
+          <h2 className="text-[1.5rem] font-semibold tracking-[-0.02em]">More in {siteConfig.brand.name}</h2>
           <div className="mt-8 grid gap-3 sm:grid-cols-3">
             {others.map((p) => (
               <Link
                 key={p.slug}
                 href={`/products/${p.slug}`}
-                className="group rounded-2xl bg-white p-5 shadow-[0_0_0_1px_rgba(0,0,0,0.06)] transition-shadow hover:shadow-[0_0_0_1px_rgba(0,0,0,0.1),0_8px_24px_-12px_rgba(0,0,0,0.15)]"
+                className="group rounded-2xl bg-card p-5 ring-1 ring-foreground/10 transition-shadow hover:shadow-md"
               >
-                <p.icon className="size-5 text-zinc-600" strokeWidth={1.75} />
-                <h3 className="mt-4 text-[15px] font-semibold text-zinc-900">{p.title}</h3>
-                <p className="mt-1 text-[13.5px] leading-relaxed text-zinc-500">{p.tagline}</p>
-                <ArrowRight className="mt-4 size-4 text-zinc-400 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-900" />
+                <p.icon className="size-5 text-muted-foreground" aria-hidden="true" strokeWidth={1.75} />
+                <h3 className="mt-4 text-[15px] font-semibold">{p.title}</h3>
+                <p className="mt-1 text-[13.5px] leading-relaxed text-muted-foreground">{p.tagline}</p>
+                <ArrowRight className="mt-4 size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" aria-hidden="true" />
               </Link>
             ))}
           </div>

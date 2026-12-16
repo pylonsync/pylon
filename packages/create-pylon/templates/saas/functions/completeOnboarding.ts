@@ -7,6 +7,7 @@ export default mutation<{ orgId: string }, { ok: true }>({
   args: { orgId: v.string() },
   async handler(ctx, args) {
     await ctx.requireMember(args.orgId, { role: ["owner", "admin"] });
+    // The Org policy denies client writes; the role check above is the gate.
     await ctx.db.unsafe.update("Org", args.orgId, {
       onboardedAt: new Date().toISOString(),
     });

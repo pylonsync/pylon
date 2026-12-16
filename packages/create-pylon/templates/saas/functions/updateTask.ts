@@ -81,6 +81,7 @@ export default mutation<
       }
     }
     if (Object.keys(patch).length > 0) {
+      // The Task policy denies client writes; the checks above are the gate.
       await ctx.db.unsafe.update("Task", args.taskId, patch);
     }
     return { id: args.taskId };

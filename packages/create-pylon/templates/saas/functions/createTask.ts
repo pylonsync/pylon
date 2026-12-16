@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { memberName } from "../lib/members";
+import { lockProject } from "../lib/project-lock";
 import {
   isTaskPriority,
   isTaskStatus,
@@ -39,8 +40,9 @@ export default mutation<
     const dueDate = args.dueDate ? normalizeDueDate(args.dueDate) : null;
     if (args.dueDate && !dueDate) throw ctx.error("INVALID_ARGS", "Due date must be YYYY-MM-DD.");
 
-    const project = await ctx.db.unsafe.get("Project", args.projectId);
-    if (!project) throw ctx.error("NOT_FOUND", "Project not found.");
+    // deleteProject takes the same lock, so the project cannot be deleted
+    // between this read and the insert.
+    const project = await lockProject(ctx, args.projectId);
     const orgId = String(project.orgId);
     await ctx.requireMember(orgId);
 
@@ -52,6 +54,7 @@ export default mutation<
       }
     }
 
+    // The Task policy denies client writes; the checks above are the gate.
     const id = (await ctx.db.unsafe.insert("Task", {
       orgId,
       projectId: args.projectId,
