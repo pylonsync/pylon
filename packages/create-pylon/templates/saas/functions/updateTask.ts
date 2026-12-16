@@ -57,8 +57,9 @@ export default mutation<
     }
     if (args.assigneeId !== undefined) {
       if (args.assigneeId === (task.assigneeId ?? "")) {
-        // Unchanged. The dialog sends every field, and a person who has since
-        // left the workspace stays assigned until someone picks a new owner.
+        // Unchanged. A caller can send the current assignee, and a person
+        // who has since left the workspace stays assigned until someone
+        // picks a new owner.
       } else if (args.assigneeId === "") {
         patch.assigneeId = null;
         patch.assigneeName = null;

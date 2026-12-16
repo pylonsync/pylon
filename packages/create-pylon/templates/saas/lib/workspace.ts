@@ -82,3 +82,24 @@ export function subscriptionStatusLabel(status: string): string {
 
 /** Placeholder rows at most on the Members page while the roster loads. */
 export const MEMBER_SKELETON_ROWS = 20;
+
+/**
+ * Creates a workspace and switches the session to it. It rejects only when
+ * the create fails. When the switch fails, the workspace exists, so it
+ * resolves with `openError`: the caller must not offer a second create.
+ */
+export async function createAndOpenWorkspace(
+  name: string,
+  api: {
+    createOrg: (name: string) => Promise<{ id: string }>;
+    selectOrg: (id: string) => Promise<unknown>;
+  },
+): Promise<{ id: string; openError: unknown | null }> {
+  const org = await api.createOrg(name);
+  try {
+    await api.selectOrg(org.id);
+    return { id: org.id, openError: null };
+  } catch (err) {
+    return { id: org.id, openError: err };
+  }
+}

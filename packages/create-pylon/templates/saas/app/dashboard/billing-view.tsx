@@ -88,12 +88,12 @@ export function BillingView({
             window.location.assign(res.url);
           })
         }
-        onCancel={() =>
-          run("cancel", async () => {
-            await callFn("cancelSubscription", { referenceId: tenantId, scheduleAtPeriodEnd: true });
-            window.location.reload();
-          })
-        }
+        onCancel={async () => {
+          // The cancel dialog shows a failure and stays open, so this call
+          // rejects instead of going through run().
+          await callFn("cancelSubscription", { referenceId: tenantId, scheduleAtPeriodEnd: true });
+          window.location.reload();
+        }}
         onRestore={() =>
           void run("restore", async () => {
             await callFn("restoreSubscription", { referenceId: tenantId });

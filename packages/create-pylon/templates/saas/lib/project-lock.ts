@@ -24,7 +24,9 @@ export async function lockProject(ctx: Ctx, projectId: string) {
  *
  * createProject and setProjectStatus count the active projects before they
  * add or restore one. With this lock, two requests at the same time cannot
- * both see a count below the free plan's limit.
+ * both see a count below the free plan's limit. deleteProject and
+ * seedWorkspace take it too, so the count does not change between the two
+ * reads in activeProjectCount. Take it before lockProject.
  */
 export async function lockProjectCount(ctx: Ctx, orgId: string) {
   await ctx.db.advisoryLock(`org-projects:${orgId}`);

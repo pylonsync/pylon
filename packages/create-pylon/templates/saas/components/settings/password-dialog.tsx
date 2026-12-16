@@ -68,7 +68,7 @@ function PasswordForm({ onChangePassword }: { onChangePassword: (current: string
     <form onSubmit={submit} className="grid gap-4">
       <DialogHeader>
         <DialogTitle>Change password</DialogTitle>
-        <DialogDescription>Your other devices stay signed in.</DialogDescription>
+        <DialogDescription>The change signs you out on your other devices.</DialogDescription>
       </DialogHeader>
       <FieldGroup>
         <Field>

@@ -23,6 +23,7 @@ import {
   type TaskRow,
   type TaskStatus,
 } from "@/lib/tasks";
+import { changedFields } from "@/lib/changes";
 import { DueDatePicker } from "./due-date-picker";
 
 export interface BoardMember {
@@ -44,8 +45,10 @@ const STATUS_OPTIONS = TASK_STATUSES.map((s) => ({ value: s, label: STATUS_LABEL
 const PRIORITY_OPTIONS = TASK_PRIORITIES.map((p) => ({ value: p, label: PRIORITY_LABEL[p] }));
 
 /**
- * Creates a task (no `task`) or edits one. Every field saves in one call. The
- * dialog closes when `onSave` resolves, and shows the error when it throws.
+ * Creates a task (no `task`) or edits one. `onSave` gets the whole draft and
+ * the fields that differ from the values the form opened with; an edit sends
+ * only those. The dialog closes when `onSave` resolves, and shows the error
+ * when it throws.
  * Delete asks the parent, which confirms first.
  */
 export function TaskDialog({
@@ -64,7 +67,7 @@ export function TaskDialog({
   members: BoardMember[];
   today: string;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: TaskDraft) => Promise<void>;
+  onSave: (draft: TaskDraft, changed: Partial<TaskDraft>) => Promise<void>;
   onDelete: (task: TaskRow) => void;
 }) {
   return (
@@ -76,8 +79,8 @@ export function TaskDialog({
             initialStatus={initialStatus}
             members={members}
             today={today}
-            onSave={async (draft) => {
-              await onSave(draft);
+            onSave={async (draft, changed) => {
+              await onSave(draft, changed);
               onOpenChange(false);
             }}
             onDelete={task ? () => onDelete(task) : undefined}
@@ -101,14 +104,23 @@ export function TaskForm({
   initialStatus?: TaskStatus;
   members: BoardMember[];
   today: string;
-  onSave: (draft: TaskDraft) => Promise<void>;
+  onSave: (draft: TaskDraft, changed: Partial<TaskDraft>) => Promise<void>;
   onDelete?: () => void;
 }) {
-  const [title, setTitle] = useState(task?.title ?? "");
-  const [status, setStatus] = useState<string>(task?.status ?? initialStatus);
-  const [priority, setPriority] = useState<string>(task?.priority ?? "none");
-  const [assigneeId, setAssigneeId] = useState(task?.assigneeId ?? "");
-  const [dueDate, setDueDate] = useState(task?.dueDate ?? "");
+  // The values the form opened with. A later change to the task from another
+  // tab does not move them.
+  const [initial] = useState<TaskDraft>(() => ({
+    title: task?.title ?? "",
+    status: task?.status ?? initialStatus,
+    priority: task?.priority ?? "none",
+    assigneeId: task?.assigneeId ?? "",
+    dueDate: task?.dueDate ?? "",
+  }));
+  const [title, setTitle] = useState(initial.title);
+  const [status, setStatus] = useState<string>(initial.status);
+  const [priority, setPriority] = useState<string>(initial.priority);
+  const [assigneeId, setAssigneeId] = useState(initial.assigneeId);
+  const [dueDate, setDueDate] = useState(initial.dueDate);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -125,7 +137,8 @@ export function TaskForm({
     setPending(true);
     setError(null);
     try {
-      await onSave({ title: title.trim(), status, priority, assigneeId, dueDate });
+      const draft = { title: title.trim(), status, priority, assigneeId, dueDate };
+      await onSave(draft, changedFields(initial, draft));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The task was not saved. Try again.");
       setPending(false);

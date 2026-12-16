@@ -7,8 +7,11 @@ import { AppShell } from "@/components/dashboard/app-shell";
 import { CreateWorkspaceDialog } from "@/components/dashboard/create-workspace-dialog";
 import type { NavKey, ShellProject } from "@/components/dashboard/nav";
 import type { WorkspaceOption } from "@/components/dashboard/workspace-switcher";
+import { toast } from "@/components/ui/toast";
+import { errorText } from "@/lib/errors";
 import { reportFailure } from "@/lib/report-failure";
 import { useLiveRows, usePreview } from "@/lib/use-live";
+import { createAndOpenWorkspace } from "@/lib/workspace";
 
 /**
  * The dashboard chrome with its session controls: the workspace switcher,
@@ -64,11 +67,19 @@ export function DashboardShell({
     router.push("/dashboard");
   }
 
+  // A failed create rejects, and the dialog shows the error. After a
+  // successful create the dialog closes even when the switch fails, so a
+  // second submit cannot make a second workspace.
   async function create(name: string) {
-    const org = await createOrg(name);
-    await selectOrg(org.id);
+    const { openError } = await createAndOpenWorkspace(name, { createOrg, selectOrg });
     setCreating(false);
     setWorkspaces(null);
+    if (openError) {
+      toast.error("The new workspace did not open", {
+        description: `${errorText(openError)} Select it in the workspace menu.`,
+      });
+      return;
+    }
     // The dashboard sends a new workspace through onboarding.
     router.push("/dashboard");
   }

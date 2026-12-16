@@ -14,6 +14,7 @@ import {
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { changedFields } from "@/lib/changes";
 import { MAX_DESCRIPTION, type Project } from "@/lib/projects";
 
 export interface ProjectDraft {
@@ -23,8 +24,10 @@ export interface ProjectDraft {
 }
 
 /**
- * Creates a project (no `project`) or edits one. The dialog closes when
- * `onSave` resolves, and shows the error when it throws.
+ * Creates a project (no `project`) or edits one. `onSave` gets the whole
+ * draft and the fields that differ from the values the form opened with; an
+ * edit sends only those. The dialog closes when `onSave` resolves, and shows
+ * the error when it throws.
  */
 export function ProjectDialog({
   open,
@@ -35,7 +38,7 @@ export function ProjectDialog({
   open: boolean;
   project?: Project | null;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: ProjectDraft) => Promise<void>;
+  onSave: (draft: ProjectDraft, changed: Partial<ProjectDraft>) => Promise<void>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -43,8 +46,8 @@ export function ProjectDialog({
         {open ? (
           <ProjectForm
             project={project ?? undefined}
-            onSave={async (draft) => {
-              await onSave(draft);
+            onSave={async (draft, changed) => {
+              await onSave(draft, changed);
               onOpenChange(false);
             }}
           />
@@ -60,9 +63,14 @@ export function ProjectForm({
   onSave,
 }: {
   project?: Project;
-  onSave: (draft: ProjectDraft) => Promise<void>;
+  onSave: (draft: ProjectDraft, changed: Partial<ProjectDraft>) => Promise<void>;
 }) {
-  const [name, setName] = useState(project?.name ?? "");
+  // The values the form opened with, compared at save time.
+  const [initial] = useState<ProjectDraft>(() => ({
+    name: project?.name ?? "",
+    description: (project?.description ?? "").trim(),
+  }));
+  const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(project?.description ?? "");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +81,8 @@ export function ProjectForm({
     setPending(true);
     setError(null);
     try {
-      await onSave({ name: name.trim(), description: description.trim() });
+      const draft = { name: name.trim(), description: description.trim() };
+      await onSave(draft, changedFields(initial, draft));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The project was not saved. Try again.");
       setPending(false);

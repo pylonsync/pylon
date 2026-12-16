@@ -45,7 +45,8 @@ export function ProjectsPage({
   limitReached: boolean;
   onLimitReachedChange: (open: boolean) => void;
   onCreate: (draft: ProjectDraft) => Promise<void>;
-  onUpdate: (project: Project, draft: ProjectDraft) => Promise<void>;
+  /** `changed` holds only the fields the person changed. */
+  onUpdate: (project: Project, changed: Partial<ProjectDraft>) => Promise<void>;
   onSetStatus: (project: Project, status: ProjectView) => void;
   /** Resolves to false when the delete failed. */
   /** Rejects when the delete failed; the dialog stays open. */
@@ -149,7 +150,7 @@ export function ProjectsPage({
         open={editable && editOpen}
         project={editing}
         onOpenChange={setEditOpen}
-        onSave={(draft) => (editing ? onUpdate(editing, draft) : Promise.resolve())}
+        onSave={(_draft, changed) => (editing ? onUpdate(editing, changed) : Promise.resolve())}
       />
       <ConfirmDialog
         open={deleteOpen}

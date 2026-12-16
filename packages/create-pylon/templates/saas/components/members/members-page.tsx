@@ -42,7 +42,9 @@ export function MembersPage({
   const [tab, setTab] = useState("members");
   const [removing, setRemoving] = useState<MemberRow | null>(null);
   const [removeOpen, setRemoveOpen] = useState(false);
-  const shownCount = members?.length ?? memberCount;
+  // The server render reads at most MEMBER_SKELETON_ROWS + 1 rows, so a
+  // larger count is not the real total. Show no count until the roster loads.
+  const shownCount = members?.length ?? (memberCount > MEMBER_SKELETON_ROWS ? null : memberCount);
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -51,7 +53,9 @@ export function MembersPage({
           <TabsList aria-label="Members and invites">
             <TabsTrigger value="members" className="px-3">
               Members
-              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{formatCount(shownCount)}</span>
+              {shownCount !== null ? (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{formatCount(shownCount)}</span>
+              ) : null}
             </TabsTrigger>
             {canManage ? (
               <TabsTrigger value="invites" className="px-3">

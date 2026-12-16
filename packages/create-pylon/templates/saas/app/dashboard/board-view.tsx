@@ -67,7 +67,7 @@ export function BoardView({
     await reportFailure("The status did not change", () => callFn("updateTask", { taskId: task.id, status }));
   }
 
-  async function save(draft: TaskDraft, task?: TaskRow) {
+  async function save(draft: TaskDraft, task: TaskRow | undefined, changed: Partial<TaskDraft>) {
     if (preview) {
       const assigneeName = draft.assigneeId
         ? members.find((m) => m.userId === draft.assigneeId)?.name ??
@@ -101,7 +101,9 @@ export function BoardView({
     }
     try {
       if (task) {
-        await callFn("updateTask", { taskId: task.id, ...draft });
+        // Only the fields the person changed, so a save does not undo an
+        // edit made in another tab while the dialog was open.
+        if (Object.keys(changed).length > 0) await callFn("updateTask", { taskId: task.id, ...changed });
       } else {
         await callFn("createTask", {
           projectId: project.id,

@@ -7,12 +7,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { billingErrorText } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
 import { FREE_PROJECT_LIMIT, TRIAL_DAYS, annualSavingsPercent, formatPrice, planById } from "@/lib/plans";
 import { isActiveSubscription, subscriptionStatusLabel, type Subscription } from "@/lib/workspace";
 import { IntervalToggle, type BillingInterval } from "./interval-toggle";
 
-export type BillingAction = "upgrade" | "manage" | "cancel" | "restore";
+export type BillingAction = "upgrade" | "manage" | "restore";
 
 /**
  * The workspace's plan and the Stripe actions: upgrade with a trial, open
@@ -40,11 +41,13 @@ export function PlanCard({
   onIntervalChange: (interval: BillingInterval) => void;
   onUpgrade: () => void;
   onManage: () => void;
-  /** Resolves when the cancel is done. */
+  /** Resolves when the cancel is done. Rejects when Stripe refuses it. */
   onCancel: () => Promise<void>;
   onRestore: () => void;
 }) {
   const [confirmCancel, setConfirmCancel] = useState(false);
+  // Shown in the cancel dialog, which stays open so the person can try again.
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const active = isActiveSubscription(subscription) ? subscription : null;
   const pro = planById("pro")!;
   const price = interval === "annual" ? (pro.annualPerMonth ?? pro.monthly) : pro.monthly;
@@ -134,7 +137,10 @@ export function PlanCard({
 
       <ConfirmDialog
         open={confirmCancel}
-        onOpenChange={setConfirmCancel}
+        onOpenChange={(next) => {
+          setConfirmCancel(next);
+          if (!next) setCancelError(null);
+        }}
         title="Cancel the subscription?"
         description={
           active?.currentPeriodEnd
@@ -143,8 +149,24 @@ export function PlanCard({
         }
         confirmLabel="Cancel subscription"
         pendingLabel="Canceling…"
-        onConfirm={onCancel}
-      />
+        onConfirm={async () => {
+          setCancelError(null);
+          try {
+            await onCancel();
+          } catch (err) {
+            setCancelError(billingErrorText(err));
+            throw err;
+          }
+        }}
+      >
+        {cancelError ? (
+          <Alert variant="destructive">
+            <AlertCircle />
+            <AlertTitle>The subscription was not canceled</AlertTitle>
+            <AlertDescription>{cancelError}</AlertDescription>
+          </Alert>
+        ) : null}
+      </ConfirmDialog>
     </Card>
   );
 }

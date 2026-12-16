@@ -22,21 +22,25 @@ export default mutation<{ displayName: string }, { displayName: string }>({
     // not be able to write into a workspace they have left.
     const memberships = await ctx.db.unsafe.query("OrgMember", { userId });
     const orgs = new Set(memberships.map((m) => String(m.orgId)));
-    // A query without $limit stops at the default limit, so read the tasks
-    // in pages. The update does not change the filter, so page by offset.
-    for (let offset = 0; ; offset += BATCH) {
+    // Read the tasks in pages keyed by id. The server can return fewer rows
+    // than $limit while more match, so only an empty page ends the loop.
+    // A key, not an offset, so a task deleted meanwhile does not shift the
+    // pages and skip a row.
+    let after = "";
+    for (;;) {
       const assigned = await ctx.db.unsafe.query("Task", {
         assigneeId: userId,
+        ...(after ? { id: { $gt: after } } : {}),
         $order: { id: "asc" },
         $limit: BATCH,
-        $offset: offset,
       });
+      if (assigned.length === 0) break;
       for (const t of assigned) {
         if (orgs.has(String(t.orgId)) && t.assigneeName !== displayName) {
           await ctx.db.unsafe.update("Task", String(t.id), { assigneeName: displayName });
         }
       }
-      if (assigned.length < BATCH) break;
+      after = String(assigned[assigned.length - 1].id);
     }
     return { displayName };
   },

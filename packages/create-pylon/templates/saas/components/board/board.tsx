@@ -30,7 +30,8 @@ export function Board({
   members: BoardMember[];
   today: string;
   /** Creates a task (no `task`) or saves one. */
-  onSave: (draft: TaskDraft, task?: TaskRow) => Promise<void>;
+  /** `changed` holds the fields an edit changed. */
+  onSave: (draft: TaskDraft, task: TaskRow | undefined, changed: Partial<TaskDraft>) => Promise<void>;
   onStatus: (task: TaskRow, status: string) => void;
   /** Resolves to false when the delete failed. */
   /** Rejects when the delete failed; the dialog stays open. */
@@ -105,7 +106,7 @@ export function Board({
         members={members}
         today={today}
         onOpenChange={setDialogOpen}
-        onSave={(draft) => onSave(draft, editing ?? undefined)}
+        onSave={(draft, changed) => onSave(draft, editing ?? undefined, changed)}
         onDelete={(task) => {
           setDialogOpen(false);
           setDeleting(task);

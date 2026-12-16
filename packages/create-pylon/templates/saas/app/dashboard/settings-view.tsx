@@ -1,7 +1,7 @@
 "use client";
 
 import { callFn, useRouter } from "@pylonsync/react";
-import { deleteOrg, renameOrg, useAuth } from "@pylonsync/client";
+import { renameOrg, useAuth } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { NoWorkspace } from "@/components/dashboard/no-workspace";
 import { SettingsPage } from "@/components/settings/settings-page";
@@ -68,13 +68,15 @@ export function SettingsView({
       }}
       onChangePassword={async (currentPassword, newPassword) => {
         await postAuth("/api/auth/password/change", "POST", { currentPassword, newPassword });
-        toast.success("Password changed");
+        toast.success("Password changed", { description: "Your other devices are signed out." });
       }}
       onDeleteWorkspace={async () => {
+        // deleteWorkspace also deletes the projects and tasks. The
+        // framework's deleteOrg removes only the Org and its members.
         try {
-          await deleteOrg(org.id);
-        } catch {
-          throw new Error("The workspace was not deleted. Try again.");
+          await callFn("deleteWorkspace", { orgId: org.id });
+        } catch (err) {
+          throw new Error(errorText(err));
         }
         // Drop the active workspace; /dashboard then opens another one or
         // starts onboarding.

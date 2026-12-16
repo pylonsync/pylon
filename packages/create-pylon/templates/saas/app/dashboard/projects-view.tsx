@@ -89,22 +89,24 @@ export function ProjectsView({
     if (done) toast(`${draft.name} created`);
   }
 
-  async function update(project: Project, draft: ProjectDraft) {
+  async function update(project: Project, changed: Partial<ProjectDraft>) {
     if (preview) {
       setPreviewProjects((prev) =>
         prev.map((row) =>
-          row.id === project.id ? { ...row, name: draft.name, description: draft.description || null } : row,
+          row.id === project.id
+            ? {
+                ...row,
+                ...(changed.name !== undefined ? { name: changed.name } : {}),
+                ...(changed.description !== undefined ? { description: changed.description || null } : {}),
+              }
+            : row,
         ),
       );
       return;
     }
-    await capped(() =>
-      callFn("updateProject", {
-        projectId: project.id,
-        name: draft.name,
-        description: draft.description || undefined,
-      }),
-    );
+    if (Object.keys(changed).length === 0) return;
+    // Only the changed fields. An empty description clears it.
+    await capped(() => callFn("updateProject", { projectId: project.id, ...changed }));
   }
 
   async function setStatus(project: Project, status: ProjectView) {
