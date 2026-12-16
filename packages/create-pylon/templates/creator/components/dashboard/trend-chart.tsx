@@ -21,7 +21,9 @@ export function TrendChart({ daily }: { daily: Array<{ date: string; count: numb
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Last 30 days</CardTitle>
+        <CardTitle>
+          <h2>Last 30 days</h2>
+        </CardTitle>
         <CardAction className="text-xs text-muted-foreground tabular-nums">
           {total.toLocaleString("en-US")} new · peak {peak} a day
         </CardAction>

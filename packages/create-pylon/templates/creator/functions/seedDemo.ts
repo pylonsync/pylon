@@ -20,13 +20,12 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     if (!demoDataEnabled(ctx.env)) return { seeded: false };
 
     await ctx.db.advisoryLock("creator_seed_demo");
-    const existing = await ctx.db.unsafe.list("Subscriber");
+    const existing = await ctx.db.unsafe.query("Subscriber", { $limit: 1 });
     if (existing.length > 0) return { seeded: false };
 
     for (const row of demoSubscribers(Date.now())) {
       await ctx.db.unsafe.insert("Subscriber", { email: row.email, createdAt: row.createdAt });
     }
-    await ctx.db.advisoryLock("creator_subscriber_count");
     await syncSubscriberCount(ctx.db.unsafe);
     return { seeded: true };
   },

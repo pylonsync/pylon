@@ -15,6 +15,7 @@ import { TrendChart } from "@/components/dashboard/trend-chart";
 import { subscribersCsv } from "@/lib/format";
 import type { SubscriberRow, SubscriberStatsData, SubscriberStatsResult } from "@/lib/stats";
 import { reportFailure } from "@/lib/report-failure";
+import { callOptional } from "@/lib/optional-call";
 
 // The owner's live dashboard. Liveness rides the same public aggregate the
 // landing page uses: `db.useQuery("SubscriberCount")` re-renders when the
@@ -33,7 +34,7 @@ export function SubscriberDashboard({ userEmail }: { userEmail: string }) {
   // In `pylon dev` an empty list gets demo subscribers (functions/seedDemo.ts).
   // On a deploy the call returns without writing.
   useEffect(() => {
-    void reportFailure("The demo data did not load", () => callFn("seedDemo", {})).catch(() => {});
+    void reportFailure("The demo data did not load", () => callOptional(() => callFn("seedDemo", {}))).catch(() => {});
   }, []);
 
   useEffect(() => {

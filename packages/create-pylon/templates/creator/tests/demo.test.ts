@@ -1,0 +1,36 @@
+// Tests for the demo data. Delete this file with functions/seedDemo.ts and
+// lib/demo.ts once the list has real subscribers.
+import { describe, expect, test } from "bun:test";
+import { demoDataEnabled, demoSubscribers } from "../lib/demo";
+
+describe("demoDataEnabled", () => {
+  test("needs a `pylon dev` process when PYLON_DEMO_DATA is unset", () => {
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "1", PYLON_DEV_WATCH_DIR: "/src/app" })).toBe(true);
+    // The Docker base image turns dev mode on by default; without `pylon dev` it must not seed.
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "true" })).toBe(false);
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "true", PYLON_DEV_WATCH_DIR: "/src/app" })).toBe(true);
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "false" })).toBe(false);
+    expect(demoDataEnabled({})).toBe(false);
+  });
+  test("an explicit PYLON_DEMO_DATA wins", () => {
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "1", PYLON_DEV_WATCH_DIR: "/src/app", PYLON_DEMO_DATA: "0" })).toBe(false);
+    expect(demoDataEnabled({ PYLON_DEV_MODE: "false", PYLON_DEMO_DATA: "1" })).toBe(true);
+  });
+});
+
+describe("demoSubscribers", () => {
+  const now = Date.parse("2026-09-26T15:00:00Z");
+  const rows = demoSubscribers(now);
+  test("unique emails, all in the past 30 days", () => {
+    expect(new Set(rows.map((r) => r.email)).size).toBe(rows.length);
+    for (const r of rows) {
+      const t = Date.parse(r.createdAt);
+      expect(t).toBeLessThan(now);
+      expect(t).toBeGreaterThan(now - 31 * 86_400_000);
+    }
+  });
+  test("enough rows to fill the chart, stable for a seed", () => {
+    expect(rows.length).toBeGreaterThan(120);
+    expect(demoSubscribers(now)).toEqual(rows);
+  });
+});

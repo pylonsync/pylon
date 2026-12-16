@@ -47,6 +47,8 @@ export function publicCount(
 // The subset of `ctx.db.unsafe` the recount needs. Typed structurally so the
 // helper runs against the real handle and a test double.
 export interface CountDb {
+  advisoryLock(key: string): Promise<void>;
+  count(entity: string, filter?: Record<string, unknown>): Promise<number>;
   list(entity: string): Promise<unknown[]>;
   insert(entity: string, data: Record<string, unknown>): Promise<unknown>;
   update(entity: string, id: string, data: Record<string, unknown>): Promise<unknown>;
@@ -54,9 +56,12 @@ export interface CountDb {
 
 // Write the Subscriber row count into the single SubscriberCount row, creating
 // it if missing. Every writer of Subscriber calls this in the same transaction,
-// so the public number is always the table's count.
+// so the public number is always the table's count. The lock makes concurrent
+// writers count one after the other, so the last writer sees every row. The
+// count runs in the database, so no subscriber rows load into the function.
 export async function syncSubscriberCount(db: CountDb): Promise<number> {
-  const total = (await db.list("Subscriber")).length;
+  await db.advisoryLock("creator_subscriber_count");
+  const total = await db.count("Subscriber");
   const row = (await db.list("SubscriberCount"))[0] as { id: string } | undefined;
   const now = new Date().toISOString();
   if (row) await db.update("SubscriberCount", row.id, { count: total, updatedAt: now });

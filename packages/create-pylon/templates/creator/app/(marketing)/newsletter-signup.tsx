@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import type { CreatorConfig } from "@/lib/site.config";
+import { callOptional } from "@/lib/optional-call";
 import { publicCount } from "@/lib/stats";
 import { SubscribeForm } from "@/components/newsletter/subscribe-form";
 import { SubscriberCount } from "@/components/newsletter/subscriber-count";
@@ -80,7 +81,7 @@ function LiveCounterInner({ importedCount, label, labelOne }: CounterProps) {
     if (!empty || sent.current) return;
     sent.current = true;
     // A visitor has no toast here, so a failure goes to the console.
-    callFn("seedDemo", {}).catch((error) => console.error("The demo subscribers did not load.", error));
+    callOptional(() => callFn("seedDemo", {})).catch((error) => console.error("The demo subscribers did not load.", error));
   }, [empty]);
 
   if (loading) return null;

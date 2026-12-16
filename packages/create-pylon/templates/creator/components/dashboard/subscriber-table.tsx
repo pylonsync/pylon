@@ -47,10 +47,12 @@ export function SubscriberTable({
     <Card className="gap-0 pb-0">
       <CardHeader className="border-b pb-4">
         <CardTitle>
-          All subscribers{" "}
-          <span className="text-sm font-normal text-muted-foreground tabular-nums">
-            {filtered.length.toLocaleString("en-US")}
-          </span>
+          <h2>
+            All subscribers{" "}
+            <span className="text-sm font-normal text-muted-foreground tabular-nums">
+              {filtered.length.toLocaleString("en-US")}
+            </span>
+          </h2>
         </CardTitle>
         <CardAction>
           <Button variant="outline" size="sm" disabled={subscribers.length === 0} onClick={onExport}>

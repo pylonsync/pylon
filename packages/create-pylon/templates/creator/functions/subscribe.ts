@@ -66,7 +66,6 @@ export default mutation<{ email: string }, { ok: boolean; alreadyJoined: boolean
     // count. It is a recount, not +1, so the number cannot drift from the table.
     // One recount at a time: each runs after the previous one commits, so the
     // last recount sees every new row.
-    await ctx.db.advisoryLock("creator_subscriber_count");
     await syncSubscriberCount(ctx.db.unsafe);
 
     return { ok: true, alreadyJoined: false };
