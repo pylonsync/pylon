@@ -20,16 +20,23 @@ export async function lockProject(ctx: Ctx, projectId: string) {
 }
 
 /**
- * Lock a workspace's project count for the rest of the transaction.
+ * Lock a workspace's project count for the rest of the transaction, then
+ * check that the workspace still exists.
  *
  * createProject and setProjectStatus count the active projects before they
  * add or restore one. With this lock, two requests at the same time cannot
  * both see a count below the free plan's limit. deleteProject and
  * seedWorkspace take it too, so the count does not change between the two
  * reads in activeProjectCount. Take it before lockProject.
+ *
+ * _deleteWorkspaceData takes it as well. A request that waited on the lock
+ * while the workspace was deleted then gets NOT_FOUND and adds no rows.
  */
 export async function lockProjectCount(ctx: Ctx, orgId: string) {
   await ctx.db.advisoryLock(`org-projects:${orgId}`);
+  if (!(await ctx.db.unsafe.get("Org", orgId))) {
+    throw ctx.error("NOT_FOUND", "The workspace does not exist.");
+  }
 }
 
 /** Active (not archived) projects in a workspace, counted in the database. */

@@ -175,7 +175,7 @@ export function SettingsPage({
       <TypeToConfirmDialog
         {...dialog("delete-workspace")}
         title={`Delete ${org.name}?`}
-        description="This deletes the workspace, its projects, and its tasks for every member. You cannot undo this."
+        description="This deletes the workspace, its projects, and its tasks for every member. A subscription that is set to cancel ends now. You cannot undo this."
         phrase={org.name}
         confirmLabel="Delete workspace"
         onConfirm={onDeleteWorkspace}
