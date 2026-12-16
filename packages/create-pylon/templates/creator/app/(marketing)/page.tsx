@@ -1,6 +1,6 @@
-import React from "react";
-import { type Metadata } from "@pylonsync/react";
-import { WRAP, PROSE, Divider, SectionTitle, ImagePlaceholder } from "@/components/marketing";
+import type { Metadata } from "@pylonsync/react";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { WRAP, PROSE, Divider, SectionTitle, initials } from "@/components/marketing";
 import { NewsletterSignup } from "./newsletter-signup";
 import { siteConfig } from "@/lib/site.config";
 
@@ -23,9 +23,10 @@ export default function LandingPage() {
       {/* HERO */}
       <section className={`${WRAP} pt-14 pb-12 sm:pt-20`}>
         <div className="flex items-center gap-5">
-          <div className="w-20 shrink-0 sm:w-24">
-            <ImagePlaceholder shape="circle" title={hero.name} src="/images/headshot.jpg" />
-          </div>
+          <Avatar className="size-20 sm:size-24">
+            <AvatarImage src="/images/headshot.jpg" alt={hero.name} className="object-cover" />
+            <AvatarFallback className="text-xl">{initials(hero.name)}</AvatarFallback>
+          </Avatar>
           <div>
             <h1 className="text-[2rem] font-medium leading-[1.1] text-ink sm:text-[2.5rem]">
               {hero.name}

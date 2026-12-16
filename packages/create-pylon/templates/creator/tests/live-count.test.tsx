@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import React from "react";
+import type { ReactNode } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 
 // The live count reads the SubscriberCount row. Mock the data boundary so the
@@ -11,7 +11,7 @@ mock.module("@pylonsync/react", () => ({
   callFn: async () => ({ seeded: false }),
 }));
 mock.module("@pylonsync/client", () => ({
-  EnsureGuest: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  EnsureGuest: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
 const { LiveCounter } = await import("../app/(marketing)/newsletter-signup");
 

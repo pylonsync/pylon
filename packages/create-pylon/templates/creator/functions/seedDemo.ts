@@ -26,6 +26,7 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
     for (const row of demoSubscribers(Date.now())) {
       await ctx.db.unsafe.insert("Subscriber", { email: row.email, createdAt: row.createdAt });
     }
+    await ctx.db.advisoryLock("creator_subscriber_count");
     await syncSubscriberCount(ctx.db.unsafe);
     return { seeded: true };
   },

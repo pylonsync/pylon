@@ -1,4 +1,3 @@
-import React from "react";
 import { Link, type NotFoundProps } from "@pylonsync/react";
 
 // `(marketing)/not-found.tsx` → rendered at HTTP 404 for any unmatched URL
