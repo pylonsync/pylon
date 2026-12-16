@@ -190,6 +190,8 @@ With `signup` set, a new account is created only for an email that:
 - has a row in the `invites` entity whose `email` is that address in lowercase, or
 - has a pending [org invite](/auth/organizations).
 
+Creating the account deletes the matching rows in the `invites` entity. Each invite creates one account.
+
 Your policies decide who may write the invite entity. For example, `allowInsert: "auth.userId != null"` lets every member invite a teammate, and `auth.hasRole("admin")` lets admins only.
 
 The person must also prove that they own the email:
