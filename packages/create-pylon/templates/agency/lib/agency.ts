@@ -209,3 +209,13 @@ export function bookingWindow(label: string | null | undefined, nowMs: number): 
 export function isWideCard(index: number, count: number): boolean {
   return count > 1 && count % 2 === 1 && index === 0;
 }
+
+// The WHATWG HTML definition of a valid email address, the same check that
+// browsers run on an email field, with one more rule: the domain has a dot.
+const EMAIL_PATTERN =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+/** True for an address such as ada@example.com. False for ada@example..com. */
+export function isEmailAddress(value: string): boolean {
+  return value.length <= 254 && EMAIL_PATTERN.test(value);
+}

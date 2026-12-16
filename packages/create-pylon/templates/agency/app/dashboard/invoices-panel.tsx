@@ -6,6 +6,7 @@ import { FileText, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { saveThenRefresh } from "@/lib/save-then-refresh";
 import { EmptyState } from "@/components/empty-state";
 import { ConfirmDialog } from "@/components/studio/confirm-dialog";
 import { FilterTabs } from "@/components/studio/filter-tabs";
@@ -76,41 +77,39 @@ export function InvoicesPanel() {
   async function setStatus(invoice: InvoiceRow, status: string) {
     setBusyId(invoice.id);
     try {
-      await reportFailure("The status did not change", async () => {
-        await callFn("setInvoiceStatus", { id: invoice.id, status });
-        await load();
-        toast(`${invoice.number} is ${INVOICE_STATUS[status as keyof typeof INVOICE_STATUS]?.label.toLowerCase() ?? status}`);
-      });
+      await saveThenRefresh("The status did not change", () => callFn("setInvoiceStatus", { id: invoice.id, status }), load);
+      toast(`${invoice.number} is ${INVOICE_STATUS[status as keyof typeof INVOICE_STATUS]?.label.toLowerCase() ?? status}`);
     } finally {
       setBusyId(null);
     }
   }
 
-  function save(draft: InvoiceDraft) {
-    return reportFailure("The invoice did not save", async () => {
-    await callFn("upsertInvoice", {
-      id: editing?.id,
-      number: draft.number.trim(),
-      clientId: draft.clientId,
-      projectId: draft.projectId || undefined,
-      lineItems: draft.lineItems,
-      amountCents: draft.lineItems.reduce((sum, item) => sum + Math.round(item.quantity * item.unitCents), 0),
-      status: draft.status,
-      issuedAt: draft.issuedAt || undefined,
-      dueAt: draft.dueAt || undefined,
-      notes: draft.notes.trim() || undefined,
-    });
-    await load();
+  async function save(draft: InvoiceDraft, changes: Partial<InvoiceDraft>) {
+    // A new invoice sends every field. An edit sends only the changed fields.
+    // An empty projectId removes the project.
+    const fields = editing ? changes : draft;
+    await saveThenRefresh(
+      "The invoice did not save",
+      () =>
+        callFn("upsertInvoice", {
+          id: editing?.id,
+          number: fields.number?.trim(),
+          clientId: fields.clientId,
+          projectId: editing ? fields.projectId : fields.projectId || undefined,
+          lineItems: fields.lineItems,
+          status: fields.status,
+          issuedAt: fields.issuedAt,
+          dueAt: fields.dueAt,
+          notes: fields.notes?.trim(),
+        }),
+      load,
+    );
     toast(editing ? `${draft.number.trim()} is saved` : `${draft.number.trim()} is added`);
-    });
   }
 
-  function remove(invoice: InvoiceRow) {
-    return reportFailure("The invoice was not deleted", async () => {
-      await callFn("deleteInvoice", { id: invoice.id });
-      await load();
-      toast(`${invoice.number} is deleted`);
-    });
+  async function remove(invoice: InvoiceRow) {
+    await saveThenRefresh("The invoice was not deleted", () => callFn("deleteInvoice", { id: invoice.id }), load);
+    toast(`${invoice.number} is deleted`);
   }
 
   if (!invoices) return <PanelSkeleton />;

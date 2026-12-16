@@ -7,6 +7,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OptionSelect } from "@/components/option-select";
+import { isEmailAddress } from "@/lib/agency";
 
 export type InquiryDraft = {
   name: string;
@@ -52,6 +53,7 @@ export function ContactForm({
     event.preventDefault();
     if (state === "sending") return;
     if (!name.trim() || !email.trim()) return setError("Enter your name and your email.");
+    if (!isEmailAddress(email.trim())) return setError("Enter a valid email address, such as ada@example.com.");
     setState("sending");
     setError(null);
     try {
@@ -137,6 +139,7 @@ export function ContactForm({
               placeholder="Choose a type"
               options={options(projectTypes)}
               triggerClassName="bg-background"
+              disabled={disabled}
               clearLabel="Clear the project type"
               onValueChange={setProjectType}
             />
@@ -150,6 +153,7 @@ export function ContactForm({
             placeholder="Choose a budget"
             options={options(budgets)}
             triggerClassName="bg-background"
+            disabled={disabled}
             clearLabel="Clear the budget"
             onValueChange={setBudget}
           />

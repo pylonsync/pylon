@@ -16,7 +16,8 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OptionSelect } from "@/components/option-select";
 import type { ClientRow } from "@/lib/agency";
-import { CLIENT_STATUS_OPTIONS, type ClientStatus } from "@/lib/studio";
+import { CLIENT_STATUS_OPTIONS, changedFields, type ClientStatus } from "@/lib/studio";
+import { useFormDraft } from "./use-form-draft";
 
 export type ClientDraft = {
   name: string;
@@ -49,19 +50,18 @@ export function ClientDialog({
   open: boolean;
   client: ClientRow | null;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: ClientDraft) => Promise<void>;
+  /** `changes` holds only the fields that differ from what the dialog opened with. */
+  onSave: (draft: ClientDraft, changes: Partial<ClientDraft>) => Promise<void>;
 }) {
-  const [draft, setDraft] = useState(() => draftFrom(client));
+  const { initial, draft, setDraft } = useFormDraft(open, client?.id ?? null, () => draftFrom(client));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const set = <K extends keyof ClientDraft>(key: K, value: ClientDraft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
 
   useEffect(() => {
-    if (!open) return;
-    setDraft(draftFrom(client));
-    setError(null);
-  }, [open, client]);
+    if (open) setError(null);
+  }, [open]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -69,7 +69,7 @@ export function ClientDialog({
     setSaving(true);
     setError(null);
     try {
-      await onSave(draft);
+      await onSave(draft, changedFields(initial, draft));
       onOpenChange(false);
     } catch {
       // The form stays open with what was typed. The caller shows the error.

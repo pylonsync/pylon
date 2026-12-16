@@ -6,6 +6,7 @@ import { Plus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { saveThenRefresh } from "@/lib/save-then-refresh";
 import { EmptyState } from "@/components/empty-state";
 import { ClientDialog, type ClientDraft } from "@/components/studio/client-dialog";
 import { ClientTable } from "@/components/studio/client-table";
@@ -42,32 +43,36 @@ export function ClientsPanel() {
     setDialogOpen(true);
   }
 
-  function save(draft: ClientDraft) {
-    return reportFailure("The client did not save", async () => {
-    await callFn("upsertClient", {
-      id: editing?.id,
-      name: draft.name.trim(),
-      company: draft.company.trim() || undefined,
-      email: draft.email.trim() || undefined,
-      phone: draft.phone.trim() || undefined,
-      status: draft.status,
-      notes: draft.notes.trim() || undefined,
-    });
-    await load();
+  async function save(draft: ClientDraft, changes: Partial<ClientDraft>) {
+    // A new client sends every field. An edit sends only the changed fields.
+    const fields = editing ? changes : draft;
+    await saveThenRefresh(
+      "The client did not save",
+      () =>
+        callFn("upsertClient", {
+          id: editing?.id,
+          name: fields.name?.trim(),
+          company: fields.company?.trim(),
+          email: fields.email?.trim(),
+          phone: fields.phone?.trim(),
+          status: fields.status,
+          notes: fields.notes?.trim(),
+        }),
+      load,
+    );
     toast(editing ? "Client saved" : "Client added");
-    });
   }
 
-  function remove(client: ClientRow) {
-    return reportFailure(`${client.name} is not deleted`, async () => {
+  async function remove(client: ClientRow) {
+    await reportFailure(`${client.name} is not deleted`, async () => {
       const result = await callFn<{ ok: boolean; invoices: number }>("deleteClient", { id: client.id });
       if (!result.ok) {
         const invoices = `${result.invoices} ${result.invoices === 1 ? "invoice" : "invoices"}`;
         throw new Error(`The client has ${invoices}. Delete the ${invoices} first.`);
       }
-      await load();
-      toast(`${client.name} is deleted`);
     });
+    toast(`${client.name} is deleted`);
+    await reportFailure("The list did not refresh. Reload the page.", load).catch(() => {});
   }
 
   if (!clients) return <PanelSkeleton stats={false} />;

@@ -114,7 +114,7 @@ function InvoiceDocument({
       </div>
       <Separator className="my-6" />
       <div className="flex flex-wrap items-start justify-between gap-6">
-        <dl>
+        <dl className="min-w-0 [overflow-wrap:anywhere]">
           <dt className="text-xs text-muted-foreground">Bill to</dt>
           <dd className="mt-1 font-medium">{invoice.clientName}</dd>
           {client?.company ? <dd className="text-xs text-muted-foreground">{client.company}</dd> : null}
@@ -170,7 +170,7 @@ function Meta({ label, value }: { label: string; value: string }) {
   return (
     <>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="text-right font-medium">{value}</dd>
+      <dd className="min-w-0 text-right font-medium [overflow-wrap:anywhere]">{value}</dd>
     </>
   );
 }

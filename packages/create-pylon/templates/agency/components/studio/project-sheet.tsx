@@ -20,7 +20,8 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import type { ProjectRow } from "@/lib/agency";
-import { readWholeNumber } from "@/lib/studio";
+import { changedFields, readWholeNumber } from "@/lib/studio";
+import { useFormDraft } from "./use-form-draft";
 import { draftFrom, ProjectFlagFields, ProjectStoryFields, type ProjectDraft } from "./project-fields";
 
 export type { ProjectDraft };
@@ -40,19 +41,18 @@ export function ProjectSheet({
   project: ProjectRow | null;
   nextOrder: number;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: ProjectDraft) => Promise<void>;
+  /** `changes` holds only the fields that differ from what the sheet opened with. */
+  onSave: (draft: ProjectDraft, changes: Partial<ProjectDraft>) => Promise<void>;
 }) {
-  const [draft, setDraft] = useState(() => draftFrom(project, nextOrder));
+  const { initial, draft, setDraft } = useFormDraft(open, project?.id ?? null, () => draftFrom(project, nextOrder));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const set = <K extends keyof ProjectDraft>(key: K, value: ProjectDraft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
 
   useEffect(() => {
-    if (!open) return;
-    setDraft(draftFrom(project, nextOrder));
-    setError(null);
-  }, [open, project, nextOrder]);
+    if (open) setError(null);
+  }, [open]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -61,7 +61,7 @@ export function ProjectSheet({
     setSaving(true);
     setError(null);
     try {
-      await onSave(draft);
+      await onSave(draft, changedFields(initial, draft));
       onOpenChange(false);
     } catch {
       // The form stays open with what was typed. The caller shows the error.

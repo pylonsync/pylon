@@ -14,6 +14,7 @@ import {
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { readWholeNumber } from "@/lib/studio";
+import { useFormDraft } from "./use-form-draft";
 
 export interface Availability {
   label: string;
@@ -33,19 +34,22 @@ export function AvailabilityDialog({
   /** The window the site shows when the label is empty. */
   defaultWindow: string;
   onOpenChange: (open: boolean) => void;
-  onSave: (next: Availability) => Promise<void>;
+  /** Only the fields that differ from what the dialog opened with. */
+  onSave: (changes: Partial<Availability>) => Promise<void>;
 }) {
-  const [label, setLabel] = useState(current.label);
-  const [slots, setSlots] = useState(String(current.openSlots));
+  const { initial, draft, setDraft } = useFormDraft(open, null, () => ({
+    label: current.label,
+    slots: String(current.openSlots),
+  }));
+  const { label, slots } = draft;
+  const setLabel = (next: string) => setDraft((d) => ({ ...d, label: next }));
+  const setSlots = (next: string) => setDraft((d) => ({ ...d, slots: next }));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setLabel(current.label);
-    setSlots(String(current.openSlots));
-    setError(null);
-  }, [open, current.label, current.openSlots]);
+    if (open) setError(null);
+  }, [open]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -54,7 +58,10 @@ export function AvailabilityDialog({
     setError(null);
     setSaving(true);
     try {
-      await onSave({ label: label.trim(), openSlots });
+      const changes: Partial<Availability> = {};
+      if (label.trim() !== initial.label.trim()) changes.label = label.trim();
+      if (openSlots !== readWholeNumber(initial.slots)) changes.openSlots = openSlots;
+      await onSave(changes);
       onOpenChange(false);
     } catch {
       // The form stays open with what was typed. The caller shows the error.

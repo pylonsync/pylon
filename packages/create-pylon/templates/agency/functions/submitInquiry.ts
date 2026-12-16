@@ -1,6 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
+import { isEmailAddress } from "../lib/agency";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // submitInquiry — a prospect's "start a project" lead. A `mutation` (it writes
 // the Inquiry row transactionally). `auth: "public"` — a prospect has no
@@ -35,7 +35,7 @@ export default mutation<
     if (name.length < 1 || name.length > 120) {
       throw ctx.error("INVALID_ARGS", "Please enter your name.");
     }
-    if (!EMAIL_RE.test(email) || email.length > 254) {
+    if (!isEmailAddress(email)) {
       throw ctx.error("INVALID_ARGS", "Please enter a valid email address.");
     }
     const clip = (s: string | undefined, max: number) => (s ? s.trim().slice(0, max) : null);

@@ -12,7 +12,7 @@ import { PageHeader } from "@/components/studio/page-header";
 import { ProjectSheet, type ProjectDraft } from "@/components/studio/project-sheet";
 import { ProjectTable } from "@/components/studio/project-table";
 import type { ProjectRow } from "@/lib/agency";
-import { orderedProjects, readWholeNumber } from "@/lib/studio";
+import { featureMessage, orderedProjects, readWholeNumber } from "@/lib/studio";
 
 /**
  * `/dashboard/work`: the portfolio. Projects are public-read, so this is a
@@ -38,7 +38,7 @@ export function WorkPanel() {
     try {
       await reportFailure("The project did not change", async () => {
         await callFn("setProjectFlags", { id: project.id, ...patch });
-        if (patch.selected !== undefined) toast(patch.selected ? "Featured on the homepage" : "Removed from the homepage");
+        if (patch.selected !== undefined) toast(featureMessage(project, patch.selected));
         else toast(patch.published ? `${project.title} is published` : `${project.title} is a draft`);
       });
     } finally {
@@ -46,24 +46,28 @@ export function WorkPanel() {
     }
   }
 
-  function save(draft: ProjectDraft) {
+  function save(draft: ProjectDraft, changes: Partial<ProjectDraft>) {
+    // A new project sends every field. An edit sends only the changed fields,
+    // so it does not undo a change that another tab made.
+    const fields = editing ? changes : draft;
+    const text = (value: string | undefined) => (value === undefined ? undefined : value.trim());
     return reportFailure("The project did not save", async () => {
-    await callFn("upsertProject", {
-      id: editing?.id,
-      title: draft.title.trim(),
-      client: draft.client.trim() || undefined,
-      summary: draft.summary.trim() || undefined,
-      year: draft.year.trim() || undefined,
-      tags: draft.tags.trim() || undefined,
-      selected: draft.selected,
-      published: draft.published,
-      order: readWholeNumber(draft.order) ?? 0,
-      challenge: draft.challenge.trim() || undefined,
-      approach: draft.approach.trim() || undefined,
-      outcome: draft.outcome.trim() || undefined,
-      liveUrl: draft.liveUrl.trim() || undefined,
-    });
-    toast(editing ? "Project saved" : "Project added");
+      await callFn("upsertProject", {
+        id: editing?.id,
+        title: text(fields.title),
+        client: text(fields.client),
+        summary: text(fields.summary),
+        year: text(fields.year),
+        tags: text(fields.tags),
+        selected: fields.selected,
+        published: fields.published,
+        order: fields.order === undefined ? undefined : (readWholeNumber(fields.order) ?? 0),
+        challenge: text(fields.challenge),
+        approach: text(fields.approach),
+        outcome: text(fields.outcome),
+        liveUrl: text(fields.liveUrl),
+      });
+      toast(editing ? "Project saved" : "Project added");
     });
   }
 
@@ -111,7 +115,7 @@ export function WorkPanel() {
         open={deleting !== null}
         onOpenChange={(next) => (next ? null : setDeleting(null))}
         title={`Delete ${deleting?.title ?? "this project"}?`}
-        description="The case study goes away from the site. You cannot undo this."
+        description="The case study goes away from the site. Invoices for the project keep its title. You cannot undo this."
         onConfirm={async () => {
           if (deleting) await remove(deleting);
         }}

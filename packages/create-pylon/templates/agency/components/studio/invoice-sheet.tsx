@@ -18,6 +18,7 @@ import { OptionSelect } from "@/components/option-select";
 import type { ClientRow, InvoiceRow, ProjectRow } from "@/lib/agency";
 import {
   INVOICE_STATUS_OPTIONS,
+  changedFields,
   clientLabel,
   initialItems,
   invoiceFieldsFrom,
@@ -28,6 +29,7 @@ import {
   type ItemDraft,
 } from "@/lib/studio";
 import { LineItemsEditor } from "./line-items-editor";
+import { useFormDraft } from "./use-form-draft";
 
 export type { InvoiceDraft };
 
@@ -47,20 +49,23 @@ export function InvoiceSheet({
   projects: ProjectRow[];
   nextNumber: string;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: InvoiceDraft) => Promise<void>;
+  /** `changes` holds only the fields that differ from what the sheet opened with. */
+  onSave: (draft: InvoiceDraft, changes: Partial<InvoiceDraft>) => Promise<void>;
 }) {
-  const [fields, setFields] = useState(() => invoiceFieldsFrom(invoice, clients, nextNumber));
-  const [items, setItems] = useState<ItemDraft[]>(() => initialItems(invoice));
+  const { initial, draft, setDraft } = useFormDraft(open, invoice?.id ?? null, () => ({
+    fields: invoiceFieldsFrom(invoice, clients, nextNumber),
+    items: initialItems(invoice),
+  }));
+  const { fields, items } = draft;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const set = <K extends keyof InvoiceFields>(key: K, value: InvoiceFields[K]) => setFields((current) => ({ ...current, [key]: value }));
+  const set = <K extends keyof InvoiceFields>(key: K, value: InvoiceFields[K]) =>
+    setDraft((current) => ({ ...current, fields: { ...current.fields, [key]: value } }));
+  const setItems = (next: ItemDraft[]) => setDraft((current) => ({ ...current, items: next }));
 
   useEffect(() => {
-    if (!open) return;
-    setFields(invoiceFieldsFrom(invoice, clients, nextNumber));
-    setItems(initialItems(invoice));
-    setError(null);
-  }, [open, invoice, clients, nextNumber]);
+    if (open) setError(null);
+  }, [open]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -71,7 +76,10 @@ export function InvoiceSheet({
     setSaving(true);
     setError(null);
     try {
-      await onSave({ ...fields, lineItems: itemsToSave(items) });
+      const lineItems = itemsToSave(items);
+      const changes: Partial<InvoiceDraft> = changedFields(initial.fields, fields);
+      if (JSON.stringify(lineItems) !== JSON.stringify(itemsToSave(initial.items))) changes.lineItems = lineItems;
+      await onSave({ ...fields, lineItems }, changes);
       onOpenChange(false);
     } catch {
       // The form stays open with what was typed. The caller shows the error.
@@ -86,7 +94,7 @@ export function InvoiceSheet({
     <Sheet open={open} onOpenChange={(next) => (saving ? null : onOpenChange(next))}>
       <SheetContent className="w-full gap-0 sm:max-w-xl">
         <SheetHeader className="border-b">
-          <SheetTitle>{invoice ? `Edit ${invoice.number}` : "New invoice"}</SheetTitle>
+          <SheetTitle className="[overflow-wrap:anywhere]">{invoice ? `Edit ${invoice.number}` : "New invoice"}</SheetTitle>
           <SheetDescription>The total is the sum of the lines.</SheetDescription>
         </SheetHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">

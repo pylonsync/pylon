@@ -3,11 +3,9 @@
 import { useEffect, useState } from "react";
 import { callFn } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
-import { TriangleAlert } from "lucide-react";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/toast";
-import { EmptyState } from "@/components/empty-state";
-import { OwnerOnly } from "@/components/studio/owner-only";
+import { AccessProblem } from "@/components/studio/access-problem";
 import { PanelSkeleton } from "@/components/studio/panel-skeleton";
 import { StudioSidebar } from "@/components/studio/studio-sidebar";
 import type { Section } from "@/components/studio/nav";
@@ -64,14 +62,10 @@ export function StudioApp({ section, email }: { section: Section; email: string 
       <SidebarInset className="min-w-0 overflow-y-auto">
         {access.state === "checking" ? <PanelSkeleton /> : null}
         {access.state === "denied" ? (
-          <div className="p-4 md:p-8">
-            <OwnerOnly email={email} />
-          </div>
+          <AccessProblem problem={{ kind: "denied" }} email={email} onSignOut={onSignOut} />
         ) : null}
         {access.state === "error" ? (
-          <div className="p-4 md:p-8">
-            <EmptyState className="border" icon={<TriangleAlert />} title="The back office did not load" description={access.message} />
-          </div>
+          <AccessProblem problem={{ kind: "error", message: access.message }} email={email} onSignOut={onSignOut} />
         ) : null}
         {access.state === "owner" ? <Panel section={section} /> : null}
       </SidebarInset>

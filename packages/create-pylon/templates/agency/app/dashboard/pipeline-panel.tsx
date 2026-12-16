@@ -71,9 +71,9 @@ export function PipelinePanel() {
     }
   }
 
-  function saveAvailability(next: Availability) {
+  function saveAvailability(changes: Partial<Availability>) {
     return reportFailure("Availability did not save", async () => {
-      await callFn("setCapacity", { label: next.label, openSlots: next.openSlots });
+      if (changes.label !== undefined || changes.openSlots !== undefined) await callFn("setCapacity", changes);
       toast("Availability saved", { description: "The site shows the new count now." });
     });
   }

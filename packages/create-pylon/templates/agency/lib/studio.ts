@@ -65,12 +65,21 @@ export function invoiceTotals(invoices: InvoiceRow[]): { paid: number; outstandi
 
 /** The next free number in the INV-001 sequence. */
 export function nextInvoiceNumber(invoices: Pick<InvoiceRow, "number">[]): string {
-  let max = 0;
+  // BigInt keeps every digit of a long number such as INV-20261216000000000.
+  let max = BigInt(invoices.length);
   for (const { number } of invoices) {
     const match = /^INV-(\d+)$/.exec(number.trim());
-    if (match) max = Math.max(max, Number(match[1]));
+    if (match && BigInt(match[1]) > max) max = BigInt(match[1]);
   }
-  return `INV-${String(Math.max(max, invoices.length) + 1).padStart(3, "0")}`;
+  return `INV-${String(max + 1n).padStart(3, "0")}`;
+}
+
+/** The message after the owner features a project or removes it from the homepage. */
+export function featureMessage(project: Pick<ProjectRow, "title" | "published">, selected: boolean): string {
+  if (!selected) return `${project.title} is removed from the homepage`;
+  return project.published
+    ? `${project.title} is on the homepage`
+    : `${project.title} is featured. It shows on the homepage when you publish it.`;
 }
 
 /** Projects in the order the homepage shows them. */
@@ -185,4 +194,17 @@ export function invoiceFieldsFrom(invoice: InvoiceRow | null, clients: ClientRow
     dueAt: invoice?.dueAt ?? "",
     notes: invoice?.notes ?? "",
   };
+}
+
+/**
+ * The fields of `draft` that differ from `initial`, the values a form opened
+ * with. An edit form sends only these, so it does not overwrite a field that
+ * another tab changed while the form was open.
+ */
+export function changedFields<T extends object>(initial: T, draft: T): Partial<T> {
+  const changes: Partial<T> = {};
+  for (const key of Object.keys(draft) as (keyof T)[]) {
+    if (JSON.stringify(draft[key]) !== JSON.stringify(initial[key])) changes[key] = draft[key];
+  }
+  return changes;
 }
