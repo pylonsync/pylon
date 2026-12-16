@@ -77,12 +77,24 @@ lib/demo.ts                  demo signups + the dev-only gate
 functions/joinWaitlist.ts    public mutation: validate + dedupe + insert
 functions/seedDemo.ts        dev-only demo signups (see Demo data)
 functions/waitlistStats.ts   owner-only reactive query: total + chart + list
+lib/format.ts                date formats and the CSV export
 app/(marketing)/page.tsx     the landing page (server-rendered)
 app/(marketing)/waitlist-hero.tsx  client island: signup form + live counter
-app/login/page.tsx           owner sign-in
-app/dashboard/               owner dashboard (auth-gated, live)
-app/globals.css              Tailwind entrypoint (compiled by Pylon)
+app/login/page.tsx           owner sign-in (components/auth-form.tsx)
+app/dashboard/               owner dashboard (auth-gated, live); the only
+                             dashboard file that calls Pylon is dashboard-client.tsx
+components/dashboard/        stat cards, the 30-day chart, the signup table,
+                             the account menu, the owner-only notice
+components/faq.tsx           the questions, in an accordion
+components/ui/               the shadcn kit on @ui-sdk/react (do not edit)
+app/internal/                /internal/design (tokens) and /internal/components (gallery)
+app/globals.css              Tailwind entry point and design tokens
 ```
+
+The site is dark: `app/layout.tsx` puts `class="dark"` on `<html>`, and the
+`.dark` tokens in `app/globals.css` map the kit onto the brand palette. Screens
+use the kit in `components/ui`. A component in `components/` takes props and
+holds no `db` calls, so the tests render it with plain data.
 
 ## Deploy
 

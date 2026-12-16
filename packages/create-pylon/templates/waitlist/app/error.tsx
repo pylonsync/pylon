@@ -1,28 +1,26 @@
-import React from "react";
 import { type ErrorBoundaryProps } from "@pylonsync/react";
+import { Button } from "@/components/ui/button";
 
-// `app/error.tsx` → the GLOBAL error boundary. Sitting at the app root
-// (outside the `(marketing)` group), it catches a throw from any section and
-// renders at HTTP 500 in the bare root shell. Hydrated + interactive:
-// `reset()` re-attempts the route. The thrown error reaches the client as
-// `{ message, digest }` only — the stack stays in the dev overlay / server logs.
+// `app/error.tsx` is the global error boundary. It is at the app root, outside
+// the `(marketing)` group, so it catches a throw from any section and renders
+// with HTTP 500 in the root shell. It hydrates, so `reset()` works. The client
+// gets only `{ message, digest }`; the stack stays in the dev overlay and the
+// server logs.
 export default function Error({ error, reset }: ErrorBoundaryProps) {
   return (
-    <div className="mx-auto flex min-h-[60vh] max-w-3xl flex-col items-center justify-center px-6 text-center">
-      <h1 className="text-2xl font-semibold tracking-tight">Something went wrong</h1>
-      <p className="mt-2 text-zinc-500">{error.message}</p>
-      {error.digest ? (
-        <p className="mt-1 text-xs text-zinc-400">
-          Reference: <code>{error.digest}</code>
-        </p>
-      ) : null}
-      <button
-        type="button"
-        onClick={reset}
-        className="mt-6 inline-flex h-10 items-center rounded-full bg-zinc-900 px-5 text-sm font-medium text-white transition-colors hover:bg-zinc-700"
-      >
+    <div className="mx-auto flex min-h-[60vh] max-w-3xl flex-col items-center justify-center gap-6 px-6 text-center">
+      <div className="flex flex-col gap-2">
+        <h1 className="font-display text-2xl font-semibold tracking-tight">This page did not load</h1>
+        <p className="text-muted-foreground">{error.message}</p>
+        {error.digest ? (
+          <p className="text-xs text-muted-foreground">
+            Reference: <code>{error.digest}</code>
+          </p>
+        ) : null}
+      </div>
+      <Button size="lg" onClick={reset}>
         Try again
-      </button>
+      </Button>
     </div>
   );
 }

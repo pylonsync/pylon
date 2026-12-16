@@ -1,22 +1,24 @@
-import React from "react";
 import { Link, type NotFoundProps } from "@pylonsync/react";
+import { ArrowLeft } from "lucide-react";
+import { Button } from "@/components/ui/button";
 
-// `(marketing)/not-found.tsx` → rendered at HTTP 404 for any unmatched URL
-// (and when a page calls `response.notFound()`). It lives inside the
-// `(marketing)` group on purpose: a group segment adds no URL prefix, so this
-// is still the root 404 boundary, but it wraps in the marketing layout, so a
-// missing URL gets the site nav + footer instead of a bare page. Hydrated, so
-// the link is a client nav.
+// `(marketing)/not-found.tsx` renders with HTTP 404 for a URL that matches no
+// page, and when a page calls `response.notFound()`. A route group adds no URL
+// prefix, so this is still the root 404 boundary, and it gets the marketing
+// nav and footer.
 export default function NotFound(_props: NotFoundProps) {
   return (
-    <div className="mx-auto flex min-h-[60vh] w-full max-w-6xl flex-col justify-center px-6">
-      <p className="font-mono-ui text-[13px] text-brand">404</p>
-      <h1 className="font-display mt-4 text-3xl font-bold tracking-tight text-chalk">
-        That page does not exist.
-      </h1>
-      <Link href="/" className="mt-6 text-[15px] text-chalk-2 underline underline-offset-4 hover:text-chalk">
-        Back to the home page
-      </Link>
+    <div className="mx-auto flex min-h-[60vh] w-full max-w-6xl flex-col justify-center gap-6 px-6">
+      <div className="flex flex-col gap-3">
+        <h1 className="font-display text-3xl font-bold tracking-tight">Page not found</h1>
+        <p className="text-muted-foreground">No page exists at this address.</p>
+      </div>
+      <div>
+        <Button variant="outline" size="lg" render={<Link href="/" />}>
+          <ArrowLeft />
+          Home
+        </Button>
+      </div>
     </div>
   );
 }

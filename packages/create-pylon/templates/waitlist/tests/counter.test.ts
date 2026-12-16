@@ -20,13 +20,20 @@ describe("publicCount", () => {
 });
 
 // An in-memory stand-in for ctx.db.unsafe.
-function fakeDb(signups: number): StatDb & { rows: Record<string, Record<string, unknown>[]> } {
+function fakeDb(signups: number): StatDb & { rows: Record<string, Record<string, unknown>[]>; locks: string[] } {
   const rows: Record<string, Record<string, unknown>[]> = {
     Signup: Array.from({ length: signups }, (_, i) => ({ id: `s${i}` })),
     WaitlistStat: [],
   };
   return {
     rows,
+    locks: [] as string[],
+    async advisoryLock(key) {
+      this.locks.push(key);
+    },
+    async count(entity) {
+      return (rows[entity] ?? []).length;
+    },
     async list(entity) {
       return rows[entity] ?? [];
     },
@@ -49,6 +56,7 @@ describe("syncWaitlistStat", () => {
     expect(await syncWaitlistStat(db)).toBe(5);
     expect(db.rows.WaitlistStat).toHaveLength(1);
     expect(db.rows.WaitlistStat[0].count).toBe(5);
+    expect(db.locks).toEqual(["waitlist_stat"]);
   });
   test("recounts into the existing row instead of adding one", async () => {
     const db = fakeDb(5);

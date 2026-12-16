@@ -14,6 +14,8 @@ import type { SignupRow, WaitlistStatsResult } from "../lib/stats";
 // extra owner check is what stops a *different* signed-in user from reading the
 // list. Functions bypass the Signup read policy, which is exactly why the gate
 // has to live here.
+const PAGE = 1000;
+
 function ymd(iso: string): string {
   // Bucket by calendar day in UTC. `toISOString()` is always YYYY-MM-DDT…Z.
   return new Date(iso).toISOString().slice(0, 10);
@@ -35,8 +37,18 @@ export default query({
     }
 
     // Signup denies all client reads; this returns every row (owner-only), so
-    // it goes through the intentional cross-user read surface.
-    const rows = (await ctx.db.unsafe.list("Signup")) as unknown as SignupRow[];
+    // it goes through the intentional cross-user read surface. A query
+    // without $limit stops at the default limit, so read the rows in pages.
+    const rows: SignupRow[] = [];
+    for (let offset = 0; ; offset += PAGE) {
+      const page = (await ctx.db.unsafe.query("Signup", {
+        $order: { id: "asc" },
+        $limit: PAGE,
+        $offset: offset,
+      })) as unknown as SignupRow[];
+      rows.push(...page);
+      if (page.length < PAGE) break;
+    }
 
     const signups = rows
       .map((r) => ({ id: r.id, email: r.email, createdAt: r.createdAt }))
