@@ -1303,16 +1303,18 @@ fn delete_signup_invites(
     email: &str,
 ) -> Result<(), pylon_http::DataError> {
     let filter = serde_json::json!({ "email": email, "$limit": INVITE_BATCH });
-    // Rows already handled. A row changed by someone else stops matching
-    // the filter; a row the next read returns again ends the loop.
-    let mut seen = std::collections::HashSet::new();
+    // Ids this transaction has locked. A locked row that no longer matches
+    // stays, and the loop ends when a read returns only locked rows. A row
+    // that was gone when locked is not added: another transaction can
+    // insert a row with the same id, and the next read returns it.
+    let mut locked = std::collections::HashSet::new();
     loop {
         let rows = tx.query_filtered(entity, &filter)?;
         let fresh: Vec<_> = rows
             .into_iter()
             .filter_map(|row| {
                 let id = row.get("id").and_then(|v| v.as_str())?.to_string();
-                seen.insert(id.clone()).then_some((id, row))
+                (!locked.contains(&id)).then_some((id, row))
             })
             .collect();
         if fresh.is_empty() {
@@ -1320,17 +1322,14 @@ fn delete_signup_invites(
         }
         for (id, row) in fresh {
             let current = match tx.lock_row(entity, &id) {
-                Ok(current) => current,
+                Ok(Some(current)) => current,
+                Ok(None) => continue,
                 // SQLite holds the write lock for the whole transaction.
-                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => Some(row),
+                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => row,
                 Err(e) => return Err(e),
             };
-            let still_matches = current
-                .as_ref()
-                .and_then(|r| r.get("email"))
-                .and_then(|v| v.as_str())
-                == Some(email);
-            if still_matches {
+            locked.insert(id.clone());
+            if current.get("email").and_then(|v| v.as_str()) == Some(email) {
                 tx.delete(entity, &id)?;
             }
         }
@@ -8668,6 +8667,130 @@ fn handle_org_refresh(ctx: &RouterContext) -> (u16, String) {
 
 #[cfg(test)]
 mod tests {
+    mod signup_invites {
+        use pylon_http::{DataError, DataStore};
+        use pylon_kernel::AppManifest;
+        use serde_json::{json, Value};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        /// Invite rows in memory. `lock_row` returns `None` once for each
+        /// id in `gone_once`, as Postgres does when another transaction
+        /// deleted the row and then inserted a row with the same id.
+        #[derive(Default)]
+        struct InviteRows {
+            manifest: AppManifest,
+            rows: Mutex<Vec<Value>>,
+            gone_once: Mutex<HashSet<String>>,
+        }
+
+        impl InviteRows {
+            fn ids(&self) -> Vec<String> {
+                let rows = self.rows.lock().unwrap();
+                rows.iter()
+                    .map(|r| r["id"].as_str().unwrap().to_string())
+                    .collect()
+            }
+        }
+
+        fn unused<T>() -> Result<T, DataError> {
+            Err(DataError {
+                code: "UNUSED".into(),
+                message: "not used by these tests".into(),
+            })
+        }
+
+        impl DataStore for InviteRows {
+            fn manifest(&self) -> &AppManifest {
+                &self.manifest
+            }
+            fn insert(&self, _: &str, _: &Value) -> Result<String, DataError> {
+                unused()
+            }
+            fn get_by_id(&self, _: &str, id: &str) -> Result<Option<Value>, DataError> {
+                let rows = self.rows.lock().unwrap();
+                Ok(rows.iter().find(|r| r["id"] == id).cloned())
+            }
+            fn lock_row(&self, entity: &str, id: &str) -> Result<Option<Value>, DataError> {
+                if self.gone_once.lock().unwrap().remove(id) {
+                    return Ok(None);
+                }
+                self.get_by_id(entity, id)
+            }
+            fn list(&self, _: &str) -> Result<Vec<Value>, DataError> {
+                unused()
+            }
+            fn list_after(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: usize,
+            ) -> Result<Vec<Value>, DataError> {
+                unused()
+            }
+            fn update(&self, _: &str, _: &str, _: &Value) -> Result<bool, DataError> {
+                unused()
+            }
+            fn delete(&self, _: &str, id: &str) -> Result<bool, DataError> {
+                let mut rows = self.rows.lock().unwrap();
+                let before = rows.len();
+                rows.retain(|r| r["id"] != id);
+                Ok(rows.len() < before)
+            }
+            fn lookup(&self, _: &str, _: &str, _: &str) -> Result<Option<Value>, DataError> {
+                unused()
+            }
+            fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                unused()
+            }
+            fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+                unused()
+            }
+            fn query_filtered(&self, _: &str, filter: &Value) -> Result<Vec<Value>, DataError> {
+                let limit = filter["$limit"].as_u64().unwrap() as usize;
+                let rows = self.rows.lock().unwrap();
+                Ok(rows
+                    .iter()
+                    .filter(|r| r["email"] == filter["email"])
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+            fn query_graph(&self, _: &Value) -> Result<Value, DataError> {
+                unused()
+            }
+            fn transact(&self, _: &[Value]) -> Result<(bool, Vec<Value>), DataError> {
+                unused()
+            }
+        }
+
+        #[test]
+        fn a_row_gone_at_lock_time_is_read_again() {
+            let store = InviteRows::default();
+            *store.rows.lock().unwrap() = vec![
+                json!({ "id": "i1", "email": "sam@acme.test" }),
+                json!({ "id": "i2", "email": "sam@acme.test" }),
+                json!({ "id": "i3", "email": "rae@acme.test" }),
+            ];
+            // i1 was replaced by a row with the same id while this
+            // transaction waited for the lock.
+            store.gone_once.lock().unwrap().insert("i1".into());
+            super::super::delete_signup_invites(&store, "Invite", "sam@acme.test").unwrap();
+            assert_eq!(store.ids(), vec!["i3".to_string()]);
+        }
+
+        #[test]
+        fn more_rows_than_one_batch_are_all_deleted() {
+            let store = InviteRows::default();
+            let n = super::super::INVITE_BATCH * 2 + 3;
+            *store.rows.lock().unwrap() = (0..n)
+                .map(|i| json!({ "id": format!("i{i}"), "email": "sam@acme.test" }))
+                .collect();
+            super::super::delete_signup_invites(&store, "Invite", "sam@acme.test").unwrap();
+            assert!(store.ids().is_empty());
+        }
+    }
+
     #[test]
     fn code_locked_body_and_retry_hint() {
         let (status, body) = super::code_locked(3 * 3600 - 10);
