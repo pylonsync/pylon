@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Link, callFn, db } from "@pylonsync/react";
+import { useState } from "react";
+import { Link, callFn, db, useRouter, useSearchParams } from "@pylonsync/react";
 import { ChevronRight, Clock, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
@@ -18,7 +18,8 @@ import { ProjectDialog, type ProjectDraft } from "@/components/project-dialog";
 import { TaskDialog, type TaskDraft } from "@/components/task-dialog";
 import { TaskSheet } from "@/components/task-sheet";
 import { RequireAuth } from "@/components/require-auth";
-import { shortDate } from "@/lib/format";
+import { DueDate } from "@/components/due-date";
+import { calendarDay } from "@/lib/format";
 import {
   PROJECT_STATUSES,
   TASK_STATUSES,
@@ -30,39 +31,30 @@ import { Workspace, type WorkspaceData } from "../../workspace";
 
 const STATUS_OPTIONS = PROJECT_STATUSES.map((status) => ({ value: status.id, label: status.label }));
 
-export function ProjectView({
-  projectId,
-  initialTaskId,
-}: {
-  projectId: string;
-  initialTaskId?: string;
-}) {
+export function ProjectView({ projectId }: { projectId: string }) {
   return (
     <RequireAuth>
       <Workspace pathname="/">
-        {(data) => <ProjectDetail data={data} projectId={projectId} initialTaskId={initialTaskId} />}
+        {(data) => (
+          // Keyed by id: moving to another project starts with closed dialogs.
+          <ProjectDetail key={projectId} data={data} projectId={projectId} />
+        )}
       </Workspace>
     </RequireAuth>
   );
 }
 
-function ProjectDetail({
-  data,
-  projectId,
-  initialTaskId,
-}: {
-  data: WorkspaceData;
-  projectId: string;
-  initialTaskId?: string;
-}) {
-  const [openTaskId, setOpenTaskId] = useState<string | null>(initialTaskId ?? null);
+function ProjectDetail({ data, projectId }: { data: WorkspaceData; projectId: string }) {
+  const router = useRouter();
+  // The open task is in the URL, `?task=<id>`. Opening and closing the sheet
+  // change the URL, so ⌘K, a shared link and the Back button all agree.
+  const openTaskId = useSearchParams().get("task");
   const [newTask, setNewTask] = useState(false);
   const [editing, setEditing] = useState(false);
 
-  // ⌘K opens a task with ?task= while this page may already be mounted.
-  useEffect(() => {
-    if (initialTaskId) setOpenTaskId(initialTaskId);
-  }, [initialTaskId]);
+  function setOpenTaskId(taskId: string | null) {
+    router.push(taskId ? `/projects/${projectId}?task=${encodeURIComponent(taskId)}` : `/projects/${projectId}`);
+  }
 
   const project = data.projects.find((p) => p.id === projectId);
 
@@ -103,18 +95,17 @@ function ProjectDetail({
   }
 
   async function createTask(draft: TaskDraft) {
-    await db.insert("Task", {
-      projectId: current.id,
-      ...draft,
-      position: tasks.filter((t) => t.status === draft.status).length,
-    });
+    // Through the mutation: the server puts the task at the end of its column.
+    await callFn("createTask", { projectId: current.id, ...draft });
     const column = TASK_STATUSES.find((s) => s.id === draft.status)?.label ?? draft.status;
     toast("Task added", { description: `${draft.title} (${column})` });
   }
 
-  async function saveProject(draft: ProjectDraft) {
-    await db.update("Project", current.id, { ...draft });
-    toast("Project saved", { description: draft.name });
+  async function saveProject(draft: Partial<ProjectDraft>) {
+    // Only the changed fields. Nothing changed means nothing to write.
+    if (Object.keys(draft).length === 0) return;
+    await db.update("Project", current.id, draft);
+    toast("Project saved", { description: draft.name ?? current.name });
   }
 
   function setStatus(status: string) {
@@ -180,7 +171,12 @@ function ProjectDetail({
         <div className="min-w-0">
           <p className="truncate text-sm text-muted-foreground">
             {data.clientName(current.clientId) ?? "No client"}
-            {current.dueDate ? ` · Due ${shortDate(current.dueDate)}` : ""}
+            {calendarDay(current.dueDate) ? (
+              <>
+                {" · Due "}
+                <DueDate value={current.dueDate} />
+              </>
+            ) : null}
           </p>
           <Meter className="mt-1.5" ratio={p.ratio ?? 0} label={`${p.done}/${p.total} tasks done`} />
         </div>

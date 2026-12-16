@@ -31,7 +31,9 @@ export function TaskDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>New task</DialogTitle>
-          <DialogDescription>The task goes on the {projectName} board.</DialogDescription>
+          <DialogDescription className="[overflow-wrap:anywhere]">
+            The task goes on the {projectName} board.
+          </DialogDescription>
         </DialogHeader>
         {open ? (
           <TaskForm

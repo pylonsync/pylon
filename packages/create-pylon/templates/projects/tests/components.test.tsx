@@ -9,6 +9,9 @@ import { BudgetBar } from "../components/budget-bar";
 import { ProjectsTable } from "../components/projects-table";
 import { ProjectActions } from "../components/project-actions";
 import { RecordDialog } from "../components/record-dialog";
+import { ProjectDialog } from "../components/project-dialog";
+import { TimeEntries } from "../components/time-entries";
+import { DueDate } from "../components/due-date";
 import type { Task, TimeEntry } from "../lib/work";
 
 afterEach(cleanup);
@@ -259,7 +262,81 @@ describe("TaskForm", () => {
   });
 });
 
+describe("ProjectDialog", () => {
+  test("shows the new project's values when the page moves to another project", () => {
+    // The page keeps the dialog mounted across ⌘K navigation. The form must
+    // not keep the first project's values and then save them to the second.
+    const a = { id: "a", name: "Portal A", status: "active", budgetMinutes: 600 };
+    const b = { id: "b", name: "Portal B", status: "active", budgetMinutes: 1200 };
+    const dialog = (project: typeof a) => (
+      <ProjectDialog open project={project} clients={[]} onOpenChange={() => {}} onSave={() => {}} />
+    );
+    const view = render(dialog(a));
+    view.rerender(dialog(b));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Portal B");
+    expect((screen.getByLabelText("Budget") as HTMLInputElement).value).toBe("20h");
+  });
+});
+
+describe("TimeEntries", () => {
+  test("names a removed teammate from the entry", () => {
+    const entries: TimeEntry[] = [
+      { id: "e1", taskId: "t1", projectId: "p1", minutes: 30, userId: "gone", authorName: "Dana Lee" },
+    ];
+    render(<TimeEntries entries={entries} memberName={() => null} />);
+    expect(screen.getByText("Dana Lee")).toBeDefined();
+  });
+});
+
+describe("DueDate", () => {
+  test("shows the stored day in every time zone", () => {
+    const zone = process.env.TZ;
+    try {
+      for (const tz of ["America/Chicago", "Asia/Tokyo", "Pacific/Honolulu"]) {
+        process.env.TZ = tz;
+        const { container, unmount } = render(<DueDate value="2026-12-18" />);
+        expect(container.textContent).toBe("Dec 18");
+        unmount();
+      }
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
+});
+
 describe("ProjectForm", () => {
+  test("an edit sends only the fields the person changed", async () => {
+    // A teammate changes the rate while this form is open. Saving a new name
+    // must not write the rate the form opened with.
+    const project = { id: "p1", name: "Portal", status: "active", hourlyRateCents: 15_000, dueDate: "2026-12-18" };
+    const saved: Array<Partial<ProjectDraft>> = [];
+    const form = (p: typeof project) => (
+      <ProjectForm project={p} clients={[]} submitLabel="Save" onSubmit={(d) => void saved.push(d)} onCancel={() => {}} />
+    );
+    const view = render(form(project));
+    view.rerender(form({ ...project, hourlyRateCents: 16_500 }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Portal v2" } });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ name: "Portal v2" }]);
+  });
+
+  test("a due date is the picked day, with no time", async () => {
+    const project = { id: "p1", name: "Portal", status: "active", dueDate: "2026-12-18" };
+    const saved: Array<Partial<ProjectDraft>> = [];
+    render(
+      <ProjectForm project={project} clients={[]} submitLabel="Save" onSubmit={(d) => void saved.push(d)} onCancel={() => {}} />,
+    );
+    expect(screen.getByLabelText("Due").textContent).toContain("Dec 18, 2026");
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("Due"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("20", { selector: "[data-slot='popover-content'] *" }));
+    });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ dueDate: "2026-12-20" }]);
+  });
+
   test("a bare budget number is hours, and the rate is dollars", async () => {
     const saved: ProjectDraft[] = [];
     render(

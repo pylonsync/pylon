@@ -62,6 +62,8 @@ export interface TimeEntry {
   minutes: number;
   note?: string | null;
   userId?: string | null;
+  /** The name of the person who logged it, at that time. It outlives the User row. */
+  authorName?: string | null;
   spentOn?: string | null;
 }
 

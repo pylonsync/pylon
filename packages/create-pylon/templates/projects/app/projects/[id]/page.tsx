@@ -9,9 +9,8 @@ export const metadata: Metadata = {
 
 /**
  * `app/projects/[id]/page.tsx` -> `/projects/:id`. `?task=<id>` opens that
- * task, as ⌘K does for a task result.
+ * task, as ⌘K does for a task result. ProjectView reads it from the URL.
  */
-export default function ProjectPage({ params, searchParams }: PageProps<{ id: string }>) {
-  const task = searchParams?.task;
-  return <ProjectView projectId={params.id} initialTaskId={typeof task === "string" ? task : undefined} />;
+export default function ProjectPage({ params }: PageProps<{ id: string }>) {
+  return <ProjectView projectId={params.id} />;
 }

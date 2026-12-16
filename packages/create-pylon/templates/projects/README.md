@@ -65,8 +65,16 @@ and a status report that conflates the two lies.
 
 **The board is live.** Drag a task and it moves on every teammate\'s board
 through the same write → sync → re-render path your own move takes, so a standup
-doesn\'t start with reconciling two views of the work. The new position is
-computed server-side, so two simultaneous drags don\'t claim the same index.
+doesn\'t start with reconciling two views of the work. A task is added by
+`createTask` and moved by `moveTask`. Both put it after the last task in the
+column, under the project's lock, so two people at once do not get the same
+position. The client cannot write `status`, `position` or `projectId`.
+
+**Each entry stores who logged it.** `logTime` stores the person's name on the
+entry, so a timesheet still names them after they leave the team.
+
+**A due date is a day.** `dueDate` is a `"YYYY-MM-DD"` string with no time and
+no time zone, and every teammate sees the same day.
 
 **Time input is lenient on purpose.** "90", "1.5h", "1h30", "45m" all work.
 Rejecting "1h30" because it isn\'t "90" is the kind of friction that stops time
@@ -93,10 +101,12 @@ links are in `components/nav.tsx`. Every nav count comes from `navCounts` in
 The screens use the shadcn components in `components/ui` (on ui-sdk):
 
 - New and edited projects open in a dialog (`components/project-dialog.tsx`),
-  with a date picker for the due date.
+  with a date picker for the due date. An edit saves only the fields you
+  changed, so it does not undo a teammate's change to another field.
 - A new task opens in a dialog (`components/task-dialog.tsx`).
 - A task opens in a side sheet (`components/task-sheet.tsx`) with its status,
-  assignee, the time logged, and a form to log more.
+  assignee, the time logged, and a form to log more. The open task is in the
+  URL (`?task=<id>`), so a link opens it and Back closes it.
 - Each project row has a menu: edit, and set the status. Each client row has
   a menu: new project, edit client.
 - Tabs filter the project list by status, with counts.
@@ -131,7 +141,8 @@ nobody wants to explain that.
 
 Every entity is readable by any **signed-in** user, and by nobody else.
 Members create and edit clients, projects and tasks, but nobody deletes them:
-logged time points at them. Sign-up is invite-only, so a signed-in user is a member. Nobody edits or
+logged time points at them. New tasks go through `createTask`, and a task
+changes column only through `moveTask`. Sign-up is invite-only, so a signed-in user is a member. Nobody edits or
 deletes a time entry, and a new one goes through `logTime`. Users and invites
 change only through the team functions (`inviteTeammate`, `withdrawInvite`,
 `removeTeammate`).

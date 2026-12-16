@@ -30,7 +30,8 @@ export function ProjectDialog({
   clients: Array<{ id: string; name: string }>;
   defaultClientId?: string;
   onOpenChange: (open: boolean) => void;
-  onSave: (draft: ProjectDraft) => void | Promise<void>;
+  /** Every field for a new project; only the changed fields for an edit. */
+  onSave: (draft: Partial<ProjectDraft>) => void | Promise<void>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -45,6 +46,8 @@ export function ProjectDialog({
         </DialogHeader>
         {open ? (
           <ProjectForm
+            // A different project gets a fresh form, with its own values.
+            key={project?.id ?? "new"}
             project={project}
             clients={clients}
             defaultClientId={defaultClientId}

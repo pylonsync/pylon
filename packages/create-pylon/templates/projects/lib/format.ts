@@ -44,30 +44,23 @@ export function duration(minutes: number): string {
   return `${Math.floor(abs / 1440)}d`;
 }
 
-/** "2026-12-18" for the local day of an ISO time, the form a date picker uses. */
-export function toDateInput(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
-}
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+const SHORT_DAY = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
 /**
- * The ISO time for a picked day, at local noon. Noon keeps the day the same
- * in every time zone a teammate is likely to be in.
+ * A calendar day, "YYYY-MM-DD", or "" when `value` is not one. A due date is
+ * a day, not an instant, so it is stored and shown with no time zone.
  */
-export function fromDateInput(value: string): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const date = new Date(`${value}T12:00:00`);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+export function calendarDay(value: string | null | undefined): string {
+  if (!value || !DAY.test(value)) return "";
+  // Reject days that do not exist, such as 2026-02-30.
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value) ? value : "";
 }
 
-/** "Dec 18", or "" for no date. */
-export function shortDate(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+/** "Dec 18" for "2026-12-18", the same in every time zone. "" for no day. */
+export function shortDay(value: string | null | undefined): string {
+  const day = calendarDay(value);
+  return day ? SHORT_DAY.format(new Date(`${day}T00:00:00Z`)) : "";
 }

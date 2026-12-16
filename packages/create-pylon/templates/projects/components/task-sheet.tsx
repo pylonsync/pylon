@@ -51,7 +51,9 @@ export function TaskSheet({
         {task ? (
           <>
             <SheetHeader className="border-b pr-12">
-              <SheetTitle className="text-base leading-snug">{task.title}</SheetTitle>
+              <SheetTitle className="min-w-0 text-base leading-snug [overflow-wrap:anywhere]">
+                {task.title}
+              </SheetTitle>
               <SheetDescription className="tabular">
                 {duration(logged)} logged
                 {estimate > 0 ? ` of ${duration(estimate)} estimated` : ""}

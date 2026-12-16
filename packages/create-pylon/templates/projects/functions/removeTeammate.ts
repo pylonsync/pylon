@@ -33,11 +33,12 @@ export default mutation<{ userId: string }, { ok: true }>({
     const email = normalizeEmail(String(target.email ?? ""));
     // The Invite and User policies deny client deletes, so these use the
     // server-trust surface. The owner checks above are the gate.
-    // A query without $limit stops at the default limit, so delete in batches.
+    // Delete in batches. The server can return fewer rows than $limit, so
+    // stop only when a query finds none.
     for (;;) {
       const invites = await ctx.db.query("Invite", { email, $limit: BATCH });
+      if (invites.length === 0) break;
       for (const invite of invites) await ctx.db.unsafe.delete("Invite", invite.id as string);
-      if (invites.length < BATCH) break;
     }
     await ctx.db.unsafe.delete("User", args.userId);
     return { ok: true } as const;

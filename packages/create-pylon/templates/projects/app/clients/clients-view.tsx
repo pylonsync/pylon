@@ -65,7 +65,8 @@ function Clients({ data }: { data: WorkspaceData }) {
     });
   }
 
-  async function createProject(draft: ProjectDraft) {
+  // A new project: the form submits every field.
+  async function createProject(draft: Partial<ProjectDraft>) {
     const id = await db.insert("Project", { ...draft, status: "active" });
     toast("Project created", { description: draft.name });
     if (typeof id === "string") router.push(`/projects/${id}`);

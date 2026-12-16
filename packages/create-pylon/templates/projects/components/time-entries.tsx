@@ -23,7 +23,8 @@ export function TimeEntries({
   return (
     <ol aria-label="Time logged" className="divide-y rounded-lg border">
       {newest.map((entry) => {
-        const name = memberName(entry.userId);
+        // The stored name covers a person who has left the team.
+        const name = memberName(entry.userId) ?? entry.authorName ?? null;
         return (
           <li key={entry.id} className="flex items-center gap-3 px-3 py-2 text-sm">
             <span

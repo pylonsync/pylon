@@ -53,10 +53,10 @@ export function MemberActions({
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
+            <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove {name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              This deletes their account and signs them out on every device. To let them back in,
-              invite them again.
+              This deletes their account and signs them out on every device. The time they logged stays on the timesheets, with their name. To let
+              them back in, invite them again.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

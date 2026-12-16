@@ -235,7 +235,7 @@ export function shapeSeed(now: number = Date.now()): ShapedSeed {
         status: p.status,
         budgetMinutes: Math.round(p.budgetHours * 60),
         hourlyRateCents: Math.round(p.hourlyRate * 100),
-        dueDate: at(p.dueInDays),
+        dueDate: at(p.dueInDays).slice(0, 10),
         createdAt: at(-p.age),
       },
     })),

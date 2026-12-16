@@ -63,7 +63,8 @@ const Project = entity(
     // Agreed budget in whole MINUTES; 0 means no budget to track against.
     budgetMinutes: field.number().default(0),
     hourlyRateCents: field.number().default(0),
-    dueDate: field.datetime().optional(),
+    // A calendar day, "YYYY-MM-DD". A due date has no time and no time zone.
+    dueDate: field.string().optional(),
     createdAt: field.datetime().defaultNow(),
   },
   {
@@ -74,17 +75,21 @@ const Project = entity(
   },
 );
 
+// Tasks are added by `createTask` and moved by `moveTask`, which set the
+// column position under the project's lock. The client cannot write
+// `projectId`, `status` or `position` directly.
 const Task = entity(
   "Task",
   {
-    projectId: field.id("Project"),
+    // Fixed: logged time copies it, so a task cannot change project.
+    projectId: field.id("Project").readonly(),
     title: field.string(),
     // "todo" | "doing" | "review" | "done" — see TASK_STATUSES.
-    status: field.string().default("todo"),
+    status: field.string().default("todo").readonly(),
     assigneeId: field.id("User").optional(),
     estimateMinutes: field.number().default(0),
-    // Manual order within a column, so dragging is stable.
-    position: field.number().default(0),
+    // Order within a column. The end of the column is the highest position.
+    position: field.number().default(0).readonly(),
     createdAt: field.datetime().defaultNow(),
     updatedAt: field.datetime().defaultNow(),
   },
@@ -107,6 +112,9 @@ const TimeEntry = entity(
     minutes: field.number(),
     note: field.string().optional(),
     userId: field.id("User").readonly().optional(),
+    // The name of the person who logged the entry, set by logTime. It names
+    // the entry on a timesheet after the person is removed from the team.
+    authorName: field.string().readonly().optional(),
     spentOn: field.datetime().defaultNow(),
   },
   {
@@ -155,6 +163,16 @@ const teamPolicy = (name: string, entityName: string) =>
     allowUpdate: TEAM,
     allowDelete: "false",
   });
+
+// Tasks: as teamPolicy, but inserts go through `createTask`.
+const taskPolicy = policy({
+  name: "task_team",
+  entity: "Task",
+  allowRead: TEAM,
+  allowInsert: "false",
+  allowUpdate: TEAM,
+  allowDelete: "false",
+});
 
 // Logged time is append-only: editing an entry would quietly change what a
 // client was billed, and deleting one would make a total unexplainable. A
@@ -212,7 +230,7 @@ const manifest = buildManifest({
   policies: [
     teamPolicy("client_team", "Client"),
     teamPolicy("project_team", "Project"),
-    teamPolicy("task_team", "Task"),
+    taskPolicy,
     timePolicy,
     userPolicy,
     invitePolicy,

@@ -6,6 +6,7 @@ import { FolderKanban, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { calendarDay } from "@/lib/format";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { FilterTabs } from "@/components/filter-tabs";
@@ -35,8 +36,9 @@ export function ProjectsView({ openNew }: { openNew?: boolean }) {
 
 function Projects({ data, openNew }: { data: WorkspaceData; openNew?: boolean }) {
   const router = useRouter();
-  // `undefined` is closed, `null` is a new project, a project is an edit.
-  const [editing, setEditing] = useState<Project | null | undefined>(openNew ? null : undefined);
+  // `undefined` is closed, `null` is a new project, an id is an edit.
+  const [editing, setEditing] = useState<string | null | undefined>(openNew ? null : undefined);
+  const editingProject = editing ? data.projects.find((p) => p.id === editing) : undefined;
   const [tab, setTab] = useState(DEFAULT_PROJECT_TAB);
 
   // ⌘K "New project" navigates here while the list may already be mounted.
@@ -52,13 +54,17 @@ function Projects({ data, openNew }: { data: WorkspaceData; openNew?: boolean })
     .filter((project) => inProjectTab(tab, project))
     .sort(
       (a, b) =>
-        (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999") || a.name.localeCompare(b.name),
+        (calendarDay(a.dueDate) || "9999").localeCompare(calendarDay(b.dueDate) || "9999") ||
+        a.name.localeCompare(b.name),
     );
 
-  async function save(draft: ProjectDraft) {
+  async function save(draft: Partial<ProjectDraft>) {
     if (editing) {
-      await db.update("Project", editing.id, { ...draft });
-      toast("Project saved", { description: draft.name });
+      if (!editingProject) throw new Error("The project is no longer available.");
+      // Only the changed fields. Nothing changed means nothing to write.
+      if (Object.keys(draft).length === 0) return;
+      await db.update("Project", editingProject.id, draft);
+      toast("Project saved", { description: draft.name ?? editingProject.name });
     } else {
       const id = await db.insert("Project", { ...draft, status: "active" });
       toast("Project created", { description: draft.name });
@@ -104,7 +110,7 @@ function Projects({ data, openNew }: { data: WorkspaceData; openNew?: boolean })
           <ProjectActions
             name={project.name}
             status={project.status}
-            onEdit={() => setEditing(project)}
+            onEdit={() => setEditing(project.id)}
             onStatusChange={(status) => setStatus(project, status)}
           />
         )}
@@ -130,8 +136,8 @@ function Projects({ data, openNew }: { data: WorkspaceData; openNew?: boolean })
       />
 
       <ProjectDialog
-        open={editing !== undefined}
-        project={editing ?? undefined}
+        open={editing === null || editingProject !== undefined}
+        project={editingProject}
         clients={data.clients}
         onOpenChange={(open) => {
           if (!open) setEditing(undefined);

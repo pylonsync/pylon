@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { isValidTaskStatus } from "../lib/work";
+import { nextPosition } from "../lib/task-position";
 
 /**
  * Move a task to another column.
@@ -29,12 +30,9 @@ export default mutation<{ taskId: string; status: string }, { ok: true }>({
     if (!task) throw ctx.error("NOT_FOUND", "Task not found.");
     if (task.status === args.status) return { ok: true } as const;
 
-    // count() runs in the database, with no row limit.
-    const end = await ctx.db.count("Task", { projectId: task.projectId, status: args.status });
-
     await ctx.db.update("Task", args.taskId, {
       status: args.status,
-      position: end,
+      position: await nextPosition(ctx.db, task.projectId as string, args.status),
       updatedAt: new Date().toISOString(),
     });
 

@@ -7,7 +7,8 @@ import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group";
 import { DatePicker } from "@/components/date-picker";
 import { OptionSelect } from "@/components/option-select";
-import { fromDateInput, toDateInput } from "@/lib/format";
+import { changedFields } from "@/lib/changes";
+import { calendarDay } from "@/lib/format";
 import { parseDuration, parseRate, type Project } from "@/lib/work";
 
 /** A project as the form submits it. Budget in minutes, rate in cents. */
@@ -19,9 +20,25 @@ export interface ProjectDraft {
   dueDate: string | null;
 }
 
+/** A saved project in the shape the form submits. */
+function draftOf(project: Project): ProjectDraft {
+  return {
+    name: project.name,
+    clientId: project.clientId || null,
+    budgetMinutes: Number(project.budgetMinutes) || 0,
+    hourlyRateCents: Number(project.hourlyRateCents) || 0,
+    dueDate: calendarDay(project.dueDate) || null,
+  };
+}
+
 /**
  * The fields of a project, for a new one or an edit. The budget accepts the
- * forms people type ("80h", "1h30", "90"); the rate is dollars per hour.
+ * forms people type ("80h", "1h30", "90"); the rate is dollars per hour. The
+ * due date is a day, "YYYY-MM-DD".
+ *
+ * A new project submits every field. An edit submits only the fields that
+ * differ from the values the form opened with, so a save does not undo a
+ * teammate's change to another field.
  */
 export function ProjectForm({
   project,
@@ -36,16 +53,20 @@ export function ProjectForm({
   clients: Array<{ id: string; name: string }>;
   defaultClientId?: string;
   submitLabel: string;
-  onSubmit: (draft: ProjectDraft) => void | Promise<void>;
+  /** Every field for a new project; only the changed fields for an edit. */
+  onSubmit: (draft: Partial<ProjectDraft>) => void | Promise<void>;
   onCancel: () => void;
 }) {
+  // The values the edit opened with. Later changes to `project` from sync
+  // do not move this, so a teammate's change is not counted as this edit.
+  const [opened] = useState(() => (project ? draftOf(project) : null));
   const [name, setName] = useState(project?.name ?? "");
   const [clientId, setClientId] = useState(project?.clientId ?? defaultClientId ?? "");
   const [budget, setBudget] = useState(project?.budgetMinutes ? hoursText(project.budgetMinutes) : "");
   const [rate, setRate] = useState(
     project?.hourlyRateCents ? String(Number(project.hourlyRateCents) / 100) : "",
   );
-  const [due, setDue] = useState(toDateInput(project?.dueDate));
+  const [due, setDue] = useState(calendarDay(project?.dueDate));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,13 +86,14 @@ export function ProjectForm({
     setBusy(true);
     setError(null);
     try {
-      await onSubmit({
+      const draft: ProjectDraft = {
         name: name.trim(),
         clientId: clientId || null,
         budgetMinutes: budgetMinutes ?? 0,
         hourlyRateCents: rateCents ?? 0,
-        dueDate: fromDateInput(due),
-      });
+        dueDate: due || null,
+      };
+      await onSubmit(opened ? changedFields(opened, draft) : draft);
     } catch (err) {
       setError(err instanceof Error ? err.message : "The project was not saved. Try again.");
     } finally {

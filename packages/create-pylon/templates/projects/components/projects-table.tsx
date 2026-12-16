@@ -2,7 +2,8 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { DataTable, type ColumnDef } from "@/components/data-table";
 import { Meter } from "@/components/meter";
-import { shortDate } from "@/lib/format";
+import { DueDate } from "@/components/due-date";
+import { calendarDay } from "@/lib/format";
 import {
   PROJECT_STATUSES,
   budgetState,
@@ -119,7 +120,11 @@ export function ProjectsTable({
       header: "Due",
       hideBelow: "sm",
       className: "w-24",
-      cell: (row) => <span className="tabular text-muted-foreground">{shortDate(row.dueDate) || "—"}</span>,
+      cell: (row) => (
+        <span className="tabular text-muted-foreground">
+          {calendarDay(row.dueDate) ? <DueDate value={row.dueDate} /> : "—"}
+        </span>
+      ),
     },
     {
       key: "actions",
