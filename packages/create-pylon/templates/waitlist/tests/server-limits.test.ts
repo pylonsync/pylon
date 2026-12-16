@@ -4,7 +4,6 @@
 import { expect, test } from "bun:test";
 import waitlistStats from "../functions/waitlistStats";
 import { isEmail, normalizeEmail } from "../lib/email";
-import { requestDemoSignups } from "../lib/seed-demo";
 
 type Row = Record<string, unknown> & { id: string };
 type Handler = (ctx: unknown, args: Record<string, unknown>) => Promise<any>;
@@ -50,11 +49,4 @@ test("the email check refuses what the server's sign-up check refuses", () => {
   for (const bad of ["", "ana", "a@b..com", "a@.com", "a@b.", "a b@c.com", "a@b@c.com", `${"x".repeat(65)}@b.com`]) {
     expect(isEmail(bad)).toBe(false);
   }
-});
-
-test("the demo seed request is quiet once seedDemo is deleted, and reports other failures", async () => {
-  const missing = Object.assign(new Error("Function seedDemo is not registered"), { code: "FN_NOT_FOUND" });
-  await expect(requestDemoSignups((async () => Promise.reject(missing)) as never)).resolves.toBeUndefined();
-  const down = Object.assign(new Error("Server error"), { code: "INTERNAL" });
-  await expect(requestDemoSignups((async () => Promise.reject(down)) as never)).rejects.toThrow("Server error");
 });

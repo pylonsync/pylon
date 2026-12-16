@@ -35,7 +35,15 @@ The counter is the `Signup` table's row count. `counter.importedCount` in
 In `pylon dev`, an empty waitlist gets about 180 fictional signups from the last
 30 days, so the counter, chart, and list have data (`functions/seedDemo.ts`,
 `lib/demo.ts`). Seeding runs only when `PYLON_DEMO_DATA` is on, or when it is unset and the app runs under `pylon dev`, and only while the `Signup` table is empty. `pylon start`, Docker, and Pylon Cloud deploys do not seed, because only `pylon dev` sets `PYLON_DEV_WATCH_DIR`. Set `PYLON_DEMO_DATA=0` to start
-empty in development. Once you have real signups, delete `functions/seedDemo.ts`, `lib/demo.ts` and `tests/demo.test.ts`. The pages then skip the seed request (`lib/seed-demo.ts`).
+empty in development.
+
+The landing page and the dashboard ask for the demo signups on each load. Once you have real signups, remove the demo code:
+
+1. Delete `functions/seedDemo.ts`, `lib/demo.ts`, `lib/seed-demo.ts` and `tests/demo.test.ts`.
+2. In `app/(marketing)/waitlist-hero.tsx`, delete the `useSeedWhenEmpty` function, its call, and the `requestDemoSignups` import.
+3. In `app/dashboard/dashboard-client.tsx`, delete the `useEffect` that calls `requestDemoSignups`, and its import.
+
+If you delete only `functions/seedDemo.ts`, the pages still send the request. The server answers 404, and the pages ignore that answer.
 
 ## Privacy
 

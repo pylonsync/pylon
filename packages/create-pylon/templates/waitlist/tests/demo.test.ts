@@ -1,7 +1,8 @@
-// Tests for the demo signups. Delete this file with functions/seedDemo.ts and
-// lib/demo.ts once the waitlist has real signups (see the README).
+// Tests for the demo signups. Delete this file with the rest of the demo code
+// once the waitlist has real signups (see the README).
 import { describe, expect, test } from "bun:test";
 import { demoDataEnabled, demoSignups } from "../lib/demo";
+import { requestDemoSignups } from "../lib/seed-demo";
 
 describe("demoDataEnabled", () => {
   test("needs a `pylon dev` process when PYLON_DEMO_DATA is unset", () => {
@@ -33,4 +34,11 @@ describe("demoSignups", () => {
     expect(rows.length).toBeGreaterThan(120);
     expect(demoSignups(now)).toEqual(rows);
   });
+});
+
+test("the demo seed request is quiet once seedDemo is deleted, and reports other failures", async () => {
+  const missing = Object.assign(new Error("Function seedDemo is not registered"), { code: "FN_NOT_FOUND" });
+  await expect(requestDemoSignups((async () => Promise.reject(missing)) as never)).resolves.toBeUndefined();
+  const down = Object.assign(new Error("Server error"), { code: "INTERNAL" });
+  await expect(requestDemoSignups((async () => Promise.reject(down)) as never)).rejects.toThrow("Server error");
 });

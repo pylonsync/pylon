@@ -1023,3 +1023,17 @@ test("generated iOS consumer sends upload credentials only to the API origin", {
 	const run = spawnSync(binary, [], { encoding: "utf8" });
 	assert.equal(run.status, 0, run.stderr);
 });
+
+test("waitlist: the README's demo cleanup names every file with demo code", () => {
+	const root = join(TEMPLATES_DIR, "waitlist");
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	const section = readme.slice(readme.indexOf("## Demo data"), readme.indexOf("\n## ", readme.indexOf("## Demo data") + 1));
+	const named = new Set([...section.matchAll(/`([^`\s]+\.tsx?)`/g)].map((m) => m[1]));
+	const demoCode = /seedDemo|requestDemoSignups|lib\/demo"|lib\/seed-demo"/;
+	const files = filesUnder(root).filter(
+		(file) => /\.tsx?$/.test(file) && file !== "app.ts" && demoCode.test(readFileSync(join(root, file), "utf8")),
+	);
+	assert.ok(files.length >= 4, `found ${files.join(", ")}`);
+	const missing = files.filter((file) => !named.has(file));
+	assert.deepEqual(missing, [], "the README cleanup leaves these files sending or testing the seed request");
+});
