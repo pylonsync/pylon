@@ -1780,7 +1780,8 @@ const DEV_LIVE_RELOAD_SNIPPET =
   "}catch(_){}})();</script>";
 
 /**
- * The dev HUD (a floating bottom-left overlay, dev-only): surfaces the framework
+ * The dev HUD (a floating overlay, dev-only, bottom-left until the developer
+ * drags it to another corner): surfaces the framework
  * decisions a dev otherwise can't see — the cache verdict + WHY a page isn't
  * cached, render mode + timing, sync connection + offline-outbox depth, /api
  * activity + policy denials, and client errors. The cache / api / errors rows
@@ -1905,16 +1906,81 @@ function pylonDevHud() {
 
   const box = make(
     "div",
-    "position:fixed;left:12px;bottom:12px;z-index:2147483646;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
+    "position:fixed;z-index:2147483646;display:flex;gap:6px;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
   );
   const panel = make(
     "div",
-    "background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 11px;margin-bottom:6px;min-width:260px;max-width:380px;box-shadow:0 8px 28px rgba(0,0,0,.45)",
+    "background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:9px 11px;min-width:260px;max-width:380px;box-shadow:0 8px 28px rgba(0,0,0,.45)",
   );
   const pill = make(
     "button",
-    "display:flex;align-items:center;gap:6px;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:5px 11px;color:#e6edf3;cursor:pointer;font:inherit;box-shadow:0 2px 10px rgba(0,0,0,.35)",
+    "display:flex;align-items:center;gap:6px;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:5px 11px;color:#e6edf3;cursor:grab;font:inherit;box-shadow:0 2px 10px rgba(0,0,0,.35);touch-action:none",
   );
+
+  // The HUD sits in one corner of the viewport. Dragging the pill moves it to
+  // the nearest corner, and the choice is kept in localStorage, so the HUD can
+  // move off an app's own controls. The panel opens toward the middle of the
+  // screen.
+  const CORNERS = ["bottom-left", "bottom-right", "top-left", "top-right"];
+  let corner = "bottom-left";
+  try {
+    const saved = g.localStorage && g.localStorage.getItem("pylon.hud.corner");
+    if (CORNERS.indexOf(saved) >= 0) corner = saved;
+  } catch (_e) {}
+  const place = (c: string) => {
+    const top = c.indexOf("top") === 0;
+    const left = c.indexOf("left") > 0;
+    const st = box.style;
+    st.top = top ? "12px" : "auto";
+    st.bottom = top ? "auto" : "12px";
+    st.left = left ? "12px" : "auto";
+    st.right = left ? "auto" : "12px";
+    st.flexDirection = top ? "column-reverse" : "column";
+    st.alignItems = left ? "flex-start" : "flex-end";
+    st.transform = "";
+    box.setAttribute("data-corner", c);
+  };
+  place(corner);
+
+  let drag: { x: number; y: number; moved: boolean } | null = null;
+  let suppressClick = false;
+  pill.addEventListener("pointerdown", (e: any) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, moved: false };
+    try {
+      pill.setPointerCapture(e.pointerId);
+    } catch (_e) {}
+  });
+  pill.addEventListener("pointermove", (e: any) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+    drag.moved = true;
+    pill.style.cursor = "grabbing";
+    box.style.transform = "translate(" + dx + "px," + dy + "px)";
+  });
+  const endDrag = (e: any) => {
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    pill.style.cursor = "grab";
+    if (!moved) return;
+    suppressClick = true;
+    const w = g.innerWidth || 0;
+    const h = g.innerHeight || 0;
+    corner = (e.clientY < h / 2 ? "top" : "bottom") + "-" + (e.clientX < w / 2 ? "left" : "right");
+    place(corner);
+    try {
+      g.localStorage && g.localStorage.setItem("pylon.hud.corner", corner);
+    } catch (_e) {}
+  };
+  pill.addEventListener("pointerup", endDrag);
+  pill.addEventListener("pointercancel", () => {
+    drag = null;
+    pill.style.cursor = "grab";
+    place(corner);
+  });
 
   // The expandable detail area below the rows.
   let activeDrawer: string | null = null;
@@ -2055,7 +2121,7 @@ function pylonDevHud() {
   panel.appendChild(drawer);
 
   pill.title =
-    "Pylon dev HUD — cache verdict, render timing, sync + /api activity, errors. Click to expand.";
+    "Pylon dev HUD — cache verdict, render timing, sync + /api activity, errors. Click to expand. Drag to move it to another corner.";
   pill.appendChild(dot(cache.verdict === "dynamic" ? C.warn : C.ok));
   pill.appendChild(make("span", "font-weight:600;color:#e6edf3", "pylon"));
   const pillSyncDot = dot(C.dim);
@@ -2067,6 +2133,10 @@ function pylonDevHud() {
   } catch (_e) {}
   panel.style.display = open ? "block" : "none";
   pill.onclick = () => {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
     open = !open;
     panel.style.display = open ? "block" : "none";
     try {
