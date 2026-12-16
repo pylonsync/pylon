@@ -187,3 +187,54 @@ test("a retry after a failed org-switch read still resets the replica", async ()
   expect(env.engine.store.get("Doc", "a1")).toBeNull();
   expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
 });
+
+test("a retry in flight during a failed org switch still resets the replica", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  const left = failSessionReads(1);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(left()).toBe(0);
+
+  // A retry starts, and its answer is held until the org switch is done.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let holdNext = true;
+  let failNext = false;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me")) {
+      if (holdNext) {
+        holdNext = false;
+        await held;
+        return serve(input, init);
+      }
+      if (failNext) {
+        failNext = false;
+        return new Response("", { status: 503 });
+      }
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  const retry = env.engine.syncNow();
+  await env.flush(50);
+
+  // The user switches to org B, and that read fails.
+  env.selectOrg("org-b");
+  failNext = true;
+  await env.engine.notifySessionChanged();
+
+  release();
+  await retry;
+  await env.flush(200);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+});

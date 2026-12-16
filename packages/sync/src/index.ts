@@ -438,6 +438,13 @@ function monotonicMs(): number {
   return retryClock.last;
 }
 
+/** The reset a token-flip pull did. A session read retried after that
+ *  pull's own read failed may skip a second reset only while this object
+ *  is still the engine's current marker. */
+interface ReplicaResetMarker {
+  token: string | null;
+}
+
 export class SyncEngine {
   private config: SyncEngineConfig;
   private cursor: SyncCursor = { last_seq: 0 };
@@ -695,14 +702,13 @@ export class SyncEngine {
    *  joiner whose orchestrator never fires onPromote (because it was
    *  never leader) silently run as a leader. */
   private isMultiTabLeader = false;
-  /** The token whose identity flip a pull handled: it reset the replica
-   *  and cycled the transport, and its session read failed. Only a retry
-   *  of that read (`retrySessionRead`) uses it, so the retry does not do
-   *  both again. Any committed session and any other reset clear it, and
-   *  an explicit session change (`notifySessionChanged`, a
-   *  `session-changed` frame) never uses it: the server's session may
-   *  have changed since the pull. */
-  private replicaResetForToken: string | null | undefined = undefined;
+  /** Set when a token-flip pull resets the replica and cycles the
+   *  transport. Only a retry of that pull's session read
+   *  (`retrySessionRead`) uses it, so the retry does not do both again.
+   *  Any reset, any committed session and any reported session change
+   *  (`notifySessionChanged`, a `session-changed` frame, `selectOrg`,
+   *  `clearOrg`, `signOut`, `enterForeground`) clear it. */
+  private replicaResetForToken: ReplicaResetMarker | undefined = undefined;
   /** One-shot guard for the cross-app keyspace-collision warning. */
   private warnedForeignToken = false;
 
@@ -3467,12 +3473,13 @@ export class SyncEngine {
       // each carries its owner, and push drops the ones that belong to
       // someone else.
       await this.resetReplicaInner({ wipeMutations: false });
-      this.replicaResetForToken = this.currentToken();
+      const marker = { token: this.currentToken() };
+      this.replicaResetForToken = marker;
       // Token flipped → the cached tenant is for the previous user. Pull
       // the fresh session in parallel with the cursor catch-up below.
       // This pull already reset the replica and cycled the transport,
       // so the session refresh must not do either a second time.
-      void this.refreshResolvedSession({ replicaAlreadyReset: true });
+      void this.refreshResolvedSession({ resetMarker: marker });
     }
 
     // Cancel any scheduled retry — this pull IS the retry.
@@ -4530,7 +4537,7 @@ export class SyncEngine {
    * token-flip path, for the same reason (visible set changed).
    */
   async refreshResolvedSession(
-    opts: { replicaAlreadyReset?: boolean } = {},
+    opts: { replicaAlreadyReset?: boolean; resetMarker?: ReplicaResetMarker } = {},
   ): Promise<void> {
     // Followers don't fetch /api/auth/me — the leader does and
     // broadcasts the result, which `handleMultiTabMessage` routes
@@ -4675,7 +4682,11 @@ export class SyncEngine {
   private applySessionTransition(
     next: ResolvedSession,
     broadcast: boolean,
-    opts: { replicaAlreadyReset?: boolean; token?: string | null } = {},
+    opts: {
+      replicaAlreadyReset?: boolean;
+      token?: string | null;
+      resetMarker?: ReplicaResetMarker;
+    } = {},
   ): Promise<void> {
     const prev = this.sessionChain;
     // Swallow errors when storing back to the chain so a single
@@ -4690,7 +4701,16 @@ export class SyncEngine {
         if (this.isMultiTabLeader) this.refreshSessionIfStale().catch(() => {});
         return;
       }
-      const replicaAlreadyReset = opts.replicaAlreadyReset === true;
+      // A retry skips the reset only when the marker it started with is
+      // still current and names the token this answer is for. Any reset,
+      // committed session or reported change since then replaced it.
+      const marker = opts.resetMarker;
+      const replicaAlreadyReset =
+        opts.replicaAlreadyReset === true ||
+        (marker !== undefined &&
+          marker === this.replicaResetForToken &&
+          opts.token !== undefined &&
+          opts.token === marker.token);
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -4969,11 +4989,7 @@ export class SyncEngine {
    *  reset the replica for the current token, the answer does not reset it
    *  a second time. */
   private retrySessionRead(): Promise<void> {
-    const token = this.currentToken();
-    return this.refreshResolvedSession({
-      replicaAlreadyReset:
-        this.replicaResetForToken !== undefined && this.replicaResetForToken === token,
-    });
+    return this.refreshResolvedSession({ resetMarker: this.replicaResetForToken });
   }
 
   /**
@@ -5051,7 +5067,7 @@ export class SyncEngine {
    */
   async selectOrg(orgId: string): Promise<void> {
     await this.authMutate("/api/auth/select-org", { orgId });
-    await this.refreshResolvedSession();
+    await this.notifySessionChanged();
   }
 
   /**
@@ -5061,7 +5077,7 @@ export class SyncEngine {
    */
   async clearOrg(): Promise<void> {
     await this.authMutate("/api/auth/select-org", { orgId: null });
-    await this.refreshResolvedSession();
+    await this.notifySessionChanged();
   }
 
   /**
@@ -5072,7 +5088,7 @@ export class SyncEngine {
    */
   async signOut(): Promise<void> {
     await this.authMutate("/api/auth/session", undefined, "DELETE");
-    await this.refreshResolvedSession();
+    await this.notifySessionChanged();
   }
 
   /** Relay mode: fetch a fresh signed connect target from the machine

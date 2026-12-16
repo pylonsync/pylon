@@ -197,4 +197,28 @@ final class SessionStaleTokenTests: XCTestCase {
         let row = await engine.store.get("Note", id: "n1")
         XCTAssertNil(row, "org A's row must not stay after the switch to org B")
     }
+
+    func testARetryInFlightDuringAFailedOrgSwitchStillResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        try await rebuildAfterAFailedRead(server, faults, engine, client, token: "tok2")
+
+        // The user switches to org B while a retry is in flight. The switch's
+        // own read fails before the retry's answer is applied.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.onMe = { [faults, engine] in
+            faults.meFailures = 1
+            await engine.notifySessionChanged()
+        }
+        faults.failPulls = true
+        await engine.retrySessionRead()
+        XCTAssertEqual(faults.meFailures, 0)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "org A's row must not stay after the switch to org B")
+    }
 }
