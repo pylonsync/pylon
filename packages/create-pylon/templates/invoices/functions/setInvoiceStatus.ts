@@ -27,6 +27,13 @@ export default mutation<{ invoiceId: string; status: string }, { ok: true }>({
     if (args.status === "draft" && invoice.status !== "draft") {
       throw ctx.error("INVALID_ARGS", "A sent invoice cannot return to draft. Void it and create another.");
     }
+    // Leaving draft is final, so an empty draft stays a draft. Delete it instead.
+    if (invoice.status === "draft" && args.status !== "draft") {
+      const lines = await ctx.db.query("LineItem", { invoiceId: args.invoiceId, $limit: 1 });
+      if (lines.length === 0) {
+        throw ctx.error("INVALID_ARGS", "This draft has no lines. Add a line, or delete the draft.");
+      }
+    }
 
     const now = new Date().toISOString();
     const patch: Record<string, unknown> = {

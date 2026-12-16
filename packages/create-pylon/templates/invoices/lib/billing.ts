@@ -291,6 +291,9 @@ export function parseTaxRate(input: string): number | null {
   let text = input.trim();
   if (text === "") return 0;
   if (text.endsWith("%")) text = text.slice(0, -1).trimEnd();
+  // A rate is at most 100, so a comma is a typo or a decimal comma, not a
+  // thousands separator. "0,075" must not read as 75.
+  if (text.includes(",")) return null;
   const value = readDecimal(text);
   if (value === null || value > 100) return null;
   return Math.round(value * 100);

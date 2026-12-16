@@ -6,6 +6,8 @@ import { STATUSES, type Invoice } from "@/lib/billing";
 const STATUS_OPTIONS = STATUSES.map((status) => ({ value: status.id, label: status.label }));
 /** An issued invoice cannot return to draft. */
 const ISSUED_OPTIONS = STATUS_OPTIONS.filter((option) => option.value !== "draft");
+/** An empty draft cannot leave draft. */
+const EMPTY_DRAFT_OPTIONS = STATUS_OPTIONS.filter((option) => option.value === "draft");
 /** The client option that means "no client". */
 const NO_CLIENT = "none";
 
@@ -18,11 +20,14 @@ function longDate(iso: string | null | undefined): string {
 export function InvoiceDetails({
   invoice,
   clients,
+  lineCount,
   onStatusChange,
   onClientChange,
 }: {
   invoice: Invoice;
   clients: Array<{ id: string; name: string }>;
+  /** A draft with no lines cannot be sent, paid or voided. */
+  lineCount: number;
   onStatusChange: (status: string) => void;
   /** Null removes the client. */
   onClientChange: (clientId: string | null) => void;
@@ -40,7 +45,13 @@ export function InvoiceDetails({
               id="invoice-status"
               size="sm"
               value={invoice.status}
-              options={invoice.status === "draft" ? STATUS_OPTIONS : ISSUED_OPTIONS}
+              options={
+                invoice.status !== "draft"
+                  ? ISSUED_OPTIONS
+                  : lineCount === 0
+                    ? EMPTY_DRAFT_OPTIONS
+                    : STATUS_OPTIONS
+              }
               onValueChange={(status) => status && onStatusChange(status)}
             />
           </Fact>

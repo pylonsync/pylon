@@ -32,7 +32,8 @@ export default mutation<{ invoiceId: string }, { ok: true; lines: number }>({
       lines += rows.length;
       if (rows.length < BATCH) break;
     }
-    await ctx.db.delete("Invoice", args.invoiceId);
+    // The Invoice policy denies client deletes. lockDraft above is the gate.
+    await ctx.db.unsafe.delete("Invoice", args.invoiceId);
     return { ok: true, lines } as const;
   },
 });

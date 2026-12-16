@@ -52,8 +52,12 @@ export default mutation<
       return { ok: true, id: args.lineId } as const;
     }
 
-    const lines = await ctx.db.query("LineItem", { invoiceId: args.invoiceId });
-    const position = lines.reduce((max, row) => Math.max(max, Number(row.position ?? 0) + 1), 0);
+    const [last] = await ctx.db.query("LineItem", {
+      invoiceId: args.invoiceId,
+      $order: { position: "desc" },
+      $limit: 1,
+    });
+    const position = last ? Number(last.position ?? 0) + 1 : 0;
     const id = await ctx.db.unsafe.insert("LineItem", {
       ...line,
       invoiceId: args.invoiceId,

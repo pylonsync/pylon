@@ -52,7 +52,9 @@ export default mutation<
     if (!ticket.assigneeId) {
       await lockAssignments(ctx);
       const current = await ctx.db.get("Ticket", args.ticketId);
-      if (current && !current.assigneeId) patch.assigneeId = ctx.auth.userId;
+      // removeTeammate may have removed this agent while the reply waited.
+      const agent = await ctx.db.get("User", ctx.auth.userId);
+      if (current && !current.assigneeId && agent) patch.assigneeId = ctx.auth.userId;
     }
     await ctx.db.update("Ticket", args.ticketId, patch);
 

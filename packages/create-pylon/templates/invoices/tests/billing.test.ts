@@ -279,6 +279,8 @@ describe("parseTaxRate", () => {
     expect(parseTaxRate("8%5")).toBeNull();
     expect(parseTaxRate("%")).toBeNull();
     expect(parseTaxRate("8 5")).toBeNull();
+    expect(parseTaxRate("0,075%")).toBeNull();
+    expect(parseTaxRate("8,5")).toBeNull();
   });
 
   test("accepts spaces around the rate and before the percent sign", () => {

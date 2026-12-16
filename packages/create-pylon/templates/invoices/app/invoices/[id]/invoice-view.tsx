@@ -145,6 +145,7 @@ function InvoicePage({ data, invoiceId }: { data: WorkspaceData; invoiceId: stri
           <InvoiceDetails
             invoice={invoice}
             clients={data.clients}
+            lineCount={lines.length}
             onStatusChange={(status) => void setStatus(status)}
             onClientChange={(clientId) => {
               db.update("Invoice", invoice.id, { clientId }).catch((err) =>

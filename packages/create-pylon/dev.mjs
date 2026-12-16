@@ -102,15 +102,14 @@ const TEXT_EXT = new Set([
 const uiDir = join(TEMPLATES, "_ui");
 const hasFrontend = existsSync(join(srcDir, "app"));
 
+function destFor(rel) {
+  return rel === "gitignore" ? ".gitignore" : rel === "bunfig" ? "bunfig.toml" : rel;
+}
+
 function syncFile(rel, baseDir = srcDir) {
   const from = join(baseDir, rel);
   if (!existsSync(from) || statSync(from).isDirectory()) return;
-  const destRel =
-    rel === "gitignore"
-      ? ".gitignore"
-      : rel === "bunfig"
-        ? "bunfig.toml"
-        : rel;
+  const destRel = destFor(rel);
   const to = join(workDir, destRel);
   mkdirSync(dirname(to), { recursive: true });
   const ext = destRel.slice(destRel.lastIndexOf("."));
@@ -168,12 +167,12 @@ function onChange(baseDir) {
         const fromKit = full.startsWith(uiDir + sep);
         const rel = relative(fromKit ? uiDir : srcDir, full);
         try {
-          if (fromKit) syncFile(rel, uiDir);
-          else {
-            syncFile(rel);
-            // A template file never replaces a kit file.
-            if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
-          }
+          // A kit file wins over a template file at the same path, as in a
+          // scaffold. When neither exists any more, the copy is removed so
+          // an import of a deleted file fails here too.
+          if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
+          else if (existsSync(join(srcDir, rel))) syncFile(rel);
+          else rmSync(join(workDir, destFor(rel)), { force: true });
           console.log(`[tpl-dev] synced ${fromKit ? "_ui/" : ""}${rel}`);
         } catch {
           /* file may have been removed mid-write; ignore */

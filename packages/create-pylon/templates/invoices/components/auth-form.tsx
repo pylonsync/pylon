@@ -89,7 +89,7 @@ export function AuthForm({
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    if (codeSentTo) {
+    if (mode === "signup" && codeSentTo) {
       // A request with no code asks for a new one and replaces the old code,
       // so only "Send a new code" sends one.
       if (code.trim().length < codeLength) {
@@ -209,6 +209,8 @@ export function AuthForm({
           type="button"
           variant="link"
           className="h-auto p-0 text-xs"
+          // A switch during a request would apply its answer to the other mode.
+          disabled={pending}
           onClick={() => {
             onModeChange(mode === "login" ? "signup" : "login");
             setError(null);

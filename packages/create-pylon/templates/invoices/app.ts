@@ -36,8 +36,10 @@ import { OWNERS, TEAM_DOMAINS } from "./lib/team";
 // TRUST MODEL: an internal tool for ONE business. Sign-up is invite-only (see
 // `signup` below and lib/team.ts), and guest sessions are off, so every
 // signed-in user is a member. Every entity is readable by any signed-in user
-// and by nobody else. Members write clients and invoices directly; lines and
-// payments change only through server functions. There is no client portal.
+// and by nobody else. Members write clients and most invoice fields directly;
+// an invoice's status, its lines and its payments change only through server
+// functions, and a draft is deleted only through one. There is no client
+// portal.
 // Adding one means a separate, narrower policy for that client's own
 // invoices, NOT loosening these.
 // ---------------------------------------------------------------------------
@@ -68,7 +70,9 @@ const Invoice = entity(
     number: field.string().unique(),
     clientId: field.id("Client").optional(),
     // "draft" | "sent" | "paid" | "void" — "overdue" is derived, not stored.
-    status: field.string().default("draft"),
+    // Readonly: clients change it only through setInvoiceStatus and
+    // recordPayment, which keep a sent invoice from becoming a draft again.
+    status: field.string().default("draft").readonly(),
     // Basis points: 875 = 8.75%. Integer, like every other money field.
     taxRateBps: field.number().default(0),
     issueDate: field.datetime().optional(),
@@ -149,6 +153,17 @@ const teamPolicy = (name: string, entityName: string) =>
     allowDelete: TEAM,
   });
 
+// Members edit an invoice's client, dates, tax rate and notes directly. They
+// delete a draft only through `deleteDraft`, which deletes its lines with it.
+const invoicePolicy = policy({
+  name: "invoice_team",
+  entity: "Invoice",
+  allowRead: TEAM,
+  allowInsert: TEAM,
+  allowUpdate: TEAM,
+  allowDelete: "false",
+});
+
 // Members read lines and payments. They change them only through
 // `saveLineItem`, `removeLineItem` and `recordPayment`, which keep a sent
 // invoice's lines fixed and refuse a payment above the balance.
@@ -202,7 +217,7 @@ const manifest = buildManifest({
   actions: fns.actions,
   policies: [
     teamPolicy("client_team", "Client"),
-    teamPolicy("invoice_team", "Invoice"),
+    invoicePolicy,
     serverWrittenPolicy("line_item_team", "LineItem"),
     serverWrittenPolicy("payment_team", "Payment"),
     userPolicy,
