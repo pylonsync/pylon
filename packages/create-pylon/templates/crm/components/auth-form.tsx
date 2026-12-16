@@ -239,11 +239,11 @@ function messageFor(err: unknown): string {
       case "INVALID_CODE":
         return "That code is wrong or expired. Check the email, or send a new code.";
       case "WEAK_PASSWORD":
-        return "Pick a longer password — at least 10 characters.";
+        return "Use a password of 10 or more characters.";
       case "PWNED_PASSWORD":
         return "That password has appeared in a known breach. Choose another.";
       case "RATE_LIMITED":
-        return "Too many attempts — try again in a minute.";
+        return "Too many attempts. Try again in a minute.";
       default:
         return err.message;
     }
