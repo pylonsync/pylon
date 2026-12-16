@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
+import { BATCH, lockReservation } from "../lib/reservation-lock";
 
 // cancelReservation — owner-only. Marks the reservation cancelled AND deletes
 // its ReservationSlot marker, which FREES a table at that seating: the deletion
@@ -12,14 +13,20 @@ export default mutation<{ reservationId: string }, { ok: boolean }>({
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can manage reservations.");
     }
-    await ctx.db.unsafe.update("Reservation", args.reservationId, { status: "cancelled" });
+    const reservation = await lockReservation(ctx, args.reservationId);
+    if (reservation.status === "cancelled") return { ok: true };
 
-    const markers = (await ctx.db.unsafe.list("ReservationSlot")) as unknown as {
-      id: string;
-      reservationId: string;
-    }[];
-    const marker = markers.find((m) => m.reservationId === args.reservationId);
-    if (marker) await ctx.db.unsafe.delete("ReservationSlot", marker.id);
+    // Reservation and ReservationSlot deny client writes. The owner check
+    // above is the gate.
+    await ctx.db.unsafe.update("Reservation", args.reservationId, { status: "cancelled" });
+    for (;;) {
+      const markers = (await ctx.db.unsafe.query("ReservationSlot", {
+        reservationId: args.reservationId,
+        $limit: BATCH,
+      })) as unknown as { id: string }[];
+      for (const marker of markers) await ctx.db.unsafe.delete("ReservationSlot", marker.id);
+      if (markers.length < BATCH) break;
+    }
 
     return { ok: true };
   },

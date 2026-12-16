@@ -1,0 +1,167 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { SeatingGrid, type Seating } from "../components/reservation/seating-grid";
+import { PartyPicker } from "../components/reservation/party-picker";
+import { ReservationForm } from "../components/reservation/reservation-form";
+import { SeatingList } from "../components/dashboard/seating-list";
+import { CancelReservationDialog } from "../components/dashboard/cancel-reservation-dialog";
+import { bookStats, bySeating, openDays } from "../lib/reservations-view";
+import { siteConfig } from "../lib/site.config";
+import type { ReservationRow } from "../lib/reservation";
+
+afterEach(cleanup);
+
+// The components take data as props and report changes through callbacks,
+// because the page containers own `db` and `callFn`. No mocking is needed.
+
+const at = (d: number, h: number, m = 0) => new Date(2026, 8, d, h, m).toISOString();
+
+describe("SeatingGrid", () => {
+  const seatings: Seating[] = [
+    { startsAt: at(29, 18), remaining: 0, available: false },
+    { startsAt: at(29, 18, 30), remaining: 3, available: true },
+  ];
+
+  test("shows the tables left and disables a full seating", () => {
+    render(<SeatingGrid seatings={seatings} closed={false} selected={null} onSelect={() => {}} />);
+    const buttons = within(screen.getByRole("group", { name: "Seating" })).getAllByRole("button");
+    expect(buttons[0].getAttribute("aria-label")).toContain("full");
+    expect(buttons[0].hasAttribute("disabled") || buttons[0].getAttribute("aria-disabled") === "true").toBe(true);
+    expect(screen.getByText("3 left")).toBeDefined();
+  });
+
+  test("reports the seating a guest picks", () => {
+    const onSelect = mock((_: string) => {});
+    render(<SeatingGrid seatings={seatings} closed={false} selected={null} onSelect={onSelect} />);
+    fireEvent.click(within(screen.getByRole("group", { name: "Seating" })).getAllByRole("button")[1]);
+    expect(onSelect.mock.calls[0][0]).toBe(at(29, 18, 30));
+  });
+
+  test("says when the restaurant is closed", () => {
+    render(<SeatingGrid seatings={[]} closed selected={null} onSelect={() => {}} />);
+    expect(screen.getByText(/Closed that day/)).toBeDefined();
+  });
+});
+
+describe("PartyPicker", () => {
+  test("offers 1 to the largest party and reports a change", () => {
+    const onChange = mock((_: number) => {});
+    render(<PartyPicker max={6} value={2} onChange={onChange} />);
+    expect(screen.getAllByRole("button")).toHaveLength(6);
+    fireEvent.click(screen.getByRole("button", { name: "4 guests" }));
+    expect(onChange.mock.calls[0][0]).toBe(4);
+  });
+});
+
+describe("ReservationForm", () => {
+  test("asks for a name and an email before it submits", async () => {
+    const onSubmit = mock(async () => null);
+    render(<ReservationForm party={2} startsAt={at(29, 19)} onChange={() => {}} onSubmit={onSubmit} />);
+    fireEvent.submit(screen.getByRole("button", { name: "Confirm reservation" }).closest("form")!);
+    expect(await screen.findByText("Enter your name and email.")).toBeDefined();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  test("sends the notes with the guest's details", async () => {
+    const onSubmit = mock(async (_: unknown) => null);
+    render(<ReservationForm party={2} startsAt={at(29, 19)} onChange={() => {}} onSubmit={onSubmit} />);
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ana" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@example.com" } });
+    fireEvent.change(screen.getByLabelText("Notes (optional)"), { target: { value: "Birthday" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm reservation" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual({ name: "Ana", email: "ana@example.com", phone: "", notes: "Birthday" });
+  });
+});
+
+const row = (id: string, h: number, status: string, partySize = 2): ReservationRow => ({
+  id,
+  startsAt: at(29, h),
+  partySize,
+  customerName: `Guest ${id}`,
+  customerEmail: `${id}@example.com`,
+  customerPhone: null,
+  notes: null,
+  status,
+  createdAt: at(28, 12),
+});
+
+const rows = [row("a", 18, "confirmed", 4), row("b", 18, "pending"), row("c", 20, "cancelled", 6)];
+// Tuesday Sep 29 2026, 5 PM: before the first seating.
+const now = new Date(2026, 8, 29, 17).getTime();
+
+describe("reservations view", () => {
+  test("stats leave out cancelled reservations", () => {
+    expect(bookStats(rows, now)).toEqual({ tonight: 2, tonightCovers: 6, weekCovers: 6, upcoming: 2, pending: 1 });
+  });
+
+  test("groups a day by seating time", () => {
+    expect(bySeating(rows).map((s) => s.rows.length)).toEqual([2, 1]);
+  });
+
+  test("open days skip closed days and count covers", () => {
+    const days = openDays(rows, siteConfig.reservations.hours, now, 3);
+    expect(days).toHaveLength(3);
+    for (const d of days) {
+      const [y, m, dd] = d.key.split("-").map(Number);
+      expect(siteConfig.reservations.hours[new Date(y, m - 1, dd).getDay()]).not.toBeNull();
+    }
+  });
+});
+
+describe("SeatingList", () => {
+  test("offers Confirm only for a reservation to confirm", () => {
+    const onConfirm = mock((_: ReservationRow) => {});
+    render(
+      <SeatingList
+        rows={rows}
+        tablesPerSlot={4}
+        nowMs={now}
+        busyId={null}
+        onOpen={() => {}}
+        onConfirm={onConfirm}
+        onCancel={() => {}}
+      />,
+    );
+    const confirm = screen.getAllByRole("button", { name: "Confirm" });
+    expect(confirm).toHaveLength(1);
+    fireEvent.click(confirm[0]);
+    expect(onConfirm.mock.calls[0][0].id).toBe("b");
+    expect(screen.getByText("2/4 tables")).toBeDefined();
+  });
+
+  test("shows an empty state for a day with no reservations", () => {
+    render(
+      <SeatingList
+        rows={[]}
+        tablesPerSlot={4}
+        nowMs={now}
+        busyId={null}
+        onOpen={() => {}}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(screen.getByText("No reservations this day")).toBeDefined();
+  });
+});
+
+describe("CancelReservationDialog", () => {
+  test("closes when the cancel succeeds and stays open when it fails", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    render(<CancelReservationDialog reservation={rows[1]} onOpenChange={onOpenChange} onCancel={async () => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation" }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    cleanup();
+
+    const stays = mock((_: boolean) => {});
+    const failing = mock(async () => {
+      throw new Error("no");
+    });
+    render(<CancelReservationDialog reservation={rows[1]} onOpenChange={stays} onCancel={failing} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation" }));
+    await waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel reservation" })).toBeDefined());
+    expect(stays).not.toHaveBeenCalled();
+  });
+});

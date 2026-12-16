@@ -66,15 +66,13 @@ export default mutation<
     await ctx.db.advisoryLock(`reservation_slot:${startsAt}`);
 
     // Capacity check: how many tables are already taken at this seating?
-    // Cross-user read of the deny-all-projection → `unsafe`.
-    const markers = (await ctx.db.unsafe.list("ReservationSlot")) as unknown as {
-      startsAt: string;
-    }[];
-    const taken = markers.filter((m) => m.startsAt === startsAt).length;
+    const taken = await ctx.db.unsafe.count("ReservationSlot", { startsAt });
     if (taken >= cfg.tablesPerSlot) {
       return { ok: false, reason: "full" };
     }
 
+    // Reservation and ReservationSlot deny client writes. The checks above are
+    // the gate.
     const reservationId = await ctx.db.unsafe.insert("Reservation", {
       startsAt,
       partySize: args.partySize,
