@@ -266,10 +266,23 @@ public actor SyncEngine {
     /// `enterForeground`) clear it. TS `replicaResetForToken`.
     private var replicaResetMarker: ReplicaResetMarker? = nil
     private var replicaResetGeneration = 0
-    /// Counts applied session answers. A read records it when its request
-    /// goes out, and its answer is dropped when another answer was applied
-    /// since. TS `sessionApplyGeneration`.
-    private var sessionApplyGeneration = 0
+    /// Number of the last `/api/auth/me` request sent. TS `sessionReadSeq`.
+    private var sessionReadSeq = 0
+    /// Number of the newest request whose answer was applied. An answer to
+    /// an older request is dropped: it can describe the session before a
+    /// change, such as an org switch, and applying it would undo the change
+    /// and wipe the writes queued under it. TS `sessionAppliedSeq`.
+    private var sessionAppliedSeq = 0
+    /// `sessionReadSeq` when a session change was last reported
+    /// (`notifySessionChanged`). Until the answer to a later request is
+    /// applied, the session is owed: `syncNow` reads it again, and a failed
+    /// read is retried with backoff. TS `sessionChangeSeq`.
+    private var sessionChangeSeq = -1
+    /// Applying an answer awaits persistence and the write queue. The actor
+    /// runs other work at those points, so answers are applied one at a
+    /// time, in the order they acquire this lock.
+    private var sessionApplying = false
+    private var sessionApplyWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastSeenTenant: String? = nil
     private var lastSeenTenantObserved = false
     private var resolvedSession = ResolvedSession()
@@ -600,7 +613,7 @@ public actor SyncEngine {
         // Writes made before the session resolved wait for it; the
         // automatic identity retry does not run in the background. That
         // covers a session that never resolved (an offline cold start).
-        if identityPending || !lastSeenTenantObserved { await retrySessionRead() }
+        if identityPending || !lastSeenTenantObserved || sessionReadOwed() { await retrySessionRead() }
         syncNowInProgress = true
         await push()
         syncNowInProgress = false
@@ -2263,11 +2276,12 @@ public actor SyncEngine {
     /// Returns false when /api/auth/me could not be read.
     @discardableResult
     private func refreshResolvedSession(
-        replicaAlreadyReset: Bool, resetMarker: ReplicaResetMarker? = nil, attempt: Int = 0
+        replicaAlreadyReset: Bool, resetMarker: ReplicaResetMarker? = nil
     ) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
-            let readGeneration = sessionApplyGeneration
+            sessionReadSeq &+= 1
+            let seq = sessionReadSeq
             let next = try await client.me()
             // An answer for a token that changed since the request went out
             // describes the previous sign-in. Applying it would mark the new
@@ -2275,18 +2289,14 @@ public actor SyncEngine {
             if await client.currentToken() != tokenUsed {
                 return await refreshResolvedSession(replicaAlreadyReset: false, resetMarker: nil)
             }
-            // Another answer was applied after this request went out, so this
-            // answer can describe the session before a change (an org
-            // switch). Applying it would undo that change and wipe the writes
-            // queued under it. Ask again; three tries bound the loop while
-            // sessions keep changing.
-            if sessionApplyGeneration != readGeneration {
-                guard attempt < 2 else { return false }
-                return await refreshResolvedSession(
-                    replicaAlreadyReset: replicaAlreadyReset, resetMarker: resetMarker,
-                    attempt: attempt + 1)
-            }
-            sessionApplyGeneration &+= 1
+            await acquireSessionApply()
+            defer { releaseSessionApply() }
+            // The answer to a request sent after this one was applied
+            // already. This answer can describe the session before a change
+            // (an org switch), and applying it would undo the change and
+            // wipe the writes queued under it.
+            if seq < sessionAppliedSeq { return true }
+            sessionAppliedSeq = seq
             // A retry skips the reset only when the marker it started with is
             // still current and names the token this answer is for. Any
             // reset, applied session or reported change since then replaced
@@ -2401,8 +2411,34 @@ public actor SyncEngine {
             }
             return true
         } catch {
-            // /api/auth/me failures are transient — let the next pull retry.
+            // /api/auth/me failures are transient. While the token's owner is
+            // unknown or a reported change waits for an answer, retry with
+            // backoff; otherwise the next pull or reconnect reads again.
+            if identityPending || sessionReadOwed() { scheduleIdentityRetry() }
             return false
+        }
+    }
+
+    /// A session change was reported and no answer to a request sent after
+    /// it has been applied yet.
+    private func sessionReadOwed() -> Bool {
+        sessionAppliedSeq <= sessionChangeSeq
+    }
+
+    private func acquireSessionApply() async {
+        if !sessionApplying {
+            sessionApplying = true
+            return
+        }
+        await withCheckedContinuation { sessionApplyWaiters.append($0) }
+    }
+
+    /// Hands the lock to the next waiter, if any.
+    private func releaseSessionApply() {
+        if sessionApplyWaiters.isEmpty {
+            sessionApplying = false
+        } else {
+            sessionApplyWaiters.removeFirst().resume()
         }
     }
 
@@ -2458,9 +2494,9 @@ public actor SyncEngine {
         return .discard
     }
 
-    /// Writes wait on an unresolved token change: retry the session refresh
-    /// with backoff (1 s, 2 s, ... 30 s) until it answers; the refresh then
-    /// pushes them.
+    /// Writes wait on an unresolved token change, or a read after a reported
+    /// session change failed: retry the session refresh with backoff (1 s,
+    /// 2 s, ... 30 s) until it answers; the refresh then pushes held writes.
     private func scheduleIdentityRetry() {
         guard !identityRetryScheduled, running else { return }
         identityRetryScheduled = true
@@ -2478,7 +2514,9 @@ public actor SyncEngine {
         // enterForeground refreshes the session.
         guard !suspended else { return }
         await retrySessionRead()
-        if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { scheduleIdentityRetry() }
+        if identityPending || !(replicaUserKnown || lastSeenTenantObserved) || sessionReadOwed() {
+            scheduleIdentityRetry()
+        }
     }
 
     /// Read the session again after a read failed. When a pull already
@@ -2492,6 +2530,7 @@ public actor SyncEngine {
         // The server's session may differ from the one the last token-flip
         // pull saw, so a later retry must not skip the reset this read needs.
         replicaResetMarker = nil
+        sessionChangeSeq = sessionReadSeq
         await refreshResolvedSession()
     }
 

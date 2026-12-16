@@ -360,6 +360,14 @@ export interface SyncEngineConfig {
  */
 
 /** What a reconcile pass did per entity. */
+/** An `/api/auth/me` answer, the token it was read with, and the number of
+ *  the request (`sessionReadSeq`). */
+interface SessionRead {
+  session: ResolvedSession;
+  token: string | null;
+  seq: number;
+}
+
 interface ReconcileOutcome {
   /** Reconciled: the replica matches the server for these. */
   done: string[];
@@ -709,10 +717,20 @@ export class SyncEngine {
    *  (`notifySessionChanged`, a `session-changed` frame, `selectOrg`,
    *  `clearOrg`, `signOut`, `enterForeground`) clear it. */
   private replicaResetForToken: ReplicaResetMarker | undefined = undefined;
-  /** Counts applied session answers. A read records it when its request
-   *  goes out, and its answer is dropped when another answer was applied
-   *  since. */
-  private sessionApplyGeneration = 0;
+  /** Number of the last `/api/auth/me` request sent. Each request takes
+   *  the next number. */
+  private sessionReadSeq = 0;
+  /** Number of the newest request whose answer was applied. An answer to
+   *  an older request is dropped: it can describe the session before a
+   *  change, such as an org switch, and applying it would undo the change
+   *  and wipe the writes queued under it. An answer that comes from
+   *  another tab takes a new number when it is applied. */
+  private sessionAppliedSeq = 0;
+  /** `sessionReadSeq` when a session change was last reported
+   *  (`notifySessionChanged`). Until the answer to a later request is
+   *  applied, the session is owed: `syncNow` and `refreshSessionIfStale`
+   *  read it again, and a failed read is retried with backoff. */
+  private sessionChangeSeq = -1;
   /** One-shot guard for the cross-app keyspace-collision warning. */
   private warnedForeignToken = false;
 
@@ -1648,6 +1666,7 @@ export class SyncEngine {
     if (bootstrapSession !== null && bootstrapSession.token === this.currentToken()) {
       await this.applySessionTransition(bootstrapSession.session, /* broadcast */ true, {
         token: bootstrapSession.token,
+        readSeq: bootstrapSession.seq,
       });
     } else {
       await this.refreshResolvedSession();
@@ -2535,7 +2554,8 @@ export class SyncEngine {
    *  `refreshSessionIfStale` joins it instead of sending another. */
   private sessionFetch: {
     token: string | null;
-    promise: Promise<{ session: ResolvedSession; token: string | null } | null>;
+    seq: number;
+    promise: Promise<SessionRead | null>;
   } | null = null;
   private identityRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Delayed push / pull retries scheduled through `later()`. `stop()`
@@ -2819,7 +2839,7 @@ export class SyncEngine {
     // identity retry does not run in the background. That covers a
     // session that never resolved (an offline cold start).
     const pushBefore = this.inFlightPush;
-    if (this.identityPending || !this.session.hasObserved()) {
+    if (this.identityPending || !this.session.hasObserved() || this.sessionReadOwed()) {
       await this.retrySessionRead();
     }
     // Resolving the first session starts a push of the held writes; a
@@ -2986,6 +3006,7 @@ export class SyncEngine {
       } else {
         await this.applySessionTransition(next.session, /* broadcast */ true, {
           token: next.token,
+          readSeq: next.seq,
         });
       }
     }
@@ -4547,19 +4568,26 @@ export class SyncEngine {
     // broadcasts the result, which `handleMultiTabMessage` routes
     // into the resolver.
     if (!this.isMultiTabLeader) return;
-    // An answer that another applied answer overtook is dropped; read again.
-    // Three tries bound the loop while sessions keep changing.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const readGeneration = this.sessionApplyGeneration;
-      const next = await this.fetchSessionBootstrap();
-      if (next === null) return;
-      const applied = await this.applySessionTransition(next.session, /* broadcast */ true, {
-        ...opts,
-        token: next.token,
-        readGeneration,
-      });
-      if (applied) return;
+    const next = await this.fetchSessionBootstrap();
+    if (next === null) {
+      // The token's owner is unknown, or a reported change still waits for
+      // an answer: retry with backoff. Otherwise the next pull or
+      // reconnect reads again.
+      if (this.identityPending || this.sessionReadOwed()) this.scheduleIdentityRetry();
+      return;
     }
+    // A dropped answer means a newer request's answer was applied.
+    await this.applySessionTransition(next.session, /* broadcast */ true, {
+      ...opts,
+      token: next.token,
+      readSeq: next.seq,
+    });
+  }
+
+  /** A session change was reported and no answer to a request sent after
+   *  it has been applied yet. */
+  private sessionReadOwed(): boolean {
+    return this.sessionAppliedSeq <= this.sessionChangeSeq;
   }
 
   /**
@@ -4576,12 +4604,11 @@ export class SyncEngine {
    * caller's next pull cycle (or the WS `session-changed` envelope)
    * will retry. Errors must not abort bootstrap.
    */
-  private fetchSessionBootstrap(): Promise<
-    { session: ResolvedSession; token: string | null } | null
-  > {
+  private fetchSessionBootstrap(): Promise<SessionRead | null> {
     const token = this.currentToken();
-    const promise = this.fetchSession(token);
-    this.sessionFetch = { token, promise };
+    const seq = ++this.sessionReadSeq;
+    const promise = this.fetchSession(token).then((read) => (read ? { ...read, seq } : null));
+    this.sessionFetch = { token, seq, promise };
     const clear = () => {
       if (this.sessionFetch?.promise === promise) this.sessionFetch = null;
     };
@@ -4697,8 +4724,8 @@ export class SyncEngine {
       replicaAlreadyReset?: boolean;
       token?: string | null;
       resetMarker?: ReplicaResetMarker;
-      /** `sessionApplyGeneration` when the request for `next` went out. */
-      readGeneration?: number;
+      /** The number of the request that read `next`. */
+      readSeq?: number;
     } = {},
   ): Promise<boolean> {
     const prev = this.sessionChain;
@@ -4715,15 +4742,15 @@ export class SyncEngine {
         if (this.isMultiTabLeader) this.refreshSessionIfStale().catch(() => {});
         return;
       }
-      // Another answer was applied after this request went out, so this
-      // answer can describe the session before a change (an org switch).
-      // Applying it would undo that change and wipe the writes queued
-      // under it. The caller asks again.
-      if (opts.readGeneration !== undefined && opts.readGeneration !== this.sessionApplyGeneration) {
+      // The answer to a request sent after this one was applied already.
+      // This answer can describe the session before a change (an org
+      // switch), and applying it would undo the change and wipe the writes
+      // queued under it.
+      if (opts.readSeq !== undefined && opts.readSeq < this.sessionAppliedSeq) {
         stale = true;
         return;
       }
-      this.sessionApplyGeneration += 1;
+      this.sessionAppliedSeq = opts.readSeq ?? ++this.sessionReadSeq;
       // A retry skips the reset only when the marker it started with is
       // still current and names the token this answer is for. Any reset,
       // committed session or reported change since then replaced it.
@@ -4921,9 +4948,10 @@ export class SyncEngine {
     return "discard";
   }
 
-  /** A push found writes waiting on an unresolved token change. Retry the
-   *  session refresh with backoff (1 s, 2 s, ... 30 s) until it answers;
-   *  the refresh then pushes them. */
+  /** A push found writes waiting on an unresolved token change, or a read
+   *  after a reported session change failed. Retry the session refresh with
+   *  backoff (1 s, 2 s, ... 30 s) until it answers; the refresh then pushes
+   *  the held writes. */
   private scheduleIdentityRetry(): void {
     if (this.identityRetryTimer !== null || !this.running) return;
     const attempt = this.identityRetryAttempts;
@@ -4934,7 +4962,7 @@ export class SyncEngine {
       // enterForeground() refreshes the session.
       if (this.suspended) return;
       void this.retrySessionRead().then(() => {
-        if (this.identityPending || !this.session.hasObserved()) {
+        if (this.identityPending || !this.session.hasObserved() || this.sessionReadOwed()) {
           this.scheduleIdentityRetry();
         }
       });
@@ -4982,6 +5010,7 @@ export class SyncEngine {
     // The server's session may differ from the one the last token-flip
     // pull saw, so a later retry must not skip the reset this read needs.
     this.replicaResetForToken = undefined;
+    this.sessionChangeSeq = this.sessionReadSeq;
     return this.refreshResolvedSession();
   }
 
@@ -4997,9 +5026,11 @@ export class SyncEngine {
   async refreshSessionIfStale(): Promise<void> {
     if (!this.isMultiTabLeader) return;
     const token = this.currentToken();
-    if (this.session.hasObserved() && this.sessionToken === token) return;
+    if (this.session.hasObserved() && this.sessionToken === token && !this.sessionReadOwed()) {
+      return;
+    }
     const inflight = this.sessionFetch;
-    if (inflight && inflight.token === token) {
+    if (inflight && inflight.token === token && inflight.seq > this.sessionChangeSeq) {
       // The request's owner (start() or a refresh) applies the answer.
       await inflight.promise;
       await this.sessionChain;

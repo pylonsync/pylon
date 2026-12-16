@@ -276,6 +276,200 @@ final class IdentityResyncTests: XCTestCase {
         await engine.stop()
     }
 
+    /// Holds or fails chosen `/api/auth/me` requests. Request numbers start
+    /// at 1 and count every session read the engine sends.
+    final class MeGate: @unchecked Sendable {
+        enum Step { case pass, holdAnswer, holdThenFail }
+        private let lock = NSLock()
+        private var count = 0
+        private var steps: [Int: Step] = [:]
+        private var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+        private var opened: Set<Int> = []
+        func plan(_ n: Int, _ step: Step) { lock.lock(); steps[n] = step; lock.unlock() }
+        var sent: Int { lock.lock(); defer { lock.unlock() }; return count }
+        func next() -> (Int, Step) {
+            lock.lock(); defer { lock.unlock() }
+            count += 1
+            return (count, steps[count] ?? .pass)
+        }
+        func wait(_ n: Int) async {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if opened.contains(n) { lock.unlock(); c.resume(); return }
+                gates[n] = c
+                lock.unlock()
+            }
+        }
+        func open(_ n: Int) {
+            lock.lock()
+            opened.insert(n)
+            let c = gates.removeValue(forKey: n)
+            lock.unlock()
+            c?.resume()
+        }
+    }
+
+    /// Persistence whose next `saveIdentity` waits for `release()`, so a
+    /// test can run a second session refresh while the first one is
+    /// suspended in the middle of applying its answer.
+    final class IdentityGate: SyncPersistence, @unchecked Sendable {
+        private let lock = NSLock()
+        private var armed = false
+        private var waiting: CheckedContinuation<Void, Never>?
+        private(set) var holding = false
+        func arm() { lock.lock(); armed = true; lock.unlock() }
+        var isHolding: Bool { lock.lock(); defer { lock.unlock() }; return holding }
+        func release() {
+            lock.lock(); let c = waiting; waiting = nil; holding = false; lock.unlock()
+            c?.resume()
+        }
+        func saveIdentity(_ userId: String?) async throws {
+            lock.lock()
+            let hold = armed
+            armed = false
+            lock.unlock()
+            guard hold else { return }
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.lock(); waiting = c; holding = true; lock.unlock()
+            }
+        }
+        func loadAllRows() async throws -> [String: [Row]] { [:] }
+        func loadCursor() async throws -> SyncCursor? { nil }
+        func saveCursor(_ cursor: SyncCursor) async throws {}
+        func persist(_ change: ChangeEvent) async throws {}
+        func clearRows() async throws {}
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+    }
+
+    private func makeGatedEngine(
+        _ server: Server,
+        gate: MeGate,
+        transport: SyncEngineConfig.TransportType = .poll,
+        persistence: SyncPersistence? = nil,
+        webSocketFactory: (@Sendable (URL, String?) -> PylonWebSocket)? = nil
+    ) async -> (SyncEngine, PylonClient) {
+        let mock = MockTransport()
+        mock.setHandler { [server, gate] req in
+            guard req.url?.path == "/api/auth/me" else { return try await server.handle(req) }
+            let (n, step) = gate.next()
+            switch step {
+            case .pass:
+                return try await server.handle(req)
+            case .holdAnswer:
+                let answer = try await server.handle(req)
+                await gate.wait(n)
+                return answer
+            case .holdThenFail:
+                await gate.wait(n)
+                return (503, Data())
+            }
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!,
+            transport: transport,
+            pollInterval: 60,
+            reconnectBaseDelay: 0.01
+        )
+        let engine = await SyncEngine(
+            config: cfg, client: client, persistence: persistence, webSocketFactory: webSocketFactory)
+        return (engine, client)
+    }
+
+    /// An org A read lands after the switch to org B was sent, and the org
+    /// B read fails. The switch is still owed, so `syncNow` reads again.
+    /// TS: "an org switch whose read fails after an older read landed is
+    /// read again".
+    func testAnOrgSwitchWhoseReadFailsAfterAnOlderReadLandedIsReadAgain() async throws {
+        let server = Server()
+        await server.addUser(token: "tok", userId: "u1")
+        await server.setTenant(token: "tok", tenantId: "org-a")
+        let gate = MeGate()
+        let (engine, client) = await makeGatedEngine(server, gate: gate)
+        await client.setSession(token: "tok")
+        await engine.start()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let base = gate.sent
+
+        gate.plan(base + 1, .holdAnswer)
+        gate.plan(base + 2, .holdThenFail)
+        let older = Task { await engine.refreshResolvedSession() }
+        while gate.sent < base + 1 { try await Task.sleep(nanoseconds: 1_000_000) }
+        await server.setTenant(token: "tok", tenantId: "org-b")
+        let switched = Task { await engine.notifySessionChanged() }
+        while gate.sent < base + 2 { try await Task.sleep(nanoseconds: 1_000_000) }
+
+        gate.open(base + 1)
+        await older.value
+        gate.open(base + 2)
+        await switched.value
+
+        _ = await engine.syncNow()
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        await engine.stop()
+    }
+
+    /// A refresh suspended while it applies an org A answer must not finish
+    /// after a newer org B answer and switch the engine back to org A.
+    func testAnAnswerSuspendedMidApplyDoesNotOverwriteANewerOne() async throws {
+        let server = Server()
+        await server.addUser(token: "tok", userId: "u1")
+        await server.setTenant(token: "tok", tenantId: "org-a")
+        let persistence = IdentityGate()
+        let gate = MeGate()
+        let (engine, client) = await makeGatedEngine(server, gate: gate, persistence: persistence)
+        await client.setSession(token: "tok")
+        await engine.start()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // The org A answer stops while it saves the replica's owner.
+        persistence.arm()
+        let older = Task { await engine.refreshResolvedSession() }
+        while !persistence.isHolding { try await Task.sleep(nanoseconds: 1_000_000) }
+
+        await server.setTenant(token: "tok", tenantId: "org-b")
+        let newer = Task { await engine.notifySessionChanged() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        persistence.release()
+        await older.value
+        await newer.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        await engine.stop()
+    }
+
+    /// A sign-in whose session read fails, with no queued writes, is read
+    /// again with backoff. Before, only a push of held writes retried it.
+    func testAFailedSignInReadIsRetriedWithNoQueuedWrites() async throws {
+        let server = Server()
+        await server.addUser(token: "tokU1", userId: "u1")
+        await server.addUser(token: "tokU2", userId: "u2")
+        let gate = MeGate()
+        let sockets = Sockets()
+        let (engine, client) = await makeGatedEngine(
+            server, gate: gate, transport: .websocket) { _, _ in sockets.make() }
+        await client.setSession(token: "tokU1")
+        await engine.start()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        await server.failSessionReads(1)
+        await client.setSession(token: "tokU2")
+        await engine.pull()
+        // The first retry runs about 1 s after the failed read.
+        try await Task.sleep(nanoseconds: 1_600_000_000)
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertEqual(user, "u2")
+        await engine.stop()
+    }
+
     func testConcurrentScopedReconcilesFetchEveryEntity() async throws {
         let server = Server()
         await server.addUser(token: "tokU1", userId: "u1")

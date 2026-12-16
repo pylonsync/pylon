@@ -280,3 +280,121 @@ test("a session answer overtaken by an org switch is dropped", async () => {
   expect(env.engine.resolvedSession().tenantId).toBe("org-b");
   expect(env.engine.pendingCount()).toBe(1);
 });
+
+test("a startup session answer that arrives after an org switch is dropped", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+
+  // The startup read answers org A, and the answer is held until after the
+  // switch below.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let holdNext = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me") && holdNext) {
+      holdNext = false;
+      const answer = await serve(input, init);
+      await held;
+      return answer;
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  const started = env.start();
+  await env.flush(50);
+
+  // The user switches to org B and writes a row that cannot be pushed yet.
+  env.selectOrg("org-b");
+  await env.engine.notifySessionChanged();
+  await env.flush(100);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  env.server.primeNextPushOutcome({ kind: "network" });
+  const queued = await env.engine.insert("Doc", { orgId: "org-b", title: "queued" });
+  await env.flush(50);
+  expect(env.engine.pendingCount()).toBe(1);
+
+  // Startup goes on and pushes the queued write. A replica reset for org A
+  // would have deleted it instead.
+  release();
+  await started;
+  await env.flush(300);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", String(queued))).toBeTruthy();
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+});
+
+test("an org switch whose read fails after an older read landed is read again", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // Read 1 answers org A and is held. Read 2 is sent after the switch,
+  // waits, and fails.
+  const serve = globalThis.fetch;
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const first = new Promise<void>((r) => (releaseFirst = r));
+  const second = new Promise<void>((r) => (releaseSecond = r));
+  let reads = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me")) {
+      reads += 1;
+      if (reads === 1) {
+        const answer = await serve(input, init);
+        await first;
+        return answer;
+      }
+      if (reads === 2) {
+        await second;
+        return new Response("", { status: 503 });
+      }
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  void env.engine.pull();
+  await env.flush(50);
+  expect(reads).toBe(1);
+
+  env.selectOrg("org-b");
+  const switched = env.engine.notifySessionChanged();
+  await env.flush(20);
+  expect(reads).toBe(2);
+
+  // The older answer lands first, then the newer read fails.
+  releaseFirst();
+  await env.flush(100);
+  releaseSecond();
+  await switched;
+  await env.flush(50);
+
+  await env.engine.syncNow();
+  await env.flush(200);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+});
+
+test("a sign-in whose session read fails is read again with no queued writes", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOwner });
+  env.server.seed("Note", [{ id: "n2", ownerId: "u2" }]);
+  env.signIn({ userId: "u1" });
+  await env.start();
+
+  const left = failSessionReads(1);
+  env.signIn({ userId: "u2" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(left()).toBe(0);
+  // The first retry runs about 1 s after the failed read.
+  await env.flush(1600);
+  expect(env.engine.resolvedSession().userId).toBe("u2");
+});
