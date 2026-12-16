@@ -13,6 +13,8 @@ import { useAuth } from "./useAuth";
 let env: TestEnv | null = null;
 afterEach(async () => {
 	cleanup();
+	// init() made its own engine; stop it before the harness restores fetch.
+	db.sync.stop();
 	if (env) {
 		await env.dispose();
 		env = null;

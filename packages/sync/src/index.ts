@@ -1793,9 +1793,13 @@ export class SyncEngine {
         });
       },
       onSyncStatusRequested: () => {
-        if (this.isMultiTabLeader && this._synced) {
-          this.broadcastToTabs({ type: "synced" });
+        if (!this.isMultiTabLeader) return;
+        // A tab that opens after startup drops its own /api/auth/me
+        // answer and waits for the leader's session, so send it.
+        if (this.session.hasObserved()) {
+          this.broadcastToTabs({ type: "session", resolved: this.resolvedSession() });
         }
+        if (this._synced) this.broadcastToTabs({ type: "synced" });
       },
       onSessionReceived: (resolved: ResolvedSession) => {
         // Funnel through the shared session chain so concurrent triggers
