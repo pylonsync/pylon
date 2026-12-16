@@ -1,10 +1,10 @@
-import React from "react";
+import type { ReactNode } from "react";
 
 // The root layout is the document shell for every route. Page chrome lives in
 // a route group layout: `app/(app)/layout.tsx` for the product and
 // `app/internal/layout.tsx` for the design reference.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
 }
 
 export default function RootLayout({ children }: LayoutProps) {

@@ -16,16 +16,21 @@ to a second tab. Editing a file under `app/` reloads the page.
 ## Layout
 
 ```
-app.ts              data model + manifest (the Item entity, its policy, auth)
-app/(app)/page.tsx  "/" — the server-rendered page
-app/(app)/items-client.tsx  client island: guest session + live, optimistic list
-app/(app)/layout.tsx  the centered column around the product pages
-app/internal/       /internal/design (tokens) and /internal/components (gallery)
-app/layout.tsx      root layout: the document shell
-components/ui/      primitives built on @ui-sdk/react
-app/globals.css     Tailwind entrypoint (compiled by Pylon)
-functions/          server functions (query/action) — add them when you need them
+app.ts                       data model and manifest (the Item entity, its policy, auth)
+app/(app)/page.tsx           "/", the server-rendered page
+app/(app)/items-client.tsx   client island: guest session, live query, writes
+app/(app)/layout.tsx         the centered column and the toasts
+components/                  the item composer, list and delete confirmation
+components/ui/               the shadcn kit on @ui-sdk/react (do not edit)
+app/internal/                /internal/design (tokens) and /internal/components (gallery)
+app/layout.tsx               root layout: the document shell
+app/globals.css              Tailwind entry point and design tokens
+functions/                   server functions (query, action), when you need them
 ```
+
+Screens use the kit in `components/ui`. A component in `components/` takes
+props and holds no `db` calls, so `tests/items.test.tsx` renders it with
+plain data.
 
 ## Grow it
 

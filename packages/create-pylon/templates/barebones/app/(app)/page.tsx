@@ -1,28 +1,25 @@
-import React from "react";
 import { type Metadata } from "@pylonsync/react";
-import { ItemList } from "./items-client";
+import { Items } from "./items-client";
 
 export const metadata: Metadata = {
-  title: "__APP_NAME__ — a minimal Pylon app",
-  description:
-    "One entity, a live list, and an optimistic create — server-rendered over one Pylon backend.",
+  title: "__APP_NAME__",
+  description: "A Pylon app with one entity, a live list and optimistic writes.",
 };
 
-// `app/(app)/page.tsx` → `/`. The heading is server-rendered; the list is a client
-// island (`<ItemList>`) that mints a guest session and runs the live query +
-// optimistic create in the browser. This is the whole app — edit
-// `app/(app)/items-client.tsx` for the UI or `app.ts` for the data model.
+// `app/(app)/page.tsx` is `/`. The heading renders on the server. `<Items>` is
+// a client island: it starts a guest session and runs the live query and the
+// optimistic writes in the browser. Edit `components/` for the UI and `app.ts`
+// for the data model.
 export default function IndexPage() {
   return (
-    <div className="flex flex-1 flex-col">
-      <header className="mb-8">
-        <h1 className="text-3xl font-semibold tracking-tight">Items</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          One entity, a live list, optimistic writes. The smallest working
-          Pylon app — grow it from here.
+    <div className="flex flex-1 flex-col gap-8">
+      <header className="flex flex-col gap-1.5">
+        <h1 className="text-2xl font-semibold tracking-tight">Items</h1>
+        <p className="text-sm text-muted-foreground">
+          Items are saved to Pylon and sync to every open tab.
         </p>
       </header>
-      <ItemList />
+      <Items />
     </div>
   );
 }
