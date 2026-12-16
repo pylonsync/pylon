@@ -5,8 +5,8 @@ const SITE = process.env.SITE_URL ?? "http://localhost:4321";
 
 export default function robots(): Robots {
   return {
-    // Keep the authenticated app and the API out of the index.
-    rules: { userAgent: "*", allow: "/", disallow: ["/dashboard", "/api/", "/internal/"] },
+    // Notes are private to their owner. Keep them and the API out of the index.
+    rules: { userAgent: "*", allow: "/", disallow: ["/notes/", "/api/", "/internal/"] },
     sitemap: `${SITE}/sitemap.xml`,
   };
 }

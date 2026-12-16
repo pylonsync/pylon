@@ -84,7 +84,7 @@ const PLATFORMS_AVAILABLE = ["ios", "expo"];
 const TEMPLATE_REGISTRY = {
 	barebones: {
 		blurb:
-			"Single entity, live list + optimistic create. The smallest SSR app, one port. THE DEFAULT.",
+			"Notes app: list and editor, autosave, live sync between tabs, offline queue, one server function. One SSR app, one port. THE DEFAULT.",
 		// `unified` templates are a single Pylon app (app.ts + app/ routes +
 		// functions/), NOT a monorepo of apps/api + native apps. `pylon dev`
 		// serves the SSR frontend and the API from one port. They take no
