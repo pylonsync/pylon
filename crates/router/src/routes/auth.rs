@@ -1303,20 +1303,26 @@ fn delete_signup_invites(
     email: &str,
 ) -> Result<(), pylon_http::DataError> {
     let filter = serde_json::json!({ "email": email, "$limit": INVITE_BATCH });
+    // Rows already handled. A row changed by someone else stops matching
+    // the filter; a row the next read returns again ends the loop.
+    let mut seen = std::collections::HashSet::new();
     loop {
         let rows = tx.query_filtered(entity, &filter)?;
-        if rows.is_empty() {
+        let fresh: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get("id").and_then(|v| v.as_str())?.to_string();
+                seen.insert(id.clone()).then_some((id, row))
+            })
+            .collect();
+        if fresh.is_empty() {
             return Ok(());
         }
-        let mut deleted = 0;
-        for row in rows {
-            let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let current = match tx.lock_row(entity, id) {
+        for (id, row) in fresh {
+            let current = match tx.lock_row(entity, &id) {
                 Ok(current) => current,
                 // SQLite holds the write lock for the whole transaction.
-                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => Some(row.clone()),
+                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => Some(row),
                 Err(e) => return Err(e),
             };
             let still_matches = current
@@ -1324,14 +1330,9 @@ fn delete_signup_invites(
                 .and_then(|r| r.get("email"))
                 .and_then(|v| v.as_str())
                 == Some(email);
-            if still_matches && tx.delete(entity, id)? {
-                deleted += 1;
+            if still_matches {
+                tx.delete(entity, &id)?;
             }
-        }
-        // Every row read was changed by someone else: the next read
-        // returns none of them.
-        if deleted == 0 {
-            return Ok(());
         }
     }
 }

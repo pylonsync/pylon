@@ -837,7 +837,11 @@ pub fn validate_signup(manifest: &AppManifest) -> Result<(), String> {
             (auth.org.member_entity.as_str(), "auth.org.member_entity"),
             (auth.org.invite_entity.as_str(), "auth.org.invite_entity"),
         ];
-        if let Some((_, setting)) = taken.iter().find(|(entity, _)| *entity == name) {
+        // SQLite table names ignore case: `user` is the `User` table.
+        if let Some((_, setting)) = taken
+            .iter()
+            .find(|(entity, _)| entity.eq_ignore_ascii_case(name))
+        {
             return Err(format!(
                 "auth.signup.invites names entity \"{name}\", which is also {setting}; sign-up deletes its invite rows, so use a separate entity such as \"Invite\""
             ));
@@ -2444,7 +2448,7 @@ mod tests {
         let missing = validate_signup(&signup_manifest(&[], Some("Missing"))).unwrap_err();
         assert!(missing.contains("not declared"), "{missing}");
         // Sign-up deletes invite rows: never the users or org tables.
-        for taken in ["User", "Org", "OrgMember", "OrgInvite"] {
+        for taken in ["User", "user", "Org", "OrgMember", "orginvite"] {
             let err = validate_signup(&signup_manifest(&[], Some(taken))).unwrap_err();
             assert!(err.contains("separate entity"), "{taken}: {err}");
         }

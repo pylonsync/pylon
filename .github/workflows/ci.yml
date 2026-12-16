@@ -795,6 +795,7 @@ jobs:
           cargo test -p pylon-runtime --test postgres_change_log --test change_log_prune --test db_copy --test encryption_e2e --test captured_writes --test service_row_delete -- --test-threads=1
           cargo test -p pylon-runtime --test sync_scope_scan --test sync_scope_filter_parity -- --test-threads=1
           cargo test -p pylon-runtime --test totp_atomic -- --include-ignored --test-threads=1
+          cargo test -p pylon-runtime --test signup_limit postgres -- --test-threads=1
           cargo test -p pylon-runtime --lib pg_workflow_store -- --test-threads=1
           cargo test -p pylon-runtime --lib search_reconcile::tests::pg -- --test-threads=1
           cargo test -p pylon-runtime --lib live_dispatch::tests::postgres -- --test-threads=1
