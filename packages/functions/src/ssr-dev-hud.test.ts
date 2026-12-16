@@ -1,6 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { buildDevHudChunk } from "./ssr-runtime";
+
+// happy-dom shares HTMLElement.prototype across Window instances, so a test
+// that fakes offsetHeight puts the original back after it runs.
+const restores: Array<() => void> = [];
+afterEach(() => {
+  while (restores.length) restores.pop()!();
+});
 
 // Puts the dev chunk's JSON in a fresh happy-dom window, runs its HUD script,
 // and returns the window, the pill and the HUD's outer box.
@@ -12,17 +19,29 @@ function mountHud(
   if (opts.dir) win.document.documentElement.setAttribute("dir", opts.dir);
   if (opts.bannerHeight != null) {
     const h = opts.bannerHeight;
-    Object.defineProperty(win.HTMLElement.prototype, "offsetHeight", { get: () => h, configurable: true });
+    const proto = win.HTMLElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
+    Object.defineProperty(proto, "offsetHeight", { get: () => h, configurable: true });
+    restores.push(() => {
+      if (original) Object.defineProperty(proto, "offsetHeight", original);
+      else delete (proto as { offsetHeight?: number }).offsetHeight;
+    });
   }
   for (const [k, v] of Object.entries(saved ?? {})) win.localStorage.setItem(k, v);
   const chunk = buildDevHudChunk({ cache: { verdict: "dynamic" }, buildWarning: opts.buildWarning });
-  const code = chunk.match(/<script>([\s\S]*)<\/script>$/)?.[1];
-  if (!code) throw new Error("no HUD script in the chunk");
-  const json = chunk.match(/<script id="__PYLON_DEV__" type="application\/json">([\s\S]*?)<\/script>/)?.[1];
+  // Parse the chunk in an inert <template>, so its scripts do not run here.
+  const parsed = win.document.createElement("template");
+  parsed.innerHTML = chunk;
+  const scripts = Array.from(parsed.content.querySelectorAll("script"));
+  const data = scripts.find((el) => el.id === "__PYLON_DEV__");
+  const hud = scripts.find((el) => !el.hasAttribute("type") && !el.id);
+  if (!data) throw new Error("no __PYLON_DEV__ data in the chunk");
+  if (!hud?.textContent) throw new Error("no HUD script in the chunk");
+  const code = hud.textContent;
   const info = win.document.createElement("script");
   info.id = "__PYLON_DEV__";
   info.setAttribute("type", "application/json");
-  info.textContent = json ?? "{}";
+  info.textContent = data.textContent;
   win.document.body.replaceChildren(info);
   new Function("globalThis", "setInterval", code)(win, () => 0);
   const pill = win.document.querySelector("button[title^='Pylon dev HUD']") as unknown as HTMLButtonElement;
@@ -113,4 +132,11 @@ describe("dev HUD corner", () => {
     const { box } = mountHud({ "pylon.hud.corner": "middle" });
     expect(box.getAttribute("data-corner")).toBe("bottom-left");
   });
+});
+
+// Runs after the banner tests above: a faked offsetHeight must not reach
+// a later window.
+test("a banner test leaves other windows' element heights alone", () => {
+  const win = new Window();
+  expect(win.document.createElement("div").offsetHeight).toBe(0);
 });
