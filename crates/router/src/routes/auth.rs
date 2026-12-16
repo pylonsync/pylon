@@ -1700,15 +1700,22 @@ pub(crate) fn handle(
                 ));
             }
         };
+        // `emailBrand` names the product in the mail, for an app that
+        // signs people in for several (pylon_auth::email_templates).
+        let brand = pylon_auth::email_templates::brand_from_body(&data);
         let mut vars = std::collections::HashMap::new();
         vars.insert("code", code.as_str());
+        if let Some(name) = brand.as_deref() {
+            vars.insert("app_name", name);
+        }
         let (subject, body_text) = pylon_auth::email_templates::render(
             pylon_auth::email_templates::EmailTemplate::MagicCode,
             &vars,
         );
-        if let Err(e) = ctx.email.send(&pylon_kernel::EmailMessage::plain(
-            &email, &subject, &body_text,
-        )) {
+        if let Err(e) = ctx.email.send(
+            &pylon_kernel::EmailMessage::plain(&email, &subject, &body_text)
+                .with_from_name(brand.clone()),
+        ) {
             if !ctx.is_dev {
                 tracing::warn!(
                     "[email] Failed to send magic code to {}: {e}",
@@ -1928,14 +1935,24 @@ pub(crate) fn handle(
                 ));
             }
         };
-        let vars = std::collections::HashMap::from([("code", code.as_str())]);
+        // An account service for several products names the product in
+        // the mail (`emailBrand`, see pylon_auth::email_templates). The
+        // body is optional here.
+        let brand = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|data| pylon_auth::email_templates::brand_from_body(&data));
+        let mut vars = std::collections::HashMap::from([("code", code.as_str())]);
+        if let Some(name) = brand.as_deref() {
+            vars.insert("app_name", name);
+        }
         let (subject, body_text) = pylon_auth::email_templates::render(
             pylon_auth::email_templates::EmailTemplate::EmailVerify,
             &vars,
         );
-        if let Err(e) = ctx.email.send(&pylon_kernel::EmailMessage::plain(
-            &email, &subject, &body_text,
-        )) {
+        if let Err(e) = ctx.email.send(
+            &pylon_kernel::EmailMessage::plain(&email, &subject, &body_text)
+                .with_from_name(brand.clone()),
+        ) {
             if !ctx.is_dev {
                 tracing::warn!(
                     "[email] Failed to send verification code to {}: {e}",
@@ -2181,14 +2198,19 @@ pub(crate) fn handle(
         let mut dev_code: Option<String> = None;
         match ctx.magic_codes.try_create(&email) {
             Ok(code) => {
-                let vars = std::collections::HashMap::from([("code", code.as_str())]);
+                let brand = pylon_auth::email_templates::brand_from_body(&data);
+                let mut vars = std::collections::HashMap::from([("code", code.as_str())]);
+                if let Some(name) = brand.as_deref() {
+                    vars.insert("app_name", name);
+                }
                 let (subject, body_text) = pylon_auth::email_templates::render(
                     pylon_auth::email_templates::EmailTemplate::EmailVerify,
                     &vars,
                 );
-                if let Err(e) = ctx.email.send(&pylon_kernel::EmailMessage::plain(
-                    &email, &subject, &body_text,
-                )) {
+                if let Err(e) = ctx.email.send(
+                    &pylon_kernel::EmailMessage::plain(&email, &subject, &body_text)
+                        .with_from_name(brand.clone()),
+                ) {
                     tracing::warn!(
                         "[auth] post-register verification email to {} failed: {e}",
                         redact_email(&email)

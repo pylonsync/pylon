@@ -5948,6 +5948,51 @@ mod auth_gate_tests {
     }
 
     #[test]
+    fn email_send_verification_names_a_defined_brand_only() {
+        std::env::set_var("PYLON_EMAIL_BRAND_ROUTERTEST_APP_NAME", "Acme Video");
+        let alice = AuthContext::authenticated("u-1".into());
+        for (body, expected) in [
+            (r#"{"emailBrand":"routertest"}"#, Some("Acme Video")),
+            (r#"{"emailBrand":"not-defined"}"#, None),
+            (r#"{"emailBrand":"Evil Bank <a@b.c>"}"#, None),
+            ("", None),
+        ] {
+            with_user_ctx(true, &alice, |ctx, _, email, _| {
+                let (status, _, _) = route(
+                    ctx,
+                    HttpMethod::Post,
+                    "/api/auth/email/send-verification",
+                    body,
+                    None,
+                );
+                assert_eq!(status, 200, "{body}");
+                let sent = email.sent.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].from_name.as_deref(), expected, "{body}");
+            });
+        }
+        // The sign-in code email takes the same field.
+        let anon = AuthContext::anonymous();
+        for (body, expected) in [
+            (
+                r#"{"email":"new@example.com","emailBrand":"routertest"}"#,
+                Some("Acme Video"),
+            ),
+            (r#"{"email":"other@example.com"}"#, None),
+        ] {
+            with_user_ctx(true, &anon, |ctx, _, email, _| {
+                let (status, out, _) =
+                    route(ctx, HttpMethod::Post, "/api/auth/magic/send", body, None);
+                assert_eq!(status, 200, "{body}: {out}");
+                let sent = email.sent.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].from_name.as_deref(), expected, "{body}");
+            });
+        }
+        std::env::remove_var("PYLON_EMAIL_BRAND_ROUTERTEST_APP_NAME");
+    }
+
+    #[test]
     fn email_send_verification_uses_session_email_not_body() {
         // Caller is "u-1" (alice@example.com). Even if they put a
         // different email in the body, the code should be issued for

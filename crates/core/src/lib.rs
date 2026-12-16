@@ -1663,6 +1663,11 @@ pub struct EmailMessage {
     pub html: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<EmailAttachment>,
+    /// A display name for the sender, in place of the one in the
+    /// configured `From`. The address stays the configured one. Auth mail
+    /// sets it for an email brand (`pylon_auth::email_templates::brand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
 }
 
 impl EmailMessage {
@@ -1674,7 +1679,15 @@ impl EmailMessage {
             text: text.to_string(),
             html: None,
             attachments: Vec::new(),
+            from_name: None,
         }
+    }
+
+    /// The same message with another sender display name. `None` keeps the
+    /// configured one.
+    pub fn with_from_name(mut self, name: Option<String>) -> Self {
+        self.from_name = name;
+        self
     }
 }
 

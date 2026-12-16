@@ -2785,6 +2785,7 @@ impl FnRunner {
                         text: req.body.clone(),
                         html: req.html.clone(),
                         attachments: req.attachments.clone(),
+                        from_name: None,
                     };
                     let result: Result<(), String> = {
                         let hook = self.email_hook.lock().unwrap().clone();
