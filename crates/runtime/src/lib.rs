@@ -723,6 +723,10 @@ fn validate_manifest_org_roles(manifest: &AppManifest) -> Result<(), RuntimeErro
     pylon_kernel::validate_org_federation(manifest).map_err(|message| RuntimeError {
         code: "ORG_FEDERATION_FIELD_MISSING".into(),
         message,
+    })?;
+    pylon_kernel::validate_signup(manifest).map_err(|message| RuntimeError {
+        code: "BAD_SIGNUP_CONFIG".into(),
+        message,
     })
 }
 

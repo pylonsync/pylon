@@ -111,6 +111,8 @@ export {
 	listOrgs,
 	passwordLogin,
 	passwordRegister,
+	SignupCodeSentError,
+	isSignupCodeSent,
 	persistSession,
 	removeMember,
 	requestPasswordReset,

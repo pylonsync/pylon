@@ -2547,6 +2547,40 @@ export type AuthConfig = {
    * deletion rule whenever an app stores user content.
    */
   onDeleteAccount?: string;
+  /**
+   * Limit who may create an account, for an app that only a team uses.
+   * Omit it to let anyone sign up.
+   *
+   * When it is set, a new account is created only for an email that:
+   *
+   * - matches an `allow` entry (`"ada@example.com"`, or `"@example.com"`
+   *   for every address at that domain),
+   * - has a row in the `invites` entity whose `email` is that address in
+   *   lowercase, or
+   * - has a pending org invite.
+   *
+   * The person must also prove they own the email: an email code or link,
+   * an OAuth or SSO provider that marks the email verified, or the code
+   * that a password sign-up sends (the client repeats
+   * `/api/auth/password/register` with `code`). Phone and wallet sign-ups
+   * cannot create accounts. Guest sessions are refused, so
+   * `auth.userId != null` means a signed-in member. Existing accounts sign
+   * in as before.
+   *
+   * ```ts
+   * auth({ signup: { allow: ["@acme.com"], invites: "Invite" } })
+   * ```
+   */
+  signup?: {
+    /** Emails and `@domain` entries that may create an account. */
+    allow?: string[];
+    /**
+     * Entity whose rows invite an email to sign up. It must declare
+     * `email: field.string()`; store the email in lowercase. Your
+     * policies decide who may write it.
+     */
+    invites?: string;
+  };
 };
 
 // ---------------------------------------------------------------------------
@@ -2743,6 +2777,10 @@ export type ManifestAuthConfig = {
   org_roles: string[];
   trusted_origins: string[];
   on_delete_account?: string;
+  signup?: {
+    allow?: string[];
+    invite_entity?: string;
+  };
 };
 
 const BUILTIN_ORG_ROLES = new Set(["owner", "admin", "member"]);
@@ -2817,6 +2855,31 @@ export function auth(cfg: AuthConfig = {}): ManifestAuthConfig {
     org_roles: validateOrgRoles(cfg.orgRoles ?? []),
     trusted_origins: cfg.trustedOrigins ?? [],
     ...(cfg.onDeleteAccount ? { on_delete_account: cfg.onDeleteAccount } : {}),
+    ...(cfg.signup ? { signup: signupConfig(cfg.signup) } : {}),
+  };
+}
+
+const SIGNUP_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SIGNUP_DOMAIN = /^@[^\s@.][^\s@]*\.[^\s@]*[^\s@.]$/;
+
+/** `auth({ signup })` in the manifest's shape. Throws on an `allow`
+ *  entry that is not an email or an `@domain`, the same rule the runtime
+ *  applies at startup. */
+function signupConfig(
+  signup: NonNullable<AuthConfig["signup"]>,
+): NonNullable<ManifestAuthConfig["signup"]> {
+  const allow = (signup.allow ?? []).map((entry) => {
+    const value = entry.trim().toLowerCase();
+    if (!SIGNUP_EMAIL.test(value) && !SIGNUP_DOMAIN.test(value)) {
+      throw new Error(
+        `auth.signup.allow entry "${entry}" is not an email or an @domain, for example "ada@example.com" or "@example.com"`,
+      );
+    }
+    return value;
+  });
+  return {
+    ...(allow.length > 0 ? { allow } : {}),
+    ...(signup.invites ? { invite_entity: signup.invites } : {}),
   };
 }
 

@@ -403,6 +403,14 @@ more than it looks:
 - Pair an expensive policy with `sync: false` or a `sync` scope, so the
   expression isn't run across a whole growing table on every connect.
 
+**Gotcha: `auth.userId != null` lets guests in.** A guest session
+(`/api/auth/guest`, `<EnsureGuest>`) has an `auth.userId`, and any browser can
+open one. For signed-in users write `auth.userId != null && !auth.isGuest`. For
+an app only a team uses (CRM, helpdesk, admin tool), set
+`auth({ signup: { allow: ["@acme.com"], invites: "Invite" } })`: it limits who
+can create an account and turns guest sessions off, so `auth.userId != null`
+then means a member. `pylon lint` flags the open case as PYL011.
+
 **Gotcha: a policy that names a field the entity doesn't have denies
 everything, silently.** An unresolvable reference is null, and null fails
 closed — `exists(OrgMember where orgId == data.orgId ...)` on an entity keyed
@@ -1205,6 +1213,7 @@ This skill focused on the React/TS happy path. Pylon has more — fetch the docs
 - **RBAC** — roles on the session; `auth.hasRole('x')` in policies. An admin session (`auth.isAdmin`, see Policies) bypasses policies except reads while a tenant is selected. An org role named `admin` is a role, not `auth.isAdmin`.
 - **Multi-tenant** — `auth.tenantId` from `/api/auth/select-org`; row-scoped policies via `data.orgId == auth.tenantId`.
 - **API keys** — built in (`ctx.apiKeys` and `/api/auth/api-keys`), scoped, rotatable, Argon2-hashed.
+- **Limit sign-up (team-only apps)** — `auth({ signup: { allow: ["ada@x.com", "@acme.com"], invites: "Invite" } })`. A new account needs an allowed email, a row in the `Invite` entity (field `email`, lowercase; your policies decide who writes it), or a pending org invite, AND proof of the email (code, link, verified OAuth/SSO). Password sign-up becomes two requests: the first answers `202 {code_required}` and emails a code (`passwordRegister` throws `SignupCodeSentError`; `<SignIn>` asks for the code), the second sends `code`. Phone and wallet can't create accounts. Guests are refused (`403 GUESTS_DISABLED`) and old guest tokens resolve signed out. Refusals: `403 SIGNUP_RESTRICTED` / `SIGNUP_NEEDS_EMAIL_CODE`. Docs: `/auth/overview#limit-who-can-sign-up`.
 
 ### Plugins (`/plugins/*` in the docs)
 There is no `manifest.plugins` field. The runtime registers its built-in plugins

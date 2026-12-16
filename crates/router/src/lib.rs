@@ -1481,7 +1481,23 @@ fn handle_oauth_user_lookup_or_create(
             .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
         return Ok(id);
     }
-    // Brand-new user. Create the User row + the Account link.
+    // Brand-new user. A limited sign-up (`auth.signup`) needs the email
+    // invited and vouched for by the provider; a placeholder address is not.
+    let proof = if email_link == EmailLink::ByEmail {
+        routes::auth::EmailProof::Proven
+    } else {
+        routes::auth::EmailProof::Unproven
+    };
+    if let Some((code, message)) =
+        routes::auth::signup_refusal_reason(ctx, Some(canonical_email), proof)
+    {
+        return Err(OAuthError {
+            status: 403,
+            code,
+            message: message.into(),
+        });
+    }
+    // Create the User row + the Account link.
     // Both fail loudly — a silent failure here is what produced
     // the "session for nonexistent user" bug.
     let display_name = userinfo.name.as_deref().unwrap_or(canonical_email);

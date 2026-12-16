@@ -751,6 +751,112 @@ pub struct ManifestAuthConfig {
     /// deletion, so the account is never gone while its data stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_delete_account: Option<String>,
+    /// Who may create an account. Omitted: anyone. See
+    /// [`ManifestSignupConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signup: Option<ManifestSignupConfig>,
+}
+
+/// A limit on who may create an account, for apps that only a team uses.
+///
+/// When set, a new account is created only for an email that:
+///
+/// - matches an entry in `allow` (`ada@example.com`, or `@example.com`
+///   for every address at that domain),
+/// - has a row in `invite_entity` with that `email`, or
+/// - has a pending org invite (when the app declares orgs).
+///
+/// The sign-up method must also prove that the person owns the email: an
+/// email code or link, an OAuth or SSO provider that marks the email
+/// verified, or an email code sent with a password sign-up. Phone and
+/// wallet sign-ups carry no email, so they cannot create accounts. Guest
+/// sessions are refused, because a guest has an `auth.userId` that a
+/// policy such as `auth.userId != null` accepts.
+///
+/// Accounts that already exist sign in as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManifestSignupConfig {
+    /// Emails and `@domain` entries that may create an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Entity whose rows invite an email to create an account. It must
+    /// declare a `string` field named `email`; a row with the person's
+    /// email in lowercase lets them sign up. The app's own policies
+    /// decide who may write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_entity: Option<String>,
+}
+
+impl ManifestSignupConfig {
+    /// True when `email` matches an `allow` entry. Letter case is ignored.
+    pub fn allows_email(&self, email: &str) -> bool {
+        let email = email.trim().to_ascii_lowercase();
+        let Some(at) = email.rfind('@') else {
+            return false;
+        };
+        let domain = &email[at..];
+        self.allow.iter().any(|entry| {
+            let entry = entry.trim().to_ascii_lowercase();
+            if entry.starts_with('@') {
+                entry == domain
+            } else {
+                entry == email
+            }
+        })
+    }
+}
+
+/// Check `auth.signup`: each `allow` entry is an email or an `@domain`,
+/// and `invite_entity` names a declared entity with a `string` field
+/// `email`. `Ok(())` when sign-up is open.
+pub fn validate_signup(manifest: &AppManifest) -> Result<(), String> {
+    let Some(signup) = manifest.auth.signup.as_ref() else {
+        return Ok(());
+    };
+    for entry in &signup.allow {
+        let valid = match entry.strip_prefix('@') {
+            Some(domain) => is_email_domain(domain),
+            None => match entry.split_once('@') {
+                Some((local, domain)) => !local.is_empty() && is_email_domain(domain),
+                None => false,
+            },
+        };
+        if !valid || entry.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "auth.signup.allow entry \"{entry}\" is not an email or an @domain, for example \"ada@example.com\" or \"@example.com\""
+            ));
+        }
+    }
+    if let Some(name) = signup.invite_entity.as_deref() {
+        let hint = format!("declare `email: field.string()` on the `{name}` entity");
+        let Some(entity) = manifest.entities.iter().find(|e| e.name == name) else {
+            return Err(format!(
+                "auth.signup.invites names entity \"{name}\", which is not declared; {hint}"
+            ));
+        };
+        match entity.fields.iter().find(|f| f.name == "email") {
+            Some(field) if field.field_type == "string" => {}
+            Some(field) => return Err(format!(
+                "auth.signup.invites entity \"{name}\" has an `email` field of type `{}`; {hint}",
+                field.field_type
+            )),
+            None => {
+                return Err(format!(
+                    "auth.signup.invites entity \"{name}\" has no `email` field; {hint}"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A domain with at least one dot and no `@`, such as `example.com`.
+fn is_email_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 /// Validate application-defined organization role slugs. Kept in the kernel
@@ -2250,5 +2356,74 @@ mod tests {
 
         manifest.entities[0].fields[1].unique = true;
         assert!(validate_org_federation(&manifest).is_ok());
+    }
+
+    fn signup_manifest(allow: &[&str], invites: Option<&str>) -> AppManifest {
+        AppManifest {
+            entities: vec![ManifestEntity {
+                name: "Invite".into(),
+                fields: vec![ManifestField {
+                    name: "email".into(),
+                    field_type: "string".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            auth: ManifestAuthConfig {
+                signup: Some(ManifestSignupConfig {
+                    allow: allow.iter().map(|s| s.to_string()).collect(),
+                    invite_entity: invites.map(str::to_string),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn signup_allow_matches_emails_and_domains_in_any_case() {
+        let signup = ManifestSignupConfig {
+            allow: vec!["Ada@Example.com".into(), "@acme.test".into()],
+            invite_entity: None,
+        };
+        assert!(signup.allows_email("ada@example.com"));
+        assert!(signup.allows_email("ADA@EXAMPLE.COM"));
+        assert!(signup.allows_email("anyone@acme.test"));
+        assert!(!signup.allows_email("bob@example.com"));
+        // A subdomain or a look-alike suffix is a different domain.
+        assert!(!signup.allows_email("eve@evil.acme.test"));
+        assert!(!signup.allows_email("eve@notacme.test"));
+        assert!(!signup.allows_email("not-an-email"));
+    }
+
+    #[test]
+    fn validate_signup_checks_allow_entries_and_the_invite_entity() {
+        assert!(validate_signup(&AppManifest::default()).is_ok());
+        assert!(validate_signup(&signup_manifest(
+            &["ada@example.com", "@acme.test"],
+            Some("Invite")
+        ))
+        .is_ok());
+        for bad in [
+            "ada",
+            "@",
+            "@acme",
+            "ada@",
+            "a b@x.com",
+            "@.com",
+            "x@y@z.com",
+        ] {
+            assert!(
+                validate_signup(&signup_manifest(&[bad], None)).is_err(),
+                "{bad} should be refused"
+            );
+        }
+        let missing = validate_signup(&signup_manifest(&[], Some("Missing"))).unwrap_err();
+        assert!(missing.contains("not declared"), "{missing}");
+
+        let mut wrong_type = signup_manifest(&[], Some("Invite"));
+        wrong_type.entities[0].fields[0].field_type = "int".into();
+        let err = validate_signup(&wrong_type).unwrap_err();
+        assert!(err.contains("`email` field of type `int`"), "{err}");
     }
 }

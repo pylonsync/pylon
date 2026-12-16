@@ -10,6 +10,7 @@ import {
 import {
 	ApiError,
 	type AuthProvider,
+	isSignupCodeSent,
 	listAuthProviders,
 	passwordLogin,
 	persistSession,
@@ -288,6 +289,10 @@ function PasswordPanel({
 	const [displayName, setDisplayName] = useState("");
 	const [error, setError] = useState<string | null>(null);
 	const [pending, setPending] = useState(false);
+	// Set when an app that limits sign-up emailed a code to confirm the
+	// address; the form then asks for it.
+	const [codeSent, setCodeSent] = useState<string | null>(null);
+	const [code, setCode] = useState("");
 
 	async function onSubmit(e: FormEvent) {
 		e.preventDefault();
@@ -303,6 +308,7 @@ function PasswordPanel({
 							email,
 							password,
 							displayName: displayName || undefined,
+							code: codeSent ? code.trim() : undefined,
 						});
 			persistSession(session);
 			onSignedIn?.();
@@ -310,7 +316,11 @@ function PasswordPanel({
 				window.location.assign(afterSignInUrl);
 			}
 		} catch (err) {
-			setError(messageFromError(err));
+			if (isSignupCodeSent(err)) {
+				setCodeSent(err.message);
+			} else {
+				setError(messageFromError(err));
+			}
 		} finally {
 			setPending(false);
 		}
@@ -344,6 +354,19 @@ function PasswordPanel({
 				required
 				autoComplete={mode === "login" ? "current-password" : "new-password"}
 			/>
+			{codeSent ? (
+				<>
+					<p className="text-xs text-[var(--pylon-ink-2,#52525b)]">{codeSent}</p>
+					<Field
+						label="Code"
+						value={code}
+						onChange={setCode}
+						required
+						autoComplete="one-time-code"
+						inputMode="numeric"
+					/>
+				</>
+			) : null}
 			<SubmitButton
 				pending={pending}
 				label={mode === "login" ? "Sign in" : "Create account"}

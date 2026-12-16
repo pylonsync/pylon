@@ -376,6 +376,9 @@ fn start_server(
             orgs_for_check.role_of(tenant, user).is_some()
         }));
     }
+    // A limited sign-up (`auth.signup`) has no guests: a guest token
+    // resolves to signed out, so it cannot pass `auth.userId != null`.
+    session_store.set_refuse_guests(runtime.manifest().auth.signup.is_some());
     // Re-runs the federated org mirror while users stay signed in.
     let org_resync = pylon_router::OrgResync::new(Arc::clone(&orgs), Arc::clone(&account_store));
     let siwe = auth_stores.siwe;
@@ -1038,6 +1041,8 @@ fn start_server(
         Arc::new(crate::live_dispatch::Hubs {
             ws: Arc::downgrade(&ws_hub),
             sse: Arc::downgrade(&sse_hub),
+            sessions: Arc::downgrade(&session_store),
+            user_entity: runtime.manifest().auth.user.entity.clone(),
         }),
     )
     .map_err(|e| format!("could not start live delivery: {e}"))?;

@@ -50,14 +50,33 @@ pub trait LiveTarget: Send + Sync {
     fn invalidate_all(&self);
 }
 
-/// The server's WebSocket and SSE hubs.
+/// The server's WebSocket and SSE hubs, and its session store.
 pub struct Hubs {
     pub ws: Weak<WsHub>,
     pub sse: Weak<SseHub>,
+    /// Sessions of a user whose row is deleted are revoked here. The
+    /// dispatcher gets every numbered change, from this machine and from
+    /// peers, so a delete through any write path on any machine ends the
+    /// sessions every machine holds.
+    pub sessions: Weak<pylon_auth::SessionStore>,
+    /// The entity that holds the app's users (`auth.user.entity`).
+    pub user_entity: String,
 }
 
 impl LiveTarget for Hubs {
     fn deliver(&self, event: &ChangeEvent) {
+        if event.kind == pylon_sync::ChangeKind::Delete && event.entity == self.user_entity {
+            if let Some(sessions) = self.sessions.upgrade() {
+                let revoked = sessions.revoke_all_for_user(&event.row_id);
+                if revoked > 0 {
+                    tracing::info!(
+                        target: "pylon::auth",
+                        revoked,
+                        "[auth] user row deleted; revoked the user's sessions"
+                    );
+                }
+            }
+        }
         if let Some(ws) = self.ws.upgrade() {
             ws.broadcast(event);
         }

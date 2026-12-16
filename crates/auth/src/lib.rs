@@ -2694,6 +2694,8 @@ pub struct SessionStore {
     /// Whether a user still belongs to a tenant. See
     /// [`SessionStore::set_tenant_membership_check`].
     tenant_check: std::sync::RwLock<Option<TenantMembershipCheck>>,
+    /// See [`SessionStore::set_refuse_guests`].
+    refuse_guests: std::sync::atomic::AtomicBool,
 }
 
 /// `(tenant_id, user_id) -> is a member`. The runtime installs one backed by
@@ -2722,6 +2724,7 @@ impl SessionStore {
             default_lifetime_secs: Session::DEFAULT_LIFETIME_SECS,
             end_listeners: Mutex::new(Vec::new()),
             tenant_check: std::sync::RwLock::new(None),
+            refuse_guests: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2784,6 +2787,7 @@ impl SessionStore {
             default_lifetime_secs: Session::DEFAULT_LIFETIME_SECS,
             end_listeners: Mutex::new(Vec::new()),
             tenant_check: std::sync::RwLock::new(None),
+            refuse_guests: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2848,16 +2852,32 @@ impl SessionStore {
         *self.tenant_check.write().unwrap() = Some(check);
     }
 
+    /// Make [`SessionStore::resolve`] treat guest sessions as signed out.
+    /// The runtime turns this on when the app limits sign-up
+    /// (`auth.signup`): a guest has an `auth.userId`, so without it a guest
+    /// token minted before the limit would still pass a policy such as
+    /// `auth.userId != null`.
+    pub fn set_refuse_guests(&self, refuse: bool) {
+        self.refuse_guests
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Resolve a token to an auth context.
-    /// Returns anonymous context if the token is invalid, missing, or expired.
+    /// Returns anonymous context if the token is invalid, missing, or
+    /// expired, or if it is a guest session while guests are refused.
     pub fn resolve(&self, token: Option<&str>) -> AuthContext {
-        match token {
-            Some(t) => match self.get(t) {
-                Some(session) => session.to_auth_context(),
-                None => AuthContext::anonymous(),
-            },
-            None => AuthContext::anonymous(),
+        let Some(session) = token.and_then(|t| self.get(t)) else {
+            return AuthContext::anonymous();
+        };
+        let auth = session.to_auth_context();
+        if auth.is_guest
+            && self
+                .refuse_guests
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return AuthContext::anonymous();
         }
+        auth
     }
 
     /// Refresh a session — issues a new token, copies user/device/tenant,
@@ -3708,6 +3728,23 @@ mod tests {
 
         let retrieved = store.get(&session.token).unwrap();
         assert_eq!(retrieved.user_id, "user-1");
+    }
+
+    #[test]
+    fn refusing_guests_resolves_a_guest_token_as_signed_out() {
+        let store = SessionStore::new();
+        let guest = store.create_guest();
+        let member = store.create("user-1".into());
+
+        let before = store.resolve(Some(&guest.token));
+        assert!(before.is_guest);
+        assert!(before.user_id.is_some());
+
+        store.set_refuse_guests(true);
+        let after = store.resolve(Some(&guest.token));
+        assert!(!after.is_guest);
+        assert_eq!(after.user_id, None);
+        assert!(store.resolve(Some(&member.token)).is_authenticated());
     }
 
     #[test]

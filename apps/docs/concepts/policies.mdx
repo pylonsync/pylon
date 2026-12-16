@@ -22,7 +22,8 @@ const noteOwner = policy({
 
 | Binding | Type | Contains |
 |---|---|---|
-| `auth.userId` | `string \| null` | Current user's id, `null` if unauthenticated |
+| `auth.userId` | `string \| null` | Current user's id, `null` if unauthenticated. A guest session also has an id |
+| `auth.isGuest` | `boolean` | `true` for a guest session (`/api/auth/guest`, `<EnsureGuest>`) |
 | `auth.isAdmin` | `boolean` | `true` for the `admin` role / admin token / Studio session |
 | `auth.tenantId` | `string \| null` | Selected organization id (multi-tenant apps) |
 | `data.*` | `object` | The row: incoming payload on insert; the **stored row** on read/delete; on update, see `allowUpdate` below |
@@ -32,6 +33,15 @@ const noteOwner = policy({
 | `len(data.bio)` | `number \| null` | The length of a string field in characters (Unicode code points). `null` when the value is not a string, so a comparison with it denies |
 
 Roles are checked with the `auth.hasRole("x")` / `auth.hasAnyRole("a", "b")` functions (below). There is no `auth.roles` array and no `auth.email` binding in policy expressions. (Email/roles live on the session and the SSR page `auth` prop, just not in the policy evaluator.)
+
+## Guests and signed-in users
+
+A guest session has an `auth.userId`, so `auth.userId != null` accepts guests. Any browser can open a guest session, so this rule lets anyone who opens the app pass it.
+
+- To allow signed-in users only, write `auth.userId != null && !auth.isGuest`.
+- For an app that only a team uses, limit sign-up with [`auth({ signup })`](/auth/overview#limit-who-can-sign-up). It also turns guest sessions off, so `auth.userId != null` means a signed-in member.
+
+`pylon lint` reports a policy that grants an action on `auth.userId != null` alone while the app allows guests (rule PYL011).
 
 ## Each action
 

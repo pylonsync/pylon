@@ -2761,6 +2761,9 @@ impl<'a> EvalEnv<'a> {
                 None => Value::Null,
             },
             "isAdmin" | "is_admin" => Value::Bool(self.auth.is_admin),
+            // A guest session has a `userId` too, so `auth.userId != null`
+            // accepts guests; `!auth.isGuest` excludes them.
+            "isGuest" | "is_guest" => Value::Bool(self.auth.is_guest),
             "tenantId" | "tenant_id" => match &self.auth.tenant_id {
                 Some(s) => Value::Str(s.clone()),
                 None => Value::Null,
@@ -5608,5 +5611,43 @@ mod relay_limit_tests {
             limits("data.ownerId ==", None),
             ["policy docs does not compile"]
         );
+    }
+
+    #[test]
+    fn is_guest_tells_a_guest_from_a_signed_in_user() {
+        let manifest = AppManifest {
+            policies: vec![
+                ManifestPolicy {
+                    name: "any_session".into(),
+                    entity: Some("Note".into()),
+                    allow_read: Some("auth.userId != null".into()),
+                    ..Default::default()
+                },
+                ManifestPolicy {
+                    name: "signed_in".into(),
+                    entity: Some("Doc".into()),
+                    allow_read: Some("auth.userId != null && !auth.isGuest".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let eng = PolicyEngine::from_manifest(&manifest);
+        let guest = AuthContext::guest("guest_1".into());
+        let user = AuthContext::authenticated("user_1".into());
+
+        // A guest has a userId, so `auth.userId != null` accepts it.
+        assert!(matches!(
+            eng.check_entity_read("Note", &guest, None),
+            PolicyResult::Allowed
+        ));
+        assert!(matches!(
+            eng.check_entity_read("Doc", &guest, None),
+            PolicyResult::Denied { .. }
+        ));
+        assert!(matches!(
+            eng.check_entity_read("Doc", &user, None),
+            PolicyResult::Allowed
+        ));
     }
 }

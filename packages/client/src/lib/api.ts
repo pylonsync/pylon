@@ -166,13 +166,58 @@ export async function verifyMagicLink(
 	return post("/api/auth/magic/verify", { email, code });
 }
 
+/** Thrown by {@link passwordRegister} when the app limits sign-up
+ *  (`auth({ signup })`): the server emailed a code and created no account.
+ *  Call `passwordRegister` again with the same input plus `code`. */
+export class SignupCodeSentError extends Error {
+	readonly code = "SIGNUP_CODE_SENT";
+	/** Digits in the emailed code. */
+	readonly codeLength: number;
+	/** The code itself, only from a dev server (`PYLON_DEV_MODE`). */
+	readonly devCode?: string;
+	constructor(email: string, codeLength: number, devCode?: string) {
+		super(`We sent a code to ${email}. Enter it to create the account.`);
+		this.name = "SignupCodeSentError";
+		this.codeLength = codeLength;
+		this.devCode = devCode;
+	}
+}
+
+/** True when `err` is a {@link SignupCodeSentError}. */
+export function isSignupCodeSent(err: unknown): err is SignupCodeSentError {
+	return err instanceof SignupCodeSentError;
+}
+
+/**
+ * Create an account with an email and a password.
+ *
+ * On an app that limits sign-up (`auth({ signup })`), the first call
+ * emails a code and throws {@link SignupCodeSentError}; call again with
+ * `code` to create the account.
+ */
 export async function passwordRegister(input: {
 	email: string;
 	password: string;
 	displayName?: string;
 	captchaToken?: string;
+	code?: string;
 }): Promise<SessionResponse> {
-	return post("/api/auth/password/register", input);
+	const res = await post<
+		SessionResponse & {
+			code_required?: boolean;
+			email?: string;
+			codeLength?: number;
+			dev_code?: string;
+		}
+	>("/api/auth/password/register", input);
+	if (res.code_required) {
+		throw new SignupCodeSentError(
+			res.email ?? input.email,
+			res.codeLength ?? 6,
+			res.dev_code,
+		);
+	}
+	return res;
 }
 
 export async function passwordLogin(input: {

@@ -50,6 +50,11 @@
 //!           with no page fetch, so serverData has nothing to return.
 //!           Offline routes are PYL008's.
 //!
+//!   PYL011  A policy on an entity with tenant-shaped fields that grants
+//!           an action on `auth.userId != null` alone while the app
+//!           allows guests (no `auth.signup`). A guest session has a
+//!           `userId`, so anyone who opens the app passes it.
+//!
 //! Runs standalone (`pylon lint`) and also at `pylon dev` startup
 //! (via a small invocation in `commands/dev.rs`) so issues land in
 //! front of the developer the moment they save app.ts.
@@ -201,6 +206,9 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
                 has_sensitive,
                 &mut findings,
             );
+            if has_sensitive && manifest.auth.signup.is_none() {
+                check_guest_access(policy, entity, &mut findings);
+            }
         }
     }
 
@@ -324,6 +332,73 @@ fn check_policy(
             fix: "If writes should also be allowed, add `allowInsert`/`allowUpdate`/`allowDelete`. If reads should be the only path, ignore.",
         });
     }
+}
+
+/// PYL011 — an action granted on `auth.userId != null` alone. Guests pass
+/// it, because a guest session has a `userId`.
+fn check_guest_access(
+    policy: &ManifestPolicy,
+    entity: &ManifestEntity,
+    findings: &mut Vec<Finding>,
+) {
+    let actions = [
+        ("read", effective(&policy.allow_read, None, &policy.allow)),
+        (
+            "insert",
+            effective(
+                &policy.allow_insert,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+        (
+            "update",
+            effective(
+                &policy.allow_update,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+        (
+            "delete",
+            effective(
+                &policy.allow_delete,
+                policy.allow_write.as_ref(),
+                &policy.allow,
+            ),
+        ),
+    ];
+    let granted: Vec<&str> = actions
+        .iter()
+        .filter(|(_, expr)| expr.as_deref().is_some_and(grants_any_session))
+        .map(|(name, _)| *name)
+        .collect();
+    if granted.is_empty() {
+        return;
+    }
+    findings.push(Finding {
+        rule: "PYL011",
+        severity: Severity::Warning,
+        entity: Some(entity.name.clone()),
+        policy: Some(policy.name.clone()),
+        message: format!(
+            "Policy \"{}\" allows {} on entity \"{}\" for `auth.userId != null`. A guest session has a userId, so anyone who opens the app passes this check.",
+            policy.name,
+            granted.join(", "),
+            entity.name
+        ),
+        fix: "For signed-in users, use `auth.userId != null && !auth.isGuest`. For a team-only app, limit sign-up with `auth({ signup: { allow: [...] } })`, which also turns guests off.",
+    });
+}
+
+/// `auth.userId != null` with no other condition (spaces and the
+/// snake_case alias ignored).
+fn grants_any_session(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(
+        compact.as_str(),
+        "auth.userId!=null" | "auth.user_id!=null" | "null!=auth.userId" | "null!=auth.user_id"
+    )
 }
 
 /// Mirror `PolicyEngine::expr_for` — pick the most-specific allow
@@ -883,6 +958,42 @@ mod tests {
             }
         }
         p
+    }
+
+    #[test]
+    fn pyl011_flags_any_session_access_while_guests_are_allowed() {
+        let entities = vec![entity_with("Contact", vec![field("email"), field("name")])];
+        let policies = vec![policy_with(
+            "team",
+            "Contact",
+            &[
+                ("read", "auth.userId != null"),
+                ("insert", "auth.userId  !=  null"),
+            ],
+        )];
+        let findings = lint_manifest(&manifest(entities.clone(), policies.clone()));
+        let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
+        assert_eq!(pyl011.len(), 1, "{findings:?}");
+        assert!(
+            pyl011[0].message.contains("read, insert"),
+            "{}",
+            pyl011[0].message
+        );
+
+        // `!auth.isGuest` excludes guests.
+        let guarded = vec![policy_with(
+            "team",
+            "Contact",
+            &[("read", "auth.userId != null && !auth.isGuest")],
+        )];
+        assert!(lint_manifest(&manifest(entities.clone(), guarded))
+            .iter()
+            .all(|f| f.rule != "PYL011"));
+
+        // A limited sign-up has no guests.
+        let mut limited = manifest(entities, policies);
+        limited.auth.signup = Some(Default::default());
+        assert!(lint_manifest(&limited).iter().all(|f| f.rule != "PYL011"));
     }
 
     #[test]
