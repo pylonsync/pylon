@@ -2,6 +2,10 @@ import type { Metadata, PageProps } from "@pylonsync/react";
 import { BRAND } from "@/lib/brand";
 import { ProjectView } from "./project-view";
 
+// The page reads its data from the local replica, so a move to it, or a
+// change of `?task=`, renders in the browser with no page request.
+export const navigation = "client";
+
 export const metadata: Metadata = {
   title: `Project · ${BRAND.name}`,
   robots: "noindex",

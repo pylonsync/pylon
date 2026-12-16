@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Link, callFn, db, useRouter, useSearchParams } from "@pylonsync/react";
+import { Link, callFn, db } from "@pylonsync/react";
 import { ChevronRight, Clock, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
@@ -20,6 +20,7 @@ import { TaskSheet } from "@/components/task-sheet";
 import { RequireAuth } from "@/components/require-auth";
 import { DueDate } from "@/components/due-date";
 import { calendarDay } from "@/lib/format";
+import { useOpenTask } from "@/lib/use-open-task";
 import {
   PROJECT_STATUSES,
   TASK_STATUSES,
@@ -45,16 +46,9 @@ export function ProjectView({ projectId }: { projectId: string }) {
 }
 
 function ProjectDetail({ data, projectId }: { data: WorkspaceData; projectId: string }) {
-  const router = useRouter();
-  // The open task is in the URL, `?task=<id>`. Opening and closing the sheet
-  // change the URL, so ⌘K, a shared link and the Back button all agree.
-  const openTaskId = useSearchParams().get("task");
+  const { openTaskId, open: openTaskSheet, close: closeTaskSheet } = useOpenTask(projectId);
   const [newTask, setNewTask] = useState(false);
   const [editing, setEditing] = useState(false);
-
-  function setOpenTaskId(taskId: string | null) {
-    router.push(taskId ? `/projects/${projectId}?task=${encodeURIComponent(taskId)}` : `/projects/${projectId}`);
-  }
 
   const project = data.projects.find((p) => p.id === projectId);
 
@@ -208,7 +202,7 @@ function ProjectDetail({ data, projectId }: { data: WorkspaceData; projectId: st
             assigneeName={data.memberName}
             minutesFor={(taskId) => data.taskMinutes.get(taskId) ?? 0}
             onMove={moveTask}
-            onOpen={setOpenTaskId}
+            onOpen={openTaskSheet}
           />
         )}
       </div>
@@ -219,7 +213,7 @@ function ProjectDetail({ data, projectId }: { data: WorkspaceData; projectId: st
         members={members}
         memberName={data.memberName}
         onOpenChange={(open) => {
-          if (!open) setOpenTaskId(null);
+          if (!open) closeTaskSheet();
         }}
         onStatusChange={(status) => openTask && moveTask(openTask.id, status)}
         onAssigneeChange={(assigneeId) => openTask && setAssignee(openTask, assigneeId)}
