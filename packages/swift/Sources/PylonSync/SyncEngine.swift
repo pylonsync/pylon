@@ -266,6 +266,10 @@ public actor SyncEngine {
     /// `enterForeground`) clear it. TS `replicaResetForToken`.
     private var replicaResetMarker: ReplicaResetMarker? = nil
     private var replicaResetGeneration = 0
+    /// Counts applied session answers. A read records it when its request
+    /// goes out, and its answer is dropped when another answer was applied
+    /// since. TS `sessionApplyGeneration`.
+    private var sessionApplyGeneration = 0
     private var lastSeenTenant: String? = nil
     private var lastSeenTenantObserved = false
     private var resolvedSession = ResolvedSession()
@@ -675,18 +679,20 @@ public actor SyncEngine {
             // streaming that identity's events until it reconnects. Cycle
             // it BEFORE the wipe so none of its frames land in the new
             // replica. Parity with the TS engine's `tokenChanged` path.
-            cycleTransport()
+            let reopen = closeTransportForFlip()
             // Until the session refresh says who the new token belongs to,
             // owned writes wait (see `pushable`). Queued writes stay: each
             // carries its owner, and push drops the ones of another user.
             identityPending = true
             await resetReplica(wipeMutations: false)
             replicaResetGeneration &+= 1
-            replicaResetMarker = ReplicaResetMarker(token: tokenNow, generation: replicaResetGeneration)
+            let marker = ReplicaResetMarker(token: tokenNow, generation: replicaResetGeneration)
+            replicaResetMarker = marker
             // This pull already reset the replica and cycled the socket, so
-            // the session refresh must not do either a second time.
-            let marker = replicaResetMarker
-            Task { await self.refreshResolvedSession(replicaAlreadyReset: false, resetMarker: marker) }
+            // the session refresh must not do either a second time. The new
+            // socket waits for this same read instead of making its own.
+            let read = Task { await self.refreshResolvedSession(replicaAlreadyReset: false, resetMarker: marker) }
+            reopenTransport(reopen, sessionRead: read)
         }
         lastSeenToken = tokenNow
         lastSeenTokenObserved = true
@@ -1547,7 +1553,10 @@ public actor SyncEngine {
         return .relay(url: url, blob: minted.token)
     }
 
-    private func connectWs() async {
+    /// `sessionRead`: the session read of the token flip that closed the
+    /// previous connection. The new connection waits for it instead of
+    /// reading the session itself. Any other reconnect reads it afresh.
+    private func connectWs(sessionRead flipRead: Task<Bool, Never>? = nil) async {
         guard running, !suspended else { return }
         transportGeneration &+= 1
         let generation = transportGeneration
@@ -1558,8 +1567,12 @@ public actor SyncEngine {
         // that happened while it was closed (sign-out→in, org switch) so we
         // open with fresh credentials + a reset replica instead of streaming
         // the old identity's rows.
-        let sessionRead = await refreshResolvedSession(
-            replicaAlreadyReset: false, resetMarker: replicaResetMarker)
+        let sessionRead: Bool
+        if let flipRead {
+            sessionRead = await flipRead.value
+        } else {
+            sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+        }
         guard current() else { return }
         let url: URL
         let token: String?
@@ -1639,6 +1652,47 @@ public actor SyncEngine {
     /// Used on an identity flip: the open socket was authenticated as the
     /// previous identity. The old consume loop sees a stale generation
     /// and does not schedule its own reconnect.
+    /// Which transport `closeTransportForFlip` closed, for `reopenTransport`.
+    private enum ClosedTransport { case none, websocket, sse }
+
+    /// Close the live connection without opening a new one. A token flip
+    /// closes it before the wipe, so no frame of the old identity lands in
+    /// the new replica, and reopens it once the flip's session read exists.
+    private func closeTransportForFlip() -> ClosedTransport {
+        guard running else { return .none }
+        closeConnection()
+        switch config.transport {
+        case .websocket:
+            guard ws != nil else { return .none }
+            transportGeneration &+= 1
+            receiveTask?.cancel()
+            receiveTask = nil
+            ws?.close()
+            ws = nil
+            wsConnected = false
+            return .websocket
+        case .sse:
+            guard sseStream != nil else { return .none }
+            transportGeneration &+= 1
+            sseTask?.cancel()
+            sseTask = nil
+            sseStream?.close()
+            sseStream = nil
+            return .sse
+        case .poll:
+            return .none
+        }
+    }
+
+    private func reopenTransport(_ closed: ClosedTransport, sessionRead: Task<Bool, Never>) {
+        guard running else { return }
+        switch closed {
+        case .websocket: Task { [weak self] in await self?.connectWs(sessionRead: sessionRead) }
+        case .sse: Task { [weak self] in await self?.connectSse(sessionRead: sessionRead) }
+        case .none: break
+        }
+    }
+
     private func cycleTransport() {
         guard running else { return }
         closeConnection()
@@ -1712,15 +1766,19 @@ public actor SyncEngine {
         return components.url ?? config.baseURL
     }
 
-    private func connectSse() async {
+    private func connectSse(sessionRead flipRead: Task<Bool, Never>? = nil) async {
         guard running, !suspended else { return }
         transportGeneration &+= 1
         let generation = transportGeneration
         // The engine may stop or go to the background, or start another
         // attempt, during each await.
         func current() -> Bool { running && !suspended && generation == transportGeneration }
-        let sessionRead = await refreshResolvedSession(
-            replicaAlreadyReset: false, resetMarker: replicaResetMarker)
+        let sessionRead: Bool
+        if let flipRead {
+            sessionRead = await flipRead.value
+        } else {
+            sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+        }
         guard current() else { return }
         let url = deriveSseURL()
         let token = await client.currentToken()
@@ -2205,10 +2263,11 @@ public actor SyncEngine {
     /// Returns false when /api/auth/me could not be read.
     @discardableResult
     private func refreshResolvedSession(
-        replicaAlreadyReset: Bool, resetMarker: ReplicaResetMarker? = nil
+        replicaAlreadyReset: Bool, resetMarker: ReplicaResetMarker? = nil, attempt: Int = 0
     ) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
+            let readGeneration = sessionApplyGeneration
             let next = try await client.me()
             // An answer for a token that changed since the request went out
             // describes the previous sign-in. Applying it would mark the new
@@ -2216,6 +2275,18 @@ public actor SyncEngine {
             if await client.currentToken() != tokenUsed {
                 return await refreshResolvedSession(replicaAlreadyReset: false, resetMarker: nil)
             }
+            // Another answer was applied after this request went out, so this
+            // answer can describe the session before a change (an org
+            // switch). Applying it would undo that change and wipe the writes
+            // queued under it. Ask again; three tries bound the loop while
+            // sessions keep changing.
+            if sessionApplyGeneration != readGeneration {
+                guard attempt < 2 else { return false }
+                return await refreshResolvedSession(
+                    replicaAlreadyReset: replicaAlreadyReset, resetMarker: resetMarker,
+                    attempt: attempt + 1)
+            }
+            sessionApplyGeneration &+= 1
             // A retry skips the reset only when the marker it started with is
             // still current and names the token this answer is for. Any
             // reset, applied session or reported change since then replaced

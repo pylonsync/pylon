@@ -221,4 +221,24 @@ final class SessionStaleTokenTests: XCTestCase {
         let row = await engine.store.get("Note", id: "n1")
         XCTAssertNil(row, "org A's row must not stay after the switch to org B")
     }
+
+    func testASessionAnswerOvertakenByAnOrgSwitchIsDropped() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // A new token: the pull's session read answers org A, and before that
+        // answer is applied the user switches to org B.
+        faults.onMe = { [server, engine] in
+            await server.setMe(userId: "u1", tenantId: "org-b")
+            await engine.notifySessionChanged()
+        }
+        await client.setSession(token: "tok2")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b", "the org A answer must not undo the switch")
+    }
 }

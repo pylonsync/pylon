@@ -238,3 +238,45 @@ test("a retry in flight during a failed org switch still resets the replica", as
   expect(env.engine.store.get("Doc", "a1")).toBeNull();
   expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
 });
+
+test("a session answer overtaken by an org switch is dropped", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [{ id: "a1", orgId: "org-a" }]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // A new token: the pull resets the replica and reads the session. That
+  // answer (org A) is held until after the switch below.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let holdNext = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me") && holdNext) {
+      holdNext = false;
+      const answer = await serve(input, init);
+      await held;
+      return answer;
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.engine.pull();
+  await env.flush(50);
+
+  // The user switches to org B and writes a row that cannot be pushed yet.
+  env.selectOrg("org-b");
+  await env.engine.notifySessionChanged();
+  await env.flush(100);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  env.server.primeNextPushOutcome({ kind: "network" });
+  await env.engine.insert("Doc", { orgId: "org-b", title: "queued" });
+  await env.flush(50);
+  expect(env.engine.pendingCount()).toBe(1);
+
+  // The held org A answer arrives last.
+  release();
+  await env.flush(300);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.pendingCount()).toBe(1);
+});

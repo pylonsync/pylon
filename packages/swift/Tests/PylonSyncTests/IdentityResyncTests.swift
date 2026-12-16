@@ -19,8 +19,12 @@ final class IdentityResyncTests: XCTestCase {
         var users: [String: String] = [:] // token → user id
         var owners: [String: String] = [:] // row id → owner (nil = any signed-in user)
         var pullSinces: [Int64] = []
+        var tenants: [String: String] = [:] // token → active tenant
+        var meFailures = 0
 
         func addUser(token: String, userId: String) { users[token] = userId }
+        func setTenant(token: String, tenantId: String) { tenants[token] = tenantId }
+        func failSessionReads(_ count: Int) { meFailures = count }
         func seed(_ entity: String, _ id: String, owner: String? = nil) {
             seq += 1
             changes.append(ChangeEvent(seq: seq, entity: entity, row_id: id, kind: .insert,
@@ -39,8 +43,13 @@ final class IdentityResyncTests: XCTestCase {
             let user = token.flatMap { users[$0] }
             switch path {
             case "/api/auth/me":
+                if meFailures > 0 {
+                    meFailures -= 1
+                    return (503, Data())
+                }
+                let tenant: Any = token.flatMap { tenants[$0] } ?? NSNull()
                 let body: [String: Any] = [
-                    "user_id": user ?? NSNull(), "tenant_id": NSNull(), "is_admin": false, "roles": [],
+                    "user_id": user ?? NSNull(), "tenant_id": tenant, "is_admin": false, "roles": [],
                 ]
                 return (200, try JSONSerialization.data(withJSONObject: body))
             case "/api/sync/pull":
@@ -216,6 +225,54 @@ final class IdentityResyncTests: XCTestCase {
         XCTAssertEqual(user, "u1")
         let store = await engine.store
         XCTAssertEqual(store.list("Company").count, 1)
+        await engine.stop()
+    }
+
+    final class Sockets: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [IdleSocket] = []
+        func make() -> IdleSocket {
+            let socket = IdleSocket()
+            lock.lock(); all.append(socket); lock.unlock()
+            return socket
+        }
+        var last: IdleSocket? { lock.lock(); defer { lock.unlock() }; return all.last }
+    }
+
+    /// A token flip whose session read fails leaves the reset marker in
+    /// place. A later network reconnect must still read the session afresh:
+    /// an org change it missed resets the replica.
+    func testAPlainReconnectAfterAFailedFlipReadSeesAMissedOrgChange() async throws {
+        let server = Server()
+        await server.addUser(token: "tokU1", userId: "u1")
+        await server.addUser(token: "tokU2", userId: "u1")
+        await server.setTenant(token: "tokU1", tenantId: "org-a")
+        await server.setTenant(token: "tokU2", tenantId: "org-a")
+        await server.seed("Company", "c1")
+        let sockets = Sockets()
+        let (engine, client) = await makeEngine(server, transport: .websocket) { _, _ in sockets.make() }
+        await client.setSession(token: "tokU1")
+        await engine.start()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        // A new token: the pull resets the replica. Every session read fails
+        // until the org changes below.
+        await server.failSessionReads(Int.max)
+        await client.setSession(token: "tokU2")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        // The org changes server-side with no session-changed frame, then
+        // the socket drops and reconnects.
+        await server.setTenant(token: "tokU2", tenantId: "org-b")
+        await server.failSessionReads(0)
+        let before = await server.pullSinces.count
+        sockets.last?.close()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let after = Array(await server.pullSinces.dropFirst(before))
+        XCTAssertTrue(after.contains(0), "the org change must reset and pull from zero, saw \(after)")
         await engine.stop()
     }
 

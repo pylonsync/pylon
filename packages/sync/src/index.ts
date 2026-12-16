@@ -709,6 +709,10 @@ export class SyncEngine {
    *  (`notifySessionChanged`, a `session-changed` frame, `selectOrg`,
    *  `clearOrg`, `signOut`, `enterForeground`) clear it. */
   private replicaResetForToken: ReplicaResetMarker | undefined = undefined;
+  /** Counts applied session answers. A read records it when its request
+   *  goes out, and its answer is dropped when another answer was applied
+   *  since. */
+  private sessionApplyGeneration = 0;
   /** One-shot guard for the cross-app keyspace-collision warning. */
   private warnedForeignToken = false;
 
@@ -4543,12 +4547,19 @@ export class SyncEngine {
     // broadcasts the result, which `handleMultiTabMessage` routes
     // into the resolver.
     if (!this.isMultiTabLeader) return;
-    const next = await this.fetchSessionBootstrap();
-    if (next === null) return;
-    await this.applySessionTransition(next.session, /* broadcast */ true, {
-      ...opts,
-      token: next.token,
-    });
+    // An answer that another applied answer overtook is dropped; read again.
+    // Three tries bound the loop while sessions keep changing.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const readGeneration = this.sessionApplyGeneration;
+      const next = await this.fetchSessionBootstrap();
+      if (next === null) return;
+      const applied = await this.applySessionTransition(next.session, /* broadcast */ true, {
+        ...opts,
+        token: next.token,
+        readGeneration,
+      });
+      if (applied) return;
+    }
   }
 
   /**
@@ -4686,9 +4697,12 @@ export class SyncEngine {
       replicaAlreadyReset?: boolean;
       token?: string | null;
       resetMarker?: ReplicaResetMarker;
+      /** `sessionApplyGeneration` when the request for `next` went out. */
+      readGeneration?: number;
     } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const prev = this.sessionChain;
+    let stale = false;
     // Swallow errors when storing back to the chain so a single
     // thrown transition doesn't poison the FIFO for everyone after.
     // Callers receive the swallowed chain — they shouldn't see (or
@@ -4701,6 +4715,15 @@ export class SyncEngine {
         if (this.isMultiTabLeader) this.refreshSessionIfStale().catch(() => {});
         return;
       }
+      // Another answer was applied after this request went out, so this
+      // answer can describe the session before a change (an org switch).
+      // Applying it would undo that change and wipe the writes queued
+      // under it. The caller asks again.
+      if (opts.readGeneration !== undefined && opts.readGeneration !== this.sessionApplyGeneration) {
+        stale = true;
+        return;
+      }
+      this.sessionApplyGeneration += 1;
       // A retry skips the reset only when the marker it started with is
       // still current and names the token this answer is for. Any reset,
       // committed session or reported change since then replaced it.
@@ -4833,7 +4856,7 @@ export class SyncEngine {
       }
       commit();
     }).catch(() => {});
-    return this.sessionChain;
+    return this.sessionChain.then(() => !stale);
   }
 
   /** Reset the replica and pull from zero in ONE op-queue slot, so no
