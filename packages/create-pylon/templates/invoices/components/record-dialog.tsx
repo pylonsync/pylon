@@ -76,6 +76,7 @@ export function RecordForm({
                   id={id}
                   value={values[field.name] ?? ""}
                   placeholder="None"
+                  clearLabel={field.required ? undefined : `Clear ${field.label.toLowerCase()}`}
                   options={field.options}
                   onValueChange={(value) => set(field.name, value)}
                 />

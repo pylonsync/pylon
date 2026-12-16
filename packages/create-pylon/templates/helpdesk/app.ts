@@ -131,16 +131,16 @@ const userPolicy = policy({
   allowDelete: "false",
 });
 
-// Agents see pending invites and can withdraw one. New invites go through
-// `inviteTeammate`, so the client cannot write a mixed-case email that sign-up
-// would never match.
+// Agents see pending invites. Invites are created and withdrawn through
+// `inviteTeammate` and `withdrawInvite`, so the client cannot write a
+// mixed-case email that sign-up would never match.
 const invitePolicy = policy({
   name: "invite_team",
   entity: "Invite",
   allowRead: TEAM,
   allowInsert: "false",
   allowUpdate: "false",
-  allowDelete: TEAM,
+  allowDelete: "false",
 });
 
 if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {

@@ -37,15 +37,17 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       invoiceIds.set(invoice.key, id as string);
     }
 
+    // The LineItem and Payment policies deny client writes. The empty-books
+    // check above is the gate for these server-trust inserts.
     for (const line of seed.lines) {
-      await ctx.db.insert("LineItem", {
+      await ctx.db.unsafe.insert("LineItem", {
         ...line.row,
         invoiceId: invoiceIds.get(line.invoice) ?? null,
       });
     }
 
     for (const payment of seed.payments) {
-      await ctx.db.insert("Payment", {
+      await ctx.db.unsafe.insert("Payment", {
         ...payment.row,
         invoiceId: invoiceIds.get(payment.invoice) ?? null,
         recordedBy: me,

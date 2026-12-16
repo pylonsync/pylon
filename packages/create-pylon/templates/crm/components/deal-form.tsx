@@ -75,6 +75,7 @@ export function DealForm({
             id="deal-company"
             value={companyId}
             placeholder="No company"
+            clearLabel="Clear company"
             options={companies.map((company) => ({ value: company.id, label: company.name }))}
             onValueChange={setCompanyId}
           />

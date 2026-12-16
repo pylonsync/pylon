@@ -153,44 +153,56 @@ if (firstRun) {
   }
 }
 
-// Watch the template and re-sync changed files live.
+// Watch the template and the kit, and re-sync changed files live.
 let timer = null;
 const pending = new Set();
-const watcher = watch(srcDir, { recursive: true }, (_event, filename) => {
-  if (!filename) return;
-  const base = filename.split(sep).pop();
-  if (base === "node_modules" || base === ".pylon") return;
-  pending.add(filename);
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    for (const rel of pending) {
-      try {
-        syncFile(rel);
-        // A template file never replaces a kit file.
-        if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
-        console.log(`[tpl-dev] synced ${rel}`);
-      } catch {
-        /* file may have been removed mid-write; ignore */
+function onChange(baseDir) {
+  return (_event, filename) => {
+    if (!filename) return;
+    const base = filename.split(sep).pop();
+    if (base === "node_modules" || base === ".pylon") return;
+    pending.add(join(baseDir, filename));
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      for (const full of pending) {
+        const fromKit = full.startsWith(uiDir + sep);
+        const rel = relative(fromKit ? uiDir : srcDir, full);
+        try {
+          if (fromKit) syncFile(rel, uiDir);
+          else {
+            syncFile(rel);
+            // A template file never replaces a kit file.
+            if (hasFrontend && existsSync(join(uiDir, rel))) syncFile(rel, uiDir);
+          }
+          console.log(`[tpl-dev] synced ${fromKit ? "_ui/" : ""}${rel}`);
+        } catch {
+          /* file may have been removed mid-write; ignore */
+        }
       }
-    }
-    pending.clear();
-  }, 80);
-});
+      pending.clear();
+    }, 80);
+  };
+}
+const watchers = [watch(srcDir, { recursive: true }, onChange(srcDir))];
+if (hasFrontend) watchers.push(watch(uiDir, { recursive: true }, onChange(uiDir)));
+const closeWatchers = () => {
+  for (const w of watchers) w.close();
+};
 
-console.log(`[tpl-dev] watching ${srcDir} — edit and save to hot-reload`);
+console.log(`[tpl-dev] watching ${srcDir}${hasFrontend ? " and the kit" : ""} — edit and save to hot-reload`);
 const dev = spawn("pylon", ["dev", "--port", port], {
   cwd: workDir,
   stdio: "inherit",
 });
 
 function shutdown() {
-  watcher.close();
+  closeWatchers();
   dev.kill("SIGINT");
   process.exit(0);
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 dev.on("exit", (code) => {
-  watcher.close();
+  closeWatchers();
   process.exit(code ?? 0);
 });

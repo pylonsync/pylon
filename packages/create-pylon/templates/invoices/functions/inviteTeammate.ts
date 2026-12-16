@@ -23,7 +23,9 @@ export default mutation<{ email: string }, { ok: true; id: string | null; status
     if (pending.length > 0) {
       return { ok: true, id: pending[0].id as string, status: "pending" } as const;
     }
-    const id = await ctx.db.insert("Invite", {
+    // The Invite policy denies client writes, so the insert uses the
+    // server-trust surface. The checks above are the gate.
+    const id = await ctx.db.unsafe.insert("Invite", {
       email,
       invitedBy: ctx.auth.userId,
       createdAt: new Date().toISOString(),

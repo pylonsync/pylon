@@ -121,7 +121,9 @@ export function LineItems({
       </div>
 
       <LineItemDialog
-        open={dialog.open}
+        // The dialog closes when the invoice stops being a draft, such as when
+        // a teammate sends it.
+        open={editable && dialog.open}
         line={dialog.line}
         onOpenChange={(open) => setDialog((current) => ({ ...current, open }))}
         onSave={(draft) => (dialog.line ? onUpdate(dialog.line.id, draft) : onAdd(draft))}

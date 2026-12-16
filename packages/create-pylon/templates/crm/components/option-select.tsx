@@ -1,3 +1,5 @@
+import { X } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -14,7 +16,8 @@ export interface Option<T extends string = string> {
 
 /**
  * One choice from a short list. An empty `value` shows the placeholder, and
- * the trigger `id` lets a `FieldLabel` name it.
+ * the trigger `id` lets a `FieldLabel` name it. With `clearLabel`, a button
+ * beside the trigger sets the value back to empty, for an optional field.
  */
 export function OptionSelect<T extends string = string>({
   id,
@@ -24,6 +27,7 @@ export function OptionSelect<T extends string = string>({
   onValueChange,
   size,
   className,
+  clearLabel,
   "aria-label": ariaLabel,
 }: {
   id?: string;
@@ -33,9 +37,11 @@ export function OptionSelect<T extends string = string>({
   onValueChange: (value: T | "") => void;
   size?: "sm" | "default";
   className?: string;
+  /** The clear button's label, such as "Clear company". */
+  clearLabel?: string;
   "aria-label"?: string;
 }) {
-  return (
+  const select = (
     <Select<T>
       value={value === "" ? null : value}
       items={options}
@@ -53,5 +59,22 @@ export function OptionSelect<T extends string = string>({
         ))}
       </SelectContent>
     </Select>
+  );
+  if (!clearLabel) return select;
+  return (
+    <div className={cn("flex items-center gap-1", className)}>
+      <div className="min-w-0 flex-1">{select}</div>
+      {value !== "" ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size={size === "sm" ? "icon-sm" : "icon"}
+          aria-label={clearLabel}
+          onClick={() => onValueChange("")}
+        >
+          <X />
+        </Button>
+      ) : null}
+    </div>
   );
 }

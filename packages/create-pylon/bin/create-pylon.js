@@ -264,6 +264,9 @@ const resolveTemplate = (name) =>
 
 const args = argv.slice(2);
 
+// A plausible email: something@something.tld, no spaces.
+const OWNER_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 // Flags that take a value. `--flag value` and `--flag=value` are both accepted.
 const VALUE_FLAGS = ["--template", "--platforms", "--owner-email"];
 
@@ -272,7 +275,7 @@ const flags = {
 	template: takeValue(args, "--template"),
 	platforms: takeValue(args, "--platforms"),
 	// The email that may sign up to an invite-only template (teamOnly).
-	ownerEmail: takeValue(args, "--owner-email") ?? process.env.PYLON_OWNER_EMAIL,
+	ownerEmail: takeValue(args, "--owner-email"),
 	skipInstall: args.includes("--skip-install"),
 	// --skill: install the Pylon skill and the design skills into the new
 	// project. Off by default.
@@ -288,6 +291,7 @@ const positionals = args.filter(
 );
 
 recoverNpmSwallowedFlags(flags, positionals, process.env);
+flags.ownerEmail ??= process.env.PYLON_OWNER_EMAIL;
 
 let projectName = positionals.shift();
 if (positionals.length > 0) {
@@ -338,8 +342,10 @@ function recoverNpmSwallowedFlags(flags, positionals, env) {
 			.split(",")
 			.every((p) => PLATFORMS_AVAILABLE.includes(p.trim().toLowerCase()));
 
-	const recoverValue = (key, accepts, valid) => {
-		const raw = env[`npm_config_${key}`];
+	// `flag` is the option name (`owner-email`); npm reports it as
+	// `npm_config_owner_email`. `key` is its field in `flags`.
+	const recoverValue = (flag, key, accepts, valid) => {
+		const raw = env[`npm_config_${flag.replaceAll("-", "_")}`];
 		if (flags[key] !== undefined || raw === undefined || raw === "") return;
 		if (raw !== "true") {
 			flags[key] = raw;
@@ -354,18 +360,19 @@ function recoverNpmSwallowedFlags(flags, positionals, env) {
 		}
 		const problem =
 			matches.length === 0
-				? `its value is not a known ${key} value`
-				: `more than one argument is a ${key} value (${matches.join(", ")})`;
+				? `its value is not a known ${flag} value`
+				: `more than one argument is a ${flag} value (${matches.join(", ")})`;
 		console.error(
-			`\nError: npm consumed --${key} and ${problem}.\n` +
-				`Valid: ${valid.join(", ")}\n` +
+			`\nError: npm consumed --${flag} and ${problem}.\n` +
+				`Valid: ${valid}\n` +
 				`Put "--" before the options so npm passes them on:\n` +
-				`  npm create @pylonsync/pylon@latest my-app -- --${key} <value>\n`,
+				`  npm create @pylonsync/pylon@latest my-app -- --${flag} <value>\n`,
 		);
 		exit(1);
 	};
-	recoverValue("template", isTemplate, TEMPLATES_AVAILABLE);
-	recoverValue("platforms", isPlatformList, PLATFORMS_AVAILABLE);
+	recoverValue("template", "template", isTemplate, TEMPLATES_AVAILABLE.join(", "));
+	recoverValue("platforms", "platforms", isPlatformList, PLATFORMS_AVAILABLE.join(", "));
+	recoverValue("owner-email", "ownerEmail", (v) => OWNER_EMAIL_RE.test(v), "an email address");
 
 	if (!flags.pm) {
 		flags.pm = ["bun", "pnpm", "yarn", "npm"].find(
@@ -524,7 +531,6 @@ if (!flags.pm) {
 	}
 }
 // Invite-only templates need one email that may sign up, or nobody can.
-const OWNER_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 if (templateEntry?.teamOnly && !flags.ownerEmail) {
 	const suggested = gitUserEmail();
 	if (isInteractive) {

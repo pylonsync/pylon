@@ -322,7 +322,7 @@ test("the imessage template is listed in --help", () => {
 function runUnderNpm(args, npmConfig, cwd) {
 	const env = { ...process.env, npm_config_user_agent: "npm/10.9.3 node/v22.0.0" };
 	for (const key of Object.keys(env)) {
-		if (/^npm_config_(template|platforms|skip_install|skill|bun|pnpm|yarn|npm|help)$/.test(key)) {
+		if (/^npm_config_(template|platforms|owner_email|skip_install|skill|bun|pnpm|yarn|npm|help)$/.test(key)) {
 			delete env[key];
 		}
 	}
@@ -368,6 +368,23 @@ test("`--template=saas` consumed by npm scaffolds saas", () => {
 	);
 	assert.equal(res.status, 0, res.stderr);
 	assert.match(res.stdout, /Creating myapp \(saas\)/);
+});
+
+test("an npm-consumed --owner-email is written to lib/team.ts", () => {
+	for (const [label, env, positionals] of [
+		["--owner-email=x", { npm_config_owner_email: "Sam@Acme.test" }, ["myapp"]],
+		["--owner-email x", { npm_config_owner_email: "true" }, ["myapp", "Sam@Acme.test"]],
+	]) {
+		const dir = mkdtempSync(join(tmpdir(), "cp-npm-owner-"));
+		const res = runUnderNpm(
+			positionals,
+			{ npm_config_template: "crm", npm_config_skip_install: "true", npm_config_skill: "", ...env },
+			dir,
+		);
+		assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+		const team = readFileSync(join(dir, "myapp", "lib", "team.ts"), "utf8");
+		assert.match(team, /"sam@acme\.test"/, label);
+	}
 });
 
 test("npm-consumed --template and --platforms are both recovered", () => {

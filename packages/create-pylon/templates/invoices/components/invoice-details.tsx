@@ -4,6 +4,8 @@ import { OptionSelect } from "@/components/option-select";
 import { STATUSES, type Invoice } from "@/lib/billing";
 
 const STATUS_OPTIONS = STATUSES.map((status) => ({ value: status.id, label: status.label }));
+/** An issued invoice cannot return to draft. */
+const ISSUED_OPTIONS = STATUS_OPTIONS.filter((option) => option.value !== "draft");
 /** The client option that means "no client". */
 const NO_CLIENT = "none";
 
@@ -38,7 +40,7 @@ export function InvoiceDetails({
               id="invoice-status"
               size="sm"
               value={invoice.status}
-              options={STATUS_OPTIONS}
+              options={invoice.status === "draft" ? STATUS_OPTIONS : ISSUED_OPTIONS}
               onValueChange={(status) => status && onStatusChange(status)}
             />
           </Fact>

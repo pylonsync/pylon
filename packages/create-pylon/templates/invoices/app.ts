@@ -35,10 +35,11 @@ import { OWNERS, TEAM_DOMAINS } from "./lib/team";
 //
 // TRUST MODEL: an internal tool for ONE business. Sign-up is invite-only (see
 // `signup` below and lib/team.ts), and guest sessions are off, so every
-// signed-in user is a member. Every entity is readable and writable by any
-// signed-in user and by nobody else. There is no client portal — adding one
-// means a separate, narrower policy for that client's own invoices, NOT
-// loosening these.
+// signed-in user is a member. Every entity is readable by any signed-in user
+// and by nobody else. Members write clients and invoices directly; lines and
+// payments change only through server functions. There is no client portal.
+// Adding one means a separate, narrower policy for that client's own
+// invoices, NOT loosening these.
 // ---------------------------------------------------------------------------
 
 // Signed-in members. With sign-up limited, the runtime refuses guest sessions,
@@ -148,6 +149,19 @@ const teamPolicy = (name: string, entityName: string) =>
     allowDelete: TEAM,
   });
 
+// Members read lines and payments. They change them only through
+// `saveLineItem`, `removeLineItem` and `recordPayment`, which keep a sent
+// invoice's lines fixed and refuse a payment above the balance.
+const serverWrittenPolicy = (name: string, entityName: string) =>
+  policy({
+    name,
+    entity: entityName,
+    allowRead: TEAM,
+    allowInsert: "false",
+    allowUpdate: "false",
+    allowDelete: "false",
+  });
+
 const userPolicy = policy({
   name: "user_team_read",
   entity: "User",
@@ -157,16 +171,16 @@ const userPolicy = policy({
   allowDelete: "false",
 });
 
-// Members see pending invites and can withdraw one. New invites go through
-// `inviteTeammate`, so the client cannot write a mixed-case email that sign-up
-// would never match.
+// Members see pending invites. Invites are created and withdrawn through
+// `inviteTeammate` and `withdrawInvite`, so the client cannot write a
+// mixed-case email that sign-up would never match.
 const invitePolicy = policy({
   name: "invite_team",
   entity: "Invite",
   allowRead: TEAM,
   allowInsert: "false",
   allowUpdate: "false",
-  allowDelete: TEAM,
+  allowDelete: "false",
 });
 
 if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {
@@ -189,8 +203,8 @@ const manifest = buildManifest({
   policies: [
     teamPolicy("client_team", "Client"),
     teamPolicy("invoice_team", "Invoice"),
-    teamPolicy("line_item_team", "LineItem"),
-    teamPolicy("payment_team", "Payment"),
+    serverWrittenPolicy("line_item_team", "LineItem"),
+    serverWrittenPolicy("payment_team", "Payment"),
     userPolicy,
     invitePolicy,
   ],

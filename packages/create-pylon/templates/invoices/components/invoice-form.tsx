@@ -67,6 +67,7 @@ export function InvoiceForm({
             id="invoice-client"
             value={clientId}
             placeholder="No client"
+            clearLabel="Clear client"
             options={clients.map((client) => ({ value: client.id, label: client.name }))}
             onValueChange={setClientId}
           />

@@ -1,3 +1,4 @@
+import { useState, type ReactNode } from "react";
 import { MailPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DataTable, type ColumnDef } from "@/components/data-table";
@@ -18,9 +19,10 @@ export function InvitesTable({
   action,
 }: {
   invites: PendingInvite[];
-  onWithdraw: (invite: PendingInvite) => void;
+  /** Rejects when the server refuses; the row stays. */
+  onWithdraw: (invite: PendingInvite) => Promise<void>;
   /** Shown in the empty state, such as the invite button. */
-  action?: React.ReactNode;
+  action?: ReactNode;
 }) {
   const columns: ColumnDef<PendingInvite>[] = [
     {
@@ -45,11 +47,7 @@ export function InvitesTable({
       key: "actions",
       header: "",
       className: "w-28 text-right",
-      cell: (row) => (
-        <Button size="sm" variant="ghost" onClick={() => onWithdraw(row)}>
-          Withdraw
-        </Button>
-      ),
+      cell: (row) => <WithdrawButton onWithdraw={() => onWithdraw(row)} />,
     },
   ];
   return (
@@ -66,5 +64,28 @@ export function InvitesTable({
         />
       }
     />
+  );
+}
+
+function WithdrawButton({ onWithdraw }: { onWithdraw: () => Promise<void> }) {
+  const [pending, setPending] = useState(false);
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      disabled={pending}
+      onClick={async () => {
+        setPending(true);
+        try {
+          await onWithdraw();
+        } catch {
+          // The row stays. The caller shows the error.
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      {pending ? "Withdrawing…" : "Withdraw"}
+    </Button>
   );
 }

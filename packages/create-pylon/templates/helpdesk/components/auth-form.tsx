@@ -89,7 +89,17 @@ export function AuthForm({
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    await submit(codeSentTo ? code.trim() : undefined);
+    if (codeSentTo) {
+      // A request with no code asks for a new one and replaces the old code,
+      // so only "Send a new code" sends one.
+      if (code.trim().length < codeLength) {
+        setError(`Enter the ${codeLength}-digit code from the email.`);
+        return;
+      }
+      await submit(code.trim());
+      return;
+    }
+    await submit(undefined);
   }
 
   return (

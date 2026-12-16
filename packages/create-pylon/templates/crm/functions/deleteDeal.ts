@@ -12,6 +12,9 @@ export default mutation<{ dealId: string }, { ok: true; activities: number }>({
   auth: "user",
   args: { dealId: v.id("Deal") },
   async handler(ctx, args) {
+    // moveDeal and logActivity take the same lock, so no activity lands on
+    // the deal between the reads below and its deletion.
+    await ctx.db.advisoryLock(`deal:${args.dealId}`);
     const deal = await ctx.db.get("Deal", args.dealId);
     if (!deal) throw ctx.error("NOT_FOUND", "Deal not found.");
 

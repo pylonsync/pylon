@@ -76,6 +76,7 @@ export function TicketForm({
               id="ticket-customer"
               value={customerId}
               placeholder="No customer"
+              clearLabel="Clear customer"
               options={customers.map((customer) => ({ value: customer.id, label: customer.name }))}
               onValueChange={setCustomerId}
             />

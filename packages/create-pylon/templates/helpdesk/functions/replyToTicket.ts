@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockAssignments } from "../lib/assignment";
 
 /**
  * Post an agent message on a ticket.
@@ -46,8 +47,13 @@ export default mutation<
       patch.firstRespondedAt = now;
     }
     // Replying to something nobody owns takes ownership — the common case, and
-    // it stops two agents answering the same ticket.
-    if (!ticket.assigneeId) patch.assigneeId = ctx.auth.userId;
+    // it stops two agents answering the same ticket. The ticket is read again
+    // under the lock, so a reply does not replace an assignment made since.
+    if (!ticket.assigneeId) {
+      await lockAssignments(ctx);
+      const current = await ctx.db.get("Ticket", args.ticketId);
+      if (current && !current.assigneeId) patch.assigneeId = ctx.auth.userId;
+    }
     await ctx.db.update("Ticket", args.ticketId, patch);
 
     return { ok: true, id: id as string } as const;

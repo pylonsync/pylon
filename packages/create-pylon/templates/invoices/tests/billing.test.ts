@@ -237,6 +237,16 @@ describe("parseAmount", () => {
     expect(parseAmount("abc")).toBeNull();
     expect(parseAmount("1.2.3")).toBeNull();
     expect(parseAmount(".")).toBeNull();
+    expect(parseAmount("1,5")).toBeNull();
+    expect(parseAmount("1$2")).toBeNull();
+    expect(parseAmount("12,34.5")).toBeNull();
+  });
+
+  test("reads a discount", () => {
+    expect(parseAmount("-25")).toBe(-2500);
+    expect(parseAmount("-$25")).toBe(-2500);
+    expect(parseAmount("$-25")).toBe(-2500);
+    expect(parseAmount("--25")).toBeNull();
   });
 });
 
@@ -250,6 +260,8 @@ describe("parseQuantity", () => {
     expect(parseQuantity("abc")).toBeNull();
     expect(parseQuantity("-1")).toBeNull();
     expect(parseQuantity("")).toBeNull();
+    expect(parseQuantity("1,5")).toBeNull();
+    expect(parseQuantity("1 5")).toBeNull();
   });
 });
 
@@ -264,6 +276,13 @@ describe("parseTaxRate", () => {
     expect(parseTaxRate("abc")).toBeNull();
     expect(parseTaxRate("-5")).toBeNull();
     expect(parseTaxRate("101")).toBeNull();
+    expect(parseTaxRate("8%5")).toBeNull();
+    expect(parseTaxRate("%")).toBeNull();
+    expect(parseTaxRate("8 5")).toBeNull();
+  });
+
+  test("accepts spaces around the rate and before the percent sign", () => {
+    expect(parseTaxRate(" 8.75 % ")).toBe(875);
   });
 });
 

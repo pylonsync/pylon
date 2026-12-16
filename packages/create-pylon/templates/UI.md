@@ -27,6 +27,9 @@ these hand edits again:
 - `button.tsx` and `badge.tsx`: the `destructive` variant is solid
   (`bg-destructive text-white`). The generated variant is red text on a red
   tint.
+- `dialog.tsx`: `DialogContent` has `max-h-[calc(100dvh-2rem)]` and
+  `overflow-y-auto`, so a long form scrolls on a short screen and its
+  buttons stay reachable.
 - `sidebar.tsx`: `SidebarMenuSkeleton` takes its width from `useId`. The
   generated one uses `Math.random()`, so server and client render
   different widths.

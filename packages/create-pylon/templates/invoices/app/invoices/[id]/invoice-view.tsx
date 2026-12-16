@@ -166,7 +166,7 @@ function InvoicePage({ data, invoiceId }: { data: WorkspaceData; invoiceId: stri
             editable={draft}
             onAdd={async (line) => {
               try {
-                await db.insert("LineItem", { ...line, invoiceId: invoice.id, position: lines.length });
+                await callFn("saveLineItem", { ...line, invoiceId: invoice.id });
                 toast("Line added", { description: line.description });
               } catch (err) {
                 failed("The line was not added", err);
@@ -175,19 +175,21 @@ function InvoicePage({ data, invoiceId }: { data: WorkspaceData; invoiceId: stri
             }}
             onUpdate={async (id, line) => {
               try {
-                await db.update("LineItem", id, { ...line });
+                await callFn("saveLineItem", { ...line, invoiceId: invoice.id, lineId: id });
                 toast("Line saved", { description: line.description });
               } catch (err) {
                 failed("The line was not saved", err);
                 throw err;
               }
             }}
-            onRemove={(id) => {
+            onRemove={async (id) => {
               const line = lines.find((item) => item.id === id);
-              db.delete("LineItem", id).then(
-                () => toast("Line removed", { description: line?.description }),
-                (err) => failed("The line was not removed", err),
-              );
+              try {
+                await callFn("removeLineItem", { lineId: id });
+                toast("Line removed", { description: line?.description });
+              } catch (err) {
+                failed("The line was not removed", err);
+              }
             }}
           />
 

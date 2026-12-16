@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { callFn, db } from "@pylonsync/react";
+import { callFn } from "@pylonsync/react";
+import { reportFailure } from "@/lib/report-failure";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { PageHeader } from "@/components/page-header";
@@ -97,11 +98,12 @@ function Team({ data }: { data: WorkspaceData }) {
           <InvitesTable
             invites={invites}
             action={inviteButton}
-            onWithdraw={(row) => {
-              void db.delete("Invite", row.id).then(() =>
-                toast("Invite withdrawn", { description: row.email }),
-              );
-            }}
+            onWithdraw={(row) =>
+              reportFailure("The invite was not withdrawn", async () => {
+                await callFn("withdrawInvite", { inviteId: row.id });
+                toast("Invite withdrawn", { description: row.email });
+              })
+            }
           />
         </TabsContent>
       </Tabs>

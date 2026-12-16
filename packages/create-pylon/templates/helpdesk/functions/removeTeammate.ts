@@ -1,4 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
+import { lockAssignments } from "../lib/assignment";
 import { isOwner, normalizeEmail } from "../lib/team";
 
 /**
@@ -28,10 +29,15 @@ export default mutation<{ userId: string }, { ok: true }>({
         "Owners are listed in lib/team.ts. Remove the email there to remove an owner.",
       );
     }
+    // The Invite and User policies deny client deletes, so these use the
+    // server-trust surface. The owner checks above are the gate.
     const email = normalizeEmail(String(target.email ?? ""));
-    for (const invite of await ctx.db.query("Invite", { email })) {
-      await ctx.db.delete("Invite", invite.id as string);
+    for (const invite of await ctx.db.query("Invite", { email, $limit: 1 })) {
+      await ctx.db.unsafe.delete("Invite", invite.id as string);
     }
+    // Under the lock no ticket is assigned to this teammate, or moved away
+    // from them, until the transaction ends.
+    await lockAssignments(ctx);
     const now = new Date().toISOString();
     // An unassigned ticket stops matching, so each read returns the next batch.
     for (;;) {
@@ -41,7 +47,7 @@ export default mutation<{ userId: string }, { ok: true }>({
       }
       if (tickets.length < 200) break;
     }
-    await ctx.db.delete("User", args.userId);
+    await ctx.db.unsafe.delete("User", args.userId);
     return { ok: true } as const;
   },
 });

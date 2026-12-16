@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { isValidStatus } from "../lib/billing";
+import { lockInvoice } from "../lib/invoice-lock";
 
 /**
  * Move an invoice between draft, sent, paid, and void.
@@ -19,8 +20,13 @@ export default mutation<{ invoiceId: string; status: string }, { ok: true }>({
       throw ctx.error("INVALID_ARGS", `Unknown status "${args.status}".`);
     }
 
-    const invoice = await ctx.db.get("Invoice", args.invoiceId);
-    if (!invoice) throw ctx.error("NOT_FOUND", "Invoice not found.");
+    // Serializes with deleteDraft and the line and payment functions.
+    const invoice = await lockInvoice(ctx, args.invoiceId);
+    // A sent invoice is a document the client holds. It keeps its lines and
+    // payments, so it never becomes an editable or deletable draft again.
+    if (args.status === "draft" && invoice.status !== "draft") {
+      throw ctx.error("INVALID_ARGS", "A sent invoice cannot return to draft. Void it and create another.");
+    }
 
     const now = new Date().toISOString();
     const patch: Record<string, unknown> = {
