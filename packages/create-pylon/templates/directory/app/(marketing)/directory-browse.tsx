@@ -17,6 +17,7 @@ import {
 import { BrowseSkeleton } from "@/components/directory/listing-skeleton";
 import { ListingList } from "@/components/directory/listing-list";
 import { useLocalVotes } from "@/components/directory/use-local-votes";
+import { useResultsFor } from "@/components/directory/use-results-for";
 
 // The browse island: search box, category tabs, sort, and the list.
 // `db.useSearch("Listing", …)` is a LIVE faceted full-text search: it re-runs
@@ -78,10 +79,13 @@ export function BrowseInner() {
     pageSize: 100,
   });
 
+  // Take the counts only from this search's own results. Right after a switch
+  // back to All, the hook still holds the last category's results.
+  const current = useResultsFor(`${debounced}\n${category}\n${sort}`, search.loading);
   useEffect(() => {
-    if (filteredByCategory || search.loading || search.error) return;
+    if (filteredByCategory || !current || search.error) return;
     setTabCounts({ counts: search.facetCounts.category ?? {}, total: search.total });
-  }, [filteredByCategory, search.loading, search.error, search.facetCounts, search.total]);
+  }, [filteredByCategory, current, search.error, search.facetCounts, search.total]);
 
   const counts = tabCounts.counts;
   const categories = useMemo(() => {
@@ -133,9 +137,10 @@ export function BrowseInner() {
  */
 function EveryCategoryCounts({ query, onCounts }: { query: string; onCounts: (counts: CategoryCounts) => void }) {
   const search = db.useSearch<ListingRow>("Listing", { query, filters: {}, facets: ["category"], pageSize: 1 });
+  const current = useResultsFor(query, search.loading);
   useEffect(() => {
-    if (search.loading || search.error) return;
+    if (!current || search.error) return;
     onCounts({ counts: search.facetCounts.category ?? {}, total: search.total });
-  }, [search.loading, search.error, search.facetCounts, search.total, onCounts]);
+  }, [current, search.error, search.facetCounts, search.total, onCounts]);
   return null;
 }

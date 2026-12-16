@@ -35,10 +35,31 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const seedTried = useRef(false);
+  // The id of the newest load. An older load, including one that resumes
+  // after seeding, does not replace what a newer one shows.
+  const latestLoad = useRef(0);
+  const latestRun = useRef<Promise<void>>(Promise.resolve());
 
-  async function load(): Promise<void> {
+  function load(): Promise<void> {
+    const run = loadOnce();
+    latestRun.current = run;
+    return run;
+  }
+
+  /** Resolves when no load is running: the newest one, and any it started, are done. */
+  async function loaded(): Promise<void> {
+    let run: Promise<void>;
+    do {
+      run = latestRun.current;
+      await run;
+    } while (run !== latestRun.current);
+  }
+
+  async function loadOnce(): Promise<void> {
+    const mine = ++latestLoad.current;
     try {
       const result = await callFn<OwnerSubmissionsResult>("submissionsForOwner", {});
+      if (mine !== latestLoad.current) return;
       if (!result.authorized) {
         setDenied(true);
         return;
@@ -52,6 +73,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
           const seeded = await reportFailure("The demo data did not load", () =>
             callFn<{ seeded: boolean }>("seedDemo", {}),
           ).catch(() => null);
+          if (mine !== latestLoad.current) return;
           if (seeded?.seeded) return load();
         }
       }
@@ -59,6 +81,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
       setDenied(false);
       setError(null);
     } catch (err) {
+      if (mine !== latestLoad.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }
@@ -70,15 +93,17 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
 
   // Run one decision. On success, close the sheet only if it still shows this
   // submission. Success or failure, load the queue again: a CONFLICT means
-  // another tab decided it first.
+  // another tab decided it first. The row stays busy until the queue shows
+  // its new status, so it cannot be decided twice.
   async function decide(submission: SubmissionRow, run: () => Promise<void>) {
     setBusyId(submission.id);
     try {
       await run();
       setOpenId((current) => (current === submission.id ? null : current));
     } finally {
-      setBusyId((current) => (current === submission.id ? null : current));
       void load();
+      await loaded();
+      setBusyId((current) => (current === submission.id ? null : current));
     }
   }
 

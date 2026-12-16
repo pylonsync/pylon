@@ -11,15 +11,14 @@ const listeners = new Set<() => void>();
 const calls: Call[] = [];
 const searches: Record<string, unknown>[] = [];
 let answer: (call: Call) => Promise<unknown> = async () => null;
-const SEARCH_RESULT = {
-  hits: [],
-  facetCounts: { category: { Design: 2 } },
-  total: 2,
-  tookMs: 1,
-  loading: false,
-  error: null,
-  refresh: async () => {},
-};
+// The search server: the facet counts for a spec. The test can hold its answers.
+type SearchAnswer = { facetCounts: Record<string, Record<string, number>>; total: number };
+let searchAnswer = (spec: Record<string, unknown>): SearchAnswer =>
+  JSON.stringify(spec.filters) === JSON.stringify({ category: "Design" })
+    ? { facetCounts: { category: { Design: 2 } }, total: 2 }
+    : { facetCounts: { category: { Design: 2, Code: 3 } }, total: 5 };
+let searchGate: Promise<void> = Promise.resolve();
+const EMPTY_SEARCH = { hits: [], facetCounts: {}, total: 0, tookMs: 0, error: null, refresh: async () => {} };
 
 mock.module("@pylonsync/react", () => {
   const React = require("react") as typeof import("react");
@@ -34,10 +33,24 @@ mock.module("@pylonsync/react", () => {
         }, []);
         return { data: live[entity] ?? [], loading: false, error: null };
       },
+      // As the real hook: results live in state, so they are stable between
+      // renders. After the spec changes, the previous results show, with
+      // `loading` false, until the effect starts the new request.
       useSearch: (_entity: string, spec: Record<string, unknown>) => {
         searches.push(spec);
-        // The real hook keeps its results in state, so they are stable between renders.
-        return SEARCH_RESULT;
+        const key = JSON.stringify(spec);
+        const [result, setResult] = React.useState({ ...EMPTY_SEARCH, loading: true });
+        React.useEffect(() => {
+          let live = true;
+          setResult((last) => (last.loading ? last : { ...last, loading: true }));
+          void searchGate.then(() => {
+            if (live) setResult({ ...EMPTY_SEARCH, ...searchAnswer(JSON.parse(key)), loading: false });
+          });
+          return () => {
+            live = false;
+          };
+        }, [key]);
+        return result;
       },
     },
     Link: ({ href, children, ...rest }: { href: string; children?: unknown }) =>
@@ -79,6 +92,7 @@ const httpError = (code: string, message: string) => Object.assign(new Error(mes
 const named = (name: string) => calls.filter((c) => c.name === name);
 
 beforeEach(() => {
+  searchGate = Promise.resolve();
   live.Listing = [];
   live.QueueSignal = [];
   calls.length = 0;
@@ -129,6 +143,54 @@ describe("the review queue", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   });
 
+  test("a load that resumes after seeding does not replace a newer queue", async () => {
+    let finishSeed: (value: { seeded: boolean }) => void = () => {};
+    let queue: SubmissionRow[] = [];
+    answer = (call) => {
+      if (call.name === "submissionsForOwner") return Promise.resolve({ authorized: true, submissions: queue });
+      if (call.name === "seedDemo") return new Promise((resolve) => (finishSeed = resolve));
+      return Promise.resolve(null);
+    };
+    render(<DirectoryDashboard userEmail="owner@example.com" />);
+    await waitFor(() => expect(named("seedDemo")).toHaveLength(1));
+    // A submission arrives while seedDemo runs.
+    queue = [sub("b", "Beta")];
+    setLive("QueueSignal", [{ id: "q", version: 2 }]);
+    await screen.findByRole("button", { name: "Beta" });
+    await act(async () => finishSeed({ seeded: false }));
+    expect(screen.getByRole("button", { name: "Beta" })).toBeTruthy();
+  });
+
+  test("a decided row stays disabled until the queue shows its new status", async () => {
+    let queue = [sub("a", "Alpha")];
+    let finishRefresh = () => {};
+    let holdRefresh = false;
+    answer = (call) => {
+      if (call.name === "submissionsForOwner") {
+        const snapshot = { authorized: true, submissions: queue };
+        return holdRefresh
+          ? new Promise((resolve) => (finishRefresh = () => resolve(snapshot)))
+          : Promise.resolve(snapshot);
+      }
+      if (call.name === "approveSubmission") {
+        queue = [sub("a", "Alpha", "approved")];
+        holdRefresh = true;
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    };
+    render(<DirectoryDashboard userEmail="owner@example.com" />);
+    await screen.findByRole("button", { name: "Alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(named("approveSubmission")).toHaveLength(1));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // The approval is done, the refresh is not. The row still shows "new".
+    expect(screen.getByRole("button", { name: "Approve" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Actions for Alpha" }).hasAttribute("disabled")).toBe(true);
+    await act(async () => finishRefresh());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).toBeNull());
+  });
+
   test("a finished approval closes only the sheet it started from", async () => {
     let finishApprove = () => {};
     answer = (call) => {
@@ -161,6 +223,22 @@ describe("the browse list", () => {
     await waitFor(() => expect(searches.length).toBeGreaterThan(0));
     const specs = new Set(searches.map((spec) => JSON.stringify(spec)));
     expect(specs.size).toBe(1);
+  });
+
+  test("a switch back to All keeps every tab until the full counts arrive", async () => {
+    answer = async () => null;
+    render(<BrowseInner />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Design/ }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy());
+    // Hold the next search answers. The All search still holds Design's results.
+    let release = () => {};
+    searchGate = new Promise<void>((resolve) => (release = resolve));
+    fireEvent.click(screen.getByRole("tab", { name: /All/ }));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /All/ }).textContent).toContain("5");
+    await act(async () => release());
+    expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
   });
 
   test("with a category chosen, a second search gives every tab's count", async () => {
