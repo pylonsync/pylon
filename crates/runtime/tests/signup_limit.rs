@@ -104,6 +104,10 @@ fn env() {
 }
 
 fn start(signup: Option<ManifestSignupConfig>) -> (u16, Arc<Runtime>) {
+    serve(Runtime::in_memory(manifest(signup)).unwrap())
+}
+
+fn serve(rt: Runtime) -> (u16, Arc<Runtime>) {
     env();
     let port = loop {
         let base = 20_000 + rand::random::<u16>() % 8_000;
@@ -111,7 +115,7 @@ fn start(signup: Option<ManifestSignupConfig>) -> (u16, Arc<Runtime>) {
             break base;
         }
     };
-    let rt = Arc::new(Runtime::in_memory(manifest(signup)).unwrap());
+    let rt = Arc::new(rt);
     let server_rt = Arc::clone(&rt);
     std::thread::spawn(move || {
         let _ = pylon_runtime::server::start(server_rt, port);
@@ -226,11 +230,14 @@ fn allowed_and_invited_emails_sign_up_with_a_code_and_read_team_data() {
     // An address at an allowed domain.
     sign_in_with_code(port, "dev@acme.test");
     // An address with a row in the invite entity.
-    rt.insert(
-        "Invite",
-        &serde_json::json!({ "email": "friend@gmail.test" }),
-    )
-    .unwrap();
+    // Two invites for one address: creating the account deletes both.
+    for _ in 0..2 {
+        rt.insert(
+            "Invite",
+            &serde_json::json!({ "email": "friend@gmail.test" }),
+        )
+        .unwrap();
+    }
     sign_in_with_code(port, "friend@gmail.test");
     // The invite is used up: the account is the access from now on.
     let left = rt
@@ -364,4 +371,45 @@ fn deleting_a_user_row_ends_that_users_sessions() {
     // Other members keep their sessions.
     let (_, me) = request(port, "GET", "/api/auth/me", Some(&stays), "");
     assert!(me["user_id"].is_string(), "{me}");
+}
+
+// Postgres runs the user insert and the invite delete in one transaction
+// and locks each invite row before deleting it.
+#[test]
+fn postgres_sign_up_deletes_every_invite_for_the_email() {
+    let Ok(url) = std::env::var("PYLON_TEST_PG_URL") else {
+        eprintln!("skipping: PYLON_TEST_PG_URL not set");
+        return;
+    };
+    let manifest = manifest(Some(limited()));
+    let mut adapter = pylon_storage::postgres::live::LivePostgresAdapter::connect(&url).unwrap();
+    for table in ["\"User\"", "\"Invite\"", "\"Note\""] {
+        let _ = adapter.exec_raw(&format!("DROP TABLE IF EXISTS {table} CASCADE"));
+    }
+    let plan = adapter.plan_from_live(&manifest).unwrap();
+    adapter.apply_plan(&plan).unwrap();
+    let (port, rt) = serve(Runtime::open_postgres(&url, manifest).unwrap());
+
+    for _ in 0..3 {
+        rt.insert("Invite", &serde_json::json!({ "email": "pg@gmail.test" }))
+            .unwrap();
+    }
+    rt.insert(
+        "Invite",
+        &serde_json::json!({ "email": "other@gmail.test" }),
+    )
+    .unwrap();
+    sign_in_with_code(port, "pg@gmail.test");
+
+    let left = rt
+        .query_filtered("Invite", &serde_json::json!({ "email": "pg@gmail.test" }))
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    let other = rt
+        .query_filtered(
+            "Invite",
+            &serde_json::json!({ "email": "other@gmail.test" }),
+        )
+        .unwrap();
+    assert_eq!(other.len(), 1, "{other:?}");
 }

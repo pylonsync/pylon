@@ -1524,22 +1524,25 @@ fn handle_oauth_user_lookup_or_create(
     if email_link == EmailLink::ByEmail {
         row["emailVerified"] = serde_json::Value::String(now.to_string());
     }
-    let id = ctx
-        .store
-        .insert(user_entity_name, &row)
-        .map_err(|e| OAuthError {
-            status: 500,
-            code: "USER_CREATE_FAILED",
-            // Preserve the full upstream code/message — a failed
-            // insert is almost always "the User entity in your
-            // manifest has a field this OAuth handler doesn't set"
-            // (NOT NULL violation), and the operator needs to see
-            // exactly which column.
-            message: format!(
-                "failed to create User row for OAuth signup ({}): {}",
-                e.code, e.message
-            ),
-        })?;
+    let proof = oauth_email_proof(email_link, userinfo);
+    let id = crate::routes::auth::insert_new_user(
+        ctx,
+        &row,
+        (proof == routes::auth::EmailProof::Proven).then_some(canonical_email),
+    )
+    .map_err(|e| OAuthError {
+        status: 500,
+        code: "USER_CREATE_FAILED",
+        // Preserve the full upstream code/message — a failed
+        // insert is almost always "the User entity in your
+        // manifest has a field this OAuth handler doesn't set"
+        // (NOT NULL violation), and the operator needs to see
+        // exactly which column.
+        message: format!(
+            "failed to create User row for OAuth signup ({}): {}",
+            e.code, e.message
+        ),
+    })?;
     ctx.account_store
         .upsert(&pylon_auth::Account::new(id.clone(), userinfo, tokens));
     Ok(id)

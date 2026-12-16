@@ -828,6 +828,20 @@ pub fn validate_signup(manifest: &AppManifest) -> Result<(), String> {
         }
     }
     if let Some(name) = signup.invite_entity.as_deref() {
+        // Creating an account deletes its rows in this entity, so it must
+        // not be an entity that auth itself keeps.
+        let auth = &manifest.auth;
+        let taken = [
+            (auth.user.entity.as_str(), "auth.user.entity"),
+            (auth.org.entity.as_str(), "auth.org.entity"),
+            (auth.org.member_entity.as_str(), "auth.org.member_entity"),
+            (auth.org.invite_entity.as_str(), "auth.org.invite_entity"),
+        ];
+        if let Some((_, setting)) = taken.iter().find(|(entity, _)| *entity == name) {
+            return Err(format!(
+                "auth.signup.invites names entity \"{name}\", which is also {setting}; sign-up deletes its invite rows, so use a separate entity such as \"Invite\""
+            ));
+        }
         let hint = format!("declare `email: field.string()` on the `{name}` entity");
         let Some(entity) = manifest.entities.iter().find(|e| e.name == name) else {
             return Err(format!(
@@ -2429,6 +2443,11 @@ mod tests {
         }
         let missing = validate_signup(&signup_manifest(&[], Some("Missing"))).unwrap_err();
         assert!(missing.contains("not declared"), "{missing}");
+        // Sign-up deletes invite rows: never the users or org tables.
+        for taken in ["User", "Org", "OrgMember", "OrgInvite"] {
+            let err = validate_signup(&signup_manifest(&[], Some(taken))).unwrap_err();
+            assert!(err.contains("separate entity"), "{taken}: {err}");
+        }
 
         let mut wrong_type = signup_manifest(&[], Some("Invite"));
         wrong_type.entities[0].fields[0].field_type = "int".into();

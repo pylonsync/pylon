@@ -562,25 +562,25 @@ pub(crate) fn sso_sign_in_user(
             {
                 return Err((code.to_string(), message.to_string()));
             }
-            ctx.store
-                .insert(
-                    &user_entity,
-                    &stamp_user_fields(
-                        ctx,
-                        serde_json::json!({
-                            "email": email,
-                            "displayName": display_name,
-                            "emailVerified": now,
-                            "createdAt": now,
-                        }),
-                    ),
+            insert_new_user(
+                ctx,
+                &stamp_user_fields(
+                    ctx,
+                    serde_json::json!({
+                        "email": email,
+                        "displayName": display_name,
+                        "emailVerified": now,
+                        "createdAt": now,
+                    }),
+                ),
+                Some(email),
+            )
+            .map_err(|e| {
+                (
+                    "USER_CREATE_FAILED".to_string(),
+                    format!("{}: {}", e.code, e.message),
                 )
-                .map_err(|e| {
-                    (
-                        "USER_CREATE_FAILED".to_string(),
-                        format!("{}: {}", e.code, e.message),
-                    )
-                })?
+            })?
         }
     };
     // Idempotent: an existing member keeps their role (an admin is not
@@ -1256,45 +1256,82 @@ fn accept_invites_for_verified_email(ctx: &RouterContext, user_id: &str, email: 
     for m in ctx.orgs.accept_pending_for_verified_email(user_id, email) {
         audit_invite_accept(ctx, user_id, &m.org_id, "verified_email");
     }
-    consume_signup_invites(ctx, email);
 }
 
-/// Delete the rows for `email` in the `auth.signup.invites` entity. An
-/// invite lets one account be created; after that, the account is the
-/// access. A store error keeps the rows and is logged.
-fn consume_signup_invites(ctx: &RouterContext, email: &str) {
+/// Insert a new row in the user entity. When `proven_email` is set and
+/// `auth.signup.invites` names an entity, the same write transaction
+/// deletes that entity's rows for the email: each invite creates one
+/// account. Both backends run the two writes in one transaction.
+pub(crate) fn insert_new_user(
+    ctx: &RouterContext,
+    row: &serde_json::Value,
+    proven_email: Option<&str>,
+) -> Result<String, pylon_http::DataError> {
     let manifest = ctx.store.manifest();
-    let Some(entity) = manifest
+    let user_entity = manifest.auth.user.entity.clone();
+    let invite_entity = manifest
         .auth
         .signup
         .as_ref()
-        .and_then(|s| s.invite_entity.as_deref())
-    else {
-        return;
+        .and_then(|s| s.invite_entity.clone());
+    let (Some(invite_entity), Some(email)) = (invite_entity, proven_email) else {
+        return ctx.store.insert(&user_entity, row);
     };
     let email = email.to_lowercase();
-    let rows = match ctx
-        .store
-        .query_filtered(entity, &serde_json::json!({ "email": email }))
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(
-                "[auth] signup: could not read the {entity} invites for {}: {e}",
-                redact_email(&email)
-            );
-            return;
+    let mut id = None;
+    ctx.store.write_atomically(&mut |tx| {
+        let new_id = tx.insert(&user_entity, row)?;
+        delete_signup_invites(tx, &invite_entity, &email)?;
+        id = Some(new_id);
+        Ok(())
+    })?;
+    id.ok_or_else(|| pylon_http::DataError {
+        code: "TRANSACTION_DID_NOT_RUN".into(),
+        message: "the store committed without creating the user".into(),
+    })
+}
+
+/// Invite rows read per query in [`delete_signup_invites`].
+const INVITE_BATCH: usize = 200;
+
+/// Delete every row of `entity` whose `email` is `email`, inside the
+/// caller's write transaction. Each row is locked and checked again
+/// before the delete, so a row whose email changed after the read stays.
+fn delete_signup_invites(
+    tx: &dyn pylon_http::DataStore,
+    entity: &str,
+    email: &str,
+) -> Result<(), pylon_http::DataError> {
+    let filter = serde_json::json!({ "email": email, "$limit": INVITE_BATCH });
+    loop {
+        let rows = tx.query_filtered(entity, &filter)?;
+        if rows.is_empty() {
+            return Ok(());
         }
-    };
-    for row in rows {
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if let Err(e) = ctx.store.delete(entity, id) {
-            tracing::warn!(
-                "[auth] signup: could not delete the {entity} invite for {}: {e}",
-                redact_email(&email)
-            );
+        let mut deleted = 0;
+        for row in rows {
+            let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let current = match tx.lock_row(entity, id) {
+                Ok(current) => current,
+                // SQLite holds the write lock for the whole transaction.
+                Err(e) if e.code == "ROW_LOCK_UNSUPPORTED" => Some(row.clone()),
+                Err(e) => return Err(e),
+            };
+            let still_matches = current
+                .as_ref()
+                .and_then(|r| r.get("email"))
+                .and_then(|v| v.as_str())
+                == Some(email);
+            if still_matches && tx.delete(entity, id)? {
+                deleted += 1;
+            }
+        }
+        // Every row read was changed by someone else: the next read
+        // returns none of them.
+        if deleted == 0 {
+            return Ok(());
         }
     }
 }
@@ -2025,8 +2062,8 @@ pub(crate) fn handle(
                         {
                             return Some(refusal);
                         }
-                        match ctx.store.insert(
-                            &ctx.store.manifest().auth.user.entity,
+                        match insert_new_user(
+                            ctx,
                             &stamp_user_fields(
                                 ctx,
                                 serde_json::json!({
@@ -2036,6 +2073,7 @@ pub(crate) fn handle(
                                     "createdAt": now,
                                 }),
                             ),
+                            Some(email),
                         ) {
                             Ok(id) => id,
                             Err(e) => {
@@ -2419,8 +2457,8 @@ pub(crate) fn handle(
         }
         let avatar_color = palette[(hash_val.unsigned_abs() as usize) % palette.len()];
 
-        let user_id = match ctx.store.insert(
-            &ctx.store.manifest().auth.user.entity,
+        let user_id = match insert_new_user(
+            ctx,
             &stamp_user_fields(ctx, {
                 let mut row = serde_json::json!({
                     "email": email,
@@ -2434,6 +2472,7 @@ pub(crate) fn handle(
                 }
                 row
             }),
+            email_verified.then_some(email.as_str()),
         ) {
             Ok(id) => id,
             Err(e) => return Some(store_failure(&e)),
@@ -4012,7 +4051,7 @@ pub(crate) fn handle(
                     );
                 }
                 let row = serde_json::Value::Object(row);
-                let id = match ctx.store.insert(&user_entity, &row) {
+                let id = match insert_new_user(ctx, &row, Some(&email)) {
                     Ok(id) => id,
                     Err(e) => {
                         audit_failed(&format!("user_insert_failed:{}", e.code), None, &intent);
@@ -8081,14 +8120,15 @@ pub(crate) fn handle(
                         return Some(refusal);
                     }
                     let now = pylon_kernel::util::now_iso();
-                    match ctx.store.insert(
-                        entity,
+                    match insert_new_user(
+                        ctx,
                         &serde_json::json!({
                             "email": consumed.email,
                             "displayName": consumed.email,
                             "emailVerified": now.clone(),
                             "createdAt": now,
                         }),
+                        Some(&consumed.email),
                     ) {
                         Ok(id) => id,
                         Err(e) => return Some((400, json_error(&e.code, &e.message))),

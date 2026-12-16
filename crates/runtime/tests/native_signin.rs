@@ -88,6 +88,10 @@ fn start_server() -> u16 {
 }
 
 fn start_server_with(manifest: AppManifest) -> u16 {
+    start_runtime_with(manifest).0
+}
+
+fn start_runtime_with(manifest: AppManifest) -> (u16, Arc<Runtime>) {
     static ENV: std::sync::Once = std::sync::Once::new();
     ENV.call_once(|| unsafe {
         std::env::set_var("PYLON_DEV_MODE", "1");
@@ -95,13 +99,14 @@ fn start_server_with(manifest: AppManifest) -> u16 {
     });
     let port = available_port();
     let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
+    let server_rt = Arc::clone(&rt);
     std::thread::spawn(move || {
-        let _ = pylon_runtime::server::start(rt, port);
+        let _ = pylon_runtime::server::start(server_rt, port);
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return port;
+            return (port, rt);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -299,11 +304,16 @@ fn native_sign_in_rejects_other_apps_tokens_and_bad_requests() {
 fn limited_sign_up_needs_apples_email_verified_claim() {
     let signer = signer();
     let mut limited = manifest();
+    limited.entities.push(ManifestEntity {
+        name: "Invite".into(),
+        fields: vec![field("email", false, false)],
+        ..Default::default()
+    });
     limited.auth.signup = Some(ManifestSignupConfig {
         allow: vec!["@team.example".into()],
-        invite_entity: None,
+        invite_entity: Some("Invite".into()),
     });
-    let port = start_server_with(limited);
+    let (port, rt) = start_runtime_with(limited);
 
     let unverified =
         signer.token_verified("apple.unverified", "a@team.example", BUNDLE_ID, "false");
@@ -326,4 +336,28 @@ fn limited_sign_up_needs_apples_email_verified_claim() {
         &serde_json::json!({ "id_token": verified }).to_string(),
     );
     assert_eq!(status, 200, "{body}");
+
+    // An invited address outside the allow list signs up once; the
+    // account creation deletes its invite.
+    rt.insert(
+        "Invite",
+        &serde_json::json!({ "email": "guest@other.example" }),
+    )
+    .unwrap();
+    let invited = signer.token_verified("apple.invited", "guest@other.example", BUNDLE_ID, "true");
+    let (status, body) = http(
+        port,
+        "POST",
+        "/api/auth/native/apple",
+        None,
+        &serde_json::json!({ "id_token": invited }).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let left = rt
+        .query_filtered(
+            "Invite",
+            &serde_json::json!({ "email": "guest@other.example" }),
+        )
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
 }
