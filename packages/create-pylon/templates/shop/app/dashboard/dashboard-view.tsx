@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -16,57 +16,106 @@ import { StockList } from "@/components/dashboard/stock-list";
 import { RestockDialog } from "@/components/dashboard/restock-dialog";
 import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { siteConfig } from "@/lib/site.config";
-import { canCancel, orderStats, type OrderRow, type OrderTab, type OwnerOrdersResult, type ProductRow } from "@/lib/shop";
+import { usePagedList } from "@/lib/use-paged-list";
+import type { PageCursor } from "@/lib/key-page";
+import {
+  ORDER_PAGE,
+  canCancel,
+  type OrderPageResult,
+  type OrderRow,
+  type OrderSummaryResult,
+  type OrderTab,
+  type ProductRow,
+} from "@/lib/shop";
+
+type Summary = Extract<OrderSummaryResult, { authorized: true }>;
 
 // The owner's live dashboard. Stock rides the public Product entity
 // (`db.useQuery`), so the stock list updates live as orders land; that same
-// change also loads the owner-gated `ordersForOwner` again, so new orders
-// appear without a refresh. Customer PII only travels through that gated call.
+// change also loads the counts and the open tab again, so new orders appear
+// without a refresh. Customer PII only travels through the owner-gated
+// `ordersForOwner` call, one page at a time.
 export function DashboardView({ email }: { email: string }) {
   const { signOut } = useAuth();
   const { data: products } = db.useQuery<ProductRow>("Product");
   // Changes whenever any product's stock moves: a new order landed, or one
   // was cancelled or restocked.
-  const liveKey = products.reduce((s, p) => s + p.stock, 0) + ":" + products.length;
+  const liveKey = products.map((p) => `${p.id}:${p.stock}`).join(",");
 
-  const [orders, setOrders] = useState<OrderRow[] | null>(null);
-  const [denied, setDenied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [tab, setTab] = useState<OrderTab>("open");
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryDenied, setSummaryDenied] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  // The order in the sheet and the one in the cancel dialog. An order can
+  // leave the open tab (a fulfilled order leaves To fulfill), so each keeps
+  // its own copy, which the loaded rows replace while they contain it.
+  const [opened, setOpened] = useState<OrderRow | null>(null);
   const [cancelling, setCancelling] = useState<OrderRow | null>(null);
   const [restocking, setRestocking] = useState<ProductRow | null>(null);
 
-  async function load() {
+  const list = usePagedList<OrderRow>(
+    tab,
+    (after: PageCursor | null) => callFn<OrderPageResult>("ordersForOwner", after ? { tab, after } : { tab }),
+    ORDER_PAGE,
+  );
+
+  async function loadSummary() {
     try {
-      const r = await callFn<OwnerOrdersResult>("ordersForOwner", {});
+      const r = await callFn<OrderSummaryResult>("orderSummaryForOwner", {});
       if (!r.authorized) {
-        setDenied(true);
+        setSummaryDenied(true);
         return;
       }
-      setOrders(r.orders);
-      setDenied(false);
-      setError(null);
+      setSummary(r);
+      setSummaryDenied(false);
+      setSummaryError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setSummaryError(e instanceof Error ? e.message : String(e));
     }
   }
 
+  async function reload() {
+    await Promise.all([loadSummary(), list.refresh()]);
+  }
+
   useEffect(() => {
-    void load();
+    void loadSummary();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveKey]);
+
+  const firstLive = useRef(true);
+  useEffect(() => {
+    // The list loads its first page itself. Later stock changes load it again.
+    if (firstLive.current) {
+      firstLive.current = false;
+      return;
+    }
+    void list.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveKey]);
+
+  const live = (row: OrderRow | null) => (row ? (list.rows?.find((o) => o.id === row.id) ?? row) : null);
+  const open = live(opened);
+  // The live row, so the dialog closes when the order can no longer be
+  // cancelled, for example when the webhook releases an unpaid cart.
+  const cancelTarget = live(cancelling);
+  const setStatus = (id: string, status: string) => {
+    const patch = (row: OrderRow | null) => (row?.id === id ? { ...row, status } : row);
+    setOpened(patch);
+    setCancelling(patch);
+  };
 
   async function fulfillOne(order: OrderRow) {
     setBusyId(order.id);
     try {
       await reportFailure("The order was not fulfilled", () => callFn("fulfillOrder", { orderId: order.id }));
+      setStatus(order.id, "fulfilled");
       toast.success("Order fulfilled", { description: `${order.qty}× ${order.productName}` });
     } finally {
       setBusyId(null);
       // Load again after a failure too: the order may have changed meanwhile.
-      await load();
+      await reload();
     }
   }
   const fulfill = (order: OrderRow) => void fulfillOne(order).catch(() => {});
@@ -75,10 +124,11 @@ export function DashboardView({ email }: { email: string }) {
     setBusyId(order.id);
     try {
       await reportFailure("The order was not cancelled", () => callFn("cancelOrder", { orderId: order.id }));
+      setStatus(order.id, "cancelled");
       toast.success("Order cancelled", { description: `${order.qty} back on the shelf.` });
     } finally {
       setBusyId(null);
-      await load();
+      await reload();
     }
   }
 
@@ -94,10 +144,6 @@ export function DashboardView({ email }: { email: string }) {
     window.location.assign("/");
   }
 
-  const open = orders?.find((o) => o.id === openId) ?? null;
-  // The live row, so the dialog closes when the order can no longer be
-  // cancelled, for example when the webhook releases an unpaid cart.
-  const cancelTarget = orders?.find((o) => o.id === cancelling?.id) ?? null;
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -111,23 +157,27 @@ export function DashboardView({ email }: { email: string }) {
           </p>
         </div>
 
-        {denied ? (
+        {summaryDenied || list.denied ? (
           <OwnerOnly email={email} />
-        ) : error ? (
+        ) : summaryError || list.error ? (
           <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription>{summaryError ?? list.error}</AlertDescription>
           </Alert>
-        ) : !orders ? (
+        ) : !summary ? (
           <DashboardSkeleton />
         ) : (
           <>
-            <StatCards stats={orderStats(orders)} />
+            <StatCards stats={summary.stats} />
             <OrderTabs
-              orders={orders}
+              counts={summary.counts}
+              rows={list.rows}
+              hasMore={list.hasMore}
+              loadingMore={list.loadingMore}
+              onShowMore={list.showMore}
               value={tab}
               onValueChange={setTab}
               busyId={busyId}
-              onOpen={(o) => setOpenId(o.id)}
+              onOpen={setOpened}
               onFulfill={fulfill}
               onCancel={setCancelling}
             />
@@ -140,7 +190,7 @@ export function DashboardView({ email }: { email: string }) {
         order={open}
         busy={busyId === open?.id}
         onOpenChange={(next) => {
-          if (!next) setOpenId(null);
+          if (!next) setOpened(null);
         }}
         onFulfill={fulfill}
         onCancel={setCancelling}

@@ -2,9 +2,10 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProductCard } from "../components/shop/product-card";
 import { CheckoutForm } from "../components/shop/checkout-form";
+import { OrderTabs } from "../components/dashboard/order-tabs";
 import { OrderList } from "../components/dashboard/order-list";
 import { RestockDialog } from "../components/dashboard/restock-dialog";
-import { cartTotals, orderStats, ordersByTab, parseUnits, type OrderRow, type ProductRow } from "../lib/shop";
+import { cartTotals, isSale, parseUnits, tabStatuses, type OrderRow, type ProductRow } from "../lib/shop";
 
 afterEach(cleanup);
 
@@ -97,16 +98,41 @@ const order = (id: string, status: string, qty = 1): OrderRow => ({
 const orders = [order("a", "paid", 2), order("b", "reserved"), order("c", "pending"), order("d", "fulfilled"), order("e", "cancelled", 3)];
 
 describe("orders view", () => {
-  test("groups orders by tab", () => {
-    const groups = ordersByTab(orders);
-    expect(groups.open.map((o) => o.id)).toEqual(["a", "b"]);
-    expect(groups.pending.map((o) => o.id)).toEqual(["c"]);
-    expect(groups.fulfilled.map((o) => o.id)).toEqual(["d"]);
-    expect(groups.cancelled.map((o) => o.id)).toEqual(["e"]);
+  test("each tab holds its statuses", () => {
+    expect(tabStatuses("open")).toEqual(["paid", "reserved"]);
+    expect(tabStatuses("pending")).toEqual(["pending"]);
+    expect(tabStatuses("fulfilled")).toEqual(["fulfilled"]);
+    expect(tabStatuses("cancelled")).toEqual(["cancelled"]);
   });
 
-  test("stats count sales only", () => {
-    expect(orderStats(orders)).toEqual({ toFulfill: 2, unitsSold: 4, revenueCents: 8000 });
+  test("paid, reserved and fulfilled orders are sales", () => {
+    expect(orders.filter((o) => isSale(o.status)).map((o) => o.id)).toEqual(["a", "b", "d"]);
+  });
+});
+
+describe("OrderTabs", () => {
+  const props = {
+    counts: { open: 1200, pending: 0, fulfilled: 1, cancelled: 1 },
+    loadingMore: false,
+    onShowMore: () => {},
+    onValueChange: () => {},
+    busyId: null,
+    onOpen: () => {},
+    onFulfill: () => {},
+    onCancel: () => {},
+  };
+
+  test("shows the counts from the server and offers Show more while more rows exist", () => {
+    const onShowMore = mock(() => {});
+    render(<OrderTabs {...props} value="open" rows={orders.slice(0, 2)} hasMore onShowMore={onShowMore} />);
+    expect(screen.getByRole("tab", { name: /To fulfill\s*1,200/ })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(onShowMore).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    render(<OrderTabs {...props} value="pending" rows={[]} hasMore={false} />);
+    expect(screen.getByText("No orders in Awaiting payment")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
   });
 });
 

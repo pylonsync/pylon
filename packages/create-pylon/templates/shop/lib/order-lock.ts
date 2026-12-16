@@ -10,6 +10,7 @@ export interface LockedOrder {
   orderGroupId: string;
   productSlug: string;
   qty: number;
+  unitPriceCents: number;
   status: string;
 }
 
@@ -48,16 +49,19 @@ export async function lockOrder(ctx: Ctx, orderId: string): Promise<LockedOrder>
 /** Every line of a cart that is still "pending". The caller holds the cart lock. */
 export async function pendingLines(ctx: Ctx, orderGroupId: string): Promise<LockedOrder[]> {
   const lines: LockedOrder[] = [];
-  for (let offset = 0; ; offset += BATCH) {
+  // Page by id. Stop on an empty answer only: the server can return fewer
+  // rows than BATCH when its PYLON_QUERY_MAX_LIMIT is lower.
+  for (let lastId = ""; ; ) {
     const page = (await ctx.db.unsafe.query("Order", {
       orderGroupId,
       status: "pending",
+      id: { $gt: lastId },
       $order: { id: "asc" },
       $limit: BATCH,
-      $offset: offset,
     })) as unknown as LockedOrder[];
+    if (page.length === 0) return lines;
     lines.push(...page);
-    if (page.length < BATCH) return lines;
+    lastId = page[page.length - 1].id;
   }
 }
 

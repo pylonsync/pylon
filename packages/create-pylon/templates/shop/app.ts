@@ -74,6 +74,21 @@ const Order = entity(
   },
 );
 
+// The running totals on the owner dashboard: units sold and revenue across
+// every order that is paid, reserved or fulfilled. One row, keyed "all". The
+// functions that move an order into or out of those statuses change it in the
+// same transaction (lib/sales-total.ts), so the dashboard reads two numbers
+// instead of every order.
+const SalesTotal = entity(
+  "SalesTotal",
+  {
+    key: field.string(),
+    units: field.int().default(0),
+    revenueCents: field.int().default(0),
+  },
+  { indexes: [{ name: "by_key", fields: ["key"], unique: true }] },
+);
+
 const User = entity(
   "User",
   {
@@ -111,6 +126,16 @@ const orderPolicy = policy({
   allowDelete: "false",
 });
 
+// The sales totals are owner data. Only ordersForOwner's summary reads them.
+const salesTotalPolicy = policy({
+  name: "sales_total_private",
+  entity: "SalesTotal",
+  allowRead: "false",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
 const userPolicy = policy({
   name: "user_self",
   entity: "User",
@@ -128,10 +153,10 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [Product, Order, User],
+  entities: [Product, Order, SalesTotal, User],
   queries: fns.queries,
   actions: fns.actions,
-  policies: [productPolicy, orderPolicy, userPolicy],
+  policies: [productPolicy, orderPolicy, salesTotalPolicy, userPolicy],
   auth: auth(),
   // Self-hosted fonts (next/font parity): the build fetches the woff2, serves it
   // same-origin (no third-party request, no FOUT), preloads it, and synthesizes a

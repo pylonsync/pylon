@@ -2,6 +2,7 @@ import { mutation, v } from "@pylonsync/functions";
 import { lockOrder, lockProducts, restoreStock } from "../lib/order-lock";
 import { emailMatchesOwner } from "../lib/owner";
 import { canCancel } from "../lib/shop";
+import { addToSalesTotal, salesChange } from "../lib/sales-total";
 
 // cancelOrder — owner-only. Marks the order cancelled AND returns its units to
 // stock: the Product.stock bump syncs to every open grid, so "N left" ticks
@@ -20,9 +21,11 @@ export default mutation<{ orderId: string }, { ok: boolean }>({
     if (!canCancel(order.status)) return { ok: true };
 
     await lockProducts(ctx, [order.productSlug]);
+    const change = salesChange(order, order.status, "cancelled");
     // Order denies client writes. The owner check above is the gate.
     await ctx.db.unsafe.update("Order", args.orderId, { status: "cancelled" });
     await restoreStock(ctx, order.productSlug, order.qty);
+    await addToSalesTotal(ctx, change.units, change.cents);
     return { ok: true };
   },
 });

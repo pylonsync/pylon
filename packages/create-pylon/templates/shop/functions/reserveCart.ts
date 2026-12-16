@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { lockProducts } from "../lib/order-lock";
+import { addToSalesTotal, salesChange } from "../lib/sales-total";
 
 // reserveCart — hold stock for a whole cart and record its order lines, all in
 // ONE transaction. Called only from the `checkout` action (never the public
@@ -87,6 +88,17 @@ export default mutation<
       lines.push({ slug: item.slug, name: product.name, qty: take, unitPriceCents: product.priceCents });
       if (take < qty) soldOut.push(product.name);
     }
+
+    // A reserved order is a sale now. A pending one becomes a sale when
+    // markGroupPaid runs.
+    let units = 0;
+    let cents = 0;
+    for (const line of lines) {
+      const change = salesChange(line, null, args.initialStatus);
+      units += change.units;
+      cents += change.cents;
+    }
+    await addToSalesTotal(ctx, units, cents);
 
     return { ok: lines.length > 0, lines, soldOut };
   },

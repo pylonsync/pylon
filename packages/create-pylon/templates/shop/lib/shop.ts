@@ -1,6 +1,8 @@
 // Shared shop types. The Order row is what the owner dashboard sees (with PII);
 // the client imports only the type, never server code.
 
+import type { PageCursor } from "./key-page";
+
 export interface OrderRow {
   id: string;
   orderGroupId: string;
@@ -15,12 +17,24 @@ export interface OrderRow {
   createdAt: string;
 }
 
-// ordersForOwner returns a discriminated result rather than throwing on a
+// The owner queries return a discriminated result rather than throwing on a
 // non-owner (a query has no `ctx.error`; a bare throw becomes a stripped
 // HANDLER_ERROR). A non-owner gets `{ authorized: false }` and NO data.
-export type OwnerOrdersResult =
-  | { authorized: true; orders: OrderRow[] }
+export type OrderPageResult =
+  | { authorized: true; tab: OrderTab; rows: OrderRow[]; next: PageCursor | null }
   | { authorized: false };
+
+export type OrderSummaryResult =
+  | {
+      authorized: true;
+      /** The number of orders in each tab. */
+      counts: Record<OrderTab, number>;
+      stats: OrderStats;
+    }
+  | { authorized: false };
+
+/** Rows in one page of the owner list. */
+export const ORDER_PAGE = 50;
 
 // One cart line on its way to checkout. The client sends slug + qty; the
 // server re-prices from the catalog so the price is never client-trusted.
@@ -117,12 +131,9 @@ export const ORDER_TABS = [
 
 export type OrderTab = (typeof ORDER_TABS)[number]["value"];
 
-export function ordersByTab(orders: OrderRow[]): Record<OrderTab, OrderRow[]> {
-  const out = { open: [], pending: [], fulfilled: [], cancelled: [] } as Record<OrderTab, OrderRow[]>;
-  for (const tab of ORDER_TABS) {
-    out[tab.value] = orders.filter((o) => (tab.statuses as readonly string[]).includes(o.status));
-  }
-  return out;
+/** The statuses of the orders in a tab. */
+export function tabStatuses(tab: OrderTab): string[] {
+  return [...(ORDER_TABS.find((t) => t.value === tab)?.statuses ?? [])];
 }
 
 export interface OrderStats {
@@ -131,13 +142,9 @@ export interface OrderStats {
   revenueCents: number;
 }
 
-export function orderStats(orders: OrderRow[]): OrderStats {
-  const sales = orders.filter((o) => o.status === "paid" || o.status === "reserved" || o.status === "fulfilled");
-  return {
-    toFulfill: sales.filter((o) => o.status !== "fulfilled").length,
-    unitsSold: sales.reduce((sum, o) => sum + o.qty, 0),
-    revenueCents: sales.reduce((sum, o) => sum + o.qty * o.unitPriceCents, 0),
-  };
+/** A paid, reserved or fulfilled order counts toward units sold and revenue. */
+export function isSale(status: string): boolean {
+  return status === "paid" || status === "reserved" || status === "fulfilled";
 }
 
 // A paid or reserved order is waiting to ship.

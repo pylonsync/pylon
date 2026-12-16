@@ -1,10 +1,12 @@
 "use client";
 
 import { Inbox } from "lucide-react";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/empty-state";
-import { ORDER_TABS, ordersByTab, type OrderRow, type OrderTab } from "@/lib/shop";
+import { ORDER_TABS, type OrderRow, type OrderTab } from "@/lib/shop";
 import { OrderList, type OrderHandlers } from "./order-list";
+import { ShowMore } from "./show-more";
 
 const EMPTY: Record<OrderTab, string> = {
   open: "A paid or reserved order shows here until you mark it fulfilled.",
@@ -13,20 +15,28 @@ const EMPTY: Record<OrderTab, string> = {
   cancelled: "A cancelled order shows here. Its units went back on the shelf.",
 };
 
-/** The orders, one tab per status group, with a count on each tab. */
+/** The orders, one tab per status group, with a count on each tab. The open tab lists its orders a page at a time. */
 export function OrderTabs({
-  orders,
+  counts,
+  rows,
+  hasMore,
+  loadingMore,
+  onShowMore,
   value,
   onValueChange,
   busyId,
   ...handlers
 }: {
-  orders: OrderRow[];
+  counts: Record<OrderTab, number>;
+  /** The loaded orders of the open tab, or null while the first page loads. */
+  rows: OrderRow[] | null;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onShowMore: () => void;
   value: OrderTab;
   onValueChange: (tab: OrderTab) => void;
   busyId: string | null;
 } & OrderHandlers) {
-  const groups = ordersByTab(orders);
   return (
     <Tabs value={value} onValueChange={(next) => onValueChange(next as OrderTab)} className="gap-4">
       <div className="-mx-1 overflow-x-auto px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -34,14 +44,16 @@ export function OrderTabs({
           {ORDER_TABS.map((tab) => (
             <TabsTrigger key={tab.value} value={tab.value} className="shrink-0">
               {tab.label}
-              <span className="tabular-nums text-muted-foreground">{groups[tab.value].length}</span>
+              <span className="tabular-nums text-muted-foreground">{counts[tab.value].toLocaleString("en-US")}</span>
             </TabsTrigger>
           ))}
         </TabsList>
       </div>
       {ORDER_TABS.map((tab) => (
         <TabsContent key={tab.value} value={tab.value}>
-          {groups[tab.value].length === 0 ? (
+          {tab.value !== value ? null : !rows ? (
+            <Skeleton className="h-48" />
+          ) : rows.length === 0 ? (
             <EmptyState
               icon={<Inbox />}
               title={`No orders in ${tab.label}`}
@@ -49,7 +61,10 @@ export function OrderTabs({
               className="rounded-xl border border-dashed"
             />
           ) : (
-            <OrderList orders={groups[tab.value]} busyId={busyId} {...handlers} />
+            <div className="flex flex-col gap-4">
+              <OrderList orders={rows} busyId={busyId} {...handlers} />
+              {hasMore ? <ShowMore loading={loadingMore} onClick={onShowMore} /> : null}
+            </div>
           )}
         </TabsContent>
       ))}
