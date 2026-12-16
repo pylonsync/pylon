@@ -1,4 +1,5 @@
 import { mutation } from "@pylonsync/functions";
+import { closeListing, lockListing } from "../lib/listing-lock";
 
 // Demo offers for first boot, made by the caller (the "collector" account in
 // client/market.ts). Each entry is an ordinary offer the caller could send
@@ -29,38 +30,30 @@ interface SeedOffersResult {
   seeded: number;
 }
 
-type Row = {
-  id: string;
-  seed: string;
-  title: string;
-  price: number;
-  sellerId: string;
-  status: string;
-};
-
 export default mutation<Record<string, never>, SeedOffersResult>({
   args: {},
   async handler(ctx) {
     const buyerId = ctx.auth.userId;
-    if (!buyerId) throw ctx.error("UNAUTHENTICATED", "sign in first");
+    if (!buyerId) throw ctx.error("UNAUTHENTICATED", "Sign in first.");
 
-    const existing = (await ctx.db.list("Offer")) as Array<{ buyerId: string }>;
-    if (existing.some((o) => o.buyerId === buyerId)) return { seeded: 0 };
+    if ((await ctx.db.count("Offer", { buyerId })) > 0) return { seeded: 0 };
 
-    const listings = (await ctx.db.list("Listing")) as Row[];
-    const bySeed = new Map(listings.map((l) => [l.seed, l]));
     const now = Date.now();
     let seeded = 0;
 
     for (const entry of PLAN) {
-      const listing = bySeed.get(entry.seed);
-      if (!listing || listing.sellerId === buyerId || listing.status !== "active") {
-        continue;
-      }
+      const [found] = (await ctx.db.query("Listing", { seed: entry.seed, $limit: 1 })) as unknown as {
+        id: string;
+      }[];
+      if (!found) continue;
+      // The same lock as makeOffer and buyNow, with the same checks after it.
+      const listing = await lockListing(ctx, found.id);
+      if (listing.sellerId === buyerId || listing.status !== "active") continue;
       const createdAt = new Date(now - entry.minutesAgo * 60_000).toISOString();
 
+      // Offer denies client writes. The checks above are the gate.
       if (entry.buy) {
-        const offerId = await ctx.db.insert("Offer", {
+        await ctx.db.unsafe.insert("Offer", {
           listingId: listing.id,
           listingTitle: listing.title,
           sellerId: listing.sellerId,
@@ -71,18 +64,9 @@ export default mutation<Record<string, never>, SeedOffersResult>({
           status: "accepted",
           createdAt,
         });
-        await ctx.db.update("Listing", listing.id, { status: "sold" });
-        listing.status = "sold";
-        const siblings = (await ctx.db.query("Offer", {
-          listingId: listing.id,
-        })) as Array<{ id: string; status: string }>;
-        for (const o of siblings) {
-          if (o.id !== offerId && o.status === "pending") {
-            await ctx.db.update("Offer", o.id, { status: "declined" });
-          }
-        }
+        await closeListing(ctx, listing.id);
       } else {
-        await ctx.db.insert("Offer", {
+        await ctx.db.unsafe.insert("Offer", {
           listingId: listing.id,
           listingTitle: listing.title,
           sellerId: listing.sellerId,

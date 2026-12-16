@@ -1,12 +1,6 @@
 "use client";
 
-import React, {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useState,
-} from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { db } from "@pylonsync/react";
 import {
   cacheDisplayName,
@@ -17,6 +11,7 @@ import {
   signOut as doSignOut,
   signUp as doSignUp,
   type Identity,
+  type SignUpResult,
 } from "./market";
 import { LoginCard } from "./LoginCard";
 import { Spinner } from "@/components/ui/spinner";
@@ -33,7 +28,7 @@ interface AuthContextValue {
   /** True until the client has booted + read connectivity is established. */
   ready: boolean;
   signIn: (email: string, password: string) => Promise<void>;
-  signUp: (email: string, password: string, name: string) => Promise<void>;
+  signUp: (email: string, password: string, name: string, code?: string) => Promise<SignUpResult>;
   signOut: () => Promise<void>;
 }
 
@@ -54,8 +49,8 @@ export function MarketProvider({
   children,
   fallback,
 }: {
-  children: React.ReactNode;
-  fallback?: React.ReactNode;
+  children: ReactNode;
+  fallback?: ReactNode;
 }) {
   const [ready, setReady] = useState(false);
   const [identity, setIdentity] = useState<Identity | null>(null);
@@ -86,9 +81,10 @@ export function MarketProvider({
     setIdentity(readIdentity());
   }, []);
   const signUp = useCallback(
-    async (email: string, password: string, name: string) => {
-      await doSignUp(email, password, name);
+    async (email: string, password: string, name: string, code?: string) => {
+      const result = await doSignUp(email, password, name, code);
       setIdentity(readIdentity());
+      return result;
     },
     [],
   );
@@ -143,7 +139,7 @@ export function AuthGate({
   blurb,
   headingLevel,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   title?: string;
   blurb?: string;
   headingLevel?: 1 | 2;

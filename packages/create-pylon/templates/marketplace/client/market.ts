@@ -224,6 +224,22 @@ async function applySession(token: string, userId: string, name: string): Promis
 
 type AuthResponse = { token: string; user_id: string };
 
+/** An auth API refusal. `code` is the server's stable error code, such as INVALID_CODE. */
+export class AuthError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message);
+    this.name = "AuthError";
+  }
+}
+
+function authError(json: unknown, fallback: string): AuthError {
+  const error = (json as { error?: { code?: string; message?: string } } | null)?.error;
+  return new AuthError(error?.message ?? fallback, error?.code);
+}
+
 export async function signIn(email: string, password: string): Promise<void> {
   const res = await fetch("/api/auth/password/login", {
     method: "POST",
@@ -231,18 +247,29 @@ export async function signIn(email: string, password: string): Promise<void> {
     body: JSON.stringify({ email, password }),
   });
   const json = await res.json();
-  if (!res.ok) throw new Error(json.error?.message ?? "Sign-in failed");
+  if (!res.ok) throw authError(json, "Sign-in failed");
   const { token, user_id } = json as AuthResponse;
   // Login doesn't return displayName; default to the email handle and let
   // MarketProvider's live User query upgrade it.
   await applySession(token, user_id, email.split("@")[0] ?? "you");
 }
 
+/**
+ * What a sign-up request did. When sign-up is limited in app.ts (`auth({
+ * signup })`), the first request emails a code and creates nothing; send the
+ * code with a second request. A dev server returns the code as `devCode`.
+ */
+export type SignUpResult =
+  | { done: true }
+  | { done: false; codeLength: number; devCode?: string };
+
+/** Create an account. Pass `code` on the second request of a limited sign-up. */
 export async function signUp(
   email: string,
   password: string,
   name: string,
-): Promise<void> {
+  code?: string,
+): Promise<SignUpResult> {
   const res = await fetch("/api/auth/password/register", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -250,12 +277,18 @@ export async function signUp(
       email,
       password,
       displayName: name || email.split("@")[0],
+      ...(code ? { code } : {}),
     }),
   });
   const json = await res.json();
-  if (!res.ok) throw new Error(json.error?.message ?? "Sign-up failed");
+  if (!res.ok) throw authError(json, "Sign-up failed");
+  if ((json as { code_required?: boolean }).code_required) {
+    const sent = json as { codeLength?: number; dev_code?: string };
+    return { done: false, codeLength: sent.codeLength ?? 6, devCode: sent.dev_code };
+  }
   const { token, user_id } = json as AuthResponse;
   await applySession(token, user_id, name || email.split("@")[0] || "you");
+  return { done: true };
 }
 
 export async function signOut(): Promise<void> {

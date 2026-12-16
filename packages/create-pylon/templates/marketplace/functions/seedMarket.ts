@@ -163,10 +163,9 @@ export default mutation<SeedMarketArgs, SeedMarketResult>({
     end: v.optional(v.number()),
   },
   async handler(ctx, args) {
-    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "sign in first");
+    if (!ctx.auth.userId) throw ctx.error("UNAUTHENTICATED", "Sign in first.");
 
-    const all = (await ctx.db.list("Listing")) as Array<{ sellerId: string }>;
-    if (all.some((l) => l.sellerId === ctx.auth.userId)) return { seeded: 0 };
+    if ((await ctx.db.count("Listing", { sellerId: ctx.auth.userId })) > 0) return { seeded: 0 };
 
     const start = args.start ?? 0;
     const end = args.end ?? DEMO.length;

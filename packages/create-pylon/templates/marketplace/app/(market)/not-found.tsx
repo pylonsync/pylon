@@ -1,4 +1,3 @@
-import React from "react";
 import { Link, type NotFoundProps } from "@pylonsync/react";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,7 +16,7 @@ export default function NotFound(_props: NotFoundProps) {
     <Empty className="mx-auto min-h-[60vh] max-w-3xl border-0 px-6">
       <EmptyHeader>
         <EmptyTitle className="text-3xl">404</EmptyTitle>
-        <EmptyDescription>We couldn&apos;t find that page.</EmptyDescription>
+        <EmptyDescription>The page does not exist, or the link is wrong.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
         <Button render={<Link href="/" />}>Back to browse</Button>

@@ -1,4 +1,3 @@
-import React from "react";
 import { type ErrorBoundaryProps } from "@pylonsync/react";
 import { Button } from "@/components/ui/button";
 import {

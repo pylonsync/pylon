@@ -1,12 +1,12 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import React from "react";
+import type { ReactNode } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import type { Listing } from "../client/market";
 
 mock.module("@pylonsync/react", () => ({
   Link: ({ href, children, seed: _seed, ...rest }: Record<string, unknown>) => (
     <a href={href as string} {...rest}>
-      {children as React.ReactNode}
+      {children as ReactNode}
     </a>
   ),
   db: { useQuery: () => ({ data: [], loading: false }) },
@@ -16,7 +16,7 @@ mock.module("@pylonsync/react", () => ({
   setSessionToken: async () => {},
   storageKey: (key: string) => key,
 }));
-const { ListingCard } = await import("../client/ListingCard");
+const { ListingCard } = await import("../components/market/listing-card");
 
 afterEach(cleanup);
 

@@ -31,10 +31,12 @@ make offers, save listings, and answer the offers waiting on your dashboard.
   The public surface connects with an anonymous **guest session**
   (read-only); writing (list/offer/buy) requires a real sign-in.
 - **Unspoofable ownership.** `sellerId`/`buyerId` use `field.owner()`, so the
-  framework stamps them from the session and rejects forged values. Listings
-  and offers can be created with a plain optimistic `db.insert` and still can't
-  be spoofed. The heavier logic (accept = mark sold + auto-decline the rest)
-  runs in `functions/respondToOffer.ts`, where it enforces "only the seller".
+  framework stamps them from the session and rejects forged values. A listing
+  is created with a plain optimistic `db.insert`.
+- **Offers go through functions.** `makeOffer`, `buyNow` and `respondToOffer`
+  lock the listing (`lib/listing-lock.ts`) and check that it is still for sale,
+  so an offer cannot land on a sold listing and two buyers cannot both buy it.
+  Accepting marks the listing sold and declines the other offers.
 - **Discovery.** Browse by category, search title, description, seller,
   category, or location, and sort by recency or price. The logic is pure and
   covered by tests in `tests/example.test.ts`.
@@ -46,7 +48,12 @@ make offers, save listings, and answer the offers waiting on your dashboard.
 ## Privacy and policies
 
 - `Listing` + `Offer` are **public-read** (buyers and sellers both see live
-  state); writes are owner-scoped.
+  state). A seller edits their own listing, but `Listing.status` and
+  `Offer.status` are `.readonly()`, and the client cannot write `Offer` or
+  delete a listing. Only the functions above change them, with
+  `ctx.db.unsafe` after their own checks. Run `pylon dev` with
+  `PYLON_STRICT_FN_POLICIES=1` to check that every other write passes the
+  entity policies.
 - `Watch` (your saved listings) is **private**. You can only read and write your
   own rows.
 - `User` rows are readable only to signed-in users (for seller/buyer names);
@@ -74,23 +81,32 @@ and shipping or pickup workflow before accepting real transactions.
 
 The brand ("Reprise") lives in `app/(market)/layout.tsx`; the demo catalog +
 seed accounts are in `functions/seedMarket.ts`, `functions/seedOffers.ts`,
-and `client/market.ts`. The design tokens are in
-`ui/tokens.css` + `app/globals.css`.
+and `client/market.ts`. The design tokens are in `app/globals.css`, with a
+light set on `:root` and a dark set on `.dark`.
+
+The tab icon is `app/icon.svg`, with `public/favicon.ico` for browsers that
+request `/favicon.ico` and `app/apple-icon.png` for the iOS home screen. All
+three carry this brand's mark and colors. Replace them when you rename the
+brand.
 
 ## Layout
 
 ```
 app.ts                         User + Listing + Offer + Watch + policies
 app/(market)/layout.tsx        header, search and footer around the marketplace pages
-app/(market)/page.tsx          SSR discovery, search, sort, category facets
+app/(market)/page.tsx          SSR discovery, search, sort, category facets (a drawer on phones)
 app/(market)/listing/[id]/page.tsx  SSR listing detail (+ generateMetadata)
-app/(market)/sell/page.tsx     list an item (sign-in gated)
+app/(market)/sell/page.tsx     opens the sell sheet (the header Sell button opens it too)
 app/(market)/me/page.tsx       your listings, offers, watchlist (live)
 app/internal/                  /internal/design (tokens) and /internal/components (gallery)
-components/ui/                 primitives built on @ui-sdk/react
+components/ui/                 the shadcn kit on ui-sdk (do not edit by hand)
+components/market/             listing card, offer dialogs, sell form, dashboard lists (props only)
 functions/buyNow.ts, makeOffer.ts, respondToOffer.ts, seedMarket.ts, seedOffers.ts
-lib/catalog.ts                 categories, filtering, offer math (pure, tested)
-client/*                       the realtime islands (grid, activity feed, offers, sell form)
+lib/catalog.ts                 categories, filtering, offer math, sell-form checks (pure, tested)
+lib/activity.ts                the live activity feed's events (pure, tested)
+lib/listing-lock.ts            the listing lock and sale for the offer functions
+lib/report-failure.ts          shows a failed action in a toast
+client/*                       the realtime islands: live queries and writes (grid, activity, offers, sell sheet, dashboard)
 public/images/listings/        seeded listing photos
 ```
 

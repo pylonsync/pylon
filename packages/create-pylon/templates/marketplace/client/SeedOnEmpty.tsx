@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { ensureDemoSeed, ensureReadSession } from "./market";
 
 // First-run convenience: if the marketplace is empty, ensure the demo account

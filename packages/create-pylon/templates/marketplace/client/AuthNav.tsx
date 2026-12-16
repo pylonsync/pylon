@@ -1,42 +1,53 @@
 "use client";
 
-import React from "react";
 import { Link } from "@pylonsync/react";
+import { LayoutDashboard, LogOut } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { PersonAvatar } from "@/components/market/person-avatar";
 import { MarketProvider, useAuth } from "./MarketProvider";
-import { initials } from "./market";
 
 // Sign-in state for the header. Signed out: a link to the dashboard, which
-// shows the prefilled demo sign-in. Signed in: an avatar and a sign-out button.
+// shows the prefilled demo sign-in. Signed in: an account menu.
 function Nav() {
   const { identity, signOut } = useAuth();
   if (!identity) {
     return (
-      <Link
-        href="/me"
-        className="inline-flex min-h-10 items-center rounded-full px-3.5 text-sm font-medium shadow-[var(--shadow-border)] transition-shadow hover:shadow-[var(--shadow-border-hover)]"
-      >
+      <Button variant="outline" className="h-10 rounded-full px-3.5" render={<Link href="/me" />}>
         Sign in
-      </Link>
+      </Button>
     );
   }
   return (
-    <div className="flex items-center gap-1">
-      <Link
-        href="/me"
-        aria-label={`Your market (${identity.name})`}
-        title={identity.name}
-        className="grid size-9 place-items-center rounded-full bg-muted text-xs font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--color-border)]"
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={<Button variant="ghost" size="icon-lg" className="rounded-full" aria-label="Account" />}
       >
-        {initials(identity.name)}
-      </Link>
-      <button
-        type="button"
-        onClick={() => void signOut()}
-        className="hidden min-h-10 items-center rounded-full px-3 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground lg:inline-flex"
-      >
-        Sign out
-      </button>
-    </div>
+        <PersonAvatar name={identity.name} />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-52">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className="truncate">{identity.name}</DropdownMenuLabel>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem render={<Link href="/me" />}>
+          <LayoutDashboard />
+          Your market
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => void signOut()}>
+          <LogOut />
+          Sign out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
