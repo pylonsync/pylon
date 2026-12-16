@@ -1,7 +1,6 @@
-import React from "react";
-import { type Metadata } from "@pylonsync/react";
+import type { Metadata } from "@pylonsync/react";
 import { WRAP } from "@/components/marketing";
-import { SubmitForm } from "../submit-form";
+import { SubmitIsland } from "./submit-island";
 import { siteConfig } from "@/lib/site.config";
 
 export const metadata: Metadata = {
@@ -9,19 +8,19 @@ export const metadata: Metadata = {
   description: siteConfig.submit.subcopy,
 };
 
-// `app/submit/page.tsx` → `/submit`. Server-rendered shell; the form is a client
-// island that calls the public submitListing mutation. Submissions land in the
-// owner's moderation queue (the deny-all Submission table), not the public
-// directory, until approved.
+// `app/submit/page.tsx` → `/submit`. A server-rendered shell; the form is a
+// client island that calls the public submitListing mutation. Submissions go
+// to the owner's review queue (the deny-all Submission table), not the public
+// directory, until the owner approves them.
 export default function SubmitPage() {
   const { submit } = siteConfig;
   return (
-    <div className={`${WRAP} pb-20 pt-8`}>
+    <div className={`${WRAP} pt-8 pb-20`}>
       <div className="max-w-xl">
-        <h1 className="font-display text-[22px] leading-tight text-zinc-900">{submit.headline}</h1>
-        <p className="mt-1 text-[14px] leading-relaxed text-zinc-600">{submit.subcopy}</p>
-        <div className="mt-6">
-          <SubmitForm />
+        <h1 className="text-2xl leading-tight font-semibold tracking-tight">{submit.headline}</h1>
+        <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{submit.subcopy}</p>
+        <div className="mt-8">
+          <SubmitIsland />
         </div>
       </div>
     </div>

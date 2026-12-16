@@ -17,7 +17,7 @@ filter by category, and upvote, then open a second tab to watch vote counts sync
 
 ## How it works
 
-- **Live faceted search.** `app/directory-browse.tsx` calls
+- **Live faceted search.** `app/(marketing)/directory-browse.tsx` calls
   `db.useSearch("Listing", { query, filters, facets, sort })`, declared by the
   `search: { text, facets, sortable }` block on the `Listing` entity in `app.ts`
   (Pylon builds FTS5 + facet shadow tables). It re-runs on every keystroke AND
@@ -39,8 +39,10 @@ into the public `Listing` — the submitter's contact details never become publi
 
 ## The curator dashboard
 
-`/dashboard` is the moderation queue: pending submissions (with submitter
-details), Approve / Reject, and a live count of published listings.
+`/dashboard` is the moderation queue: Pending, Approved and Rejected tabs with
+their counts, a details sheet for each submission (with the submitter's
+details), Approve, Reject (it asks first), and a live count of published
+listings.
 
 Set `PYLON_OWNER_EMAIL` in `.env` (see `.env.example`) to the email you'll sign
 in with, then create that account at `/login`.
@@ -81,9 +83,13 @@ functions/upvote.ts             public mutation: bump Listing.votes (live)
 functions/submissionsForOwner.ts  owner-only query: queue + submitter PII
 functions/{approve,reject}Submission.ts  owner-only moderation
 app/(marketing)/page.tsx        headline + browse island
-app/(marketing)/directory-browse.tsx        client island: live db.useSearch + facets + votes
-app/(marketing)/submit/page.tsx, submit-form.tsx  the submit flow
+app/(marketing)/directory-browse.tsx  client island: live db.useSearch + facets + votes
+app/(marketing)/submit/         the submit page and its island
 app/dashboard/                  curator moderation queue (auth-gated, live)
+components/directory/           search box, category tabs, sort, listing rows
+components/dashboard/           queue tabs, submission sheet, reject dialog, menus
+components/submit-form.tsx      the public submit form
+components/ui/                  the shadcn kit on ui-sdk (do not edit; see /internal/components)
 ```
 
 ## Deploy
