@@ -16,6 +16,10 @@ export default mutation<{ email: string }, { ok: true; id: string | null; status
     if (!isEmail(email)) {
       throw ctx.error("INVALID_EMAIL", "Enter an email address, such as sam@company.com.");
     }
+    // Two members can invite the same address at once. On Postgres both
+    // would pass the checks below and the unique email index would refuse
+    // one, so the checks and the insert run one invite at a time per email.
+    await ctx.db.advisoryLock(`invite:${email}`);
     if ((await ctx.db.query("User", { email, $limit: 1 })).length > 0) {
       return { ok: true, id: null, status: "member" } as const;
     }

@@ -39,13 +39,15 @@ export default mutation<{ userId: string }, { ok: true }>({
     // from them, until the transaction ends.
     await lockAssignments(ctx);
     const now = new Date().toISOString();
-    // An unassigned ticket stops matching, so each read returns the next batch.
+    // An unassigned ticket stops matching, so each read returns the next
+    // batch. The server can return fewer rows than $limit, so only an empty
+    // read ends.
     for (;;) {
       const tickets = await ctx.db.query("Ticket", { assigneeId: args.userId, $limit: 200 });
+      if (tickets.length === 0) break;
       for (const ticket of tickets) {
         await ctx.db.update("Ticket", ticket.id as string, { assigneeId: null, updatedAt: now });
       }
-      if (tickets.length < 200) break;
     }
     await ctx.db.unsafe.delete("User", args.userId);
     return { ok: true } as const;

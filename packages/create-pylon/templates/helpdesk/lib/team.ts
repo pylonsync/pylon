@@ -15,15 +15,33 @@ export const OWNERS: string[] = ["__OWNER_EMAIL__"].filter(Boolean);
  */
 export const TEAM_DOMAINS: string[] = [];
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /** The form sign-up compares: trimmed and lowercase. */
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+/**
+ * The same rules as the server's sign-up check (`is_plausible_email` in
+ * crates/auth), so an invite is accepted only for an address that can sign
+ * up: at most 254 bytes, no spaces, control characters or `<>,;`, one `@`,
+ * a local part of 1 to 64 bytes, and a domain with a dot and no empty label.
+ */
 export function isEmail(email: string): boolean {
-  return EMAIL.test(email);
+  if (email === "" || bytes(email) > 254) return false;
+  if (/[\s<>,;]/.test(email) || /\p{Cc}/u.test(email)) return false;
+  const at = email.indexOf("@");
+  if (at === -1) return false;
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  return (
+    local !== "" &&
+    bytes(local) <= 64 &&
+    !domain.includes("@") &&
+    domain.includes(".") &&
+    domain.split(".").every((label) => label !== "")
+  );
 }
 
 export function isOwner(email: string | null | undefined): boolean {

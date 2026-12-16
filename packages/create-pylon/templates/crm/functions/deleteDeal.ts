@@ -20,10 +20,12 @@ export default mutation<{ dealId: string }, { ok: true; activities: number }>({
 
     let activities = 0;
     for (;;) {
+      // Deleted rows stop matching, so each read returns the next batch. The
+      // server can return fewer rows than $limit, so only an empty read ends.
       const rows = await ctx.db.query("Activity", { dealId: args.dealId, $limit: BATCH });
+      if (rows.length === 0) break;
       for (const row of rows) await ctx.db.delete("Activity", String(row.id));
       activities += rows.length;
-      if (rows.length < BATCH) break;
     }
     await ctx.db.delete("Deal", args.dealId);
     return { ok: true, activities } as const;

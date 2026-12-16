@@ -28,15 +28,18 @@ export default mutation<
     const now = new Date();
     const year = now.getUTCFullYear();
     const numbers: string[] = [];
-    for (let offset = 0; ; offset += BATCH) {
+    // deleteDraft takes the same lock, so no row moves between pages. The
+    // server can return fewer rows than $limit, so only an empty page ends.
+    for (let offset = 0; ; ) {
       const rows = (await ctx.db.query("Invoice", {
         number: { $like: `INV-${year}-` },
         $order: { number: "asc" },
         $limit: BATCH,
         $offset: offset,
       })) as Array<{ number?: string }>;
+      if (rows.length === 0) break;
       for (const row of rows) numbers.push(String(row.number ?? ""));
-      if (rows.length < BATCH) break;
+      offset += rows.length;
     }
     const number = nextNumber(numbers, year);
 
