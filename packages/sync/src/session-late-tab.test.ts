@@ -85,3 +85,74 @@ test("a tab opened after the leader's session fetch failed still gets the new id
   await late.start();
   expect(await resolvedUser(late)).toBe("u3");
 });
+
+test("a session answer for a token that changed since is not applied", async () => {
+  env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab-4" });
+  await env.start();
+  const serve = globalThis.fetch;
+  let releaseA: () => void = () => {};
+  const heldA = new Promise<void>((r) => (releaseA = r));
+  let holdNext = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me") && holdNext) {
+      holdNext = false;
+      // Answer as the token was when the request went out, but late.
+      const answer = await serve(input, init);
+      await heldA;
+      return answer;
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+
+  // The app signs in as A and asks for the new session at once.
+  env.signIn({ userId: "ua" });
+  const refreshA = env.engine.notifySessionChanged();
+  await env.flush(50);
+  // A second sign-in while user A's answer is still in flight.
+  env.signIn({ userId: "ub" });
+  releaseA();
+  await refreshA;
+  await env.flush(100);
+  await env.engine.pull();
+  await env.flush(200);
+  expect(env.engine.resolvedSession().userId).toBe("ub");
+});
+
+test("a retried session fetch keeps the replica its pull already rebuilt", async () => {
+  env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab-5" });
+  await env.start();
+  const serve = globalThis.fetch;
+  let failures = 1;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me") && failures > 0) {
+      failures -= 1;
+      return new Response("", { status: 503 });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+
+  const token = env.signIn({ userId: "u5" });
+  env.server.insert("Todo", { id: "t1", title: "kept", ownerId: "u5" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(failures).toBe(0);
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+
+  // Every later pull fails, so a second reset would leave the replica empty.
+  let pullsAfter = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull")) {
+      pullsAfter += 1;
+      return new Response("", { status: 503 });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+
+  late = openTab(env, "late-tab-5");
+  await late.start();
+  expect(await resolvedUser(late)).toBe("u5");
+  await env.flush(100);
+  expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
+  expect(token).toBeTruthy();
+  expect(pullsAfter).toBe(0);
+});

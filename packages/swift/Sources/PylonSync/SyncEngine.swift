@@ -250,6 +250,12 @@ public actor SyncEngine {
     private var savedIdentityKnown = false
     private var lastSeenToken: String? = nil
     private var lastSeenTokenObserved = false
+    /// The token whose identity flip a pull already handled: it reset the
+    /// replica and cycled the socket. A session read for this token that
+    /// succeeds later (after a failed one) must not do both again. TS
+    /// `replicaResetForToken`.
+    private var replicaResetToken: String? = nil
+    private var replicaResetTokenKnown = false
     private var lastSeenTenant: String? = nil
     private var lastSeenTenantObserved = false
     private var resolvedSession = ResolvedSession()
@@ -664,6 +670,8 @@ public actor SyncEngine {
             // carries its owner, and push drops the ones of another user.
             identityPending = true
             await resetReplica(wipeMutations: false)
+            replicaResetToken = tokenNow
+            replicaResetTokenKnown = true
             // This pull already reset the replica and cycled the socket, so
             // the session refresh must not do either a second time.
             Task { await self.refreshResolvedSession(replicaAlreadyReset: true) }
@@ -2186,6 +2194,21 @@ public actor SyncEngine {
         do {
             let tokenUsed = await client.currentToken()
             let next = try await client.me()
+            // An answer for a token that changed since the request went out
+            // describes the previous sign-in. Applying it would mark the new
+            // token as seen with the old identity, so ask again.
+            if await client.currentToken() != tokenUsed {
+                return await refreshResolvedSession(replicaAlreadyReset: false)
+            }
+            // A pull already reset the replica for this token (its own
+            // session read may have failed), so this read must not reset it
+            // a second time.
+            let alreadyReset = replicaAlreadyReset
+                || (replicaResetTokenKnown && replicaResetToken == tokenUsed)
+            if replicaResetTokenKnown && replicaResetToken == tokenUsed {
+                replicaResetToken = nil
+                replicaResetTokenKnown = false
+            }
             let firstResolution = !lastSeenTenantObserved
             defer {
                 sessionToken = tokenUsed
@@ -2216,7 +2239,7 @@ public actor SyncEngine {
                     identityPending = false
                     identityRetryAttempts = 0
                 }
-                if !replicaAlreadyReset {
+                if !alreadyReset {
                     // Mark the current token as seen so the pull below does
                     // not detect the same flip and reset a second time.
                     lastSeenToken = await client.currentToken()
@@ -2260,7 +2283,7 @@ public actor SyncEngine {
                 identityRetryAttempts = 0
                 if !(await mutations.pending().isEmpty) { Task { await self.push() } }
             }
-            if tenantChanged && replicaAlreadyReset {
+            if tenantChanged && alreadyReset {
                 lastSeenTenant = tenantNow
                 lastSeenTenantObserved = true
                 if next != resolvedSession {

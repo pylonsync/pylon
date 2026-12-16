@@ -1,0 +1,115 @@
+import XCTest
+import PylonClient
+@testable import PylonSync
+
+/// A session read must describe the token that is current when it is
+/// applied, and a read retried after a failure must not reset a replica
+/// that a pull already rebuilt. Parity with the last two tests in
+/// `packages/sync/src/session-late-tab.test.ts`.
+final class SessionStaleTokenTests: XCTestCase {
+    typealias Server = SyncEngineParityP1Tests.Server
+
+    /// Changes what the transport does for the next requests.
+    final class Faults: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _meFailures = 0
+        private var _failPulls = false
+        private var _onMe: (@Sendable () async -> Void)?
+        func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+        var meFailures: Int {
+            get { locked { _meFailures } }
+            set { locked { _meFailures = newValue } }
+        }
+        var failPulls: Bool {
+            get { locked { _failPulls } }
+            set { locked { _failPulls = newValue } }
+        }
+        /// Runs once, after the next /api/auth/me answer is read and before
+        /// it is returned.
+        var onMe: (@Sendable () async -> Void)? {
+            get { locked { _onMe } }
+            set { locked { _onMe = newValue } }
+        }
+    }
+
+    private func makeEngine(_ server: Server, _ faults: Faults) async -> (SyncEngine, PylonClient) {
+        let mock = MockTransport()
+        mock.setHandler { [server, faults] req in
+            let path = req.url?.path ?? ""
+            if path == "/api/auth/me" {
+                if faults.meFailures > 0 {
+                    faults.meFailures -= 1
+                    return (503, Data())
+                }
+                let answer = try await server.handle(req)
+                if let hook = faults.onMe {
+                    faults.onMe = nil
+                    await hook()
+                }
+                return answer
+            }
+            if path == "/api/sync/pull" && faults.failPulls { return (503, Data()) }
+            return try await server.handle(req)
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: MemoryStorage(),
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
+        let engine = await SyncEngine(config: cfg, client: client, persistence: nil)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        return (engine, client)
+    }
+
+    func testASessionAnswerForATokenThatChangedSinceIsNotApplied() async throws {
+        let server = Server()
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // Sign in as A; while A's answer is in flight, sign in as B.
+        await server.setMe(userId: "ua", tenantId: nil)
+        await client.setSession(token: "tokA")
+        faults.onMe = { [server, client] in
+            await server.setMe(userId: "ub", tenantId: nil)
+            await client.setSession(token: "tokB")
+        }
+        await engine.refreshResolvedSession()
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertEqual(user, "ub")
+    }
+
+    func testARetriedSessionReadKeepsTheReplicaItsPullRebuilt() async throws {
+        let server = Server()
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // A new sign-in: the pull sees the token change and rebuilds the
+        // replica, but its session read fails.
+        await server.setMe(userId: "u2", tenantId: nil)
+        await server.seed(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+                                      data: ["title": .string("kept")], timestamp: ""))
+        faults.meFailures = 1
+        await client.setSession(token: "tok2")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(faults.meFailures, 0)
+        var row = await engine.store.get("Note", id: "n1")
+        XCTAssertNotNil(row)
+
+        // The read is retried. Every pull now fails, so a second reset
+        // would leave the replica empty.
+        faults.failPulls = true
+        await engine.refreshResolvedSession()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertEqual(user, "u2")
+        row = await engine.store.get("Note", id: "n1")
+        XCTAssertNotNil(row, "the retried read must not reset the replica again")
+    }
+}

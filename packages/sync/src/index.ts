@@ -695,6 +695,11 @@ export class SyncEngine {
    *  joiner whose orchestrator never fires onPromote (because it was
    *  never leader) silently run as a leader. */
   private isMultiTabLeader = false;
+  /** The token whose identity flip a pull already handled: it reset the
+   *  replica and cycled the transport. A session for this token that
+   *  arrives later (a retry after a failed /api/auth/me) must not do both
+   *  again. Cleared when that session is committed. */
+  private replicaResetForToken: string | null | undefined = undefined;
   /** One-shot guard for the cross-app keyspace-collision warning. */
   private warnedForeignToken = false;
 
@@ -3448,6 +3453,7 @@ export class SyncEngine {
       // each carries its owner, and push drops the ones that belong to
       // someone else.
       await this.resetReplicaInner({ wipeMutations: false });
+      this.replicaResetForToken = this.currentToken();
       // Token flipped → the cached tenant is for the previous user. Pull
       // the fresh session in parallel with the cursor catch-up below.
       // This pull already reset the replica and cycled the transport,
@@ -4663,6 +4669,16 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
+      // An answer for a token that has changed since the request went out
+      // describes the previous sign-in. Committing it would mark the new
+      // token as seen with the old identity, so drop it and ask again.
+      if (opts.token !== undefined && opts.token !== this.currentToken()) {
+        if (this.isMultiTabLeader) this.refreshSessionIfStale().catch(() => {});
+        return;
+      }
+      const replicaAlreadyReset =
+        opts.replicaAlreadyReset ||
+        (opts.token !== undefined && opts.token === this.replicaResetForToken);
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -4689,7 +4705,10 @@ export class SyncEngine {
         // that were waiting for it (their owner may be this user).
         if (this.isMultiTabLeader) {
           const wasPending = this.identityPending || firstResolution;
-          if (opts.token !== undefined) this.sessionToken = opts.token;
+          if (opts.token !== undefined) {
+            this.sessionToken = opts.token;
+            if (opts.token === this.replicaResetForToken) this.replicaResetForToken = undefined;
+          }
           // Writes made before any session resolved belong to this one.
           if (firstResolution) this.mutations.stampPendingOwner(next.userId);
           this.identityPending = false;
@@ -4733,7 +4752,7 @@ export class SyncEngine {
       if (userFlipped && this.isMultiTabLeader) {
         // Owned writes wait until the new identity is committed below.
         this.identityPending = true;
-        if (!opts.replicaAlreadyReset) {
+        if (!replicaAlreadyReset) {
           // Mark the current token as seen so the pull below does not
           // detect the same flip and reset a second time.
           this.session.observeToken(this.currentToken());
@@ -4746,7 +4765,7 @@ export class SyncEngine {
         }
       } else if (userFlipped) {
         // Follower: the leader's reset already wiped this tab.
-      } else if (verdict.tenantChanged && !opts.replicaAlreadyReset) {
+      } else if (verdict.tenantChanged && !replicaAlreadyReset) {
         // `resetOnTenantFlip: false` — the app has declared its read
         // policies MEMBERSHIP-scoped, so the replica is already valid
         // for every org the user belongs to and the wipe would be pure
