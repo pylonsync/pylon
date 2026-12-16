@@ -58,7 +58,8 @@ export default mutation<Args, { ok: boolean; id: string }>({
     };
 
     if (args.id) {
-      const existing = (await ctx.db.get("Client", args.id)) as ClientRow | null;
+      // The owner check above is the gate. The policy denies client reads.
+      const existing = (await ctx.db.unsafe.get("Client", args.id)) as ClientRow | null;
       if (!existing) throw ctx.error("NOT_FOUND", "Client not found.");
       await ctx.db.unsafe.update("Client", args.id, patch);
       return { ok: true, id: args.id };

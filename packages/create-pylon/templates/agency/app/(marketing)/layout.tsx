@@ -1,4 +1,4 @@
-import React from "react";
+import { type ReactNode } from "react";
 import { Link, type PageAuth } from "@pylonsync/react";
 import { siteConfig } from "@/lib/site.config";
 import { WRAP } from "@/components/marketing";
@@ -12,11 +12,11 @@ import { WRAP } from "@/components/marketing";
 // shows "Dashboard" once the owner is signed in and "Sign in" otherwise —
 // no flash, no client fetch.
 interface LayoutProps {
-  children: React.ReactNode;
+  children: ReactNode;
   auth: PageAuth;
 }
 
-const NAV_LINK = "text-[14px] text-zinc-700 transition-colors hover:text-ink";
+const NAV_LINK = "text-[14px] text-foreground/80 transition-colors hover:text-ink";
 
 export default function MarketingLayout({ children, auth }: LayoutProps) {
   // A guest session (minted by <EnsureGuest> for the live counter) has a
@@ -67,37 +67,37 @@ export default function MarketingLayout({ children, auth }: LayoutProps) {
 function SiteFooter() {
   const { brand } = siteConfig;
   return (
-    <footer className="border-t border-zinc-200 bg-white text-ink">
+    <footer className="border-t border-border bg-white text-ink">
       <div className={`${WRAP} py-12`}>
         <div className="grid gap-8 sm:grid-cols-[1fr_auto]">
           <div className="max-w-sm">
             <Link href="/" className="font-display text-[1.5rem] leading-none">
               {brand.name}
             </Link>
-            <p className="mt-3 text-[14px] leading-relaxed text-zinc-600">{brand.footerBlurb}</p>
+            <p className="mt-3 text-[14px] leading-relaxed text-muted-foreground">{brand.footerBlurb}</p>
           </div>
           <ul className="flex flex-col gap-2 text-[14px] sm:text-right">
             <li>
-              <a href={`mailto:${brand.email}`} className="text-zinc-700 transition-colors hover:text-ink">
+              <a href={`mailto:${brand.email}`} className="text-foreground/80 transition-colors hover:text-ink">
                 {brand.email}
               </a>
             </li>
             {brand.socials.map((s) => (
               <li key={s.label}>
-                <a href={s.href} className="text-zinc-700 transition-colors hover:text-ink">
+                <a href={s.href} className="text-foreground/80 transition-colors hover:text-ink">
                   {s.label}
                 </a>
               </li>
             ))}
           </ul>
         </div>
-        <div className="mt-10 flex flex-col gap-2 border-t border-zinc-200 pt-6 text-[13px] text-zinc-500 sm:flex-row sm:justify-between">
+        <div className="mt-10 flex flex-col gap-2 border-t border-border pt-6 text-[13px] text-muted-foreground sm:flex-row sm:justify-between">
           <span>
             © {new Date().getFullYear()} {brand.copyrightName}
           </span>
           <span>
             Built with{" "}
-            <a href="https://pylonsync.com" className="text-zinc-700 hover:text-ink">
+            <a href="https://pylonsync.com" className="text-foreground/80 hover:text-ink">
               Pylon
             </a>
           </span>

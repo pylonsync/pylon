@@ -57,7 +57,11 @@ export default mutation<Args, { ok: boolean; id: string }>({
       throw ctx.error("INVALID_ARGS", "An invoice number is required.");
     }
 
-    const client = (await ctx.db.get("Client", args.clientId)) as ClientRow | null;
+    // deleteClient takes the same lock, so the client cannot go away before
+    // the invoice is written.
+    await ctx.db.advisoryLock(`client:${args.clientId}`);
+    // The owner check above is the gate. The policy denies client reads.
+    const client = (await ctx.db.unsafe.get("Client", args.clientId)) as ClientRow | null;
     if (!client) throw ctx.error("INVALID_ARGS", "Pick a client for this invoice.");
 
     let projectId: string | null = null;
@@ -98,7 +102,7 @@ export default mutation<Args, { ok: boolean; id: string }>({
     };
 
     if (args.id) {
-      const existing = await ctx.db.get("Invoice", args.id);
+      const existing = await ctx.db.unsafe.get("Invoice", args.id);
       if (!existing) throw ctx.error("NOT_FOUND", "Invoice not found.");
       await ctx.db.unsafe.update("Invoice", args.id, patch);
       return { ok: true, id: args.id };

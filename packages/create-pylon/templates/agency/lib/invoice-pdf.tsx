@@ -1,4 +1,3 @@
-import React from "react";
 import { Document, Page, View, Text, StyleSheet, pdf } from "@react-pdf/renderer";
 import { money, type InvoiceLineItem } from "./agency";
 

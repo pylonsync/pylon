@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import { useEffect } from "react";
 import { callFn } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 
@@ -20,7 +20,8 @@ export function SeedProjects() {
 
 function Seed() {
   useEffect(() => {
-    void callFn("seedProjects", {});
+    // A visitor has no toast here, so a failure goes to the console.
+    callFn("seedProjects", {}).catch((error) => console.error("The demo projects did not load.", error));
   }, []);
   return null;
 }

@@ -45,9 +45,19 @@ travel over entity sync.
 
 ## The owner dashboard
 
-`/dashboard` is the pipeline: every lead (with its details), Book / Decline /
-Release actions, and a live availability editor (set the booking window + open
-slots). It updates live as leads land.
+The back office has a sidebar with four pages:
+
+- `/dashboard`: the pipeline. Every lead with its details, tabs by status, Book,
+  and a menu to decline a lead or release a booked slot. Edit availability (the
+  booking window and the open slots) from the Open slots card.
+- `/dashboard/work`: the portfolio. Feature or publish a project from its row,
+  and edit or add a case study in a side sheet.
+- `/dashboard/clients`: contacts, with tabs by status and an edit dialog.
+- `/dashboard/invoices`: invoices with paid and outstanding totals. View an
+  invoice, download it as a PDF, set its status from the row menu, and edit the
+  lines in a side sheet.
+
+Deletes ask for confirmation first.
 
 Set `PYLON_OWNER_EMAIL` in `.env` (see `.env.example`) to the email you'll sign
 in with, then create that account at `/login`.
@@ -101,8 +111,14 @@ functions/submitInquiry.ts    public mutation: write a lead (PII), no slot chang
 functions/inquiriesForOwner.ts  owner-only query: leads + PII
 functions/{book,decline}Inquiry.ts, setCapacity.ts  owner-only mutations
 app/(marketing)/page.tsx      the studio site (server-rendered)
-app/(marketing)/contact-form.tsx          client island: live slots pill + inquiry form
-app/dashboard/                owner dashboard (auth-gated, live)
+app/(marketing)/contact-form.tsx  client island: live slots line + inquiry form
+app/dashboard/studio-app.tsx  back office shell: owner check, sidebar, toasts
+app/dashboard/*-panel.tsx     one container per page: data and actions
+app/dashboard/*/page.tsx      the routes (signed-in check on the server)
+components/studio/            back office UI: tables, sheets, dialogs, tabs
+components/contact-form.tsx   the public inquiry form
+components/ui/                the shadcn kit on ui-sdk (do not edit)
+lib/studio.ts                 status names, invoice totals, line-item drafts
 ```
 
 ## Deploy

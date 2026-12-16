@@ -12,7 +12,9 @@ import { siteConfig } from "../lib/site.config";
 export default mutation<Record<string, never>, { seeded: boolean }>({
   auth: "public",
   async handler(ctx) {
-    await ctx.db.advisoryLock("agency_seed_capacity");
+    // setCapacity also creates the row when it is missing, and takes this
+    // lock, so only one Capacity row exists.
+    await ctx.db.advisoryLock("agency_capacity");
     const existing = await ctx.db.unsafe.list("Capacity");
     if (existing.length > 0) return { seeded: false };
 
