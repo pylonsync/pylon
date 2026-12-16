@@ -1794,12 +1794,16 @@ export class SyncEngine {
       },
       onSyncStatusRequested: () => {
         if (!this.isMultiTabLeader) return;
+        if (this._synced) this.broadcastToTabs({ type: "synced" });
         // A tab that opens after startup drops its own /api/auth/me
-        // answer and waits for the leader's session, so send it.
-        if (this.session.hasObserved()) {
+        // answer and waits for the leader's session, so send it. Send it
+        // only when it is known for the current token: after a sign-in or
+        // sign-out the cached session belongs to the previous token, and
+        // the leader broadcasts the new one when its next pull sees the
+        // token change.
+        if (this.session.hasObserved() && this.sessionToken === this.currentToken()) {
           this.broadcastToTabs({ type: "session", resolved: this.resolvedSession() });
         }
-        if (this._synced) this.broadcastToTabs({ type: "synced" });
       },
       onSessionReceived: (resolved: ResolvedSession) => {
         // Funnel through the shared session chain so concurrent triggers

@@ -19,25 +19,44 @@ afterEach(async () => {
   }
 });
 
+function openTab(env: TestEnv, appName: string): SyncEngine {
+  return new SyncEngine({
+    baseUrl: "http://test.invalid",
+    appName,
+    persist: false,
+    storage: (env.engine as unknown as { storage: never }).storage,
+    transport: "poll",
+    multiTab: true,
+  });
+}
+
+async function resolvedUser(engine: SyncEngine): Promise<string | null | undefined> {
+  const deadline = Date.now() + 3000;
+  while (!engine.sessionResolved() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return engine.sessionResolved() ? engine.resolvedSession().userId : undefined;
+}
+
 test("a tab opened after the leader started gets the resolved session", async () => {
   env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab" });
   env.signIn({ userId: "u1" });
   await env.start();
   expect(env.engine.sessionResolved()).toBe(true);
 
-  late = new SyncEngine({
-    baseUrl: "http://test.invalid",
-    appName: "late-tab",
-    persist: false,
-    storage: (env.engine as unknown as { storage: never }).storage,
-    transport: "poll",
-    multiTab: true,
-  });
+  late = openTab(env, "late-tab");
   await late.start();
-  const deadline = Date.now() + 3000;
-  while (!late.sessionResolved() && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  expect(late.sessionResolved()).toBe(true);
-  expect(late.resolvedSession().userId).toBe("u1");
+  expect(await resolvedUser(late)).toBe("u1");
+});
+
+test("a tab opened right after a sign-in gets the new identity, not the cached one", async () => {
+  env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab-2" });
+  await env.start();
+  expect(env.engine.resolvedSession().userId).toBeNull();
+  // The token changes in storage; the leader has not refreshed yet.
+  env.signIn({ userId: "u2" });
+
+  late = openTab(env, "late-tab-2");
+  await late.start();
+  expect(await resolvedUser(late)).toBe("u2");
 });
