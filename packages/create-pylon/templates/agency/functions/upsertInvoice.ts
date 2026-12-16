@@ -1,6 +1,7 @@
 import { mutation, v } from "@pylonsync/functions";
+import { withoutNulls } from "../lib/args";
 import { emailMatchesOwner } from "../lib/owner";
-import { lineItemsTotal, type ClientRow, type InvoiceLineItem, type ProjectRow } from "../lib/agency";
+import { INVOICE_NUMBER_MAX, lineItemsTotal, type ClientRow, type InvoiceLineItem, type ProjectRow } from "../lib/agency";
 
 // upsertInvoice — owner-only. Create a bill or edit one (pass `id`). An edit
 // changes only the fields it sends. An empty projectId removes the project. The client
@@ -12,7 +13,9 @@ import { lineItemsTotal, type ClientRow, type InvoiceLineItem, type ProjectRow }
 // `lineItems` is the source of truth for the amount: when present we store it
 // (JSON) and compute `amountCents = Σ quantity × unitCents` server-side, so the
 // total can never disagree with the breakdown the client sent. When omitted we
-// fall back to the explicit `amountCents` (a one-line bill). Amounts are cents.
+// fall back to the explicit `amountCents` (a one-line bill), and an edit that
+// sends only `amountCents` removes the stored lines, so the preview and the PDF
+// show the new amount. Amounts are cents.
 type Args = {
   id?: string;
   number?: string;
@@ -48,13 +51,14 @@ export default mutation<Args, { ok: boolean; id: string }>({
     dueAt: v.optional(v.string()),
     notes: v.optional(v.string()),
   },
-  async handler(ctx, args) {
+  async handler(ctx, sent) {
+    const args = withoutNulls(sent);
     const me = await ctx.db.get("User", ctx.auth.userId);
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can manage invoices.");
     }
     const number = args.number?.trim();
-    if ((number === undefined && !args.id) || (number !== undefined && (number.length < 1 || number.length > 40))) {
+    if ((number === undefined && !args.id) || (number !== undefined && (number.length < 1 || number.length > INVOICE_NUMBER_MAX))) {
       throw ctx.error("INVALID_ARGS", "An invoice number is required.");
     }
     if (!args.id && !args.clientId) throw ctx.error("INVALID_ARGS", "Pick a client for this invoice.");
@@ -99,6 +103,7 @@ export default mutation<Args, { ok: boolean; id: string }>({
         items.length > 0 ? lineItemsTotal(items) : Math.max(0, Math.trunc(args.amountCents ?? 0));
     } else if (args.amountCents !== undefined) {
       patch.amountCents = Math.max(0, Math.trunc(args.amountCents));
+      patch.lineItems = null;
     }
 
     if (args.status !== undefined) patch.status = args.status.trim();

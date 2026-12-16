@@ -141,5 +141,8 @@ describe("studio helpers", () => {
   test("the next invoice number keeps every digit", () => {
     expect(nextInvoiceNumber([{ number: "INV-20261216000000000" }])).toBe("INV-20261216000000001");
     expect(nextInvoiceNumber([{ number: "INV-009" }])).toBe("INV-010");
+    // The number after 36 nines is too long to save, so the lowest free number is next.
+    const longest = `INV-${"9".repeat(36)}`;
+    expect(nextInvoiceNumber([{ number: longest }, { number: "INV-001" }])).toBe("INV-002");
   });
 });

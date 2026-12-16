@@ -59,8 +59,8 @@ export function ClientsPanel() {
           notes: fields.notes?.trim(),
         }),
       load,
+      editing ? "Client saved" : "Client added",
     );
-    toast(editing ? "Client saved" : "Client added");
   }
 
   async function remove(client: ClientRow) {

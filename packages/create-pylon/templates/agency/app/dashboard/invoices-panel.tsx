@@ -77,8 +77,12 @@ export function InvoicesPanel() {
   async function setStatus(invoice: InvoiceRow, status: string) {
     setBusyId(invoice.id);
     try {
-      await saveThenRefresh("The status did not change", () => callFn("setInvoiceStatus", { id: invoice.id, status }), load);
-      toast(`${invoice.number} is ${INVOICE_STATUS[status as keyof typeof INVOICE_STATUS]?.label.toLowerCase() ?? status}`);
+      await saveThenRefresh(
+        "The status did not change",
+        () => callFn("setInvoiceStatus", { id: invoice.id, status }),
+        load,
+        `${invoice.number} is ${INVOICE_STATUS[status as keyof typeof INVOICE_STATUS]?.label.toLowerCase() ?? status}`,
+      );
     } finally {
       setBusyId(null);
     }
@@ -103,13 +107,17 @@ export function InvoicesPanel() {
           notes: fields.notes?.trim(),
         }),
       load,
+      editing ? `${draft.number.trim()} is saved` : `${draft.number.trim()} is added`,
     );
-    toast(editing ? `${draft.number.trim()} is saved` : `${draft.number.trim()} is added`);
   }
 
   async function remove(invoice: InvoiceRow) {
-    await saveThenRefresh("The invoice was not deleted", () => callFn("deleteInvoice", { id: invoice.id }), load);
-    toast(`${invoice.number} is deleted`);
+    await saveThenRefresh(
+      "The invoice was not deleted",
+      () => callFn("deleteInvoice", { id: invoice.id }),
+      load,
+      `${invoice.number} is deleted`,
+    );
   }
 
   if (!invoices) return <PanelSkeleton />;

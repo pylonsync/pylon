@@ -1,7 +1,7 @@
 // The back-office rules: status names, invoice totals, and the line-item
 // drafts the invoice form edits. Pure, so tests run without a server.
 
-import { parseLineItems, type ClientRow, type InvoiceLineItem, type InvoiceRow, type ProjectRow } from "./agency";
+import { INVOICE_NUMBER_MAX, parseLineItems, type ClientRow, type InvoiceLineItem, type InvoiceRow, type ProjectRow } from "./agency";
 
 export interface Option<T extends string = string> {
   value: T;
@@ -63,15 +63,30 @@ export function invoiceTotals(invoices: InvoiceRow[]): { paid: number; outstandi
   return { paid, outstanding };
 }
 
-/** The next free number in the INV-001 sequence. */
+// The "INV-" prefix and these digits fill INVOICE_NUMBER_MAX characters.
+const SEQUENCE_END = 10n ** BigInt(INVOICE_NUMBER_MAX - "INV-".length);
+
+/**
+ * The next free number in the INV-001 sequence. When the number after the
+ * highest one is too long to save, it is the lowest free number instead.
+ */
 export function nextInvoiceNumber(invoices: Pick<InvoiceRow, "number">[]): string {
   // BigInt keeps every digit of a long number such as INV-20261216000000000.
+  const taken = new Set<bigint>();
   let max = BigInt(invoices.length);
   for (const { number } of invoices) {
     const match = /^INV-(\d+)$/.exec(number.trim());
-    if (match && BigInt(match[1]) > max) max = BigInt(match[1]);
+    if (!match) continue;
+    const value = BigInt(match[1]);
+    taken.add(value);
+    if (value > max) max = value;
   }
-  return `INV-${String(max + 1n).padStart(3, "0")}`;
+  let next = max + 1n;
+  if (next >= SEQUENCE_END) {
+    next = 1n;
+    while (taken.has(next)) next += 1n;
+  }
+  return `INV-${String(next).padStart(3, "0")}`;
 }
 
 /** The message after the owner features a project or removes it from the homepage. */

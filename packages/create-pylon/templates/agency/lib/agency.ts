@@ -74,6 +74,9 @@ export interface InvoiceLineItem {
 // A bill tied to a client, + optional project (owner-only — money + PII).
 // `amountCents` is the integer-cents total; `lineItems` is the JSON-encoded
 // breakdown (parse with `parseLineItems`).
+/** The longest invoice number upsertInvoice accepts. */
+export const INVOICE_NUMBER_MAX = 40;
+
 export interface InvoiceRow {
   id: string;
   number: string;
