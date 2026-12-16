@@ -139,7 +139,12 @@ export function CreatePostDialog({
                 <img
                   src={preview}
                   alt="The photo to share"
-                  className={cn("max-h-[50vh] w-full object-cover", shape === "portrait" ? "aspect-[4/5]" : "aspect-square")}
+                  className={cn(
+                    "w-full object-cover",
+                    // The width cap keeps the preview at most 50vh high and
+                    // keeps the crop the same as the published photo.
+                    shape === "portrait" ? "aspect-[4/5] max-w-[40vh]" : "aspect-square max-w-[50vh]",
+                  )}
                 />
               ) : null}
             </div>

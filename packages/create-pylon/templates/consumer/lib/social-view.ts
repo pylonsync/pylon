@@ -116,6 +116,9 @@ export function gridTiles(social: Social, posts: Post[]): GridTile[] {
   }));
 }
 
+/** A post or a comment that the person asked to delete. */
+export type DeleteTarget = { kind: "post" | "comment"; id: string };
+
 /** What a screen does with a post. The app's data layer supplies them. */
 export interface PostHandlers {
   onToggleLike: (postId: string) => void;
@@ -123,8 +126,8 @@ export interface PostHandlers {
   onLike: (postId: string) => void;
   onToggleSave: (postId: string) => void;
   onCopyLink: (postId: string) => void;
-  onDelete: (postId: string) => Promise<void>;
+  /** Opens the delete confirmation for a post or a comment. */
+  onRequestDelete: (target: DeleteTarget) => void;
   onComment: (postId: string, text: string) => Promise<void>;
-  onDeleteComment: (commentId: string) => Promise<void>;
   onToggleFollow: (userId: string) => void;
 }

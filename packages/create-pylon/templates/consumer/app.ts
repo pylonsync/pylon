@@ -119,8 +119,10 @@ const Save = entity(
 //
 // Profile, Post, and Comment writes go through functions (ensureProfile,
 // updateProfile, createPost, deletePost, addComment) so usernames, captions,
-// and image URLs are checked on the server. Likes, follows, and saves are plain
-// inserts and deletes from the client.
+// and image URLs are checked on the server. Likes and saves are inserted by
+// likePost and savePost, which check under the post's lock that the post
+// exists. The client deletes its own likes and saves, and inserts and deletes
+// its own follows.
 const profilePolicy = policy({
   name: "profile_public",
   entity: "Profile",
@@ -144,7 +146,8 @@ const likePolicy = policy({
   name: "like_public",
   entity: "Like",
   allowRead: "true",
-  allowInsert: "auth.userId != null && data.userId == auth.userId",
+  // likePost inserts likes.
+  allowInsert: "false",
   allowUpdate: "false",
   allowDelete: "auth.userId == data.userId",
 });
@@ -171,7 +174,8 @@ const savePolicy = policy({
   name: "save_private",
   entity: "Save",
   allowRead: "auth.userId == data.userId",
-  allowInsert: "auth.userId != null && data.userId == auth.userId",
+  // savePost inserts saves.
+  allowInsert: "false",
   allowUpdate: "false",
   allowDelete: "auth.userId == data.userId",
 });

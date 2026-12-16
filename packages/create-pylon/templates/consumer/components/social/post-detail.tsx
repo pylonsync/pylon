@@ -66,7 +66,7 @@ export function PostDetail({
               postId={post.id}
               mine={view.mine}
               onCopyLink={() => handlers.onCopyLink(post.id)}
-              onDelete={() => handlers.onDelete(post.id)}
+              onRequestDelete={() => handlers.onRequestDelete({ kind: "post", id: post.id })}
             />
           </div>
         </header>
@@ -78,7 +78,11 @@ export function PostDetail({
             />
           ) : null}
           {view.comments.map((c) => (
-            <CommentRow key={c.id} comment={c} onDelete={() => handlers.onDeleteComment(c.id)} />
+            <CommentRow
+              key={c.id}
+              comment={c}
+              onRequestDelete={() => handlers.onRequestDelete({ kind: "comment", id: c.id })}
+            />
           ))}
           {!post.caption && view.comments.length === 0 ? (
             <li className="m-auto">

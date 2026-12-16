@@ -7,10 +7,11 @@ import { Toaster, toast } from "@/components/ui/toast";
 import { AppSidebar } from "@/components/social/app-sidebar";
 import { CreatePostDialog, type NewPost } from "@/components/social/create-post-dialog";
 import { MobileBars } from "@/components/social/mobile-bars";
+import { PostDialogsProvider } from "@/components/social/post-dialogs";
 import type { Profile } from "@/lib/social";
 import { SITE } from "@/lib/site";
 import { SocialGate } from "./session";
-import { uploadPublicPhoto, useSocial } from "./social-data";
+import { uploadPublicPhoto, useDeleteTarget, useSocial } from "./social-data";
 import { reportFailure } from "@/lib/report-failure";
 
 const WIDE = "(min-width: 1280px)";
@@ -24,6 +25,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const wide = useMediaQuery(WIDE);
   const [creating, setCreating] = useState(false);
+  const deleteTarget = useDeleteTarget();
 
   function share(post: NewPost) {
     return reportFailure("The post was not shared", async () => {
@@ -43,11 +45,13 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <SidebarProvider open={wide} onOpenChange={() => {}}>
-      <SocialGate fallback={nav(null)}>
-        <LiveNav render={(profile) => nav(profile, () => setCreating(true))} />
-        <CreatePostDialog open={creating} onOpenChange={setCreating} onShare={share} />
-      </SocialGate>
-      <SidebarInset className="min-w-0 pt-12 pb-14 md:pt-0 md:pb-0">{children}</SidebarInset>
+      <PostDialogsProvider onDelete={deleteTarget}>
+        <SocialGate fallback={nav(null)}>
+          <LiveNav render={(profile) => nav(profile, () => setCreating(true))} />
+          <CreatePostDialog open={creating} onOpenChange={setCreating} onShare={share} />
+        </SocialGate>
+        <SidebarInset className="min-w-0 pt-12 pb-14 md:pt-0 md:pb-0">{children}</SidebarInset>
+      </PostDialogsProvider>
       <Toaster />
     </SidebarProvider>
   );

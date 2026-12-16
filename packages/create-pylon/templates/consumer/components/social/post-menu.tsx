@@ -1,6 +1,5 @@
 "use client";
 
-import { useState } from "react";
 import { Link } from "@pylonsync/react";
 import { ExternalLink, Link2, MoreHorizontal, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,21 +10,20 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ConfirmDialog } from "./confirm-dialog";
 
 /** The "…" menu on a post: open it, copy its link, and delete it when it is yours. */
 export function PostMenu({
   postId,
   mine,
   onCopyLink,
-  onDelete,
+  onRequestDelete,
 }: {
   postId: string;
   mine: boolean;
   onCopyLink: () => void;
-  onDelete: () => Promise<void>;
+  /** Opens the delete confirmation. */
+  onRequestDelete: () => void;
 }) {
-  const [confirming, setConfirming] = useState(false);
   return (
     <>
       <DropdownMenu>
@@ -44,7 +42,7 @@ export function PostMenu({
           {mine ? (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onSelect={() => setConfirming(true)}>
+              <DropdownMenuItem variant="destructive" onSelect={onRequestDelete}>
                 <Trash2 />
                 Delete
               </DropdownMenuItem>
@@ -52,15 +50,6 @@ export function PostMenu({
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
-      {mine ? (
-        <ConfirmDialog
-          open={confirming}
-          onOpenChange={setConfirming}
-          title="Delete this post?"
-          description="The photo, its likes, and its comments go away for everyone."
-          onConfirm={onDelete}
-        />
-      ) : null}
     </>
   );
 }

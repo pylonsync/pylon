@@ -35,7 +35,7 @@ export function PostCard({ view, handlers }: { view: PostView; handlers: PostHan
             postId={post.id}
             mine={view.mine}
             onCopyLink={() => handlers.onCopyLink(post.id)}
-            onDelete={() => handlers.onDelete(post.id)}
+            onRequestDelete={() => handlers.onRequestDelete({ kind: "post", id: post.id })}
           />
         </div>
       </header>

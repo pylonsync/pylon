@@ -6,7 +6,8 @@ import { useAuth } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
 import type { Comment, Follow, Like, Post, Profile, Save } from "@/lib/social";
-import { indexSocial, type PostHandlers, type Social } from "@/lib/social-view";
+import { indexSocial, type DeleteTarget, type PostHandlers, type Social } from "@/lib/social-view";
+import { copyText, usePostDialogs } from "@/components/social/post-dialogs";
 
 /**
  * Everything the screens read, joined once. Each `db.useQuery` is live, so a
@@ -42,21 +43,23 @@ export function useSocial(): Social {
 }
 
 /**
- * The writes behind every post control. Likes, saves, and follows write rows
- * directly (the policies in app.ts check the ids); comments go through
- * `addComment`, which checks the length on the server.
+ * The writes behind every post control. Likes and saves are inserted by
+ * `likePost` and `savePost`, which check under the post's lock that the post
+ * exists. Comments go through `addComment`, which also checks the length.
+ * Unlikes, unsaves, and follows write rows directly (the policies in app.ts
+ * check the ids).
  */
 export function usePostHandlers(social: Social): PostHandlers {
-  const router = useRouter();
+  const dialogs = usePostDialogs();
   return {
     onToggleLike(postId) {
       const mine = social.myLikes.get(postId);
       if (mine) background("The like did not change", () => db.delete("Like", mine.id));
-      else if (social.me) background("The like did not save", () => db.insert("Like", { postId, userId: social.me }));
+      else if (social.me) background("The like did not save", () => callFn("likePost", { postId }));
     },
     onLike(postId) {
       if (social.me && !social.myLikes.has(postId)) {
-        background("The like did not save", () => db.insert("Like", { postId, userId: social.me }));
+        background("The like did not save", () => callFn("likePost", { postId }));
       }
     },
     onToggleSave(postId) {
@@ -68,34 +71,19 @@ export function usePostHandlers(social: Social): PostHandlers {
         });
       } else if (social.me) {
         background("The post did not save", async () => {
-          await db.insert("Save", { postId, userId: social.me });
+          await callFn("savePost", { postId });
           toast("Saved", { description: "Your profile shows your saved posts." });
         });
       }
     },
     onCopyLink(postId) {
       const url = `${window.location.origin}/p/${postId}`;
-      navigator.clipboard
-        .writeText(url)
-        .then(() => toast("Link copied"))
-        .catch(() => toast("Copy this link", { description: url }));
+      void copyText(url).then((copied) => (copied ? toast("Link copied") : dialogs.showLink(url)));
     },
-    onDelete(postId) {
-      return reportFailure("The post was not deleted", async () => {
-        await callFn("deletePost", { postId });
-        toast("Post deleted");
-        if (window.location.pathname.startsWith("/p/")) router.push("/");
-      });
-    },
+    onRequestDelete: dialogs.requestDelete,
     onComment(postId, text) {
       return reportFailure("The comment did not post", async () => {
         await callFn("addComment", { postId, text });
-      });
-    },
-    onDeleteComment(commentId) {
-      return reportFailure("The comment was not deleted", async () => {
-        await db.delete("Comment", commentId);
-        toast("Comment deleted");
       });
     },
     onToggleFollow(userId) {
@@ -105,6 +93,22 @@ export function usePostHandlers(social: Social): PostHandlers {
       else background("The follow did not save", () => db.insert("Follow", { followingId: userId, followerId: social.me }));
     },
   };
+}
+
+/** Deletes what the delete confirmation opened for. Rejects after a toast. */
+export function useDeleteTarget(): (target: DeleteTarget) => Promise<void> {
+  const router = useRouter();
+  return (target) =>
+    target.kind === "post"
+      ? reportFailure("The post was not deleted", async () => {
+          await callFn("deletePost", { postId: target.id });
+          toast("Post deleted");
+          if (window.location.pathname === `/p/${target.id}`) router.push("/");
+        })
+      : reportFailure("The comment was not deleted", async () => {
+          await db.delete("Comment", target.id);
+          toast("Comment deleted");
+        });
 }
 
 /** Upload a photo as public, so every visitor can load it. Returns its URL. */

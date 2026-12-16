@@ -37,9 +37,8 @@ function handlers(): PostHandlers {
     onLike: mock(() => {}),
     onToggleSave: mock(() => {}),
     onCopyLink: mock(() => {}),
-    onDelete: mock(async () => {}),
+    onRequestDelete: mock(() => {}),
     onComment: mock(async () => {}),
-    onDeleteComment: mock(async () => {}),
     onToggleFollow: mock(() => {}),
   };
 }
