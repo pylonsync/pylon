@@ -129,12 +129,20 @@ namespace Pylon
 
         /// <summary>
         /// Create an account with a password. Registering signs in.
-        /// On an app that limits sign-up (<c>auth({ signup })</c>), the first
-        /// call emails a code, creates no account, and throws a
+        /// On an app that limits sign-up (<c>auth({ signup })</c>), this
+        /// emails a code, creates no account, and throws a
         /// <see cref="PylonException"/> with status 202 and code
-        /// <c>SIGNUP_CODE_SENT</c>. Call again with <paramref name="code"/>.
+        /// <c>SIGNUP_CODE_SENT</c>. Then call the overload that takes the code.
         /// </summary>
-        public async Task<SessionResponse> RegisterWithPasswordAsync(string email, string password, string? code = null, CancellationToken ct = default)
+        public Task<SessionResponse> RegisterWithPasswordAsync(string email, string password, CancellationToken ct = default) =>
+            RegisterWithPasswordAsync(email, password, null, ct);
+
+        /// <summary>
+        /// Create an account with a password and the code that a limited
+        /// sign-up emailed. With a null <paramref name="code"/> this is the
+        /// first step: see the overload without a code.
+        /// </summary>
+        public async Task<SessionResponse> RegisterWithPasswordAsync(string email, string password, string? code, CancellationToken ct = default)
         {
             var body = string.IsNullOrEmpty(code)
                 ? PylonValue.Object(("email", email), ("password", password))

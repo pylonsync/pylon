@@ -328,6 +328,7 @@ function PasswordPanel({
 		} catch (err) {
 			if (isSignupCodeSent(err)) {
 				setCodeSent(err.message);
+				setCode("");
 			} else {
 				setError(messageFromError(err));
 			}
@@ -355,6 +356,8 @@ function PasswordPanel({
 					setEmail(next);
 					if (codeSent) restartCodeStep();
 				}}
+				// A code that arrives after an edit would belong to the old address.
+				disabled={pending}
 				required
 				autoComplete="email"
 				placeholder="you@example.com"
@@ -381,10 +384,9 @@ function PasswordPanel({
 					<button
 						type="button"
 						disabled={pending}
-						onClick={() => {
-							restartCodeStep();
-							void submit(undefined);
-						}}
+						// The code step stays until the server sends a new code:
+						// a refused resend leaves the first code usable.
+						onClick={() => void submit(undefined)}
 						className="text-xs text-[var(--pylon-ink-3,#71717a)] hover:underline"
 					>
 						Send a new code
@@ -473,6 +475,7 @@ function Field({
 	autoComplete,
 	placeholder,
 	inputMode,
+	disabled,
 }: {
 	label: string;
 	value: string;
@@ -482,6 +485,7 @@ function Field({
 	autoComplete?: string;
 	placeholder?: string;
 	inputMode?: "text" | "numeric";
+	disabled?: boolean;
 }) {
 	return (
 		<label className="block space-y-1.5">
@@ -496,6 +500,7 @@ function Field({
 				autoComplete={autoComplete}
 				placeholder={placeholder}
 				inputMode={inputMode}
+				disabled={disabled}
 				className="w-full rounded-md border border-[var(--pylon-rule,#e5e7eb)] bg-[var(--pylon-paper,#ffffff)] px-3 py-2 text-sm text-[var(--pylon-ink,#0a0a0a)] placeholder:text-[var(--pylon-ink-3,#a1a1aa)] focus:border-[var(--pylon-ink,#0a0a0a)] focus:outline-none"
 			/>
 		</label>

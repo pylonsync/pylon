@@ -67,6 +67,9 @@ pub struct Hubs {
     pub on_gap: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// User ids checked per query in [`revoke_sessions_of_deleted_users`].
+const EXISTS_BATCH: usize = 200;
+
 /// Revoke the sessions of signed-in users who have no row in
 /// `user_entity`. Deleting a User row revokes its sessions when the delete
 /// event is delivered; this covers a delete whose event was never
@@ -80,22 +83,43 @@ pub fn revoke_sessions_of_deleted_users(
     sessions: &pylon_auth::SessionStore,
     user_entity: &str,
 ) -> usize {
+    let ids: Vec<String> = sessions
+        .signed_in_user_ids()
+        .into_iter()
+        .filter(|id| !pylon_auth::operator::is_operator_user_id(id))
+        .collect();
     let mut users = 0;
-    for user_id in sessions.signed_in_user_ids() {
-        if pylon_auth::operator::is_operator_user_id(&user_id) {
-            continue;
-        }
-        match runtime.get_by_id(user_entity, &user_id) {
-            Ok(None) => {
-                sessions.revoke_all_for_user(&user_id);
-                users += 1;
+    for batch in ids.chunks(EXISTS_BATCH) {
+        // One count per batch: in the usual case every user exists. Both
+        // calls return a read error as an error on both backends, and a
+        // failed read revokes nothing.
+        let all = serde_json::json!({ "id": { "$in": batch } });
+        match runtime.count_matching(user_entity, &all) {
+            Ok(n) if n as usize == batch.len() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: "pylon::auth",
+                    "[auth] could not check that {} users exist; kept their sessions: {}",
+                    batch.len(),
+                    e.message
+                );
+                continue;
             }
-            Ok(Some(_)) => {}
-            Err(e) => tracing::warn!(
-                target: "pylon::auth",
-                "[auth] could not check that user {user_id} exists; kept the sessions: {}",
-                e.message
-            ),
+        }
+        for user_id in batch {
+            match runtime.exists_matching(user_entity, &serde_json::json!({ "id": user_id })) {
+                Ok(false) => {
+                    sessions.revoke_all_for_user(user_id);
+                    users += 1;
+                }
+                Ok(true) => {}
+                Err(e) => tracing::warn!(
+                    target: "pylon::auth",
+                    "[auth] could not check that user {user_id} exists; kept the sessions: {}",
+                    e.message
+                ),
+            }
         }
     }
     if users > 0 {
@@ -1121,6 +1145,8 @@ mod tests {
         let kept = sessions.create(kept_id.clone());
         let gone = sessions.create("user_deleted_while_down".into());
         let guest = sessions.create_guest();
+        // A guest session saved before `is_guest` existed.
+        let legacy_guest = sessions.create("guest_legacy".into());
         let operator = sessions.create("op_studio".into());
 
         let revoked = revoke_sessions_of_deleted_users(&runtime, &sessions, "User");
@@ -1129,6 +1155,7 @@ mod tests {
         assert!(sessions.get(&gone.token).is_none());
         assert!(sessions.get(&kept.token).is_some());
         assert!(sessions.get(&guest.token).is_some());
+        assert!(sessions.get(&legacy_guest.token).is_some());
         assert!(sessions.get(&operator.token).is_some());
     }
 }

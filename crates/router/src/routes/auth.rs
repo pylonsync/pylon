@@ -3564,8 +3564,8 @@ pub(crate) fn handle(
             name,
             avatar_url: identity.picture.clone(),
             orgs: None,
-            // Checked above: an unverified address returns EMAIL_NOT_VERIFIED.
-            email_verified: true,
+            // Google is checked above; Apple's claim passes through.
+            email_verified: identity.email_verified,
         };
         // No OAuth access token exists on this path; the Account row keeps
         // the id_token so the link is inspectable.

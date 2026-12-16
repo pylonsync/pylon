@@ -562,6 +562,12 @@ impl Session {
         }
     }
 
+    /// A guest session: marked `is_guest`, or saved before that column
+    /// existed with a `guest_` user id.
+    pub fn is_guest_session(&self) -> bool {
+        self.is_guest || self.user_id.starts_with("guest_")
+    }
+
     /// Convert this session to an auth context, carrying the selected
     /// tenant so row-scoped policies see `auth.tenantId`.
     ///
@@ -570,8 +576,7 @@ impl Session {
     /// The `guest_`-prefix fallback downgrades guest sessions persisted
     /// before `is_guest` existed.
     pub fn to_auth_context(&self) -> AuthContext {
-        let is_guest = self.is_guest || self.user_id.starts_with("guest_");
-        let ctx = if is_guest {
+        let ctx = if self.is_guest_session() {
             AuthContext::guest(self.user_id.clone())
         } else {
             AuthContext::authenticated(self.user_id.clone())
@@ -3007,7 +3012,7 @@ impl SessionStore {
         let sessions = self.sessions.lock().unwrap();
         let mut ids: Vec<String> = sessions
             .values()
-            .filter(|s| !s.is_guest)
+            .filter(|s| !s.is_guest_session())
             .map(|s| s.user_id.clone())
             .collect();
         ids.sort();

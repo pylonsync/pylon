@@ -1036,14 +1036,7 @@ fn start_server(
     // peers, to the hubs in number order. Started before the WS and SSE
     // listeners open, so every client's catch-up pull starts at or after
     // its starting head. See `crate::live_dispatch`.
-    // A User row deleted while this server was down, or whose delete was
-    // never delivered here, still has sessions loaded from the store.
     let runtime_user_entity = runtime.manifest().auth.user.entity.clone();
-    crate::live_dispatch::revoke_sessions_of_deleted_users(
-        &runtime,
-        &session_store,
-        &runtime_user_entity,
-    );
     let live_dispatcher = crate::live_dispatch::LiveDispatcher::start(
         &change_log,
         Arc::new(crate::live_dispatch::Hubs {
@@ -1069,6 +1062,15 @@ fn start_server(
         }),
     )
     .map_err(|e| format!("could not start live delivery: {e}"))?;
+    // A User row deleted while this server was down, or whose delete was
+    // never delivered here, still has sessions loaded from the store. The
+    // scan runs after delivery starts, so a delete committed during the
+    // scan is delivered and one committed before it is found.
+    crate::live_dispatch::revoke_sessions_of_deleted_users(
+        &runtime,
+        &session_store,
+        &runtime_user_entity,
+    );
     // All startup subscribers (shard host + datastore fanout) are now wired;
     // release any startup peer notifications buffered by PgBus in FIFO order.
     if let Some(pg) = &pg_cluster_bus {
