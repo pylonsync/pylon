@@ -39,6 +39,11 @@ const HIDE: Record<NonNullable<ColumnDef<unknown>["hideBelow"]>, string> = {
  *
  * Keyboard: each clickable row is a Tab stop. ↑/↓ (or j/k) move between rows
  * and Enter opens one.
+ *
+ * A click or key on a control in a cell (a button, a link, or a menu that the
+ * button opens) does not open the row. A menu can render inside the row, and
+ * React sends events from a portalled one through the row, so the row checks
+ * where each event started.
  */
 export function DataTable<Row extends { id: string }>({
   rows,
@@ -60,6 +65,7 @@ export function DataTable<Row extends { id: string }>({
   if (!loading && rows.length === 0 && empty) return <>{empty}</>;
 
   function onRowKey(event: KeyboardEvent<HTMLTableRowElement>, row: Row) {
+    if (event.target !== event.currentTarget) return;
     if (event.key === "Enter" && onRowClick) {
       event.preventDefault();
       onRowClick(row);
@@ -115,7 +121,13 @@ export function DataTable<Row extends { id: string }>({
           : rows.map((row) => (
               <TableRow
                 key={row.id}
-                onClick={onRowClick ? () => onRowClick(row) : undefined}
+                onClick={
+                  onRowClick
+                    ? (event) => {
+                        if (!fromControl(event.currentTarget, event.target)) onRowClick(row);
+                      }
+                    : undefined
+                }
                 tabIndex={onRowClick ? 0 : undefined}
                 onKeyDown={onRowClick ? (event) => onRowKey(event, row) : undefined}
                 className={cn(
@@ -137,4 +149,29 @@ export function DataTable<Row extends { id: string }>({
     </Table>
     </div>
   );
+}
+
+/** Elements in a cell that handle their own clicks, and popups opened from them. */
+const CONTROLS = [
+  "a",
+  "button",
+  "input",
+  "label",
+  "select",
+  "textarea",
+  "[role='menu']",
+  "[role='menuitem']",
+  "[role='menuitemradio']",
+  "[role='menuitemcheckbox']",
+  "[role='listbox']",
+  "[role='option']",
+  "[role='dialog']",
+  "[role='alertdialog']",
+].join(", ");
+
+/** True when an event on `row` started on a control, or outside the row's DOM. */
+function fromControl(row: HTMLElement, target: EventTarget): boolean {
+  if (!(target instanceof Element) || !row.contains(target)) return true;
+  const control = target.closest(CONTROLS);
+  return control !== null && row.contains(control);
 }
