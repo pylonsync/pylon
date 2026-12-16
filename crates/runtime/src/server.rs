@@ -1036,6 +1036,14 @@ fn start_server(
     // peers, to the hubs in number order. Started before the WS and SSE
     // listeners open, so every client's catch-up pull starts at or after
     // its starting head. See `crate::live_dispatch`.
+    // A User row deleted while this server was down, or whose delete was
+    // never delivered here, still has sessions loaded from the store.
+    let runtime_user_entity = runtime.manifest().auth.user.entity.clone();
+    crate::live_dispatch::revoke_sessions_of_deleted_users(
+        &runtime,
+        &session_store,
+        &runtime_user_entity,
+    );
     let live_dispatcher = crate::live_dispatch::LiveDispatcher::start(
         &change_log,
         Arc::new(crate::live_dispatch::Hubs {
@@ -1043,6 +1051,21 @@ fn start_server(
             sse: Arc::downgrade(&sse_hub),
             sessions: Arc::downgrade(&session_store),
             user_entity: runtime.manifest().auth.user.entity.clone(),
+            on_gap: Some({
+                let runtime = Arc::downgrade(&runtime);
+                let sessions = Arc::downgrade(&session_store);
+                let user_entity = runtime_user_entity.clone();
+                Arc::new(move || {
+                    if let (Some(runtime), Some(sessions)) = (runtime.upgrade(), sessions.upgrade())
+                    {
+                        crate::live_dispatch::revoke_sessions_of_deleted_users(
+                            &runtime,
+                            &sessions,
+                            &user_entity,
+                        );
+                    }
+                })
+            }),
         }),
     )
     .map_err(|e| format!("could not start live delivery: {e}"))?;

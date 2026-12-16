@@ -86,14 +86,25 @@ fn limited() -> ManifestSignupConfig {
     }
 }
 
+/// Set the environment once, before the first server in this binary
+/// starts. Every test reads the same values, and later tests wait on the
+/// `Once` instead of writing the environment while a server reads it.
+fn env() {
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        // SAFETY: `call_once` runs this before any test starts a server,
+        // and no test thread reads these variables before then.
+        unsafe {
+            std::env::set_var("PYLON_DEV_MODE", "1");
+            std::env::set_var("PYLON_DISABLE_HIBP", "1");
+            // Every test sends codes from 127.0.0.1 in one process.
+            std::env::set_var("PYLON_AUTH_SEND_IP_PER_MIN", "1000");
+        }
+    });
+}
+
 fn start(signup: Option<ManifestSignupConfig>) -> (u16, Arc<Runtime>) {
-    // SAFETY: set before any server thread in this binary starts.
-    unsafe {
-        std::env::set_var("PYLON_DEV_MODE", "1");
-        std::env::set_var("PYLON_DISABLE_HIBP", "1");
-        // Every test sends codes from 127.0.0.1 in one process.
-        std::env::set_var("PYLON_AUTH_SEND_IP_PER_MIN", "1000");
-    }
+    env();
     let port = loop {
         let base = 20_000 + rand::random::<u16>() % 8_000;
         if (0..4).all(|o| pylon_runtime::listen::port_is_free(base + o)) {

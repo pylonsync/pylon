@@ -42,6 +42,7 @@ export {
   passwordRegister,
   persistSession,
   sendEmailCode,
+  SignupCodeSentError,
   signOut,
   verifyEmailCode,
   type Me,

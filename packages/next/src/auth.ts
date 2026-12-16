@@ -26,15 +26,47 @@ export type OAuthProvider = {
 // hooks below for the typical "form submit" pattern.
 // ---------------------------------------------------------------------------
 
+/**
+ * Thrown by {@link signupWithPassword} when the app limits sign-up
+ * (`auth({ signup })`): the server emailed a code and created no account.
+ * Call `signupWithPassword` again with the same input plus `code`.
+ */
+export class SignupCodeSentError extends ApiError {
+	/** Digits in the emailed code. */
+	readonly codeLength: number;
+	/** The code itself, only from a dev server (`PYLON_DEV_MODE`). */
+	readonly devCode?: string;
+	constructor(email: string, codeLength: number, devCode?: string) {
+		super(202, "SIGNUP_CODE_SENT", `We sent a code to ${email}. Enter it to create the account.`);
+		this.name = "SignupCodeSentError";
+		this.codeLength = codeLength;
+		this.devCode = devCode;
+	}
+}
+
+/**
+ * Create an account with an email and a password.
+ *
+ * On an app that limits sign-up (`auth({ signup })`), the first call
+ * emails a code and throws {@link SignupCodeSentError}; call again with
+ * `code` to create the account.
+ */
 export async function signupWithPassword(input: {
 	email: string;
 	password: string;
 	displayName?: string;
+	code?: string;
 }): Promise<Session> {
-	return api<Session>("/api/auth/password/register", {
+	const res = await api<
+		Session & { code_required?: boolean; email?: string; codeLength?: number; dev_code?: string }
+	>("/api/auth/password/register", {
 		method: "POST",
 		body: JSON.stringify(input),
 	});
+	if (res.code_required) {
+		throw new SignupCodeSentError(res.email ?? input.email, res.codeLength ?? 6, res.dev_code);
+	}
+	return res;
 }
 
 export async function loginWithPassword(input: {

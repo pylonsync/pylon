@@ -835,11 +835,20 @@ pub fn validate_signup(manifest: &AppManifest) -> Result<(), String> {
             ));
         };
         match entity.fields.iter().find(|f| f.name == "email") {
+            // Sign-up finds an invite with an equality filter on `email`,
+            // which cannot match a value stored encrypted.
+            Some(field) if field.encrypted => {
+                return Err(format!(
+                    "auth.signup.invites entity \"{name}\" stores `email` encrypted, so sign-up cannot find an invite by email; remove `.encrypted()` from that field"
+                ));
+            }
             Some(field) if field.field_type == "string" => {}
-            Some(field) => return Err(format!(
+            Some(field) => {
+                return Err(format!(
                 "auth.signup.invites entity \"{name}\" has an `email` field of type `{}`; {hint}",
                 field.field_type
-            )),
+            ))
+            }
             None => {
                 return Err(format!(
                     "auth.signup.invites entity \"{name}\" has no `email` field; {hint}"
@@ -2425,5 +2434,10 @@ mod tests {
         wrong_type.entities[0].fields[0].field_type = "int".into();
         let err = validate_signup(&wrong_type).unwrap_err();
         assert!(err.contains("`email` field of type `int`"), "{err}");
+
+        let mut encrypted = signup_manifest(&[], Some("Invite"));
+        encrypted.entities[0].fields[0].encrypted = true;
+        let err = validate_signup(&encrypted).unwrap_err();
+        assert!(err.contains("encrypted"), "{err}");
     }
 }

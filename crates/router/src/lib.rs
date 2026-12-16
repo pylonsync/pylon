@@ -1139,6 +1139,8 @@ pub(crate) fn complete_oauth_login_pkce(
             // is exercised through the real OIDC path (see the
             // oidc_self_federation integration test).
             orgs: None,
+            // Dev mode stands in for a provider that verified the email.
+            email_verified: true,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: "dev_access_token".into(),
@@ -1426,6 +1428,21 @@ fn stamp_email_verified_if_vouched(
     );
 }
 
+/// Whether an OAuth identity proves its email for a limited sign-up: the
+/// provider said the email is verified, and it is a real address rather
+/// than a placeholder (`EmailLink::Never`).
+#[cfg(not(target_arch = "wasm32"))]
+fn oauth_email_proof(
+    email_link: EmailLink,
+    userinfo: &pylon_auth::UserInfo,
+) -> routes::auth::EmailProof {
+    if email_link == EmailLink::ByEmail && userinfo.email_verified {
+        routes::auth::EmailProof::Proven
+    } else {
+        routes::auth::EmailProof::Unproven
+    }
+}
+
 /// Common path for OAuth callbacks that need to either match an
 /// existing User by email and link the provider, OR create a fresh
 /// User row. Called from two places:
@@ -1482,15 +1499,12 @@ fn handle_oauth_user_lookup_or_create(
         return Ok(id);
     }
     // Brand-new user. A limited sign-up (`auth.signup`) needs the email
-    // invited and vouched for by the provider; a placeholder address is not.
-    let proof = if email_link == EmailLink::ByEmail {
-        routes::auth::EmailProof::Proven
-    } else {
-        routes::auth::EmailProof::Unproven
-    };
-    if let Some((code, message)) =
-        routes::auth::signup_refusal_reason(ctx, Some(canonical_email), proof)
-    {
+    // invited and verified by the provider.
+    if let Some((code, message)) = routes::auth::signup_refusal_reason(
+        ctx,
+        Some(canonical_email),
+        oauth_email_proof(email_link, userinfo),
+    ) {
         return Err(OAuthError {
             status: 403,
             code,
@@ -6047,6 +6061,7 @@ mod auth_gate_tests {
             name: Some("Alice".into()),
             avatar_url: None,
             orgs: None,
+            email_verified: true,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: "at".into(),
@@ -6057,6 +6072,26 @@ mod auth_gate_tests {
             refresh_token_expires_at: None,
         };
         (info, tokens)
+    }
+
+    #[test]
+    fn oauth_sign_up_proves_the_email_only_when_the_provider_verified_it() {
+        use crate::routes::auth::EmailProof;
+        let (mut info, _) = linked_identity("alice@example.com");
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::ByEmail, &info),
+            EmailProof::Proven
+        );
+        // A placeholder address (Steam) proves nothing, verified or not.
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::Never, &info),
+            EmailProof::Unproven
+        );
+        info.email_verified = false;
+        assert_eq!(
+            crate::oauth_email_proof(crate::EmailLink::ByEmail, &info),
+            EmailProof::Unproven
+        );
     }
 
     fn stamped_email_verified(store: &UserStubStore) -> bool {

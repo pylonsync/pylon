@@ -66,6 +66,20 @@ namespace Pylon.Tests
         }
 
         [Fact]
+        public async Task LimitedSignUpAsksForTheEmailedCode()
+        {
+            var (client, http) = Make();
+            http.Reply(202, "{\"code_required\":true,\"email\":\"a@b.co\",\"codeLength\":6}");
+            http.Reply(200, "{\"token\":\"t1\",\"user_id\":\"u1\"}");
+            var sent = await Assert.ThrowsAsync<PylonException>(() => client.RegisterWithPasswordAsync("a@b.co", "pw"));
+            Assert.Equal(202, sent.Status);
+            Assert.Equal("SIGNUP_CODE_SENT", sent.Code);
+            var session = await client.RegisterWithPasswordAsync("a@b.co", "pw", "123456");
+            Assert.Equal("t1", session.Token);
+            Assert.Equal("{\"email\":\"a@b.co\",\"password\":\"pw\",\"code\":\"123456\"}", MockTransport.BodyOf(http.Requests[1]));
+        }
+
+        [Fact]
         public async Task ErrorsCarryTheServerCodeAndMessage()
         {
             var (client, http) = Make();

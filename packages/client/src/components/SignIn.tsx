@@ -290,12 +290,22 @@ function PasswordPanel({
 	const [error, setError] = useState<string | null>(null);
 	const [pending, setPending] = useState(false);
 	// Set when an app that limits sign-up emailed a code to confirm the
-	// address; the form then asks for it.
+	// address; the form then asks for it. Changing the email, or asking
+	// for a new code, goes back to the first step.
 	const [codeSent, setCodeSent] = useState<string | null>(null);
 	const [code, setCode] = useState("");
+	function restartCodeStep() {
+		setCodeSent(null);
+		setCode("");
+	}
 
 	async function onSubmit(e: FormEvent) {
 		e.preventDefault();
+		await submit(codeSent ? code.trim() : undefined);
+	}
+
+	// `signupCode` is the emailed code, or undefined to ask for one.
+	async function submit(signupCode: string | undefined) {
 		setError(null);
 		setPending(true);
 		try {
@@ -308,7 +318,7 @@ function PasswordPanel({
 							email,
 							password,
 							displayName: displayName || undefined,
-							code: codeSent ? code.trim() : undefined,
+							code: signupCode,
 						});
 			persistSession(session);
 			onSignedIn?.();
@@ -341,7 +351,10 @@ function PasswordPanel({
 				label="Email"
 				type="email"
 				value={email}
-				onChange={setEmail}
+				onChange={(next) => {
+					setEmail(next);
+					if (codeSent) restartCodeStep();
+				}}
 				required
 				autoComplete="email"
 				placeholder="you@example.com"
@@ -365,6 +378,17 @@ function PasswordPanel({
 						autoComplete="one-time-code"
 						inputMode="numeric"
 					/>
+					<button
+						type="button"
+						disabled={pending}
+						onClick={() => {
+							restartCodeStep();
+							void submit(undefined);
+						}}
+						className="text-xs text-[var(--pylon-ink-3,#71717a)] hover:underline"
+					>
+						Send a new code
+					</button>
 				</>
 			) : null}
 			<SubmitButton

@@ -197,15 +197,15 @@ The person must also prove that they own the email:
 | Sign-up method | Creates an account when |
 |---|---|
 | Email code, email link | The code or link is used |
-| OAuth, Sign in with Apple or Google, SSO | The provider marks the email verified |
+| OAuth, Sign in with Apple or Google, SSO | The provider marks the email verified (an `email_verified` claim, or GitHub) |
 | Password | The email code is sent back with the password (see below) |
 | Phone, wallet (SIWE) | Never: these carry no email |
 
-A limited password sign-up takes two requests. The first `POST /api/auth/password/register` checks the invite, emails a code, creates nothing, and answers `202` with `{ "code_required": true }`. The client sends the same request again with `code`. `passwordRegister()` from `@pylonsync/client` throws `SignupCodeSentError` after the first request, and `<SignIn>` shows the code field.
+A limited password sign-up takes two requests. The first `POST /api/auth/password/register` checks the invite, emails a code, creates nothing, and answers `202` with `{ "code_required": true }`. The client sends the same request again with `code`; that request needs no CAPTCHA token. After the first request, `passwordRegister()` (`@pylonsync/client`, `@pylonsync/react-native`) and `signupWithPassword()` (`@pylonsync/next`) throw `SignupCodeSentError`, Swift's `registerWithPassword` throws `SignupCodeSent`, and C#'s `RegisterWithPasswordAsync` throws a `PylonException` with code `SIGNUP_CODE_SENT`. `<SignIn>` shows the code field.
 
 Guest sessions are refused while sign-up is limited (`403 GUESTS_DISABLED`), and an older guest token resolves as signed out. A guest has an `auth.userId`, so without this a policy such as `auth.userId != null` would let anyone read the data. With sign-up limited, `auth.userId != null` means a signed-in member.
 
-Accounts that already exist sign in as before. To remove someone, delete their user row and their invite. Email codes and links go only to existing accounts and invited emails, so the app does not send mail to strangers.
+Accounts that already exist sign in as before. To remove someone, delete their user row and their invite. Deleting a user row ends that user's sessions on every server, including after a restart. Email codes and links go only to existing accounts and invited emails, so the app does not send mail to strangers.
 
 A refused sign-up answers `403` with one of these codes:
 

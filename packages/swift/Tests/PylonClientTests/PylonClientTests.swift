@@ -179,6 +179,33 @@ final class PylonClientTests: XCTestCase {
         XCTAssertEqual(storage.get(StorageKeys.token()), "tok_new")
     }
 
+    func testLimitedSignUpThrowsSignupCodeSentThenRegistersWithTheCode() async throws {
+        let transport = MockTransport()
+        transport.setHandler { req in
+            let body = String(data: req.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("\"code\"") {
+                return try jsonResponse(["token": "tok_new", "user_id": "u3"])
+            }
+            return try jsonResponse([
+                "code_required": true, "email": "new@b.c", "codeLength": 6, "dev_code": "123456",
+            ])
+        }
+        let storage = MemoryStorage()
+        let client = makeClient(transport: transport, storage: storage)
+        do {
+            _ = try await client.registerWithPassword(email: "new@b.c", password: "hunter2hunter2")
+            XCTFail("expected SignupCodeSent")
+        } catch let sent as SignupCodeSent {
+            XCTAssertEqual(sent.email, "new@b.c")
+            XCTAssertEqual(sent.codeLength, 6)
+            XCTAssertEqual(sent.devCode, "123456")
+        }
+        XCTAssertNil(storage.get(StorageKeys.token()))
+        let resp = try await client.registerWithPassword(email: "new@b.c", password: "hunter2hunter2", code: "123456")
+        XCTAssertEqual(resp.token, "tok_new")
+        XCTAssertEqual(storage.get(StorageKeys.token()), "tok_new")
+    }
+
     func testSyncPullPassesSnapshotAfterVerbatim() async throws {
         // The server issues snapshot_after ALREADY URL-encoded (opaque
         // cursor). Re-encoding it double-encodes → the server's parse fails →

@@ -1045,6 +1045,7 @@ impl OAuthConfig {
                 let avatar_url = provider_avatar(&parsed, "picture");
                 // The Pylon-convention `orgs` claim, when the IdP granted it.
                 let orgs = parse_external_orgs(parsed.get("orgs"));
+                let email_verified = claim_is_true(parsed.get("email_verified"));
                 Ok(UserInfo {
                     provider: self.provider.clone(),
                     provider_account_id,
@@ -1052,6 +1053,7 @@ impl OAuthConfig {
                     name,
                     avatar_url,
                     orgs,
+                    email_verified,
                 })
             }
             provider::UserinfoParser::GitHub => {
@@ -1085,6 +1087,9 @@ impl OAuthConfig {
                     name,
                     avatar_url,
                     orgs: None,
+                    // A public profile email must be verified on GitHub, and
+                    // the fallback takes only the primary verified address.
+                    email_verified: true,
                 })
             }
             provider::UserinfoParser::Custom {
@@ -1120,6 +1125,7 @@ impl OAuthConfig {
                     name,
                     avatar_url: None,
                     orgs: None,
+                    email_verified: false,
                 })
             }
             provider::UserinfoParser::AppleIdToken => unreachable!("handled above"),
@@ -1206,6 +1212,7 @@ fn parse_apple_id_token(id_token: &str, provider: &str) -> Result<UserInfo, Stri
         name: None, // Apple sends `name` as a separate form field on FIRST signup only.
         avatar_url: None, // Apple has no profile-picture concept.
         orgs: None,
+        email_verified: claim_is_true(claims.get("email_verified")),
     })
 }
 
@@ -1390,6 +1397,7 @@ fn fetch_linear_userinfo(provider: &str, access_token: &str) -> Result<UserInfo,
         name,
         avatar_url: None,
         orgs: None,
+        email_verified: false,
     })
 }
 
@@ -1489,6 +1497,22 @@ pub struct UserInfo {
     /// `Some(vec![])` when it was granted and the user has no orgs. Only
     /// the OIDC parser fills this.
     pub orgs: Option<Vec<ExternalOrg>>,
+    /// The provider states that the person owns `email`: an OIDC or Apple
+    /// `email_verified` claim, or a GitHub address (GitHub returns only
+    /// verified addresses here). False when the provider says nothing.
+    /// A limited sign-up (`auth.signup`) creates an account only when this
+    /// is true.
+    pub email_verified: bool,
+}
+
+/// `email_verified` as a provider sends it: a boolean, or the string
+/// "true" (Apple, some OIDC providers).
+pub fn claim_is_true(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 /// Token bundle returned by [`OAuthConfig::exchange_code_full`]. Stored
@@ -2978,6 +3002,19 @@ impl SessionStore {
         tokens.len()
     }
 
+    /// The distinct user ids that hold a session, guests left out.
+    pub fn signed_in_user_ids(&self) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let mut ids: Vec<String> = sessions
+            .values()
+            .filter(|s| !s.is_guest)
+            .map(|s| s.user_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     /// Sweep expired sessions. Returns the count removed.
     pub fn sweep_expired(&self) -> usize {
         let (expired, ended_users): (Vec<String>, Vec<String>) = {
@@ -3591,6 +3628,18 @@ mod tests {
     }
 
     #[test]
+    fn email_verified_claims_accept_a_boolean_or_the_string_true() {
+        use serde_json::json;
+        assert!(claim_is_true(Some(&json!(true))));
+        assert!(claim_is_true(Some(&json!("true"))));
+        assert!(claim_is_true(Some(&json!("TRUE"))));
+        assert!(!claim_is_true(Some(&json!(false))));
+        assert!(!claim_is_true(Some(&json!("false"))));
+        assert!(!claim_is_true(Some(&json!(1))));
+        assert!(!claim_is_true(None));
+    }
+
+    #[test]
     fn account_new_carries_the_avatar_and_login_refresh_replaces_it() {
         let mut info = UserInfo {
             provider: "google".into(),
@@ -3599,6 +3648,7 @@ mod tests {
             name: Some("U".into()),
             avatar_url: Some("https://cdn/old.png".into()),
             orgs: None,
+            email_verified: true,
         };
         let tokens = TokenSet {
             access_token: "at".into(),
@@ -4263,6 +4313,10 @@ mod tests {
             .expect("apple id_token decode");
         assert_eq!(info.provider_account_id, "001234.abc.def");
         assert_eq!(info.email, "user@privaterelay.appleid.com");
+        assert!(
+            info.email_verified,
+            "Apple's string \"true\" counts as verified"
+        );
 
         // Without an id_token the call must fail loud, not silently
         // try to hit a non-existent userinfo endpoint.

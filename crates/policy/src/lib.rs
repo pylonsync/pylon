@@ -1438,6 +1438,26 @@ impl ScopeFilter<'_> {
 /// ready-to-surface "Policy parse error" / "Trailing tokens" reason. Split
 /// out from evaluation so the parsed AST can be cached once (see
 /// `PolicyEngine.compiled`) rather than re-parsed on every row.
+/// Whether `expr` admits every session that has a user id and checks
+/// nothing else: `auth.userId != null`, in any spacing, operand order,
+/// parentheses, or as `!(auth.userId == null)`. A guest session has a user
+/// id, so it passes such a rule. False when `expr` does not parse.
+pub fn admits_any_session(expr: &str) -> bool {
+    fn is_user_id(ast: &Ast) -> bool {
+        matches!(ast, Ast::Path(path) if path.len() == 2
+            && path[0] == "auth"
+            && (path[1] == "userId" || path[1] == "user_id"))
+    }
+    fn user_id_vs_null(a: &Ast, b: &Ast) -> bool {
+        (is_user_id(a) && matches!(b, Ast::Null)) || (is_user_id(b) && matches!(a, Ast::Null))
+    }
+    match compile_expr(expr) {
+        Ok(Ast::Neq(a, b)) => user_id_vs_null(&a, &b),
+        Ok(Ast::Not(inner)) => matches!(*inner, Ast::Eq(ref a, ref b) if user_id_vs_null(a, b)),
+        _ => false,
+    }
+}
+
 fn compile_expr(expr: &str) -> Result<Ast, String> {
     let tokens = tokenize(expr).map_err(|e| format!("Policy parse error: {e} (in {expr:?})"))?;
     let mut parser = Parser::new(&tokens);
@@ -5611,6 +5631,27 @@ mod relay_limit_tests {
             limits("data.ownerId ==", None),
             ["policy docs does not compile"]
         );
+    }
+
+    #[test]
+    fn admits_any_session_matches_the_parsed_rule_not_its_spelling() {
+        for expr in [
+            "auth.userId != null",
+            "(auth.userId != null)",
+            "null != auth.user_id",
+            "!(auth.userId == null)",
+            "  auth.userId!=null ",
+        ] {
+            assert!(admits_any_session(expr), "{expr}");
+        }
+        for expr in [
+            "auth.userId != null && !auth.isGuest",
+            "auth.userId == data.ownerId",
+            "auth.tenantId != null",
+            "auth.userId != ",
+        ] {
+            assert!(!admits_any_session(expr), "{expr}");
+        }
     }
 
     #[test]

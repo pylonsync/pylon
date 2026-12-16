@@ -29,6 +29,29 @@ export class AuthError extends Error {
   }
 }
 
+/**
+ * Thrown by {@link passwordRegister} when the app limits sign-up
+ * (`auth({ signup })`): the server emailed a code and created no account.
+ * Call `passwordRegister` again with the same email and password plus the
+ * code.
+ */
+export class SignupCodeSentError extends AuthError {
+  /** Digits in the emailed code. */
+  readonly codeLength: number;
+  /** The code itself, only from a dev server (`PYLON_DEV_MODE`). */
+  readonly devCode?: string;
+  constructor(email: string, codeLength: number, devCode?: string) {
+    super(
+      "SIGNUP_CODE_SENT",
+      `We sent a code to ${email}. Enter it to create the account.`,
+      202,
+    );
+    this.name = "SignupCodeSentError";
+    this.codeLength = codeLength;
+    this.devCode = devCode;
+  }
+}
+
 function currentToken(): string | null {
   return getReactStorage().get(storageKey("token")) ?? null;
 }
@@ -121,16 +144,30 @@ export async function passwordLogin(email: string, password: string): Promise<Se
   return session;
 }
 
+/**
+ * Create an account with an email and a password.
+ *
+ * On an app that limits sign-up (`auth({ signup })`), the first call
+ * emails a code and throws {@link SignupCodeSentError}; call again with
+ * `code` to create the account.
+ */
 export async function passwordRegister(
   email: string,
   password: string,
+  code?: string,
 ): Promise<Session> {
-  const session = await request<Session>("POST", "/api/auth/password/register", {
+  const res = await request<
+    Session & { code_required?: boolean; email?: string; codeLength?: number; dev_code?: string }
+  >("POST", "/api/auth/password/register", {
     email,
     password,
+    ...(code ? { code } : {}),
   });
-  persistSession(session);
-  return session;
+  if (res.code_required) {
+    throw new SignupCodeSentError(res.email ?? email, res.codeLength ?? 6, res.dev_code);
+  }
+  persistSession(res);
+  return res;
 }
 
 /**

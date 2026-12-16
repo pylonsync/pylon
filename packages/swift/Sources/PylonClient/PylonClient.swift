@@ -114,10 +114,25 @@ public actor PylonClient {
 
     /// Create an account with email + password. Token is stored
     /// automatically — registering signs you in.
-    public func registerWithPassword(email: String, password: String) async throws -> SessionResponse {
-        let resp: SessionResponse = try await request(.post, "/api/auth/password/register", body: PasswordSignInRequest(email: email, password: password))
-        setSession(token: resp.token)
-        return resp
+    ///
+    /// On an app that limits sign-up (`auth({ signup })`), the first call
+    /// emails a code, creates no account, and throws ``SignupCodeSent``.
+    /// Call again with the same email and password plus `code`.
+    public func registerWithPassword(email: String, password: String, code: String? = nil) async throws -> SessionResponse {
+        let resp: PasswordRegisterResponse = try await request(
+            .post,
+            "/api/auth/password/register",
+            body: PasswordRegisterRequest(email: email, password: password, code: code)
+        )
+        if resp.code_required == true {
+            throw SignupCodeSent(email: resp.email ?? email, codeLength: resp.codeLength ?? 6, devCode: resp.dev_code)
+        }
+        guard let token = resp.token else {
+            throw PylonError.decoding(PylonError.invalidArgument("password/register returned no token"))
+        }
+        let session = SessionResponse(token: token, user_id: resp.user_id, expires_at: resp.expires_at, guest: nil)
+        setSession(token: session.token)
+        return session
     }
 
     /// Sign in with the `identityToken` from Sign in with Apple

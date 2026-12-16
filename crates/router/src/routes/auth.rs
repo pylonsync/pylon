@@ -2277,8 +2277,12 @@ pub(crate) fn handle(
         if let Err(e) = pylon_auth::password::validate_length(password) {
             return Some((400, json_error("WEAK_PASSWORD", &e.to_string())));
         }
-        // CAPTCHA gate (no-op when unconfigured).
-        if let Some(cfg) = pylon_auth::captcha::CaptchaConfig::from_env() {
+        // CAPTCHA gate (no-op when unconfigured). A limited sign-up's second
+        // request (with `code`) skips it: the first request passed it, a
+        // provider rejects a token it already verified, and the code itself
+        // is single-use with a per-email wrong-guess limit.
+        let code_step = signup_is_limited(ctx) && data.get("code").is_some();
+        if let (Some(cfg), false) = (pylon_auth::captcha::CaptchaConfig::from_env(), code_step) {
             let token = data
                 .get("captchaToken")
                 .and_then(|v| v.as_str())
@@ -3177,6 +3181,7 @@ pub(crate) fn handle(
             name: Some(format!("Steam {}", steam.steam_id)),
             avatar_url: None,
             orgs: None,
+            email_verified: false,
         };
         let tokens = pylon_auth::TokenSet {
             access_token: String::new(),
@@ -3372,6 +3377,8 @@ pub(crate) fn handle(
                 .and_then(|v| v.as_str())
                 .map(String::from),
             orgs: pylon_auth::parse_external_orgs(claims.get("orgs")),
+            // Checked above: an unverified address returns EMAIL_NOT_VERIFIED.
+            email_verified: true,
         };
         // When the access token expires: `expires_in` from the body (the
         // token exchange answer carries it), else the id_token's own `exp`,
@@ -3557,6 +3564,8 @@ pub(crate) fn handle(
             name,
             avatar_url: identity.picture.clone(),
             orgs: None,
+            // Checked above: an unverified address returns EMAIL_NOT_VERIFIED.
+            email_verified: true,
         };
         // No OAuth access token exists on this path; the Account row keeps
         // the id_token so the link is inspectable.

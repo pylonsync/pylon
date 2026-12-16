@@ -391,14 +391,10 @@ fn check_guest_access(
     });
 }
 
-/// `auth.userId != null` with no other condition (spaces and the
-/// snake_case alias ignored).
+/// `auth.userId != null` with no other condition, as the policy parser
+/// reads it.
 fn grants_any_session(expr: &str) -> bool {
-    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    matches!(
-        compact.as_str(),
-        "auth.userId!=null" | "auth.user_id!=null" | "null!=auth.userId" | "null!=auth.user_id"
-    )
+    pylon_policy::admits_any_session(expr)
 }
 
 /// Mirror `PolicyEngine::expr_for` — pick the most-specific allow
@@ -968,7 +964,7 @@ mod tests {
             "Contact",
             &[
                 ("read", "auth.userId != null"),
-                ("insert", "auth.userId  !=  null"),
+                ("insert", "(auth.userId != null)"),
             ],
         )];
         let findings = lint_manifest(&manifest(entities.clone(), policies.clone()));

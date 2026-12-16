@@ -255,6 +255,45 @@ public struct PasswordSignInRequest: Sendable, Codable {
     }
 }
 
+/// Body of `POST /api/auth/password/register`. `code` is the emailed code
+/// on the second request of a limited sign-up.
+public struct PasswordRegisterRequest: Sendable, Codable {
+    public var email: String
+    public var password: String
+    public var code: String?
+    public init(email: String, password: String, code: String? = nil) {
+        self.email = email
+        self.password = password
+        self.code = code
+    }
+}
+
+/// Answer of `POST /api/auth/password/register`: a session, or, on an app
+/// that limits sign-up, `code_required` after the server emailed a code.
+struct PasswordRegisterResponse: Sendable, Decodable {
+    var token: String?
+    var user_id: String?
+    var expires_at: Double?
+    var code_required: Bool?
+    var email: String?
+    var codeLength: Int?
+    var dev_code: String?
+}
+
+/// Thrown by `registerWithPassword` when the app limits sign-up: the server
+/// emailed a code to `email` and created no account. Call
+/// `registerWithPassword` again with the code.
+public struct SignupCodeSent: Error, Sendable, CustomStringConvertible {
+    public let email: String
+    /// Digits in the emailed code.
+    public let codeLength: Int
+    /// The code itself, only from a dev server (`PYLON_DEV_MODE`).
+    public let devCode: String?
+    public var description: String {
+        "We sent a code to \(email). Enter it to create the account."
+    }
+}
+
 /// Body of `POST /api/auth/native/<apple|google>`.
 public struct NativeIdTokenRequest: Sendable, Codable {
     public var id_token: String
