@@ -14,7 +14,7 @@ import {
 // writer's id, and the policies below (or the functions, for posts,
 // comments, and profiles) check it against the session, so a client cannot
 // post, like, or follow as someone else. Guest sessions
-// (components/social/session.tsx) let a visitor post without a sign-up form.
+// (app/(app)/session.tsx) let a visitor post without a sign-up form.
 //
 // The ids are plain fields, not `field.owner()`, because the demo data in
 // lib/seed.ts is written for twelve made-up people, and an owner field only
@@ -105,7 +105,12 @@ const Save = entity(
     postId: field.string(),
     createdAt: field.datetime().defaultNow(),
   },
-  { indexes: [{ name: "by_user_post", fields: ["userId", "postId"], unique: true }] },
+  {
+    indexes: [
+      { name: "by_post", fields: ["postId"], unique: false },
+      { name: "by_user_post", fields: ["userId", "postId"], unique: true },
+    ],
+  },
 );
 
 // An entity with no policy is denied to clients, so these allow-lists are
@@ -113,8 +118,8 @@ const Save = entity(
 // is allowed only on the caller's own row.
 //
 // Profile, Post, and Comment writes go through functions (ensureProfile,
-// updateProfile, createPost, addComment) so usernames, captions, and image
-// URLs are checked on the server. Likes, follows, and saves are plain
+// updateProfile, createPost, deletePost, addComment) so usernames, captions,
+// and image URLs are checked on the server. Likes, follows, and saves are plain
 // inserts and deletes from the client.
 const profilePolicy = policy({
   name: "profile_public",
@@ -131,7 +136,8 @@ const postPolicy = policy({
   allowRead: "true",
   allowInsert: "false",
   allowUpdate: "false",
-  allowDelete: "auth.userId == data.authorId",
+  // deletePost removes the post with its comments, likes and saves.
+  allowDelete: "false",
 });
 
 const likePolicy = policy({

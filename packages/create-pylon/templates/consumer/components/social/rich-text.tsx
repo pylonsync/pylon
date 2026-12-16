@@ -1,6 +1,4 @@
-"use client";
-
-import React from "react";
+import { Fragment } from "react";
 import { Link } from "@pylonsync/react";
 import { splitMentions } from "@/lib/social";
 
@@ -10,7 +8,7 @@ export function RichText({ text }: { text: string }) {
     <>
       {splitMentions(text).map((part, i) =>
         part.kind === "text" ? (
-          <React.Fragment key={i}>{part.text}</React.Fragment>
+          <Fragment key={i}>{part.text}</Fragment>
         ) : (
           <Link key={i} href={`/u/${part.username}`} className="text-brand hover:underline">
             @{part.username}

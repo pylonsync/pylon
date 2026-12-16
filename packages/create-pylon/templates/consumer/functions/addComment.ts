@@ -12,6 +12,9 @@ export default mutation<{ postId: string; text: string }, { id: string }>({
     const text = args.text.trim();
     if (!text) throw ctx.error("INVALID_COMMENT", "Write something first.");
     if (text.length > COMMENT_MAX) throw ctx.error("INVALID_COMMENT", `Use at most ${COMMENT_MAX} characters.`);
+    // deletePost takes the same lock, so the post cannot go away before the
+    // comment is written.
+    await ctx.db.advisoryLock(`post:${args.postId}`);
     const post = await ctx.db.get("Post", args.postId);
     if (!post) throw ctx.error("NOT_FOUND", "That post was deleted.");
     // The Comment policy refuses client inserts; this function is the

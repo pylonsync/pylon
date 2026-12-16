@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { callFn } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
+import { reportFailure } from "@/lib/report-failure";
 
 // Every island on a page mounts its own <SocialGate>, so the first-visit work
 // runs once per page load, not once per island: load the demo data, then make
@@ -10,10 +11,10 @@ import { EnsureGuest } from "@pylonsync/client";
 let bootstrap: Promise<void> | null = null;
 
 function bootstrapOnce(): Promise<void> {
-  bootstrap ??= (async () => {
+  bootstrap ??= reportFailure("The feed did not load", async () => {
     await callFn("seedFeed", {});
     await callFn("ensureProfile", {});
-  })().catch((error) => {
+  }).catch((error) => {
     // Let the next island retry instead of keeping a failed promise.
     bootstrap = null;
     throw error;
@@ -26,7 +27,7 @@ function bootstrapOnce(): Promise<void> {
  * follow, and post without a sign-up form. Children render as soon as the
  * session exists; live queries fill in as the demo data and profile arrive.
  */
-export function SocialGate({ children, fallback = null }: { children: React.ReactNode; fallback?: React.ReactNode }) {
+export function SocialGate({ children, fallback = null }: { children: ReactNode; fallback?: ReactNode }) {
   return (
     <EnsureGuest fallback={fallback}>
       <Bootstrap />
@@ -37,6 +38,7 @@ export function SocialGate({ children, fallback = null }: { children: React.Reac
 
 function Bootstrap() {
   useEffect(() => {
+    // bootstrapOnce shows the toast once for every island.
     void bootstrapOnce().catch(() => {});
   }, []);
   return null;
