@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { callFn, db } from "@pylonsync/react";
 import { Plus } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
@@ -13,10 +13,15 @@ import { useArrivals } from "@/components/market/use-arrivals";
 import { AuthGate, MarketProvider, useIdentity } from "./MarketProvider";
 import { SellButton } from "./SellSheet";
 import { money, type Listing, type Offer, type Watch } from "./market";
+import { useEntityChanges } from "./use-entity-changes";
+import type { MarketCounts } from "@/lib/market-counts";
 
 function uniqueById<T extends { id: string }>(rows: T[]): T[] {
   return Array.from(new Map(rows.map((row) => [row.id, row])).values());
 }
+
+/** Rows each list shows at first, and adds on each "Show more". */
+const PAGE = 24;
 
 function Dashboard() {
   // Rendered inside <AuthGate>, so identity is non-null here.
@@ -26,26 +31,68 @@ function Dashboard() {
   const [tab, setTab] = useState<MarketTab>("waiting");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [accepting, setAccepting] = useState<Offer | null>(null);
+  const [limits, setLimits] = useState<Record<MarketTab, number>>({ waiting: PAGE, listings: PAGE, sent: PAGE, watching: PAGE });
+  const [counts, setCounts] = useState<MarketCounts | null>(null);
 
-  // Three live queries. Listings and offers are public-read and narrowed to
-  // this user in memory; Watch is policy-scoped to its owner. A new offer on
-  // one of your listings, or a seller answering yours, updates in place.
-  const { data: listings } = db.useQuery<Listing>("Listing", { orderBy: { createdAt: "desc" } });
-  const { data: offers, loading: offersLoading } = db.useQuery<Offer>("Offer", { orderBy: { createdAt: "desc" } });
-  const { data: watching } = db.useQuery<Watch>("Watch", { where: { userId }, orderBy: { createdAt: "desc" } });
+  // Four live queries, each narrowed to this user and to the rows on screen.
+  // A new offer on one of your listings, or a seller answering yours, updates
+  // in place. The counts come from the server (myMarketCounts), so they stay
+  // right when a list shows only its first rows.
+  const newest = { createdAt: "desc" } as const;
+  const { data: waitingRows, loading: waitingLoading } = db.useQuery<Offer>("Offer", {
+    where: { sellerId: userId, status: "pending" },
+    orderBy: newest,
+    limit: limits.waiting,
+  });
+  const { data: listingRows } = db.useQuery<Listing>("Listing", {
+    where: { sellerId: userId },
+    orderBy: newest,
+    limit: limits.listings,
+  });
+  const { data: sentRows, loading: sentLoading } = db.useQuery<Offer>("Offer", {
+    where: { buyerId: userId },
+    orderBy: newest,
+    limit: limits.sent,
+  });
+  const { data: watchRows } = db.useQuery<Watch>("Watch", { where: { userId }, orderBy: newest, limit: limits.watching });
 
-  const allListings = uniqueById(listings ?? []);
-  const listingById = new Map(allListings.map((l) => [l.id, l]));
-  const myListings = allListings.filter((l) => l.sellerId === userId);
-  const allOffers = uniqueById(offers ?? []);
-  const sent = allOffers.filter((o) => o.buyerId === userId);
-  const waiting = allOffers.filter((o) => o.sellerId === userId && o.status === "pending");
-  const watchlist = uniqueById(watching ?? []);
-  const acceptingLive = accepting ? allOffers.find((o) => o.id === accepting.id) : undefined;
+  const waiting = uniqueById(waitingRows ?? []);
+  const myListings = uniqueById(listingRows ?? []);
+  const sent = uniqueById(sentRows ?? []);
+  const watchlist = uniqueById(watchRows ?? []);
+  // The listings the offer and watch rows point to, for their photos and prices.
+  const linkedIds = [...new Set([...waiting, ...sent, ...watchlist].map((row) => row.listingId))];
+  const { data: linkedRows } = db.useQuery<Listing>("Listing", { where: { id: { $in: linkedIds } } });
+  const listingById = new Map([...(linkedRows ?? []), ...myListings].map((l) => [l.id, l]));
+  const acceptingLive = accepting ? (waiting.find((o) => o.id === accepting.id) ?? null) : null;
   const isNew = useArrivals(
-    allOffers.map((o) => o.id),
-    !offersLoading,
+    [...waiting, ...sent].map((o) => o.id),
+    !waitingLoading && !sentLoading,
   );
+
+  const changes = useEntityChanges(["Listing", "Offer", "Watch"]);
+  const shownListingIds = myListings.map((l) => l.id).join(",");
+  useEffect(() => {
+    let current = true;
+    callFn<MarketCounts>("myMarketCounts", { listingIds: shownListingIds ? shownListingIds.split(",") : [] })
+      .then((next) => {
+        if (current) setCounts(next);
+      })
+      .catch((err) => console.warn("myMarketCounts failed", err));
+    return () => {
+      current = false;
+    };
+  }, [changes, shownListingIds]);
+  // Until the server counts arrive, show the loaded rows. They agree while a
+  // list is shorter than its first page.
+  const shown: MarketCounts = counts ?? {
+    listed: myListings.filter((l) => l.status === "active").length,
+    listings: myListings.length,
+    waiting: waiting.length,
+    sent: sent.length,
+    watching: watchlist.length,
+    pendingByListing: {},
+  };
 
   async function respond(offer: Offer, accept: boolean) {
     setBusyId(offer.id);
@@ -81,22 +128,24 @@ function Dashboard() {
 
       <MarketStats
         stats={[
-          ["Listed", myListings.filter((l) => l.status === "active").length],
-          ["Offers waiting", waiting.length],
-          ["Offers sent", sent.length],
-          ["Watching", watchlist.length],
+          ["Listed", shown.listed],
+          ["Offers waiting", shown.waiting],
+          ["Offers sent", shown.sent],
+          ["Watching", shown.watching],
         ]}
       />
 
       <MarketTabs
         value={tab}
         onValueChange={setTab}
+        counts={{ waiting: shown.waiting, listings: shown.listings, sent: shown.sent, watching: shown.watching }}
+        onShowMore={(list) => setLimits((prev) => ({ ...prev, [list]: prev[list] + PAGE }))}
         waiting={waiting}
         listings={myListings}
         sent={sent}
         watching={watchlist}
         listingById={listingById}
-        pendingFor={(id) => waiting.filter((o) => o.listingId === id).length}
+        pendingFor={(id) => shown.pendingByListing[id] ?? 0}
         busyId={busyId}
         isNew={isNew}
         onAccept={setAccepting}

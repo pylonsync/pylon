@@ -46,13 +46,14 @@ export async function closeListing(ctx: Ctx, listingId: string): Promise<void> {
   // checks are the gate.
   await ctx.db.unsafe.update("Listing", listingId, { status: "sold" });
   // Each pass declines the offers it read, so the next query returns the rest.
+  // Stop on an empty answer only: the server can return fewer than BATCH.
   for (;;) {
     const pending = (await ctx.db.query("Offer", {
       listingId,
       status: "pending",
       $limit: BATCH,
     })) as unknown as { id: string }[];
+    if (pending.length === 0) return;
     for (const offer of pending) await ctx.db.unsafe.update("Offer", offer.id, { status: "declined" });
-    if (pending.length < BATCH) return;
   }
 }

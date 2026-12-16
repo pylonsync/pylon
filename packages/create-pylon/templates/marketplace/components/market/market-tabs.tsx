@@ -8,6 +8,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/empty-state";
 import type { Listing, Offer, Watch } from "@/client/market";
 import { InboundOfferList, MyListingGrid, SentOfferList, WatchList } from "./market-lists";
+import { ShowMore } from "./show-more";
 
 export type MarketTab = "waiting" | "listings" | "sent" | "watching";
 
@@ -15,6 +16,8 @@ export type MarketTab = "waiting" | "listings" | "sent" | "watching";
 export function MarketTabs({
   value,
   onValueChange,
+  counts,
+  onShowMore,
   waiting,
   listings,
   sent,
@@ -29,6 +32,9 @@ export function MarketTabs({
 }: {
   value: MarketTab;
   onValueChange: (tab: MarketTab) => void;
+  /** The size of each list, counted on the server. A list shows "Show more" while it has loaded fewer rows. */
+  counts: Record<MarketTab, number>;
+  onShowMore: (tab: MarketTab) => void;
   waiting: Offer[];
   listings: Listing[];
   sent: Offer[];
@@ -42,12 +48,20 @@ export function MarketTabs({
   /** The control that opens the sell form, for the empty listings tab. */
   sellAction: ReactNode;
 }) {
-  const tabs: Array<{ value: MarketTab; label: string; count: number }> = [
-    { value: "waiting", label: "Offers waiting", count: waiting.length },
-    { value: "listings", label: "Your listings", count: listings.length },
-    { value: "sent", label: "Offers sent", count: sent.length },
-    { value: "watching", label: "Watching", count: watching.length },
+  const tabs: Array<{ value: MarketTab; label: string }> = [
+    { value: "waiting", label: "Offers waiting" },
+    { value: "listings", label: "Your listings" },
+    { value: "sent", label: "Offers sent" },
+    { value: "watching", label: "Watching" },
   ];
+  const loaded: Record<MarketTab, number> = {
+    waiting: waiting.length,
+    listings: listings.length,
+    sent: sent.length,
+    watching: watching.length,
+  };
+  const more = (tab: MarketTab) =>
+    loaded[tab] > 0 && loaded[tab] < counts[tab] ? <ShowMore onClick={() => onShowMore(tab)} /> : null;
   return (
     <Tabs value={value} onValueChange={(next) => onValueChange(next as MarketTab)} className="gap-5">
       <div className="hide-scrollbar -mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
@@ -55,7 +69,7 @@ export function MarketTabs({
           {tabs.map((tab) => (
             <TabsTrigger key={tab.value} value={tab.value} className="shrink-0">
               {tab.label}
-              <span className="tabular-nums text-muted-foreground">{tab.count}</span>
+              <span className="tabular-nums text-muted-foreground">{counts[tab.value].toLocaleString("en-US")}</span>
             </TabsTrigger>
           ))}
         </TabsList>
@@ -64,21 +78,27 @@ export function MarketTabs({
         {waiting.length === 0 ? (
           <Empty icon={<Inbox />} title="No offers waiting" description="A new offer on your listings shows here at once." />
         ) : (
-          <InboundOfferList
-            offers={waiting}
-            listingById={listingById}
-            busyId={busyId}
-            isNew={isNew}
-            onAccept={onAccept}
-            onDecline={onDecline}
-          />
+          <>
+            <InboundOfferList
+              offers={waiting}
+              listingById={listingById}
+              busyId={busyId}
+              isNew={isNew}
+              onAccept={onAccept}
+              onDecline={onDecline}
+            />
+            {more("waiting")}
+          </>
         )}
       </TabsContent>
       <TabsContent value="listings">
         {listings.length === 0 ? (
           <Empty icon={<Tag />} title="Nothing listed yet" description="Post an item to receive offers." action={sellAction} />
         ) : (
-          <MyListingGrid listings={listings} pendingFor={pendingFor} />
+          <>
+            <MyListingGrid listings={listings} pendingFor={pendingFor} />
+            {more("listings")}
+          </>
         )}
       </TabsContent>
       <TabsContent value="sent">
@@ -94,7 +114,10 @@ export function MarketTabs({
             }
           />
         ) : (
-          <SentOfferList offers={sent} listingById={listingById} isNew={isNew} />
+          <>
+            <SentOfferList offers={sent} listingById={listingById} isNew={isNew} />
+            {more("sent")}
+          </>
         )}
       </TabsContent>
       <TabsContent value="watching">
@@ -105,7 +128,10 @@ export function MarketTabs({
             description="Select the heart on a listing to save it here. Only you can see this list."
           />
         ) : (
-          <WatchList watches={watching} listingById={listingById} />
+          <>
+            <WatchList watches={watching} listingById={listingById} />
+            {more("watching")}
+          </>
         )}
       </TabsContent>
     </Tabs>

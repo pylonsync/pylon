@@ -197,3 +197,41 @@ describe("AcceptOfferDialog", () => {
     expect(stays).not.toHaveBeenCalled();
   });
 });
+
+describe("MarketTabs", async () => {
+  const { MarketTabs } = await import("../components/market/market-tabs");
+  const props = {
+    onValueChange: () => {},
+    listings: [],
+    sent: [],
+    watching: [],
+    listingById: new Map(),
+    pendingFor: () => 0,
+    busyId: null,
+    isNew: () => false,
+    onAccept: () => {},
+    onDecline: () => {},
+    sellAction: null,
+  };
+
+  test("shows the server counts and Show more while a list has more rows", () => {
+    const onShowMore = mock((_: string) => {});
+    const counts = { waiting: 30, listings: 0, sent: 0, watching: 0 };
+    render(<MarketTabs {...props} value="waiting" counts={counts} onShowMore={onShowMore} waiting={[offer("a", "pending"), offer("b", "pending")]} />);
+    expect(screen.getByRole("tab", { name: /Offers waiting\s*30/ })).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(onShowMore.mock.calls[0][0]).toBe("waiting");
+    cleanup();
+
+    render(
+      <MarketTabs
+        {...props}
+        value="waiting"
+        counts={{ ...counts, waiting: 2 }}
+        onShowMore={onShowMore}
+        waiting={[offer("a", "pending"), offer("b", "pending")]}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+});

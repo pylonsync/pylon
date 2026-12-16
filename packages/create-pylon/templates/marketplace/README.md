@@ -97,11 +97,12 @@ app/(market)/layout.tsx        header, search and footer around the marketplace 
 app/(market)/page.tsx          SSR discovery, search, sort, category facets (a drawer on phones)
 app/(market)/listing/[id]/page.tsx  SSR listing detail (+ generateMetadata)
 app/(market)/sell/page.tsx     opens the sell sheet (the header Sell button opens it too)
-app/(market)/me/page.tsx       your listings, offers, watchlist (live)
+app/(market)/me/page.tsx       your listings, offers, watchlist (live, 24 rows a list, then Show more)
 app/internal/                  /internal/design (tokens) and /internal/components (gallery)
 components/ui/                 the shadcn kit on ui-sdk (do not edit by hand)
 components/market/             listing card, offer dialogs, sell form, dashboard lists (props only)
 functions/buyNow.ts, makeOffer.ts, respondToOffer.ts, seedMarket.ts, seedOffers.ts
+functions/myMarketCounts.ts    the counts on your dashboard, counted in the database
 lib/catalog.ts                 categories, filtering, offer math, sell-form checks (pure, tested)
 lib/activity.ts                the live activity feed's events (pure, tested)
 lib/listing-lock.ts            the listing lock and sale for the offer functions
