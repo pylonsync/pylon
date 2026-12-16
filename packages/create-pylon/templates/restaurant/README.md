@@ -43,8 +43,11 @@ server-side. A restaurant site must never leak its guests' contact details.
 
 ## The owner dashboard
 
-`/dashboard` shows the next open days with their covers. Pick a day to see its
-reservations grouped by seating time. A row menu opens a reservation in a side
+`/dashboard` shows the next open days with the tables booked on each. Pick a
+day to see its reservations grouped by seating time. A day loads 50
+reservations at a time, and Show more loads the next page. The day counts,
+the tables taken at each seating, and the stat cards are counts in the
+database, so they stay right with any number of reservations. A row menu opens a reservation in a side
 sheet with the guest's contact details and notes, confirms it, or cancels it
 after a confirmation dialog. The book updates live.
 
@@ -95,7 +98,8 @@ lib/owner.ts                    owner-email gate (PYLON_OWNER_EMAIL)
 lib/reservation-lock.ts         the per-reservation lock confirm and cancel take
 lib/report-failure.ts           shows a failed dashboard action in a toast
 functions/createReservation.ts  public mutation: capacity re-check + reserve
-functions/reservationsForOwner.ts  owner-only query: reservations + guest PII
+functions/reservationsForOwner.ts  owner-only query: one page of a day, with guest PII
+functions/reservationSummaryForOwner.ts  owner-only query: day counts and stat cards
 functions/{confirm,cancel}Reservation.ts  owner-only mutations
 app/(marketing)/page.tsx        landing (hero + menu + reviews + location)
 app/(marketing)/reservation-widget.tsx  client island: live table picker + form
@@ -103,7 +107,10 @@ app/dashboard/                  owner dashboard (auth-gated, live)
 components/ui/                  the shadcn kit on ui-sdk (do not edit by hand)
 components/reservation/         day, party, and seating pickers; reservation form
 components/dashboard/           stats, day strip, seating list, sheet, dialogs
-lib/reservations-view.ts        dashboard days, stats, and seatings (pure)
+lib/reservations-view.ts        dashboard days and seatings (pure)
+lib/book-query.ts               day ranges, covers, and the page size
+lib/key-page.ts                 key paging for the owner lists
+lib/use-paged-list.ts           the client hook behind Show more
 ```
 
 ## Deploy

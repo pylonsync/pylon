@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -18,40 +18,71 @@ import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { MapHint } from "@/components/dashboard/map-hint";
 import { siteConfig } from "@/lib/site.config";
 import { localDateKey } from "@/lib/slots";
-import { bookStats, isPast, openDays } from "@/lib/reservations-view";
-import type { OwnerReservationsResult, ReservationRow } from "@/lib/reservation";
+import { BOOK_PAGE } from "@/lib/book-query";
+import { dayRange, isPast, openDayKeys } from "@/lib/reservations-view";
+import { usePagedList } from "@/lib/use-paged-list";
+import type { PageCursor } from "@/lib/key-page";
+import type { BookPageResult, BookRow, BookSummaryResult, ReservationRow } from "@/lib/reservation";
+
+type Summary = Extract<BookSummaryResult, { authorized: true }>;
 
 // The owner's reservations. The book updates live through the SAME public
 // ReservationSlot markers the picker reads: `db.useQuery` re-renders when a
-// table is taken or freed in any tab, and that change loads
-// `reservationsForOwner` again. Guest details travel only through that
-// owner-only call.
+// table is taken or freed in any tab, and that change loads the counts and
+// the open day again. Guest details travel only through the owner-only
+// `reservationsForOwner` call, one day and one page at a time.
 export function DashboardView({ email }: { email: string }) {
   const { signOut } = useAuth();
   const { data: markers } = db.useQuery<{ id: string }>("ReservationSlot");
-  const liveKey = markers.length;
+  // Changes when any table is taken or freed, even when one of each happens
+  // between two renders.
+  const liveKey = useMemo(() => markers.map((m) => m.id).join(","), [markers]);
 
-  const [reservations, setReservations] = useState<ReservationRow[] | null>(null);
-  const [denied, setDenied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const nowMs = Date.now();
+  const todayKey = localDateKey(0, nowMs);
+  const dayKeys = openDayKeys(siteConfig.reservations.hours, nowMs);
   const [day, setDay] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const selectedKey = day && dayKeys.includes(day) ? day : (dayKeys[0] ?? todayKey);
+
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryDenied, setSummaryDenied] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  // The reservation in the sheet and the one in the cancel dialog. Each keeps
+  // its own copy, which the loaded rows replace while they contain it.
+  const [opened, setOpened] = useState<ReservationRow | null>(null);
   const [cancelling, setCancelling] = useState<ReservationRow | null>(null);
 
-  async function load() {
+  const list = usePagedList<BookRow>(
+    selectedKey,
+    (after: PageCursor | null) => {
+      const range = dayRange(selectedKey);
+      return callFn<BookPageResult>("reservationsForOwner", after ? { day: range, after } : { day: range });
+    },
+    BOOK_PAGE,
+  );
+
+  async function loadSummary() {
     try {
-      const result = await callFn<OwnerReservationsResult>("reservationsForOwner", {});
+      const now = Date.now();
+      const result = await callFn<BookSummaryResult>("reservationSummaryForOwner", {
+        days: openDayKeys(siteConfig.reservations.hours, now).map(dayRange),
+        today: dayRange(localDateKey(0, now)),
+      });
       if (!result.authorized) {
-        setDenied(true);
+        setSummaryDenied(true);
         return;
       }
-      setReservations(result.reservations);
-      setDenied(false);
-      setError(null);
+      setSummary(result);
+      setSummaryDenied(false);
+      setSummaryError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setSummaryError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  async function reload() {
+    await Promise.all([loadSummary(), list.refresh()]);
   }
 
   // In `pylon dev` an empty book gets demo reservations (functions/seedDemo.ts).
@@ -61,20 +92,33 @@ export function DashboardView({ email }: { email: string }) {
   }, []);
 
   useEffect(() => {
-    void load();
-    // Load again whenever the live marker set changes.
+    void loadSummary();
+    // Load the counts again whenever the live marker set changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveKey]);
 
-  const nowMs = Date.now();
-  const todayKey = localDateKey(0, nowMs);
-  const days = openDays(reservations ?? [], siteConfig.reservations.hours, nowMs);
-  const selected = days.find((d) => d.key === day) ?? days[0];
-  const open = reservations?.find((r) => r.id === openId) ?? null;
+  const firstLive = useRef(true);
+  useEffect(() => {
+    // The list loads its first page itself. Later marker changes load it again.
+    if (firstLive.current) {
+      firstLive.current = false;
+      return;
+    }
+    void list.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveKey]);
+
+  const live = (row: ReservationRow | null) => (row ? (list.rows?.find((r) => r.id === row.id) ?? row) : null);
+  const open = live(opened);
   const changeable = (row: ReservationRow) => row.status !== "cancelled" && !isPast(row, nowMs);
   // The live row, so the dialog closes when the reservation stops being
   // changeable, for example when another tab cancels it.
-  const cancelTarget = reservations?.find((r) => r.id === cancelling?.id) ?? null;
+  const cancelTarget = live(cancelling);
+  const setStatus = (id: string, status: string) => {
+    const patch = (row: ReservationRow | null) => (row?.id === id ? { ...row, status } : row);
+    setOpened(patch);
+    setCancelling(patch);
+  };
 
   async function confirmOne(row: ReservationRow) {
     setBusyId(row.id);
@@ -82,11 +126,12 @@ export function DashboardView({ email }: { email: string }) {
       await reportFailure("The reservation was not confirmed", () =>
         callFn("confirmReservation", { reservationId: row.id }),
       );
+      setStatus(row.id, "confirmed");
       toast.success("Reservation confirmed", { description: `${row.customerName}, party of ${row.partySize}` });
     } finally {
       setBusyId(null);
       // Load again after a failure too: another tab may have cancelled it.
-      await load();
+      await reload();
     }
   }
   const confirm = (row: ReservationRow) => void confirmOne(row).catch(() => {});
@@ -97,10 +142,11 @@ export function DashboardView({ email }: { email: string }) {
       await reportFailure("The reservation was not cancelled", () =>
         callFn("cancelReservation", { reservationId: row.id }),
       );
+      setStatus(row.id, "cancelled");
       toast.success("Reservation cancelled", { description: "The table is open on the site again." });
     } finally {
       setBusyId(null);
-      await load();
+      await reload();
     }
   }
 
@@ -129,30 +175,40 @@ export function DashboardView({ email }: { email: string }) {
           </p>
         </div>
 
-        {denied ? (
+        {summaryDenied || list.denied ? (
           <OwnerOnly email={email} />
-        ) : error ? (
+        ) : summaryError || list.error ? (
           <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription>{summaryError ?? list.error}</AlertDescription>
           </Alert>
-        ) : !reservations ? (
+        ) : !summary ? (
           <DashboardSkeleton />
         ) : (
           <>
-            <StatCards stats={bookStats(reservations, nowMs)} />
+            <StatCards stats={summary.stats} />
             <section aria-label="The book" className="flex flex-col gap-4">
-              <DayStrip days={days} value={selected?.key ?? ""} todayKey={todayKey} onChange={setDay} />
-              {selected ? (
+              <DayStrip
+                days={dayKeys.map((key) => ({ key, tables: summary.tablesByDay[key] ?? null }))}
+                value={selectedKey}
+                todayKey={todayKey}
+                onChange={setDay}
+              />
+              {!list.rows ? (
+                <Skeleton className="h-72" />
+              ) : (
                 <SeatingList
-                  rows={selected.rows}
+                  rows={list.rows}
                   tablesPerSlot={siteConfig.reservations.tablesPerSlot}
                   nowMs={nowMs}
                   busyId={busyId}
-                  onOpen={(row) => setOpenId(row.id)}
+                  hasMore={list.hasMore}
+                  loadingMore={list.loadingMore}
+                  onShowMore={list.showMore}
+                  onOpen={setOpened}
                   onConfirm={confirm}
                   onCancel={setCancelling}
                 />
-              ) : null}
+              )}
             </section>
             {!siteConfig.location.mapEmbedUrl ? <MapHint /> : null}
           </>
@@ -164,7 +220,7 @@ export function DashboardView({ email }: { email: string }) {
         changeable={open ? !isPast(open, nowMs) : false}
         busy={busyId === open?.id}
         onOpenChange={(next) => {
-          if (!next) setOpenId(null);
+          if (!next) setOpened(null);
         }}
         onConfirm={confirm}
         onCancel={setCancelling}

@@ -5,9 +5,9 @@ import { PartyPicker } from "../components/reservation/party-picker";
 import { ReservationForm } from "../components/reservation/reservation-form";
 import { SeatingList } from "../components/dashboard/seating-list";
 import { CancelReservationDialog } from "../components/dashboard/cancel-reservation-dialog";
-import { bookStats, bySeating, openDays } from "../lib/reservations-view";
+import { bySeating, dayRange, openDayKeys } from "../lib/reservations-view";
 import { siteConfig } from "../lib/site.config";
-import type { ReservationRow } from "../lib/reservation";
+import type { BookRow, ReservationRow } from "../lib/reservation";
 
 afterEach(cleanup);
 
@@ -74,7 +74,7 @@ describe("ReservationForm", () => {
   });
 });
 
-const row = (id: string, h: number, status: string, partySize = 2): ReservationRow => ({
+const row = (id: string, h: number, status: string, partySize = 2, tablesTaken = 2): BookRow => ({
   id,
   startsAt: at(29, h),
   partySize,
@@ -84,28 +84,34 @@ const row = (id: string, h: number, status: string, partySize = 2): ReservationR
   notes: null,
   status,
   createdAt: at(28, 12),
+  tablesTaken,
 });
 
-const rows = [row("a", 18, "confirmed", 4), row("b", 18, "pending"), row("c", 20, "cancelled", 6)];
+const rows = [row("a", 18, "confirmed", 4), row("b", 18, "pending"), row("c", 20, "cancelled", 6, 0)];
 // Tuesday Sep 29 2026, 5 PM: before the first seating.
 const now = new Date(2026, 8, 29, 17).getTime();
 
 describe("reservations view", () => {
-  test("stats leave out cancelled reservations", () => {
-    expect(bookStats(rows, now)).toEqual({ tonight: 2, tonightCovers: 6, weekCovers: 6, upcoming: 2, pending: 1 });
+  test("groups a day by seating time, with the tables the server counted", () => {
+    expect(bySeating(rows).map((s) => [s.rows.length, s.tablesTaken])).toEqual([
+      [2, 2],
+      [1, 0],
+    ]);
   });
 
-  test("groups a day by seating time", () => {
-    expect(bySeating(rows).map((s) => s.rows.length)).toEqual([2, 1]);
-  });
-
-  test("open days skip closed days and count covers", () => {
-    const days = openDays(rows, siteConfig.reservations.hours, now, 3);
+  test("open days skip closed days", () => {
+    const days = openDayKeys(siteConfig.reservations.hours, now, 3);
     expect(days).toHaveLength(3);
-    for (const d of days) {
-      const [y, m, dd] = d.key.split("-").map(Number);
+    for (const key of days) {
+      const [y, m, dd] = key.split("-").map(Number);
       expect(siteConfig.reservations.hours[new Date(y, m - 1, dd).getDay()]).not.toBeNull();
     }
+  });
+
+  test("a day runs from local midnight to the next local midnight", () => {
+    const range = dayRange("2026-09-29");
+    expect(range.from).toBe(new Date(2026, 8, 29).toISOString());
+    expect(range.to).toBe(new Date(2026, 8, 30).toISOString());
   });
 });
 
@@ -128,6 +134,28 @@ describe("SeatingList", () => {
     fireEvent.click(confirm[0]);
     expect(onConfirm.mock.calls[0][0].id).toBe("b");
     expect(screen.getByText("2/4 tables")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+
+  test("offers Show more while the server has more of the day", () => {
+    const onShowMore = mock(() => {});
+    // The server counts the tables, so a seating shows 3 taken with one row loaded.
+    render(
+      <SeatingList
+        rows={[row("a", 18, "confirmed", 2, 3)]}
+        tablesPerSlot={4}
+        nowMs={now}
+        busyId={null}
+        hasMore
+        onShowMore={onShowMore}
+        onOpen={() => {}}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(screen.getByText("3/4 tables")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(onShowMore).toHaveBeenCalledTimes(1);
   });
 
   test("shows an empty state for a day with no reservations", () => {

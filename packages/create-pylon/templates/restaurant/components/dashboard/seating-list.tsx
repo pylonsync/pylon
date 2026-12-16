@@ -5,10 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { EmptyState } from "@/components/empty-state";
 import { labelTime } from "@/lib/labels";
-import { bySeating, isActive, isPast } from "@/lib/reservations-view";
-import type { ReservationRow } from "@/lib/reservation";
+import { bySeating, isPast } from "@/lib/reservations-view";
+import type { BookRow, ReservationRow } from "@/lib/reservation";
 import { cn } from "@/lib/utils";
 import { ReservationActions } from "./reservation-actions";
+import { ShowMore } from "./show-more";
 import { StatusBadge } from "./status-badge";
 
 export interface ReservationHandlers {
@@ -23,12 +24,19 @@ export function SeatingList({
   tablesPerSlot,
   nowMs,
   busyId,
+  hasMore = false,
+  loadingMore = false,
+  onShowMore = () => {},
   ...handlers
 }: {
-  rows: ReservationRow[];
+  rows: BookRow[];
   tablesPerSlot: number;
   nowMs: number;
   busyId: string | null;
+  /** True while more of the day's reservations are on the next page. */
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onShowMore?: () => void;
 } & ReservationHandlers) {
   if (rows.length === 0) {
     return (
@@ -41,26 +49,29 @@ export function SeatingList({
     );
   }
   return (
-    <div className="overflow-hidden rounded-xl border">
-      {bySeating(rows).map((seating) => (
-        <section
-          key={seating.startsAt}
-          aria-label={labelTime(seating.startsAt)}
-          className="grid border-b last:border-b-0 sm:grid-cols-[7rem_1fr]"
-        >
-          <div className="bg-card px-4 py-3 sm:border-r">
-            <div className="font-display text-[20px] leading-none">{labelTime(seating.startsAt)}</div>
-            <div className="mt-1 text-xs text-muted-foreground">
-              {seating.rows.filter(isActive).length}/{tablesPerSlot} tables
+    <div className="flex flex-col gap-4">
+      <div className="overflow-hidden rounded-xl border">
+        {bySeating(rows).map((seating) => (
+          <section
+            key={seating.startsAt}
+            aria-label={labelTime(seating.startsAt)}
+            className="grid border-b last:border-b-0 sm:grid-cols-[7rem_1fr]"
+          >
+            <div className="bg-card px-4 py-3 sm:border-r">
+              <div className="font-display text-[20px] leading-none">{labelTime(seating.startsAt)}</div>
+              <div className="mt-1 text-xs text-muted-foreground">
+                {seating.tablesTaken}/{tablesPerSlot} tables
+              </div>
             </div>
-          </div>
-          <div className="divide-y">
-            {seating.rows.map((row) => (
-              <SeatingRow key={row.id} row={row} past={isPast(row, nowMs)} busy={busyId === row.id} {...handlers} />
-            ))}
-          </div>
-        </section>
-      ))}
+            <div className="divide-y">
+              {seating.rows.map((row) => (
+                <SeatingRow key={row.id} row={row} past={isPast(row, nowMs)} busy={busyId === row.id} {...handlers} />
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+      {hasMore ? <ShowMore loading={loadingMore} onClick={onShowMore} /> : null}
     </div>
   );
 }

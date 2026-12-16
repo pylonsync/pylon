@@ -2,16 +2,21 @@
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { dayOfKey, dowOfKey } from "@/lib/labels";
-import type { BookDay } from "@/lib/reservations-view";
 
-/** The open days ahead, each with its covers. It scrolls sideways on a phone. */
+export interface StripDay {
+  key: string;
+  /** The tables booked that day, or null while the count loads. */
+  tables: number | null;
+}
+
+/** The open days ahead, each with its booked tables. It scrolls sideways on a phone. */
 export function DayStrip({
   days,
   value,
   todayKey,
   onChange,
 }: {
-  days: BookDay[];
+  days: StripDay[];
   value: string;
   todayKey: string;
   onChange: (key: string) => void;
@@ -38,7 +43,9 @@ export function DayStrip({
               {day.key === todayKey ? "Tonight" : dowOfKey(day.key)}
             </span>
             <span className="font-display text-[20px] leading-tight">{dayOfKey(day.key)}</span>
-            <span className="text-xs font-normal tabular-nums opacity-75">{day.covers} covers</span>
+            <span className="text-xs font-normal tabular-nums opacity-75">
+              {day.tables === null ? "\u00a0" : `${day.tables} ${day.tables === 1 ? "table" : "tables"}`}
+            </span>
           </ToggleGroupItem>
         ))}
       </ToggleGroup>

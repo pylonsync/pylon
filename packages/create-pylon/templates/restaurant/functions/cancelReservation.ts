@@ -19,13 +19,15 @@ export default mutation<{ reservationId: string }, { ok: boolean }>({
     // Reservation and ReservationSlot deny client writes. The owner check
     // above is the gate.
     await ctx.db.unsafe.update("Reservation", args.reservationId, { status: "cancelled" });
+    // Each pass deletes the markers it read, so the next query returns the
+    // rest. Stop on an empty answer only: the server can return fewer than BATCH.
     for (;;) {
       const markers = (await ctx.db.unsafe.query("ReservationSlot", {
         reservationId: args.reservationId,
         $limit: BATCH,
       })) as unknown as { id: string }[];
+      if (markers.length === 0) break;
       for (const marker of markers) await ctx.db.unsafe.delete("ReservationSlot", marker.id);
-      if (markers.length < BATCH) break;
     }
 
     return { ok: true };
