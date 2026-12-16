@@ -19,13 +19,15 @@ export default mutation<{ bookingId: string }, { ok: boolean }>({
     // Booking and BookedSlot deny client writes. The owner check above is the
     // gate.
     await ctx.db.unsafe.update("Booking", args.bookingId, { status: "cancelled" });
+    // Each pass deletes the slots it read, so the next query returns the rest.
+    // Stop on an empty answer only: the server can return fewer than BATCH.
     for (;;) {
       const slots = (await ctx.db.unsafe.query("BookedSlot", {
         bookingId: args.bookingId,
         $limit: BATCH,
       })) as unknown as { id: string }[];
+      if (slots.length === 0) break;
       for (const slot of slots) await ctx.db.unsafe.delete("BookedSlot", slot.id);
-      if (slots.length < BATCH) break;
     }
 
     return { ok: true };

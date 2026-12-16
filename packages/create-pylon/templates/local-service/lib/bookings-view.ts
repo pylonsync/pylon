@@ -1,8 +1,7 @@
-// Pure helpers for the owner dashboard: which tab a booking is in, the
-// numbers in the stat cards, and the day groups. Tests call them directly.
+// Pure helpers for the owner dashboard: the tabs, which bookings can still
+// change, and the day groups. Tests call them directly.
 
 import type { BookingRow } from "./booking";
-import type { ServiceItem } from "./site.config";
 
 export type BookingTab = "upcoming" | "pending" | "past" | "cancelled";
 
@@ -13,26 +12,7 @@ export const BOOKING_TABS: Array<{ id: BookingTab; label: string }> = [
   { id: "cancelled", label: "Cancelled" },
 ];
 
-/**
- * The bookings in each tab. `bookings` must be sorted by start time.
- * Upcoming and To confirm run soonest first; Past and Cancelled run latest first.
- */
-export function bookingsByTab(bookings: BookingRow[], nowMs: number): Record<BookingTab, BookingRow[]> {
-  const active = bookings.filter((b) => b.status !== "cancelled");
-  const upcoming = active.filter((b) => Date.parse(b.endsAt) >= nowMs);
-  return {
-    upcoming,
-    pending: upcoming.filter((b) => b.status === "pending"),
-    past: active.filter((b) => Date.parse(b.endsAt) < nowMs).reverse(),
-    cancelled: bookings.filter((b) => b.status === "cancelled").reverse(),
-  };
-}
-
-/** True while a booking can still be confirmed or cancelled. */
-export function isChangeable(booking: BookingRow): boolean {
-  return booking.status !== "cancelled";
-}
-
+/** The numbers in the stat cards. */
 export interface BookingStats {
   upcoming: number;
   today: number;
@@ -41,19 +21,15 @@ export interface BookingStats {
   nextWeekUsd: number;
 }
 
-export function bookingStats(bookings: BookingRow[], services: ServiceItem[], nowMs: number): BookingStats {
-  const { upcoming, pending } = bookingsByTab(bookings, nowMs);
-  const todayKey = new Date(nowMs).toDateString();
-  const weekEnd = nowMs + 7 * 86_400_000;
-  const price = (slug: string) => services.find((s) => s.slug === slug)?.priceUsd ?? 0;
-  return {
-    upcoming: upcoming.length,
-    today: upcoming.filter((b) => new Date(b.startsAt).toDateString() === todayKey).length,
-    pending: pending.length,
-    nextWeekUsd: upcoming
-      .filter((b) => Date.parse(b.startsAt) < weekEnd)
-      .reduce((sum, b) => sum + price(b.serviceSlug), 0),
-  };
+/** True while a booking can still be confirmed or cancelled. */
+export function isChangeable(booking: BookingRow): boolean {
+  return booking.status !== "cancelled";
+}
+
+/** The end of the local day that contains `nowMs`, as an ISO string. */
+export function localDayEnd(nowMs: number): string {
+  const d = new Date(nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).toISOString();
 }
 
 /** Bookings grouped by local calendar day, in the order given. */

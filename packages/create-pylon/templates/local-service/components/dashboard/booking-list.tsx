@@ -21,22 +21,28 @@ export function BookingList({
   bookings,
   services,
   busyId,
+  lastDayComplete = true,
   ...handlers
 }: {
   bookings: BookingRow[];
   services: ServiceItem[];
   /** The booking with an action in flight. */
   busyId: string | null;
+  /** False when more bookings of the last day are on the next page. Its count is then left out. */
+  lastDayComplete?: boolean;
 } & BookingListHandlers) {
+  const groups = groupByDay(bookings);
   return (
     <div className="flex flex-col gap-8">
-      {groupByDay(bookings).map((group) => (
+      {groups.map((group, index) => (
         <section key={group.day} aria-label={group.day} className="flex flex-col">
           <div className="flex items-baseline justify-between border-b border-ink pb-2">
             <h2 className="font-display text-[2rem] leading-none">{group.day}</h2>
-            <span className="text-[13px] text-muted-foreground">
-              {group.bookings.length} {group.bookings.length === 1 ? "booking" : "bookings"}
-            </span>
+            {lastDayComplete || index < groups.length - 1 ? (
+              <span className="text-[13px] text-muted-foreground">
+                {group.bookings.length} {group.bookings.length === 1 ? "booking" : "bookings"}
+              </span>
+            ) : null}
           </div>
           <ItemGroup className="gap-0 divide-y divide-ink/20">
             {group.bookings.map((booking) => (

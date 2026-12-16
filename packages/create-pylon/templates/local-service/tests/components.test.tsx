@@ -5,7 +5,7 @@ import { BookingForm } from "../components/booking/booking-form";
 import { BookingList } from "../components/dashboard/booking-list";
 import { BookingTabs } from "../components/dashboard/booking-tabs";
 import { CancelBookingDialog } from "../components/dashboard/cancel-booking-dialog";
-import { bookingStats, bookingsByTab, isChangeable } from "../lib/bookings-view";
+import { isChangeable } from "../lib/bookings-view";
 import { siteConfig } from "../lib/site.config";
 import type { BookingRow } from "../lib/booking";
 import type { Slot } from "../lib/slots";
@@ -84,27 +84,6 @@ const booking = (id: string, h: number, status: string): BookingRow => ({
 });
 
 const rows = [booking("a", 9, "confirmed"), booking("b", 11, "pending"), booking("c", 13, "cancelled")];
-const ten = new Date(2026, 8, 29, 10).getTime();
-
-describe("bookingsByTab", () => {
-  test("splits bookings by time and status", () => {
-    const tabs = bookingsByTab(rows, ten);
-    expect(tabs.upcoming.map((b) => b.id)).toEqual(["b"]);
-    expect(tabs.pending.map((b) => b.id)).toEqual(["b"]);
-    expect(tabs.past.map((b) => b.id)).toEqual(["a"]);
-    expect(tabs.cancelled.map((b) => b.id)).toEqual(["c"]);
-  });
-
-  test("stats count only bookings that are not cancelled", () => {
-    expect(bookingStats(rows, siteConfig.services.items, ten)).toEqual({
-      upcoming: 1,
-      today: 1,
-      pending: 1,
-      nextWeekUsd: 35,
-    });
-  });
-});
-
 describe("BookingList", () => {
   test("offers Confirm only for a booking to confirm", () => {
     const onConfirm = mock((_: BookingRow) => {});
@@ -142,22 +121,38 @@ describe("BookingList", () => {
 });
 
 describe("BookingTabs", () => {
-  test("shows each tab's count and an empty state", () => {
-    const tabs = bookingsByTab(rows, ten);
-    render(
-      <BookingTabs
-        tab="pending"
-        onTabChange={() => {}}
-        tabs={{ ...tabs, pending: [] }}
-        services={siteConfig.services.items}
-        busyId={null}
-        onOpen={() => {}}
-        onConfirm={() => {}}
-        onCancel={() => {}}
-      />,
-    );
-    expect(screen.getByRole("tab", { name: /Upcoming\s*1/ })).toBeDefined();
+  const counts = { upcoming: 120, pending: 0, past: 1, cancelled: 1 };
+  const props = {
+    onTabChange: () => {},
+    counts,
+    hasMore: false,
+    loadingMore: false,
+    onShowMore: () => {},
+    services: siteConfig.services.items,
+    busyId: null,
+    onOpen: () => {},
+    onConfirm: () => {},
+    onCancel: () => {},
+  };
+
+  test("shows each tab's count from the server and an empty state", () => {
+    render(<BookingTabs {...props} tab="pending" rows={[]} />);
+    expect(screen.getByRole("tab", { name: /Upcoming\s*120/ })).toBeDefined();
     expect(screen.getByText("Nothing to confirm")).toBeDefined();
+  });
+
+  test("offers Show more while the server has more rows", () => {
+    const onShowMore = mock(() => {});
+    render(<BookingTabs {...props} tab="upcoming" rows={rows.slice(0, 2)} hasMore onShowMore={onShowMore} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(onShowMore).toHaveBeenCalledTimes(1);
+    // The last day can continue on the next page, so its count is left out.
+    expect(screen.queryByText(/\d+ bookings?$/)).toBeNull();
+    cleanup();
+
+    render(<BookingTabs {...props} tab="upcoming" rows={rows.slice(0, 2)} />);
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+    expect(screen.getByText("2 bookings")).toBeDefined();
   });
 });
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { db, callFn } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -16,40 +16,65 @@ import { CancelBookingDialog } from "@/components/dashboard/cancel-booking-dialo
 import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { MapHint } from "@/components/dashboard/map-hint";
 import { siteConfig } from "@/lib/site.config";
-import { bookingStats, bookingsByTab, isChangeable, type BookingTab } from "@/lib/bookings-view";
-import type { BookingRow, OwnerBookingsResult } from "@/lib/booking";
+import { BOOKING_PAGE } from "@/lib/bookings-query";
+import { isChangeable, localDayEnd, type BookingTab } from "@/lib/bookings-view";
+import { usePagedList } from "@/lib/use-paged-list";
+import type { PageCursor } from "@/lib/key-page";
+import type { BookingPageResult, BookingRow, BookingSummaryResult } from "@/lib/booking";
+
+type Summary = Extract<BookingSummaryResult, { authorized: true }>;
 
 // The owner's bookings. The list updates live through the SAME public
 // BookedSlot projection the picker reads: `db.useQuery("BookedSlot")`
 // re-renders when a slot is taken or freed in any tab, and that change loads
-// `bookingsForOwner` again. So new bookings and cancellations show without a
-// reload, and customer details travel only through that owner-only call.
+// the counts and the open tab again. Customer details travel only through
+// the owner-only `bookingsForOwner` call, one page at a time.
 export function DashboardView({ email }: { email: string }) {
   const { signOut } = useAuth();
   const { data: slotRows } = db.useQuery<{ id: string }>("BookedSlot");
-  const liveKey = slotRows.length;
+  // Changes when any slot is taken or freed, even when one of each happens
+  // between two renders.
+  const liveKey = useMemo(() => slotRows.map((s) => s.id).join(","), [slotRows]);
 
-  const [bookings, setBookings] = useState<BookingRow[] | null>(null);
-  const [denied, setDenied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [tab, setTab] = useState<BookingTab>("upcoming");
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [summaryDenied, setSummaryDenied] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  // The booking in the sheet and the one in the cancel dialog. A booking can
+  // leave the open tab (a confirmed booking leaves To confirm), so each keeps
+  // its own copy, which the loaded rows replace while they contain it.
+  const [opened, setOpened] = useState<BookingRow | null>(null);
   const [cancelling, setCancelling] = useState<BookingRow | null>(null);
 
-  async function load() {
+  const list = usePagedList<BookingRow>(
+    tab,
+    async (after: PageCursor | null) => {
+      const answer = await callFn<BookingPageResult>("bookingsForOwner", after ? { tab, after } : { tab });
+      return answer;
+    },
+    BOOKING_PAGE,
+  );
+
+  async function loadSummary() {
     try {
-      const result = await callFn<OwnerBookingsResult>("bookingsForOwner", {});
+      const result = await callFn<BookingSummaryResult>("bookingSummaryForOwner", {
+        dayEnd: localDayEnd(Date.now()),
+      });
       if (!result.authorized) {
-        setDenied(true);
+        setSummaryDenied(true);
         return;
       }
-      setBookings(result.bookings);
-      setDenied(false);
-      setError(null);
+      setSummary(result);
+      setSummaryDenied(false);
+      setSummaryError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setSummaryError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  async function reload() {
+    await Promise.all([loadSummary(), list.refresh()]);
   }
 
   // In `pylon dev` an empty booking book gets demo appointments
@@ -59,27 +84,41 @@ export function DashboardView({ email }: { email: string }) {
   }, []);
 
   useEffect(() => {
-    void load();
-    // Load again whenever the live booked-slot set changes.
+    void loadSummary();
+    // Load the counts again whenever the live booked-slot set changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveKey]);
 
-  const nowMs = Date.now();
-  const tabs = bookingsByTab(bookings ?? [], nowMs);
-  const open = bookings?.find((b) => b.id === openId) ?? null;
-  // The live row, so the dialog closes when the booking stops being
-  // changeable, for example when another tab cancels it.
-  const cancelTarget = bookings?.find((b) => b.id === cancelling?.id) ?? null;
+  const firstLive = useRef(true);
+  useEffect(() => {
+    // The list loads its first page itself. Later slot changes load it again.
+    if (firstLive.current) {
+      firstLive.current = false;
+      return;
+    }
+    void list.refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveKey]);
+
+  const live = (row: BookingRow | null) => (row ? (list.rows?.find((b) => b.id === row.id) ?? row) : null);
+  const open = live(opened);
+  const cancelTarget = live(cancelling);
+  const setStatus = (id: string, status: string) => {
+    const patch = (row: BookingRow | null) => (row?.id === id ? { ...row, status } : row);
+    setOpened(patch);
+    setCancelling(patch);
+  };
 
   async function confirmOne(booking: BookingRow) {
     setBusyId(booking.id);
     try {
       await reportFailure("The booking was not confirmed", () => callFn("confirmBooking", { bookingId: booking.id }));
+      setStatus(booking.id, "confirmed");
       toast.success("Booking confirmed", { description: booking.customerName });
     } finally {
       setBusyId(null);
       // Load again after a failure too: another tab may have cancelled it.
-      await load();
+      await reload();
     }
   }
   const confirm = (booking: BookingRow) => void confirmOne(booking).catch(() => {});
@@ -88,10 +127,11 @@ export function DashboardView({ email }: { email: string }) {
     setBusyId(booking.id);
     try {
       await reportFailure("The booking was not cancelled", () => callFn("cancelBooking", { bookingId: booking.id }));
+      setStatus(booking.id, "cancelled");
       toast.success("Booking cancelled", { description: "The time is open on the booking page again." });
     } finally {
       setBusyId(null);
-      await load();
+      await reload();
     }
   }
 
@@ -118,24 +158,35 @@ export function DashboardView({ email }: { email: string }) {
           </p>
         </div>
 
-        {denied ? (
+        {summaryDenied || list.denied ? (
           <OwnerOnly email={email} />
-        ) : error ? (
+        ) : summaryError || list.error ? (
           <Alert variant="destructive">
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription>{summaryError ?? list.error}</AlertDescription>
           </Alert>
-        ) : !bookings ? (
+        ) : !summary ? (
           <DashboardSkeleton />
         ) : (
           <>
-            <StatCards stats={bookingStats(bookings, siteConfig.services.items, nowMs)} />
+            <StatCards
+              stats={{
+                upcoming: summary.counts.upcoming,
+                today: summary.today,
+                pending: summary.counts.pending,
+                nextWeekUsd: summary.nextWeekUsd,
+              }}
+            />
             <BookingTabs
               tab={tab}
               onTabChange={setTab}
-              tabs={tabs}
+              counts={summary.counts}
+              rows={list.rows}
+              hasMore={list.hasMore}
+              loadingMore={list.loadingMore}
+              onShowMore={list.showMore}
               services={siteConfig.services.items}
               busyId={busyId}
-              onOpen={(booking) => setOpenId(booking.id)}
+              onOpen={setOpened}
               onConfirm={confirm}
               onCancel={setCancelling}
             />
@@ -149,7 +200,7 @@ export function DashboardView({ email }: { email: string }) {
         service={siteConfig.services.items.find((s) => s.slug === open?.serviceSlug)}
         busy={busyId === open?.id}
         onOpenChange={(next) => {
-          if (!next) setOpenId(null);
+          if (!next) setOpened(null);
         }}
         onConfirm={confirm}
         onCancel={setCancelling}

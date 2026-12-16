@@ -49,6 +49,11 @@ Past, Cancelled), each with its count. A row menu opens the booking in a side
 sheet with the customer's contact details, confirms it, or cancels it after a
 confirmation dialog. The list updates live as bookings arrive and cancel.
 
+The open tab loads 50 bookings at a time. Show more loads the next page
+(`bookingsForOwner` pages by start time and id, in `lib/key-page.ts`). The tab
+counts and stat cards are counts in the database (`bookingSummaryForOwner`), so
+they stay right with any number of bookings.
+
 Set `PYLON_OWNER_EMAIL` in `.env` (see `.env.example`) to the email you'll sign
 in with, then create that account at `/login`. Only that account can see
 bookings.
@@ -95,7 +100,8 @@ lib/owner.ts                 owner-email gate (PYLON_OWNER_EMAIL)
 lib/booking-lock.ts          the per-booking lock confirm and cancel take
 lib/report-failure.ts        shows a failed dashboard action in a toast
 functions/createBooking.ts   public mutation: re-check + book (race-safe)
-functions/bookingsForOwner.ts  owner-only query: bookings + customer PII
+functions/bookingsForOwner.ts  owner-only query: one page of a tab, with customer PII
+functions/bookingSummaryForOwner.ts  owner-only query: tab counts and stat cards
 functions/{confirm,cancel}Booking.ts  owner-only mutations
 functions/seedDemo.ts        dev-only demo bookings (see Demo data)
 app/(marketing)/page.tsx     the landing page (server-rendered)
@@ -106,7 +112,10 @@ app/globals.css              Tailwind entrypoint and design tokens
 components/ui/               the shadcn kit on ui-sdk (do not edit by hand)
 components/booking/          service, day, and time pickers; booking form
 components/dashboard/        stat cards, booking tabs and list, sheet, dialogs
-lib/bookings-view.ts         dashboard tabs, stats, and day groups (pure)
+lib/bookings-view.ts         dashboard tabs and day groups (pure)
+lib/bookings-query.ts        the filter and order of each tab
+lib/key-page.ts              key paging for the owner lists
+lib/use-paged-list.ts        the client hook behind Show more
 ```
 
 ## Deploy
