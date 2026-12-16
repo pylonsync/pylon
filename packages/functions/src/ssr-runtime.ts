@@ -1808,8 +1808,10 @@ function pylonDevHud() {
   // Tailwind compile failed and the page is serving unstyled), paint an
   // unmissable fixed banner. This is the loud path for failures that
   // would otherwise masquerade as app bugs.
+  let warningBanner: any = null;
   if (info.buildWarning) {
     const b = d.createElement("div");
+    warningBanner = b;
     b.textContent = "⚠ " + String(info.buildWarning);
     b.style.cssText =
       "position:fixed;top:0;left:0;right:0;z-index:2147483647;" +
@@ -1906,7 +1908,7 @@ function pylonDevHud() {
 
   const box = make(
     "div",
-    "position:fixed;z-index:2147483646;display:flex;gap:6px;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
+    "position:fixed;z-index:2147483646;display:flex;gap:6px;direction:ltr;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace",
   );
   const panel = make(
     "div",
@@ -1920,7 +1922,7 @@ function pylonDevHud() {
   // The HUD sits in one corner of the viewport. Dragging the pill moves it to
   // the nearest corner, and the choice is kept in localStorage, so the HUD can
   // move off an app's own controls. The panel opens toward the middle of the
-  // screen.
+  // screen. A top corner sits below the build warning banner when one shows.
   const CORNERS = ["bottom-left", "bottom-right", "top-left", "top-right"];
   let corner = "bottom-left";
   try {
@@ -1931,7 +1933,8 @@ function pylonDevHud() {
     const top = c.indexOf("top") === 0;
     const left = c.indexOf("left") > 0;
     const st = box.style;
-    st.top = top ? "12px" : "auto";
+    const bannerHeight = warningBanner ? warningBanner.offsetHeight || 0 : 0;
+    st.top = top ? 12 + bannerHeight + "px" : "auto";
     st.bottom = top ? "auto" : "12px";
     st.left = left ? "12px" : "auto";
     st.right = left ? "auto" : "12px";
@@ -1946,6 +1949,9 @@ function pylonDevHud() {
   let suppressClick = false;
   pill.addEventListener("pointerdown", (e: any) => {
     if (e.button !== 0) return;
+    // A touch drag may end with no click, so a new press clears the
+    // suppression left by the last drag.
+    suppressClick = false;
     drag = { x: e.clientX, y: e.clientY, moved: false };
     try {
       pill.setPointerCapture(e.pointerId);
@@ -2177,7 +2183,11 @@ function pylonDevHud() {
 
   box.appendChild(panel);
   box.appendChild(pill);
-  const mount = () => (d.body || d.documentElement).appendChild(box);
+  const mount = () => {
+    (d.body || d.documentElement).appendChild(box);
+    place(corner);
+  };
+  if (warningBanner && g.addEventListener) g.addEventListener("resize", () => place(corner));
   if (d.body) mount();
   else if (g.addEventListener) g.addEventListener("DOMContentLoaded", mount);
   refresh();
