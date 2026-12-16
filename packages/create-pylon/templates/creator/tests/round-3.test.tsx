@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, render, screen } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { TrendChart } from "../components/dashboard/trend-chart";
@@ -22,14 +22,14 @@ describe("dashboard headings", () => {
 
 describe("the landing page", () => {
   test("the server HTML shows the headshot", async () => {
-    // The newsletter island needs a live client. The hero image does not.
-    mock.module("../app/(marketing)/newsletter-signup", () => ({ NewsletterSignup: () => null }));
     const { default: LandingPage } = await import("../app/(marketing)/page");
     const html = renderToStaticMarkup(<LandingPage />);
-    const tag = html.match(/<img[^>]*headshot[^>]*>/)?.[0] ?? "";
-    expect(tag).not.toBe("");
-    expect(tag).not.toContain("aria-hidden");
-    expect(tag).not.toContain("opacity:0");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const image = [...doc.querySelectorAll("img")].find((img) => /headshot/.test(img.getAttribute("src") ?? ""));
+    expect(image).toBeDefined();
+    expect(image!.getAttribute("aria-hidden")).not.toBe("true");
+    expect(image!.style.opacity === "" || Number(image!.style.opacity) > 0).toBe(true);
+    expect(image!.style.visibility).not.toBe("hidden");
   });
 });
 
