@@ -250,9 +250,12 @@ public actor SyncEngine {
     private var savedIdentityKnown = false
     private var lastSeenToken: String? = nil
     private var lastSeenTokenObserved = false
-    /// The token whose identity flip a pull already handled: it reset the
-    /// replica and cycled the socket. A session read for this token that
-    /// succeeds later (after a failed one) must not do both again. TS
+    /// The token whose identity flip a pull handled: it reset the replica
+    /// and cycled the socket, and its session read failed. Only a retry of
+    /// that read (`retrySessionRead`) uses it, so the retry does not do both
+    /// again. Any successful session read and any other reset clear it. An
+    /// explicit session change (`notifySessionChanged`) never uses it: the
+    /// server's session may have changed since the pull. TS
     /// `replicaResetForToken`.
     private var replicaResetToken: String? = nil
     private var replicaResetTokenKnown = false
@@ -538,7 +541,8 @@ public actor SyncEngine {
         guard running, suspended else { return }
         suspended = false
         reconnectAttempts = 0
-        await refreshResolvedSession()
+        // The session may have changed while the socket was closed.
+        await notifySessionChanged()
         await push()
         await pull()
         await connectTransport()
@@ -585,7 +589,7 @@ public actor SyncEngine {
         // Writes made before the session resolved wait for it; the
         // automatic identity retry does not run in the background. That
         // covers a session that never resolved (an offline cold start).
-        if identityPending || !lastSeenTenantObserved { await refreshResolvedSession() }
+        if identityPending || !lastSeenTenantObserved { await retrySessionRead() }
         syncNowInProgress = true
         await push()
         syncNowInProgress = false
@@ -2035,7 +2039,7 @@ public actor SyncEngine {
         } else if parsed.type == "session-changed" {
             // Session mutated server-side (select-org / clear-org / revoke).
             // Re-read /api/auth/me; a tenant flip resets the replica.
-            await refreshResolvedSession()
+            await notifySessionChanged()
         }
     }
 
@@ -2200,15 +2204,9 @@ public actor SyncEngine {
             if await client.currentToken() != tokenUsed {
                 return await refreshResolvedSession(replicaAlreadyReset: false)
             }
-            // A pull already reset the replica for this token (its own
-            // session read may have failed), so this read must not reset it
-            // a second time.
             let alreadyReset = replicaAlreadyReset
-                || (replicaResetTokenKnown && replicaResetToken == tokenUsed)
-            if replicaResetTokenKnown && replicaResetToken == tokenUsed {
-                replicaResetToken = nil
-                replicaResetTokenKnown = false
-            }
+            replicaResetToken = nil
+            replicaResetTokenKnown = false
             let firstResolution = !lastSeenTenantObserved
             defer {
                 sessionToken = tokenUsed
@@ -2391,11 +2389,24 @@ public actor SyncEngine {
         identityRetryScheduled = false
         // enterForeground refreshes the session.
         guard !suspended else { return }
-        await refreshResolvedSession()
+        await retrySessionRead()
         if identityPending || !(replicaUserKnown || lastSeenTenantObserved) { scheduleIdentityRetry() }
     }
 
+    /// Read the session again after a read failed. When a pull already
+    /// reset the replica for the current token, the answer does not reset
+    /// it a second time.
+    func retrySessionRead() async {
+        let token = await client.currentToken()
+        let alreadyReset = replicaResetTokenKnown && replicaResetToken == token
+        await refreshResolvedSession(replicaAlreadyReset: alreadyReset)
+    }
+
     public func notifySessionChanged() async {
+        // The server's session may differ from the one the last token-flip
+        // pull saw, so a later retry must not skip the reset this read needs.
+        replicaResetToken = nil
+        replicaResetTokenKnown = false
         await refreshResolvedSession()
     }
 
@@ -2407,6 +2418,9 @@ public actor SyncEngine {
     /// resnapshot, where pending offline writes are still valid and must
     /// survive. Mirrors the TS `resetReplicaInner({ wipeMutations })`.
     public func resetReplica(wipeMutations: Bool = false) async {
+        // A pull's token-flip path sets the marker again after this reset.
+        replicaResetToken = nil
+        replicaResetTokenKnown = false
         replicaEpoch &+= 1
         // Frames buffered by an in-flight pull belong to the wiped replica.
         if pullHold != nil { pullHold = [] }

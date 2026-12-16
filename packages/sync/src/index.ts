@@ -695,10 +695,13 @@ export class SyncEngine {
    *  joiner whose orchestrator never fires onPromote (because it was
    *  never leader) silently run as a leader. */
   private isMultiTabLeader = false;
-  /** The token whose identity flip a pull already handled: it reset the
-   *  replica and cycled the transport. A session for this token that
-   *  arrives later (a retry after a failed /api/auth/me) must not do both
-   *  again. Cleared when that session is committed. */
+  /** The token whose identity flip a pull handled: it reset the replica
+   *  and cycled the transport, and its session read failed. Only a retry
+   *  of that read (`retrySessionRead`) uses it, so the retry does not do
+   *  both again. Any committed session and any other reset clear it, and
+   *  an explicit session change (`notifySessionChanged`, a
+   *  `session-changed` frame) never uses it: the server's session may
+   *  have changed since the pull. */
   private replicaResetForToken: string | null | undefined = undefined;
   /** One-shot guard for the cross-app keyspace-collision warning. */
   private warnedForeignToken = false;
@@ -1623,8 +1626,16 @@ export class SyncEngine {
     // above (in parallel with election); apply its result now.
     // Falls through to a normal refresh on network/parse error so
     // we don't get stuck without a session.
-    const bootstrapSession = await sessionPromise;
-    if (bootstrapSession !== null) {
+    let bootstrapSession = await sessionPromise;
+    // A sign-in during startup changes the token while the first answer is
+    // in flight. The identity guard below must compare the replica with the
+    // session of the current token, so read it again. A failed read falls
+    // through to the refresh below.
+    for (let i = 0; i < 3 && bootstrapSession !== null; i++) {
+      if (bootstrapSession.token === this.currentToken()) break;
+      bootstrapSession = await this.fetchSessionBootstrap();
+    }
+    if (bootstrapSession !== null && bootstrapSession.token === this.currentToken()) {
       await this.applySessionTransition(bootstrapSession.session, /* broadcast */ true, {
         token: bootstrapSession.token,
       });
@@ -2766,7 +2777,8 @@ export class SyncEngine {
     if (!this.running || !this.suspended) return;
     this.suspended = false;
     this.setConnectionStatus("connecting");
-    await this.refreshResolvedSession();
+    // The session may have changed while the socket was closed.
+    await this.notifySessionChanged();
     await this.pull();
     if (this.mutations.pending().length > 0) await this.push();
     if (this.running && !this.suspended) this.transport?.start();
@@ -2798,7 +2810,7 @@ export class SyncEngine {
     // session that never resolved (an offline cold start).
     const pushBefore = this.inFlightPush;
     if (this.identityPending || !this.session.hasObserved()) {
-      await this.refreshResolvedSession();
+      await this.retrySessionRead();
     }
     // Resolving the first session starts a push of the held writes; a
     // second request now would resend the batch at once, ahead of that
@@ -3220,6 +3232,8 @@ export class SyncEngine {
   private async resetReplicaInner(
     opts: { wipeMutations?: boolean; fromLeader?: boolean } = {},
   ): Promise<void> {
+    // A pull's token-flip path sets the marker again after this reset.
+    this.replicaResetForToken = undefined;
     this.replicaEpoch += 1;
     this.liveBatch = null;
     this.resetDepth += 1;
@@ -4676,9 +4690,7 @@ export class SyncEngine {
         if (this.isMultiTabLeader) this.refreshSessionIfStale().catch(() => {});
         return;
       }
-      const replicaAlreadyReset =
-        opts.replicaAlreadyReset ||
-        (opts.token !== undefined && opts.token === this.replicaResetForToken);
+      const replicaAlreadyReset = opts.replicaAlreadyReset === true;
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -4705,10 +4717,8 @@ export class SyncEngine {
         // that were waiting for it (their owner may be this user).
         if (this.isMultiTabLeader) {
           const wasPending = this.identityPending || firstResolution;
-          if (opts.token !== undefined) {
-            this.sessionToken = opts.token;
-            if (opts.token === this.replicaResetForToken) this.replicaResetForToken = undefined;
-          }
+          if (opts.token !== undefined) this.sessionToken = opts.token;
+          this.replicaResetForToken = undefined;
           // Writes made before any session resolved belong to this one.
           if (firstResolution) this.mutations.stampPendingOwner(next.userId);
           this.identityPending = false;
@@ -4880,7 +4890,7 @@ export class SyncEngine {
       this.identityRetryTimer = null;
       // enterForeground() refreshes the session.
       if (this.suspended) return;
-      void this.refreshResolvedSession().then(() => {
+      void this.retrySessionRead().then(() => {
         if (this.identityPending || !this.session.hasObserved()) {
           this.scheduleIdentityRetry();
         }
@@ -4926,6 +4936,9 @@ export class SyncEngine {
    * before the WS round-trip lands.
    */
   notifySessionChanged(): Promise<void> {
+    // The server's session may differ from the one the last token-flip
+    // pull saw, so a later retry must not skip the reset this read needs.
+    this.replicaResetForToken = undefined;
     return this.refreshResolvedSession();
   }
 
@@ -4949,7 +4962,18 @@ export class SyncEngine {
       await this.sessionChain;
       return;
     }
-    await this.refreshResolvedSession();
+    await this.retrySessionRead();
+  }
+
+  /** Read the session again after a read failed. When a pull already
+   *  reset the replica for the current token, the answer does not reset it
+   *  a second time. */
+  private retrySessionRead(): Promise<void> {
+    const token = this.currentToken();
+    return this.refreshResolvedSession({
+      replicaAlreadyReset:
+        this.replicaResetForToken !== undefined && this.replicaResetForToken === token,
+    });
   }
 
   /**
@@ -6413,7 +6437,7 @@ export class SyncEngine {
     }
 
     if (msg.type === "session-changed") {
-      void this.refreshResolvedSession();
+      void this.notifySessionChanged();
       return;
     }
 

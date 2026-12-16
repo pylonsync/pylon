@@ -4,8 +4,10 @@ import PylonClient
 
 /// A session read must describe the token that is current when it is
 /// applied, and a read retried after a failure must not reset a replica
-/// that a pull already rebuilt. Parity with the last two tests in
-/// `packages/sync/src/session-late-tab.test.ts`.
+/// that a pull already rebuilt. No other session change may skip a reset
+/// it needs. Parity with the last two tests in
+/// `packages/sync/src/session-late-tab.test.ts` and with
+/// `packages/sync/src/session-reset-marker.test.ts`.
 final class SessionStaleTokenTests: XCTestCase {
     typealias Server = SyncEngineParityP1Tests.Server
 
@@ -102,14 +104,97 @@ final class SessionStaleTokenTests: XCTestCase {
         var row = await engine.store.get("Note", id: "n1")
         XCTAssertNotNil(row)
 
-        // The read is retried. Every pull now fails, so a second reset
+        // The identity retry reads the session again. Every pull now fails, so a second reset
         // would leave the replica empty.
         faults.failPulls = true
-        await engine.refreshResolvedSession()
+        await engine.retrySessionRead()
         try await Task.sleep(nanoseconds: 200_000_000)
         let user = await engine.currentResolvedSession().userId
         XCTAssertEqual(user, "u2")
         row = await engine.store.get("Note", id: "n1")
         XCTAssertNotNil(row, "the retried read must not reset the replica again")
+    }
+
+    /// Loads row n1, then signs in with a new token whose session read
+    /// fails, so the pull rebuilds the replica and records the token.
+    private func rebuildAfterAFailedRead(
+        _ server: Server, _ faults: Faults, _ engine: SyncEngine, _ client: PylonClient, token: String?
+    ) async throws {
+        faults.meFailures = 1
+        if let token { await client.setSession(token: token) } else { await client.clearSession() }
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(faults.meFailures, 0)
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNotNil(row)
+    }
+
+    private func seedNote(_ server: Server) async {
+        await server.seed(ChangeEvent(seq: 1, entity: "Note", row_id: "n1", kind: .insert,
+                                      data: ["title": .string("org a")], timestamp: ""))
+    }
+
+    func testAnOrgSwitchAfterAFailedSessionReadStillResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        try await rebuildAfterAFailedRead(server, faults, engine, client, token: "tok2")
+
+        // The user switches to org B with the same token. Pulls fail, so
+        // only the reset can remove org A's row.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.failPulls = true
+        await engine.notifySessionChanged()
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "org A's row must not stay after the switch to org B")
+    }
+
+    func testASignOutAfterALaterSignInStillResetsTheReplica() async throws {
+        let server = Server()
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // Sign-out: the pull rebuilds the replica and its session read fails.
+        await server.setAnonymous()
+        try await rebuildAfterAFailedRead(server, faults, engine, client, token: nil)
+
+        // Another user signs in, then signs out.
+        await server.setMe(userId: "u2", tenantId: nil)
+        await client.setSession(token: "tok3")
+        await engine.notifySessionChanged()
+        await server.setAnonymous()
+        await client.clearSession()
+        faults.failPulls = true
+        await engine.notifySessionChanged()
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertNil(user)
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "u2's rows must not stay after the sign-out")
+    }
+
+    func testARetryAfterAFailedOrgSwitchReadStillResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        try await rebuildAfterAFailedRead(server, faults, engine, client, token: "tok2")
+
+        // The org switch read fails too. The identity retry reads it again.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+        XCTAssertEqual(faults.meFailures, 0)
+        faults.failPulls = true
+        await engine.retrySessionRead()
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "org A's row must not stay after the switch to org B")
     }
 }
