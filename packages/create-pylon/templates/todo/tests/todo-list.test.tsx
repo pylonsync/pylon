@@ -155,3 +155,48 @@ test("a refused rename keeps the draft and leaves no unhandled rejection", async
   expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Buy oat milk");
   expect(screen.getByRole("button", { name: "Save" })).toBeDefined();
 });
+
+test("a rename in another tab does not enable Save in an open edit dialog", async () => {
+  const list: Todo[] = [{ id: "a", title: "Buy milk", done: false }];
+  const { rerender } = render(<TodoList {...noop} todos={list} />);
+  fireEvent.click(screen.getAllByRole("button", { name: /Actions for Buy milk/ })[0]);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  await screen.findByLabelText("Title");
+  rerender(<TodoList {...noop} todos={[{ ...list[0], title: "Buy oat milk" }]} />);
+  // The person has not typed, so the input follows the saved title.
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Buy oat milk");
+  expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test("Escape does not close Clear done while the delete runs", async () => {
+  let finish: () => void = () => {};
+  const cleared: string[][] = [];
+  const onClearDone = (done: Todo[]) => {
+    cleared.push(done.map((t) => t.id));
+    return new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  };
+  const list: Todo[] = [{ id: "a", title: "Buy milk", done: true }];
+  const { rerender } = render(<TodoList {...noop} todos={list} onClearDone={onClearDone} />);
+  fireEvent.click(screen.getByRole("button", { name: "Clear done" }));
+  await act(async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  });
+  fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+  // Two other todos become done while the first delete runs.
+  const more: Todo[] = [
+    { id: "b", title: "Call Sam", done: true },
+    { id: "c", title: "Pay rent", done: true },
+  ];
+  rerender(<TodoList {...noop} todos={more} onClearDone={onClearDone} />);
+  expect(screen.getByRole("alertdialog")).toBeDefined();
+  expect(screen.getByText("Delete 1 done todo?")).toBeDefined();
+  await act(async () => finish());
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+
+  // A new Clear done counts the todos that are done now.
+  fireEvent.click(screen.getByRole("button", { name: "Clear done" }));
+  expect(await screen.findByText("Delete 2 done todos?")).toBeDefined();
+  expect(cleared).toEqual([["a"]]);
+});

@@ -61,3 +61,64 @@ export function preview(text: string, max = 80): string {
   const chars = Array.from(text);
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("").trimEnd()}…`;
 }
+
+/** A write in the sync outbox, as `useOutbox` returns it. */
+export interface OutboxWrite {
+  id: string;
+  kind: string;
+  rowId: string;
+  data?: Record<string, unknown>;
+  createdAt?: number;
+  error?: string;
+}
+
+/** What a failed write tried to do, for the alert that offers Retry. */
+export function describeWrite(write: OutboxWrite, todos: Todo[]): { action: string; title: string | null } {
+  const row = todos.find((t) => t.id === write.rowId);
+  const sent = typeof write.data?.title === "string" ? (write.data.title as string) : null;
+  if (write.kind === "insert") return { action: "The server did not add the todo", title: sent };
+  if (write.kind === "delete") {
+    return { action: "The server did not delete the todo", title: row?.title ?? null };
+  }
+  if (write.kind === "update" && sent !== null) {
+    return { action: "The server did not rename the todo", title: sent };
+  }
+  if (write.kind === "update" && typeof write.data?.done === "boolean") {
+    return {
+      action: write.data.done ? "The server did not mark the todo as done" : "The server did not mark the todo as active",
+      title: row?.title ?? null,
+    };
+  }
+  return { action: "The server did not change the todo", title: row?.title ?? null };
+}
+
+/**
+ * The failed writes that a later write to the same todo replaces: updates
+ * that set only `fields`, or, after a delete (`fields` null), every write to
+ * the todo. A Retry of one of them would undo the later write.
+ */
+export function supersededWrites(failed: OutboxWrite[], rowId: string, fields: string[] | null): string[] {
+  return failed
+    .filter((w) => w.rowId === rowId)
+    .filter((w) => {
+      if (fields === null) return w.kind === "update" || w.kind === "delete";
+      if (w.kind !== "update") return false;
+      const keys = Object.keys(w.data ?? {});
+      return keys.length > 0 && keys.every((k) => fields.includes(k));
+    })
+    .map((w) => w.id);
+}
+
+/** A write the server has not confirmed after this long gets a notice, also online. */
+export const SLOW_MS = 3000;
+
+/**
+ * Which notice the queued writes get: "offline" when the app has no
+ * connection, "slow" when one write waits longer than SLOW_MS, otherwise
+ * none. Online, every write waits in the queue until the server answers.
+ */
+export function pendingNotice(pending: OutboxWrite[], now: number, offline: boolean): "offline" | "slow" | null {
+  if (pending.length === 0) return null;
+  if (offline) return "offline";
+  return pending.some((w) => now - (w.createdAt ?? now) >= SLOW_MS) ? "slow" : null;
+}

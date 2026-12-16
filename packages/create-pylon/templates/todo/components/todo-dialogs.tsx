@@ -26,7 +26,8 @@ import { Input } from "@/components/ui/input";
 
 /**
  * Edit the title of a todo. The form unmounts when the dialog closes, so each
- * open starts from the saved title.
+ * open starts from the saved title. Until the person types, the input shows
+ * the saved title, also when another tab changes it.
  */
 export function EditTodoDialog({
   title,
@@ -59,8 +60,10 @@ function EditTodoForm({
   initial: string;
   onSave: (title: string) => Promise<void>;
 }) {
-  const [title, setTitle] = useState(initial);
+  // null until the person types.
+  const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const title = draft ?? initial;
   const value = title.trim();
   const canSave = value.length > 0 && value !== initial && !busy;
 
@@ -88,7 +91,7 @@ function EditTodoForm({
             required
             autoComplete="off"
             value={title}
-            onChange={(event) => setTitle(event.target.value)}
+            onChange={(event) => setDraft(event.target.value)}
           />
         </Field>
       </FieldGroup>
@@ -104,8 +107,8 @@ function EditTodoForm({
 
 /**
  * Ask before an action that cannot be undone. The dialog stays open until
- * `onConfirm` finishes. If it rejects, the dialog stays open and the caller
- * reports the error.
+ * `onConfirm` finishes, and the person cannot close it during that time. If
+ * it rejects, the dialog stays open and the caller reports the error.
  */
 export function ConfirmDialog({
   open,
@@ -129,7 +132,15 @@ export function ConfirmDialog({
 }) {
   const [pending, setPending] = useState(false);
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
+    <AlertDialog
+      open={open}
+      // The dialog stays open until onConfirm finishes. Escape does not close
+      // it during that time.
+      onOpenChange={(next) => {
+        if (!next && pending) return;
+        onOpenChange(next);
+      }}
+    >
       <AlertDialogContent>
         <AlertDialogHeader className="min-w-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>

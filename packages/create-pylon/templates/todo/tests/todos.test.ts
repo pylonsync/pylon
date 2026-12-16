@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countTodos, filterTodos, isQueued, preview, sortTodos, type Todo } from "../lib/todos";
+import { countTodos, filterTodos, isQueued, preview, sortTodos, supersededWrites, type Todo } from "../lib/todos";
 
 const todos: Todo[] = [
   { id: "b", title: "Call Sam", done: true, createdAt: "2026-01-02T00:00:00Z" },
@@ -35,4 +35,19 @@ test("a toast preview cuts a long title and keeps a short one", () => {
   const cut = preview("Paragraph ".repeat(400));
   expect(Array.from(cut).length).toBeLessThanOrEqual(80);
   expect(cut.endsWith("…")).toBe(true);
+});
+
+test("a successful write retires the failed writes it overrides", () => {
+  const failed = [
+    { id: "rename", kind: "update", rowId: "a", data: { title: "Bad" } },
+    { id: "toggle", kind: "update", rowId: "a", data: { done: true } },
+    { id: "both", kind: "update", rowId: "a", data: { title: "X", done: true } },
+    { id: "other", kind: "update", rowId: "b", data: { title: "Bad" } },
+    { id: "delete", kind: "delete", rowId: "a", data: {} },
+  ];
+  // A rename replaces only the failed renames of the same todo.
+  expect(supersededWrites(failed, "a", ["title"])).toEqual(["rename"]);
+  expect(supersededWrites(failed, "a", ["done"])).toEqual(["toggle"]);
+  // After a delete no write to the todo can be retried.
+  expect(supersededWrites(failed, "a", null)).toEqual(["rename", "toggle", "both", "delete"]);
 });
