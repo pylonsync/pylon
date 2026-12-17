@@ -118,7 +118,7 @@ test("a session answer for a token that changed since is not applied", async () 
   expect(env.engine.resolvedSession().userId).toBe("ub");
 });
 
-test("a retried session fetch keeps the replica its pull already rebuilt", async () => {
+test("a retried session fetch rebuilds the replica again, with the current rows", async () => {
   env = createTestEnv({ transport: "poll", multiTab: true, appName: "late-tab-5" });
   await env.start();
   const serve = globalThis.fetch;
@@ -138,21 +138,19 @@ test("a retried session fetch keeps the replica its pull already rebuilt", async
   expect(failures).toBe(0);
   expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
 
-  // Every later pull fails, so a second reset would leave the replica empty.
+  // Nothing says which org or user the rebuilt rows belong to, so the
+  // retried read resets the replica and pulls it again.
   let pullsAfter = 0;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).includes("/api/sync/pull")) {
-      pullsAfter += 1;
-      return new Response("", { status: 503 });
-    }
+    if (String(input).includes("/api/sync/pull")) pullsAfter += 1;
     return serve(input, init);
   }) as typeof fetch;
 
   late = openTab(env, "late-tab-5");
   await late.start();
   expect(await resolvedUser(late)).toBe("u5");
-  await env.flush(100);
+  await env.flush(200);
+  expect(pullsAfter).toBeGreaterThan(0);
   expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
   expect(token).toBeTruthy();
-  expect(pullsAfter).toBe(0);
 });

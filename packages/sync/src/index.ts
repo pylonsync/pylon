@@ -457,13 +457,6 @@ function monotonicMs(): number {
   return retryClock.last;
 }
 
-/** The reset a token-flip pull did. A session read retried after that
- *  pull's own read failed may skip a second reset only while this object
- *  is still the engine's current marker. */
-interface ReplicaResetMarker {
-  token: string | null;
-}
-
 export class SyncEngine {
   private config: SyncEngineConfig;
   private cursor: SyncCursor = { last_seq: 0 };
@@ -721,13 +714,6 @@ export class SyncEngine {
    *  joiner whose orchestrator never fires onPromote (because it was
    *  never leader) silently run as a leader. */
   private isMultiTabLeader = false;
-  /** Set when a token-flip pull resets the replica and cycles the
-   *  transport. Only a retry of that pull's session read
-   *  (`retrySessionRead`) uses it, so the retry does not do both again.
-   *  Any reset, any committed session and any reported session change
-   *  (`notifySessionChanged`, a `session-changed` frame, `selectOrg`,
-   *  `clearOrg`, `signOut`, `enterForeground`) clear it. */
-  private replicaResetForToken: ReplicaResetMarker | undefined = undefined;
   /** Number of the last `/api/auth/me` request sent. Each request takes
    *  the next number. */
   private sessionReadSeq = 0;
@@ -1868,7 +1854,7 @@ export class SyncEngine {
         // (broadcast + local notifySessionChanged) commit in arrival
         // order. Without that the older tenant could win and pin the
         // engine to a stale session.
-        void this.applySessionTransition(resolved, /* broadcast */ false);
+        void this.applySessionTransition(resolved, /* broadcast */ false, { fromTab: true });
       },
       onMutationsForwarded: (ops: PendingMutation[]) => {
         const settled = this.answerSettledForwards(ops);
@@ -3293,8 +3279,6 @@ export class SyncEngine {
   private async resetReplicaInner(
     opts: { wipeMutations?: boolean; fromLeader?: boolean } = {},
   ): Promise<void> {
-    // A pull's token-flip path sets the marker again after this reset.
-    this.replicaResetForToken = undefined;
     this.replicaEpoch += 1;
     this.liveBatch = null;
     this.resetDepth += 1;
@@ -3528,13 +3512,15 @@ export class SyncEngine {
       // each carries its owner, and push drops the ones that belong to
       // someone else.
       await this.resetReplicaInner({ wipeMutations: false });
-      const marker = { token: this.currentToken() };
-      this.replicaResetForToken = marker;
       // Token flipped → the cached tenant is for the previous user. Pull
       // the fresh session in parallel with the cursor catch-up below.
       // This pull already reset the replica and cycled the transport,
-      // so the session refresh must not do either a second time.
-      void this.refreshResolvedSession({ resetMarker: marker });
+      // so the session refresh must not do either a second time. Its
+      // answer and the rebuild see the server at the same time. A read
+      // retried later does not have that evidence (no pull says which
+      // tenant its rows belong to), so it compares with the session
+      // committed before the flip and resets if that differs.
+      void this.refreshResolvedSession({ replicaAlreadyReset: true });
     }
 
     // Cancel any scheduled retry — this pull IS the retry.
@@ -4592,7 +4578,7 @@ export class SyncEngine {
    * token-flip path, for the same reason (visible set changed).
    */
   async refreshResolvedSession(
-    opts: { replicaAlreadyReset?: boolean; resetMarker?: ReplicaResetMarker } = {},
+    opts: { replicaAlreadyReset?: boolean } = {},
   ): Promise<void> {
     // Followers don't fetch /api/auth/me — the leader does and
     // broadcasts the result, which `handleMultiTabMessage` routes
@@ -4753,7 +4739,8 @@ export class SyncEngine {
     opts: {
       replicaAlreadyReset?: boolean;
       token?: string | null;
-      resetMarker?: ReplicaResetMarker;
+      /** `next` came from another tab's `session` broadcast. */
+      fromTab?: boolean;
       /** The number of the request that read `next`. */
       readSeq?: number;
     } = {},
@@ -4765,6 +4752,14 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
+      // A leader reads its own session (also right after promotion). A
+      // broadcast that reaches it comes from a former leader and can be
+      // older than a read in flight here: applying it would drop that
+      // read's answer.
+      if (opts.fromTab && this.isMultiTabLeader) {
+        stale = true;
+        return;
+      }
       // An answer for a token that has changed since the request went out
       // describes the previous sign-in. Committing it would mark the new
       // token as seen with the old identity, so drop it and ask again.
@@ -4781,16 +4776,12 @@ export class SyncEngine {
         return;
       }
       this.sessionAppliedSeq = opts.readSeq ?? ++this.sessionReadSeq;
-      // A retry skips the reset only when the marker it started with is
-      // still current and names the token this answer is for. Any reset,
-      // committed session or reported change since then replaced it.
-      const marker = opts.resetMarker;
+      // The read a token-flip pull sent with its rebuild skips the reset,
+      // unless a session change was reported after the read went out: the
+      // rebuild may then hold the rows from before the change.
       const replicaAlreadyReset =
-        opts.replicaAlreadyReset === true ||
-        (marker !== undefined &&
-          marker === this.replicaResetForToken &&
-          opts.token !== undefined &&
-          opts.token === marker.token);
+        opts.replicaAlreadyReset === true &&
+        (opts.readSeq === undefined || opts.readSeq > this.sessionChangeSeq);
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -4818,7 +4809,6 @@ export class SyncEngine {
         if (this.isMultiTabLeader) {
           const wasPending = this.identityPending || firstResolution;
           if (opts.token !== undefined) this.sessionToken = opts.token;
-          this.replicaResetForToken = undefined;
           // Writes made before any session resolved belong to this one.
           if (firstResolution) this.mutations.stampPendingOwner(next.userId);
           this.identityPending = false;
@@ -5037,9 +5027,6 @@ export class SyncEngine {
    * before the WS round-trip lands.
    */
   notifySessionChanged(): Promise<void> {
-    // The server's session may differ from the one the last token-flip
-    // pull saw, so a later retry must not skip the reset this read needs.
-    this.replicaResetForToken = undefined;
     this.sessionChangeSeq = this.sessionReadSeq;
     return this.refreshResolvedSession();
   }
@@ -5069,11 +5056,12 @@ export class SyncEngine {
     await this.retrySessionRead();
   }
 
-  /** Read the session again after a read failed. When a pull already
-   *  reset the replica for the current token, the answer does not reset it
-   *  a second time. */
+  /** Read the session again after a read failed. The answer is compared
+   *  with the committed session: a replica a token-flip pull rebuilt since
+   *  is reset again when they differ, because nothing says which tenant
+   *  its rows belong to. */
   private retrySessionRead(): Promise<void> {
-    return this.refreshResolvedSession({ resetMarker: this.replicaResetForToken });
+    return this.refreshResolvedSession();
   }
 
   /**

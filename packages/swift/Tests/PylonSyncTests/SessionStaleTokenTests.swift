@@ -17,6 +17,9 @@ final class SessionStaleTokenTests: XCTestCase {
         private var _meFailures = 0
         private var _failPulls = false
         private var _onMe: (@Sendable () async -> Void)?
+        private var _beforeMe: (@Sendable () async -> Void)?
+        private var _beforePull: (@Sendable () async -> Void)?
+        private var _meCount = 0
         func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
         var meFailures: Int {
             get { locked { _meFailures } }
@@ -32,6 +35,21 @@ final class SessionStaleTokenTests: XCTestCase {
             get { locked { _onMe } }
             set { locked { _onMe = newValue } }
         }
+        /// Runs once, before the next /api/auth/me request is answered.
+        var beforeMe: (@Sendable () async -> Void)? {
+            get { locked { _beforeMe } }
+            set { locked { _beforeMe = newValue } }
+        }
+        /// Runs once, before the next pull is answered.
+        var beforePull: (@Sendable () async -> Void)? {
+            get { locked { _beforePull } }
+            set { locked { _beforePull = newValue } }
+        }
+        /// /api/auth/me requests seen.
+        var meCount: Int {
+            get { locked { _meCount } }
+            set { locked { _meCount = newValue } }
+        }
     }
 
     private func makeEngine(_ server: Server, _ faults: Faults) async -> (SyncEngine, PylonClient) {
@@ -39,6 +57,11 @@ final class SessionStaleTokenTests: XCTestCase {
         mock.setHandler { [server, faults] req in
             let path = req.url?.path ?? ""
             if path == "/api/auth/me" {
+                faults.meCount += 1
+                if let hook = faults.beforeMe {
+                    faults.beforeMe = nil
+                    await hook()
+                }
                 if faults.meFailures > 0 {
                     faults.meFailures -= 1
                     return (503, Data())
@@ -49,6 +72,10 @@ final class SessionStaleTokenTests: XCTestCase {
                     await hook()
                 }
                 return answer
+            }
+            if path == "/api/sync/pull", let hook = faults.beforePull {
+                faults.beforePull = nil
+                await hook()
             }
             if path == "/api/sync/pull" && faults.failPulls { return (503, Data()) }
             return try await server.handle(req)
@@ -86,7 +113,7 @@ final class SessionStaleTokenTests: XCTestCase {
         XCTAssertEqual(user, "ub")
     }
 
-    func testARetriedSessionReadKeepsTheReplicaItsPullRebuilt() async throws {
+    func testARetriedSessionReadRebuildsTheReplicaAgain() async throws {
         let server = Server()
         let faults = Faults()
         let (engine, client) = await makeEngine(server, faults)
@@ -104,15 +131,77 @@ final class SessionStaleTokenTests: XCTestCase {
         var row = await engine.store.get("Note", id: "n1")
         XCTAssertNotNil(row)
 
-        // The identity retry reads the session again. Every pull now fails, so a second reset
-        // would leave the replica empty.
+        // Nothing says whose rows the rebuild holds, so the retried read
+        // resets the replica. Pulls fail: only that reset empties it.
         faults.failPulls = true
         await engine.retrySessionRead()
-        try await Task.sleep(nanoseconds: 200_000_000)
         let user = await engine.currentResolvedSession().userId
         XCTAssertEqual(user, "u2")
         row = await engine.store.get("Note", id: "n1")
-        XCTAssertNotNil(row, "the retried read must not reset the replica again")
+        XCTAssertNil(row, "the retried read resets the rebuilt replica")
+        // The next pull fills it again.
+        faults.failPulls = false
+        await engine.pull()
+        row = await engine.store.get("Note", id: "n1")
+        XCTAssertNotNil(row)
+    }
+
+    /// Parity with "an automatic retry after an org switch nobody reported
+    /// resets the replica".
+    func testARetryAfterAnOrgSwitchNobodyReportedResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        try await rebuildAfterAFailedRead(server, faults, engine, client, token: "tok2")
+
+        // The server moves the session to org B. Nothing reports it.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.failPulls = true
+        await engine.retrySessionRead()
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "org A's row must not stay after the switch to org B")
+    }
+
+    /// Parity with "a token-flip pull's own read that answers after a
+    /// reported org switch resets the replica".
+    func testAFlipReadThatAnswersAfterAReportedOrgSwitchResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // A new token. Before the pull's read is answered, the server moves
+        // to org B and the app reports it; that report's read is held.
+        let gate = Gate()
+        faults.beforeMe = { [server, faults, engine, gate] in
+            // The pull rebuilds the replica with org A's row first. Later
+            // pulls fail, so only a reset removes it.
+            while await engine.store.get("Note", id: "n1") == nil {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            faults.failPulls = true
+            await server.setMe(userId: "u1", tenantId: "org-b")
+            faults.beforeMe = { await gate.wait() }
+            Task { await engine.notifySessionChanged() }
+            while faults.meCount < 3 { try? await Task.sleep(nanoseconds: 5_000_000) }
+        }
+        await client.setSession(token: "tok2")
+        await engine.pull()
+        // The pull's read answers org B while the report's read waits.
+        for _ in 0..<200 where await engine.currentResolvedSession().tenantId != "org-b" {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "the rebuild may hold org A's rows, so the answer resets it")
+        await gate.open()
     }
 
     /// Loads row n1, then signs in with a new token whose session read
@@ -240,5 +329,87 @@ final class SessionStaleTokenTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         let tenant = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(tenant, "org-b", "the org A answer must not undo the switch")
+    }
+
+    // MARK: - Session lock and identity retry
+
+    actor Gate {
+        private var open_ = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func wait() async {
+            if open_ { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        func open() {
+            open_ = true
+            for w in waiters { w.resume() }
+            waiters = []
+        }
+    }
+
+    func testAnAnswerWhoseTokenChangedWhileItWaitedForTheLockIsNotApplied() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await seedNote(server)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // An org switch holds the session lock while its pull waits.
+        let gate = Gate()
+        faults.beforePull = { await gate.wait() }
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        let switching = Task { await engine.notifySessionChanged() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // A read for the same token is answered and waits for the lock.
+        let waiting = Task { await engine.refreshResolvedSession() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // Another user signs in before that answer is applied.
+        await server.setMe(userId: "u2", tenantId: nil)
+        await client.setSession(token: "tok-u2")
+        await gate.open()
+        await switching.value
+        await waiting.value
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertEqual(user, "u2", "an answer for the previous token must not be applied")
+    }
+
+    func testAStoppedEngineMakesNoIdentityRetry() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, _) = await makeEngine(server, faults)
+        await engine.start()
+        // A reported change whose read fails schedules a retry after 1 s.
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+        let before = faults.meCount
+        await engine.stop()
+        try await Task.sleep(nanoseconds: 1_400_000_000)
+        XCTAssertEqual(faults.meCount, before, "a stopped engine must not read the session")
+    }
+
+    func testTheRetryBackoffStartsAgainAfterAnAnsweredOrgSwitch() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, _) = await makeEngine(server, faults)
+        await engine.start()
+
+        // A switch to org B: its read fails, and the retry after 1 s answers.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+        try await Task.sleep(nanoseconds: 1_400_000_000)
+        var tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+
+        // A switch back to org A fails the same way. Its retry waits 1 s
+        // again, not 2 s.
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+        try await Task.sleep(nanoseconds: 1_400_000_000)
+        tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-a")
     }
 }

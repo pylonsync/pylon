@@ -398,3 +398,141 @@ test("a sign-in whose session read fails is read again with no queued writes", a
   await env.flush(1600);
   expect(env.engine.resolvedSession().userId).toBe("u2");
 });
+
+test("an automatic retry after an org switch nobody reported resets the replica", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // A new token: the pull rebuilds the replica with org A's rows, and its
+  // session read fails.
+  const left = failSessionReads(1);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(left()).toBe(0);
+  expect(env.engine.store.get("Doc", "a1")).toBeTruthy();
+
+  // The server moves the session to org B. Nothing reports it.
+  env.selectOrg("org-b");
+  // The automatic retry (after 1 s) reads org B.
+  await env.flush(1500);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+});
+
+test("a token-flip pull's own read that answers after a reported org switch resets the replica", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // Hold the pull's read, then the switch's read.
+  const serve = globalThis.fetch;
+  const gates: Array<() => void> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me")) {
+      await new Promise<void>((r) => gates.push(r));
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.engine.pull();
+  await env.flush(50);
+  expect(env.engine.store.get("Doc", "a1")).toBeTruthy();
+
+  env.selectOrg("org-b");
+  const switched = env.engine.notifySessionChanged();
+  await env.flush(20);
+  expect(gates).toHaveLength(2);
+  // The pull's read answers first, with org B.
+  gates[0]();
+  await env.flush(200);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+  gates[1]();
+  await switched;
+});
+
+test("a late session broadcast from another tab does not drop the leader's own newer read", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+  const orgA = env.engine.resolvedSession();
+  expect(orgA.tenantId).toBe("org-a");
+
+  // The user switches to org B; the read is held.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me")) await held;
+    return serve(input, init);
+  }) as typeof fetch;
+  env.selectOrg("org-b");
+  const switched = env.engine.notifySessionChanged();
+  await env.flush(20);
+
+  // A former leader's org A broadcast arrives late.
+  const hooks = (env.engine as unknown as {
+    multiTabHooks(): { onSessionReceived(resolved: typeof orgA): void };
+  }).multiTabHooks();
+  hooks.onSessionReceived(orgA);
+  await env.flush(20);
+
+  release();
+  await switched;
+  await env.flush(200);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+});
+
+test("an answer whose token changed while it waited behind another answer is not applied", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // An org switch holds the session chain while its pull waits.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let holdPull = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull") && holdPull) {
+      holdPull = false;
+      await held;
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  env.selectOrg("org-b");
+  const switching = env.engine.notifySessionChanged();
+  await env.flush(50);
+  // A read for the same token is answered and waits behind it.
+  const waiting = env.engine.refreshResolvedSession();
+  await env.flush(50);
+  // Another user signs in before that answer is applied.
+  env.signIn({ userId: "u2", tenantId: null });
+  release();
+  await switching;
+  await waiting;
+  await env.flush(200);
+  expect(env.engine.resolvedSession().userId).toBe("u2");
+});
