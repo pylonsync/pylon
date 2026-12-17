@@ -1049,7 +1049,8 @@ pub struct Stack0FileStorage {
 /// An owner is recorded once, when the upload is confirmed, and a file id
 /// is public or private for its life, so a cached owner stays true until
 /// the file is deleted. `record_owner` and `delete` on this instance drop
-/// the entry. Another instance that deletes the file leaves this one's
+/// the entry before their request and again after it, so a read that
+/// refills the entry while the request runs does not outlive the change. Another instance that deletes the file leaves this one's
 /// entry for at most [`STACK0_OWNER_CACHE`]; the file's bytes are gone
 /// then, so its URL fails at the CDN. A missing file and an error are not
 /// cached.
@@ -1550,29 +1551,34 @@ impl FileStorage for Stack0FileStorage {
     fn delete(&self, id: &str) -> Result<bool, FileStorageError> {
         let file = Self::parse_id(id)?;
         self.forget(id);
-        let resp = match file {
-            Stack0Ref::Asset(_) => self
-                .agent
-                .delete(&self.record_url(file))
-                .set("Authorization", &self.auth())
-                .call(),
-            Stack0Ref::Private(file_id) => {
-                // A deleted private file answers 200 to a second delete:
-                // check first so `false` still means "was not there".
-                if self.record(file)?.is_none() {
-                    return Ok(false);
-                }
-                self.agent
+        let result = (|| {
+            let resp = match file {
+                Stack0Ref::Asset(_) => self
+                    .agent
                     .delete(&self.record_url(file))
                     .set("Authorization", &self.auth())
-                    .send_json(serde_json::json!({ "fileId": file_id }))
+                    .call(),
+                Stack0Ref::Private(file_id) => {
+                    // A deleted private file answers 200 to a second delete:
+                    // check first so `false` still means "was not there".
+                    if self.record(file)?.is_none() {
+                        return Ok(false);
+                    }
+                    self.agent
+                        .delete(&self.record_url(file))
+                        .set("Authorization", &self.auth())
+                        .send_json(serde_json::json!({ "fileId": file_id }))
+                }
+            };
+            match resp {
+                Ok(_) => Ok(true),
+                Err(ureq::Error::Status(404, _)) => Ok(false),
+                Err(e) => Err(stack0_err("STACK0_DELETE_FAILED", e)),
             }
-        };
-        match resp {
-            Ok(_) => Ok(true),
-            Err(ureq::Error::Status(404, _)) => Ok(false),
-            Err(e) => Err(stack0_err("STACK0_DELETE_FAILED", e)),
-        }
+        })();
+        // A read during the request may have cached the old owner and URL.
+        self.forget(id);
+        result
     }
 
     fn direct_url(&self, id: &str) -> Result<Option<String>, FileStorageError> {
@@ -1601,11 +1607,14 @@ impl FileStorage for Stack0FileStorage {
         self.forget(id);
         let owner =
             serde_json::to_value(owner).map_err(|e| stack0_err("OWNERSHIP_ENCODE_FAILED", e))?;
-        self.agent
+        let written = self
+            .agent
             .request("PATCH", &self.record_url(file))
             .set("Authorization", &self.auth())
-            .send_json(serde_json::json!({ "metadata": { STACK0_OWNER_KEY: owner } }))
-            .map_err(|e| stack0_err("STACK0_OWNER_WRITE_FAILED", e))?;
+            .send_json(serde_json::json!({ "metadata": { STACK0_OWNER_KEY: owner } }));
+        // A read during the request may have cached the old owner.
+        self.forget(id);
+        written.map_err(|e| stack0_err("STACK0_OWNER_WRITE_FAILED", e))?;
         Ok(())
     }
 
@@ -1841,6 +1850,74 @@ mod tests {
         // No connection at all: unavailable too.
         let closed = Stack0FileStorage::new("k", "p").with_base_url("http://127.0.0.1:9");
         assert!(closed.owner_of("asset").unwrap_err().is_unavailable());
+    }
+
+    #[test]
+    fn stack0_forgets_what_a_read_cached_while_a_delete_or_owner_write_ran() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let storage = Arc::new(Stack0FileStorage::new("k", "p").with_base_url(base));
+        let during = Arc::clone(&storage);
+        let server = std::thread::spawn(move || {
+            // The asset DELETE, then the owner PATCH. Before answering
+            // each, a read on this instance refills the cache.
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut length = 0;
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                {
+                    let mut cache = during.cache();
+                    let owner = FileOwner {
+                        user_id: "old".into(),
+                        tenant_id: None,
+                        public: false,
+                    };
+                    keep(&mut cache.owners, "asset", owner, STACK0_OWNER_CACHE);
+                    keep(
+                        &mut cache.urls,
+                        "asset",
+                        "https://cdn.test/old".into(),
+                        STACK0_URL_CACHE,
+                    );
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let empty = |s: &Stack0FileStorage| {
+            let cache = s.cache();
+            !cache.owners.contains_key("asset") && !cache.urls.contains_key("asset")
+        };
+        assert!(storage.delete("asset").unwrap());
+        assert!(empty(&storage), "delete left the refilled entry");
+        let owner = FileOwner {
+            user_id: "new".into(),
+            tenant_id: None,
+            public: false,
+        };
+        storage.record_owner("asset", &owner).unwrap();
+        assert!(empty(&storage), "record_owner left the refilled entry");
+        server.join().unwrap();
     }
 
     #[test]
