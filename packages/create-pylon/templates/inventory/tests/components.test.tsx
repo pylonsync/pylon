@@ -300,6 +300,16 @@ describe("ProductForm", () => {
     expect(saved).toEqual([{ name: "House Blend, 1kg" }]);
   });
 
+  test("removing spaces from a saved value is a change", async () => {
+    const saved: Partial<ProductDraft>[] = [];
+    const spaced = { id: "p1", sku: " SKU-1 ", name: "Lids", category: " Paper " } as unknown as Product;
+    render(<ProductForm product={spaced} submitLabel="Save" onSubmit={(d) => saved.push(d)} onCancel={() => {}} />);
+    fireEvent.change(screen.getByLabelText("SKU"), { target: { value: "SKU-1" } });
+    fireEvent.change(screen.getByLabelText("Category"), { target: { value: "Paper" } });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ sku: "SKU-1", category: "Paper" }]);
+  });
+
   test("an untouched field with saved spaces is not sent", async () => {
     const saved: Partial<ProductDraft>[] = [];
     const spaced = {

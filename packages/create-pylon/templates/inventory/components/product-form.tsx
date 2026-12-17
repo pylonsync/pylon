@@ -22,14 +22,18 @@ const dollars = (cents: number | null | undefined) =>
   cents ? (Number(cents) / 100).toFixed(2) : "";
 
 /**
- * A saved product in the shape the form submits, normalized the same way as
- * a submit, so a field the person did not touch never counts as a change.
+ * The form's fields as typed: text as it is in the input, money and counts
+ * parsed. An edit compares this shape with the saved product, so a field
+ * counts as changed only when the person changed it. Removing spaces from a
+ * saved value is a change.
  */
-function draftOf(product: Product): ProductDraft {
+type TypedFields = Omit<ProductDraft, "category"> & { category: string };
+
+function typedOf(product: Product): TypedFields {
   return {
-    sku: product.sku.trim(),
-    name: product.name.trim(),
-    category: product.category?.trim() || null,
+    sku: product.sku,
+    name: product.name,
+    category: product.category ?? "",
     unitCostCents: Number(product.unitCostCents) || 0,
     unitPriceCents: Number(product.unitPriceCents) || 0,
     reorderPoint: Number(product.reorderPoint) || 0,
@@ -59,7 +63,7 @@ export function ProductForm({
 }) {
   // The values the edit opened with. Later changes to `product` from sync
   // do not move this, so a teammate's change is not counted as this edit.
-  const [opened] = useState(() => (product ? draftOf(product) : null));
+  const [opened] = useState(() => (product ? typedOf(product) : null));
   const [sku, setSku] = useState(product?.sku ?? "");
   const [name, setName] = useState(product?.name ?? "");
   const [category, setCategory] = useState(product?.category ?? "");
@@ -85,15 +89,27 @@ export function ProductForm({
     setBusy(true);
     setError(null);
     try {
-      const draft: ProductDraft = {
-        sku: sku.trim(),
-        name: name.trim(),
-        category: category.trim() || null,
+      const typed: TypedFields = {
+        sku,
+        name,
+        category,
         unitCostCents: costCents ?? 0,
         unitPriceCents: priceCents ?? 0,
         reorderPoint: reorderPoint ?? 0,
       };
-      await onSubmit(opened ? changedFields(opened, draft) : draft);
+      const draft: ProductDraft = {
+        ...typed,
+        sku: sku.trim(),
+        name: name.trim(),
+        category: category.trim() || null,
+      };
+      if (!opened) {
+        await onSubmit(draft);
+        return;
+      }
+      // The changed fields, each sent in its normalized form.
+      const changed = Object.keys(changedFields(opened, typed)) as Array<keyof ProductDraft>;
+      await onSubmit(Object.fromEntries(changed.map((key) => [key, draft[key]])) as Partial<ProductDraft>);
     } catch (err) {
       setError(saveError(err));
     } finally {
