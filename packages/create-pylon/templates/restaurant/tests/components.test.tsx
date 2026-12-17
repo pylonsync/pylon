@@ -5,6 +5,7 @@ import { PartyPicker } from "../components/reservation/party-picker";
 import { ReservationForm } from "../components/reservation/reservation-form";
 import { SeatingList } from "../components/dashboard/seating-list";
 import { CancelReservationDialog } from "../components/dashboard/cancel-reservation-dialog";
+import { ReservationSheet } from "../components/dashboard/reservation-sheet";
 import { bySeating, dayRange, openDayKeys } from "../lib/reservations-view";
 import { siteConfig } from "../lib/site.config";
 import type { BookRow, ReservationRow } from "../lib/reservation";
@@ -123,7 +124,7 @@ describe("SeatingList", () => {
         rows={rows}
         tablesPerSlot={4}
         nowMs={now}
-        busyId={null}
+        busyIds={new Set()}
         onOpen={() => {}}
         onConfirm={onConfirm}
         onCancel={() => {}}
@@ -145,7 +146,7 @@ describe("SeatingList", () => {
         rows={[row("a", 18, "confirmed", 2, 3)]}
         tablesPerSlot={4}
         nowMs={now}
-        busyId={null}
+        busyIds={new Set()}
         hasMore
         onShowMore={onShowMore}
         onOpen={() => {}}
@@ -158,13 +159,37 @@ describe("SeatingList", () => {
     expect(onShowMore).toHaveBeenCalledTimes(1);
   });
 
+  test("disables the row menu's Confirm and Cancel while a request for the reservation runs", async () => {
+    const onConfirm = mock((_: ReservationRow) => {});
+    const onCancel = mock((_: ReservationRow) => {});
+    render(
+      <SeatingList
+        rows={[rows[1]]}
+        tablesPerSlot={4}
+        nowMs={now}
+        busyIds={new Set(["b"])}
+        onOpen={() => {}}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Actions for Guest b" }));
+    for (const name of ["Confirm", "Cancel reservation"]) {
+      const item = await screen.findByRole("menuitem", { name });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(item);
+    }
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
   test("shows an empty state for a day with no reservations", () => {
     render(
       <SeatingList
         rows={[]}
         tablesPerSlot={4}
         nowMs={now}
-        busyId={null}
+        busyIds={new Set()}
         onOpen={() => {}}
         onConfirm={() => {}}
         onCancel={() => {}}
@@ -191,5 +216,37 @@ describe("CancelReservationDialog", () => {
     await waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByRole("button", { name: "Cancel reservation" })).toBeDefined());
     expect(stays).not.toHaveBeenCalled();
+  });
+
+  test("Escape does not close the dialog while the cancel runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<CancelReservationDialog reservation={rows[1]} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+});
+
+describe("ReservationSheet", () => {
+  test("scrolls on a short screen and wraps a long note", () => {
+    render(
+      <ReservationSheet
+        reservation={{ ...rows[1], notes: "A".repeat(400) }}
+        changeable
+        busy={false}
+        onOpenChange={() => {}}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    // The kit's sheet is fixed at the full screen height; the content must scroll.
+    expect(screen.getByRole("dialog").className).toContain("overflow-y-auto");
+    expect(screen.getByText("A".repeat(400)).className).toContain("wrap-break-word");
   });
 });

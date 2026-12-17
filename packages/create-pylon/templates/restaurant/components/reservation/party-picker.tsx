@@ -7,10 +7,13 @@ export function PartyPicker({
   max,
   value,
   onChange,
+  disabled = false,
 }: {
   max: number;
   value: number;
   onChange: (size: number) => void;
+  /** Locks the choice, for example while a reservation request runs. */
+  disabled?: boolean;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3">
@@ -21,6 +24,7 @@ export function PartyPicker({
         aria-labelledby="party-label"
         variant="outline"
         deselectable={false}
+        disabled={disabled}
         value={[String(value)]}
         onValueChange={(next) => {
           if (next[0]) onChange(Number(next[0]));

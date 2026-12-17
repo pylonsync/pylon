@@ -47,7 +47,10 @@ export function DashboardView({ email }: { email: string }) {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [summaryDenied, setSummaryDenied] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // The rows with a request in flight, until the list reloads after it. The
+  // ref blocks a second request for the same row.
+  const busyRef = useRef(new Set<string>());
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   // The reservation in the sheet and the one in the cancel dialog. Each keeps
   // its own copy, which the loaded rows replace while they contain it.
   const [opened, setOpened] = useState<ReservationRow | null>(null);
@@ -120,35 +123,52 @@ export function DashboardView({ email }: { email: string }) {
     setCancelling(patch);
   };
 
-  async function confirmOne(row: ReservationRow) {
-    setBusyId(row.id);
+  // Runs one request for a row, then loads the list again. The reload also
+  // runs after a failure: another tab may have changed the row.
+  async function whileBusy(id: string, request: () => Promise<void>) {
+    if (busyRef.current.has(id)) return;
+    busyRef.current.add(id);
+    setBusyIds(new Set(busyRef.current));
     try {
+      await request();
+    } finally {
+      try {
+        await reload();
+      } finally {
+        busyRef.current.delete(id);
+        setBusyIds(new Set(busyRef.current));
+      }
+    }
+  }
+
+  const confirmOne = (row: ReservationRow) =>
+    whileBusy(row.id, async () => {
       await reportFailure("The reservation was not confirmed", () =>
         callFn("confirmReservation", { reservationId: row.id }),
       );
       setStatus(row.id, "confirmed");
       toast.success("Reservation confirmed", { description: `${row.customerName}, party of ${row.partySize}` });
-    } finally {
-      setBusyId(null);
-      // Load again after a failure too: another tab may have cancelled it.
-      await reload();
-    }
-  }
+    });
   const confirm = (row: ReservationRow) => void confirmOne(row).catch(() => {});
 
-  async function cancelOne(row: ReservationRow) {
-    setBusyId(row.id);
-    try {
+  const cancelOne = (row: ReservationRow) =>
+    whileBusy(row.id, async () => {
       await reportFailure("The reservation was not cancelled", () =>
         callFn("cancelReservation", { reservationId: row.id }),
       );
       setStatus(row.id, "cancelled");
       toast.success("Reservation cancelled", { description: "The table is open on the site again." });
-    } finally {
-      setBusyId(null);
-      await reload();
-    }
-  }
+    });
+
+  // The sheet and the dialogs show only over a loaded, authorized dashboard.
+  // A reload that fails or is refused replaces the list with a message and
+  // closes them.
+  const ready = summary !== null && !summaryDenied && !list.denied && !summaryError && !list.error;
+  useEffect(() => {
+    if (ready) return;
+    setOpened(null);
+    setCancelling(null);
+  }, [ready]);
 
   async function signOutAndLeave() {
     await signOut();
@@ -200,7 +220,7 @@ export function DashboardView({ email }: { email: string }) {
                   rows={list.rows}
                   tablesPerSlot={siteConfig.reservations.tablesPerSlot}
                   nowMs={nowMs}
-                  busyId={busyId}
+                  busyIds={busyIds}
                   hasMore={list.hasMore}
                   loadingMore={list.loadingMore}
                   onShowMore={list.showMore}
@@ -216,9 +236,9 @@ export function DashboardView({ email }: { email: string }) {
       </main>
 
       <ReservationSheet
-        reservation={open}
+        reservation={ready ? open : null}
         changeable={open ? !isPast(open, nowMs) : false}
-        busy={busyId === open?.id}
+        busy={open ? busyIds.has(open.id) : false}
         onOpenChange={(next) => {
           if (!next) setOpened(null);
         }}
@@ -226,7 +246,7 @@ export function DashboardView({ email }: { email: string }) {
         onCancel={setCancelling}
       />
       <CancelReservationDialog
-        reservation={cancelTarget && changeable(cancelTarget) ? cancelTarget : null}
+        reservation={ready && cancelTarget && changeable(cancelTarget) ? cancelTarget : null}
         onOpenChange={(next) => {
           if (!next) setCancelling(null);
         }}

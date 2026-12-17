@@ -36,7 +36,7 @@ export function ReservationSheet({
   const r = reservation;
   return (
     <Sheet open={r !== null} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full sm:max-w-md">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-md">
         {r ? (
           <>
             <SheetHeader className="gap-2 pr-12">
@@ -49,9 +49,9 @@ export function ReservationSheet({
               </div>
             </SheetHeader>
             <Separator />
-            <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-3 px-4 text-sm">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 px-4 text-sm">
               <dt className="text-muted-foreground">Notes</dt>
-              <dd className="font-medium">{r.notes || "None"}</dd>
+              <dd className="font-medium wrap-break-word whitespace-pre-wrap">{r.notes || "None"}</dd>
               <dt className="text-muted-foreground">Reserved</dt>
               <dd className="font-medium">{new Date(r.createdAt).toLocaleString()}</dd>
             </dl>
@@ -59,7 +59,7 @@ export function ReservationSheet({
             <div className="flex flex-col gap-2 px-4">
               <Button variant="outline" className="justify-start" render={<a href={`mailto:${r.customerEmail}`} />}>
                 <Mail />
-                {r.customerEmail}
+                <span className="truncate">{r.customerEmail}</span>
               </Button>
               {r.customerPhone ? (
                 <Button variant="outline" className="justify-start" render={<a href={`tel:${r.customerPhone}`} />}>

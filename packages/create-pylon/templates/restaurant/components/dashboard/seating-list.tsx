@@ -23,7 +23,7 @@ export function SeatingList({
   rows,
   tablesPerSlot,
   nowMs,
-  busyId,
+  busyIds,
   hasMore = false,
   loadingMore = false,
   onShowMore = () => {},
@@ -32,7 +32,8 @@ export function SeatingList({
   rows: BookRow[];
   tablesPerSlot: number;
   nowMs: number;
-  busyId: string | null;
+  /** The reservations with an action in flight. */
+  busyIds: ReadonlySet<string>;
   /** True while more of the day's reservations are on the next page. */
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -65,7 +66,7 @@ export function SeatingList({
             </div>
             <div className="divide-y">
               {seating.rows.map((row) => (
-                <SeatingRow key={row.id} row={row} past={isPast(row, nowMs)} busy={busyId === row.id} {...handlers} />
+                <SeatingRow key={row.id} row={row} past={isPast(row, nowMs)} busy={busyIds.has(row.id)} {...handlers} />
               ))}
             </div>
           </section>
@@ -124,6 +125,7 @@ function SeatingRow({
           customerName={row.customerName}
           status={row.status}
           changeable={!past}
+          busy={busy}
           onOpen={() => onOpen(row)}
           onConfirm={() => onConfirm(row)}
           onCancel={() => onCancel(row)}

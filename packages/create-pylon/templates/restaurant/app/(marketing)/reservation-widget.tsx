@@ -8,7 +8,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DayPicker } from "@/components/reservation/day-picker";
 import { PartyPicker } from "@/components/reservation/party-picker";
 import { SeatingGrid, SeatingGridSkeleton, type Seating } from "@/components/reservation/seating-grid";
-import { ReservationForm, type ReservationDraft } from "@/components/reservation/reservation-form";
+import {
+  ReservationForm,
+  useReservationFormState,
+  type ReservationDraft,
+} from "@/components/reservation/reservation-form";
 import { ReservationConfirmation } from "@/components/reservation/reservation-confirmation";
 import { siteConfig } from "@/lib/site.config";
 import { seatingsForDay, weekdayOf, localDateKey } from "@/lib/slots";
@@ -85,6 +89,10 @@ function Picker() {
   // The reserved seating is kept apart from `selected`, so the confirmation
   // stays after the live update counts that table as taken.
   const [confirmed, setConfirmed] = useState<{ startsAt: string; party: number } | null>(null);
+  // The form's details and request state stay here, so a new seating keeps
+  // the details. The day, party and seating are locked while a request runs.
+  const form = useReservationFormState();
+  const locked = form.pending;
 
   const takenByTime = useMemo(() => {
     const counts = new Map<string, number>();
@@ -111,15 +119,17 @@ function Picker() {
       });
   }, [day, cfg, takenByTime, nowMs]);
 
-  // The chosen seating filled up while the guest typed: clear the choice.
+  // The chosen seating filled up while the guest typed: clear the choice. A
+  // running request keeps its seating: the guest's own table also counts as taken.
   const selectedStillFree = selected ? seatings.find((s) => s.startsAt === selected)?.available : false;
   useEffect(() => {
-    if (selected && !selectedStillFree) setSelected(null);
-  }, [selected, selectedStillFree]);
+    if (selected && !selectedStillFree && !locked) setSelected(null);
+  }, [selected, selectedStillFree, locked]);
 
   function reset() {
     setSelected(null);
     setConfirmed(null);
+    form.setError(null);
   }
 
   async function reserve(draft: ReservationDraft): Promise<string | null> {
@@ -157,12 +167,13 @@ function Picker() {
       <DayPicker
         days={openDays}
         value={day}
+        disabled={locked}
         onChange={(next) => {
           setDay(next);
           reset();
         }}
       />
-      <PartyPicker max={cfg.maxPartySize} value={party} onChange={setParty} />
+      <PartyPicker max={cfg.maxPartySize} value={party} disabled={locked} onChange={setParty} />
       <Separator />
       {loading ? (
         <SeatingGridSkeleton />
@@ -171,8 +182,10 @@ function Picker() {
           seatings={seatings}
           closed={!cfg.hours[weekdayOf(day)]}
           selected={selected}
+          disabled={locked}
           onSelect={(startsAt) => {
             setConfirmed(null);
+            form.setError(null);
             setSelected(startsAt);
           }}
         />
@@ -187,11 +200,14 @@ function Picker() {
         />
       ) : selected ? (
         <ReservationForm
-          key={selected}
           party={party}
           startsAt={selected}
-          onChange={() => setSelected(null)}
+          onChange={() => {
+            form.setError(null);
+            setSelected(null);
+          }}
           onSubmit={reserve}
+          state={form}
         />
       ) : null}
     </div>

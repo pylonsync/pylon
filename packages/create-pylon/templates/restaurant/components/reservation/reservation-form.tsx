@@ -14,28 +14,54 @@ export interface ReservationDraft {
   notes: string;
 }
 
-/**
- * The guest's details for the chosen seating. `onSubmit` returns an error
- * message to show, or null when the reservation went through.
- */
-export function ReservationForm({
-  party,
-  startsAt,
-  onChange,
-  onSubmit,
-}: {
-  party: number;
-  startsAt: string;
-  /** Go back to the grid and pick another seating. */
-  onChange: () => void;
-  onSubmit: (draft: ReservationDraft) => Promise<string | null>;
-}) {
+export interface ReservationFormState {
+  name: string;
+  setName: (name: string) => void;
+  email: string;
+  setEmail: (email: string) => void;
+  phone: string;
+  setPhone: (phone: string) => void;
+  notes: string;
+  setNotes: (notes: string) => void;
+  pending: boolean;
+  setPending: (pending: boolean) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+}
+
+/** The fields, the request state and the error of a reservation form. */
+export function useReservationFormState(): ReservationFormState {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [notes, setNotes] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  return { name, setName, email, setEmail, phone, setPhone, notes, setNotes, pending, setPending, error, setError };
+}
+
+/**
+ * The guest's details for the chosen seating. `onSubmit` returns an error
+ * message to show, or null when the reservation went through. Pass `state`
+ * to keep the details and the request state when the chosen seating changes.
+ */
+export function ReservationForm({
+  party,
+  startsAt,
+  onChange,
+  onSubmit,
+  state,
+}: {
+  party: number;
+  startsAt: string;
+  /** Go back to the grid and pick another seating. */
+  onChange: () => void;
+  onSubmit: (draft: ReservationDraft) => Promise<string | null>;
+  state?: ReservationFormState;
+}) {
+  const own = useReservationFormState();
+  const { name, setName, email, setEmail, phone, setPhone, notes, setNotes, pending, setPending, error, setError } =
+    state ?? own;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -62,7 +88,14 @@ export function ReservationForm({
         <p className="text-sm font-medium">
           Table for {party} · {labelWhen(startsAt)}
         </p>
-        <Button type="button" variant="link" size="sm" className="h-auto p-0 text-muted-foreground" onClick={onChange}>
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          disabled={pending}
+          className="h-auto p-0 text-muted-foreground"
+          onClick={onChange}
+        >
           Change
         </Button>
       </div>

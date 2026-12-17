@@ -20,6 +20,7 @@ export function SeatingGrid({
   closed,
   selected,
   onSelect,
+  disabled = false,
 }: {
   seatings: Seating[];
   /** The restaurant does not open that day. */
@@ -27,6 +28,8 @@ export function SeatingGrid({
   /** The `startsAt` of the chosen seating, or null. */
   selected: string | null;
   onSelect: (startsAt: string) => void;
+  /** Locks the choice, for example while a reservation request runs. */
+  disabled?: boolean;
 }) {
   if (closed) {
     return <p className="py-6 text-center text-sm text-muted-foreground">Closed that day. Pick another day.</p>;
@@ -42,6 +45,7 @@ export function SeatingGrid({
         aria-label="Seating"
         variant="outline"
         value={selected ? [selected] : []}
+        disabled={disabled}
         onValueChange={(next) => {
           if (next[0]) onSelect(next[0]);
         }}
