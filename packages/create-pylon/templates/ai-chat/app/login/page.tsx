@@ -3,13 +3,11 @@ import { AuthForm } from "../auth-form";
 import { Card, CardContent } from "@/components/ui/card";
 import { BrandMark } from "@/components/chat/brand-mark";
 import { siteConfig } from "@/lib/site.config";
-import { brandIcon } from "@/lib/brand-icon";
 import { safeNextPath } from "@/lib/chat";
 
 export const metadata: Metadata = {
   title: `Sign in to ${siteConfig.brand.name}`,
   robots: "noindex",
-  icons: { icon: brandIcon },
 };
 
 // `/login`: optional. Chat works without an account; signing in keeps the
