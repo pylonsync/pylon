@@ -16,10 +16,12 @@ export async function saveThenRefresh<T>(
   done: string,
 ): Promise<T> {
   const result = await reportFailure(title, write);
-  const refreshed = await refresh().then(
-    () => true,
-    () => false,
-  );
+  let refreshed = true;
+  try {
+    await refresh();
+  } catch {
+    refreshed = false;
+  }
   toast(done, refreshed ? undefined : { description: "The list did not refresh. Reload the page." });
   return result;
 }

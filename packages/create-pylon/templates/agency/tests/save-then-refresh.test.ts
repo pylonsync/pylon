@@ -36,6 +36,14 @@ describe("saveThenRefresh", () => {
     expect(shown).toEqual([["INV-001 is saved", "The list did not refresh. Reload the page."]]);
   });
 
+  test("a refresh that throws before it returns a promise is a failed refresh", async () => {
+    const refresh = () => {
+      throw new Error("offline");
+    };
+    expect(await saveThenRefresh("The invoice did not save", async () => "id-1", refresh, "INV-001 is saved")).toBe("id-1");
+    expect(shown).toEqual([["INV-001 is saved", "The list did not refresh. Reload the page."]]);
+  });
+
   test("a refreshed list confirms the save alone", async () => {
     await saveThenRefresh("The invoice did not save", async () => "id-1", async () => {}, "INV-001 is saved");
     expect(shown).toEqual([["INV-001 is saved", undefined]]);
