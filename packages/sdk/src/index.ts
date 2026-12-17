@@ -2555,10 +2555,9 @@ export type AuthConfig = {
 
 /**
  * Developer-facing camelCase config consumed by the `llm({...})`
- * factory. All fields optional; environment variables
- * (`PYLON_LLM_PROVIDER`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
- * `PYLON_LLM_MODEL`) take precedence so operators can override per
- * deploy without redeploying the bundle.
+ * factory. All fields optional. The provider configured from env
+ * (`PYLON_LLM_PROVIDER` with `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`)
+ * serves every model that no entry in `providers` lists.
  */
 export type LlmConfig = {
   /** Provider name. Default: env detection. */
@@ -2577,12 +2576,55 @@ export type LlmConfig = {
    * this list.
    */
   allowedModels?: string[];
+  /**
+   * More providers, by name. A `ctx.llm` call whose model one of them
+   * lists goes to that provider. Any provider that speaks the Anthropic
+   * Messages API or the OpenAI Chat Completions API works without a new
+   * Pylon release.
+   *
+   * ```ts
+   * providers: {
+   *   gemini: {
+   *     protocol: "openai",
+   *     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+   *     apiKeyEnv: "GEMINI_API_KEY",
+   *     models: ["gemini-4-neon"],
+   *   },
+   * }
+   * ```
+   */
+  providers?: Record<string, LlmProviderConfig>;
+};
+
+/** One provider declared in `llm({ providers })`. */
+export type LlmProviderConfig = {
+  /** The API the endpoint speaks. */
+  protocol: "anthropic" | "openai";
+  /**
+   * URL prefix that includes the API version, as in the provider SDKs'
+   * own `baseUrl`. Pylon appends `/chat/completions` (openai) or
+   * `/messages` (anthropic). HTTPS is required, except for localhost.
+   */
+  baseUrl: string;
+  /** Name of the env var that holds the API key. The key stays out of code. */
+  apiKeyEnv: string;
+  /** Exact model names this provider serves. */
+  models: string[];
 };
 
 export type ManifestLlmConfig = {
   provider?: "anthropic" | "openai";
   default_model?: string;
   allowed_models?: string[];
+  providers?: ManifestLlmProvider[];
+};
+
+export type ManifestLlmProvider = {
+  name: string;
+  protocol: "anthropic" | "openai";
+  base_url: string;
+  api_key_env: string;
+  models: string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -2701,6 +2743,9 @@ export function defineConnection(cfg: ConnectionConfig): ManifestConnection {
  *   }),
  * }
  * ```
+ *
+ * The runtime checks `providers` when it starts and refuses to open
+ * with a bad declaration, so the error names the problem at boot.
  */
 export function llm(cfg: LlmConfig = {}): ManifestLlmConfig {
   const out: ManifestLlmConfig = {};
@@ -2708,6 +2753,16 @@ export function llm(cfg: LlmConfig = {}): ManifestLlmConfig {
   if (cfg.defaultModel) out.default_model = cfg.defaultModel;
   if (cfg.allowedModels && cfg.allowedModels.length > 0) {
     out.allowed_models = cfg.allowedModels;
+  }
+  const providers = Object.entries(cfg.providers ?? {});
+  if (providers.length > 0) {
+    out.providers = providers.map(([name, p]) => ({
+      name,
+      protocol: p.protocol,
+      base_url: p.baseUrl,
+      api_key_env: p.apiKeyEnv,
+      models: [...p.models],
+    }));
   }
   return out;
 }

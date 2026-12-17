@@ -86,6 +86,8 @@ ctx.shards.get(shardId) / ctx.shards.list()                    // running shards
 ctx.shards.create(kind, shardId, params)  // start a WebAssembly shard (see Realtime shards)
 ctx.shards.stop(shardId)                  // stop it and close its connections
 ctx.files.store(data, { name, contentType, public })  // write a file to the app's storage
+ctx.files.storeFromUrl(url, { name, contentType, public })  // fetch a URL into the app's storage
+ctx.files.externalUrl(fileId, { ttlSecs })  // a URL another service can fetch the file from
 ctx.files.delete(fileId)                  // delete a stored file
 ctx.files.read(fileId)                    // a stored file's bytes, with server trust
 ctx.crdt.snapshot/since/apply(entity, id, ...)  // edit a row's live CRDT document (see Loro CRDTs)
@@ -136,9 +138,29 @@ export default action({
 - The file is owned by the calling user and tenant, as if that user had uploaded it. Called with no user (a scheduled job, a public webhook), the file is system-owned: readable through `ctx.files.signedUrl`, by an unscoped admin, or by anyone when `public: true`.
 - Both run only in actions. A query or mutation that calls them gets `FILES_WRITE_NOT_ALLOWED`, because a file write cannot roll back with the transaction.
 
+### Storing a file from a URL
+
+`ctx.files.storeFromUrl(url, { name, contentType, public })` fetches the URL on the server and stores the response, with the same owner rules as `store`. Use it for a result a provider serves from its own URL, such as a generated video. The bytes go from the source to storage, not through the function, so the limit is the upload limit (200 MiB, or `PYLON_MAX_UPLOAD_BYTES`).
+
+```ts
+const take = await ctx.files.storeFromUrl(job.video.url, { name: "take.mp4" });
+```
+
+- Only `http` and `https` URLs without credentials. The server refuses addresses on its own network (loopback, private, link-local such as cloud metadata), also when a redirect points there. It follows at most 5 redirects.
+- `contentType` defaults to the type the response sends.
+- The call lasts as long as the download and the upload. Give the action a `timeout` that covers your largest file.
+
+### Giving a file to another service
+
+`ctx.files.externalUrl(fileId, { ttlSecs })` returns a URL that a service outside the app can fetch with no session: the CDN URL of a public file, or a presigned URL for a private one on Stack0 or S3. Use it to send a stored image to a provider. The URL is a bearer capability, so give it only to the service that needs it.
+
+- `ttlSecs` defaults to 3600 and is capped at 7 days. Stack0 issues private URLs for at least an hour.
+- Local disk has no such URL: the call throws `NO_EXTERNAL_URL`. A file that does not exist throws `NOT_FOUND`. A private S3 URL is signed without a lookup, so S3 returns one for any id.
+- It runs only in actions.
+
 ### Reading stored files
 
-`ctx.files.info(fileId)` works in every function. It returns `{ id, contentType, ownerId, public, ownerTracked }`. On a backend that records owners (local disk, a private S3 bucket), `ownerTracked` is true, `ownerId` is who uploaded or stored the file, and a file that does not exist returns null. The Stack0 CDN records no owner (`ownerTracked: false`, `ownerId: null`): there a file id works like an unguessable link, so check who may use a file id yourself, for example by recording uploads in your own rows.
+`ctx.files.info(fileId)` works in every function. It returns `{ id, contentType, ownerId, public, ownerTracked }`. On a backend that records owners (local disk, Stack0, a private S3 bucket), `ownerTracked` is true, `ownerId` is who uploaded or stored the file, and a file that does not exist returns null. A public S3 bucket records no owner (`ownerTracked: false`, `ownerId: null`): there a file id works like an unguessable link, so check who may use a file id yourself, for example by recording uploads in your own rows.
 
 `ctx.files.read(fileId)` returns `{ id, contentType, size, data }`, with `data` a `Uint8Array`. It reads with server trust, so the function decides who may read. It runs only in actions and returns at most the upload limit.
 

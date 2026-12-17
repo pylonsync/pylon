@@ -15,9 +15,10 @@ PYLON_FILES_PROVIDER=local            # default
 PYLON_FILES_DIR=uploads               # optional, default "uploads/"
 PYLON_FILES_URL_PREFIX=/api/files     # optional, default "/api/files"
 
-# Stack0 CDN
+# Stack0: public files on the CDN, private files in a private bucket
 PYLON_FILES_PROVIDER=stack0
-PYLON_STACK0_API_KEY=sk_live_...      # required for stack0
+PYLON_STACK0_API_KEY=sk_live_...      # required for stack0 (Stack0 Cloud sets STACK0_API_KEY)
+PYLON_STACK0_PROJECT_SLUG=my-project  # required for stack0 (Stack0 Cloud sets STACK0_PROJECT)
 PYLON_STACK0_FOLDER=uploads           # optional prefix
 PYLON_STACK0_BASE_URL=https://...     # optional override
 
@@ -34,6 +35,8 @@ PYLON_S3_FOLDER=uploads               # optional prefix
 ```
 
 The server validates these at boot. It fails at boot if a provider is selected without its required vars (e.g. `PYLON_FILES_PROVIDER=s3` without the bucket or keys). It never silently degrades to local disk. `local`, `stack0`, and `s3` are the providers that ship today.
+
+The `stack0` backend keeps public files on the Stack0 CDN and private files in Stack0's private storage, which has no public URL. A private file's id starts with `private_`, and `GET /api/files/<id>` checks the owner and then redirects to a presigned URL that lasts an hour. Pylon keeps each file's owner in its Stack0 metadata. Files uploaded before the Stack0 backend kept private files are public CDN assets with no recorded owner: anyone can read them, and only an unscoped admin or server code can delete them.
 
 The `s3` backend uses SigV4 presigned URLs for every operation. Clients PUT/GET bytes straight to the bucket (never through pylon's memory). For a private bucket, pylon tracks per-file ownership. `GET /api/files/<id>` then enforces the same owner check as local disk before it 302-redirects to a short-lived presigned URL. Set `PYLON_S3_PUBLIC_URL` to serve from a public bucket/CDN instead. Credentials come from env only (no automatic IAM-role discovery). Pass `PYLON_S3_SESSION_TOKEN` alongside temporary credentials.
 
@@ -71,13 +74,13 @@ const stored = await fetch("/api/files/confirm", {
 }).then((r) => r.json());
 
 // stored = { id, url, size }
-//   - stack0: url is the CDN URL
-//   - local:  url is /api/files/<id> (served by pylon)
+//   - stack0, public:  url is the CDN URL
+//   - everything else: url is /api/files/<id> (served by pylon)
 ```
 
 The shape is identical for every backend. Clients do not special-case Stack0 vs local. Persist both `stored.url` (display) and `stored.id` (so you can `DELETE /api/files/<id>` later).
 
-- `GET /api/files/<id>` serves the bytes. For CDN backends pylon 302-redirects to the CDN URL; for local it streams from disk.
+- `GET /api/files/<id>` serves the bytes. On Stack0 and S3, pylon 302-redirects to the CDN URL or a presigned URL; on local disk it streams the file.
 - `DELETE /api/files/<id>` removes the asset. Owner-gated: only the user who confirmed the upload (or an admin).
 
 From the browser, `uploadFile` in `@pylonsync/react` runs all three steps, and `<FileUpload>` in `@pylonsync/client` wraps it:
@@ -93,14 +96,14 @@ await db.insert("Post", { imageUrl: photo.url, caption });
 
 ### Visibility
 
-`visibility` on `/api/files/init` decides who can read the file through `GET /api/files/<id>` on backends that track ownership (local disk, a private S3 bucket):
+`visibility` on `/api/files/init` decides who can read the file through `GET /api/files/<id>` on backends that track ownership (local disk, Stack0, a private S3 bucket):
 
 | Value | Who can read |
 | --- | --- |
 | `"private"` (default) | The uploader, an unscoped admin, or anyone holding a [signed URL](/concepts/functions#signed-file-urls) |
 | `"public"` | Anyone, signed in or not |
 
-Use `"public"` for files every visitor sees, such as feed photos or listing images. Writes and deletes stay with the uploader either way. Any other value is refused with `400 INVALID_VISIBILITY`. On Stack0 and on a public bucket, `stored.url` is a CDN URL that anyone can load, whatever the visibility.
+Use `"public"` for files every visitor sees, such as feed photos or listing images. Writes and deletes stay with the uploader either way. Any other value is refused with `400 INVALID_VISIBILITY`. On Stack0, `"public"` puts the file on the CDN, where its `stored.url` loads for anyone, and `"private"` puts it in private storage. On a public bucket, `stored.url` is a CDN URL that anyone can load, whatever the visibility.
 
 ### Caching
 

@@ -20,6 +20,15 @@
  * payload, so the server render and the client hydration see the same
  * values (no hydration mismatch).
  */
+/** {@link PageProps.session}. */
+export interface PageSession {
+  /**
+   * The request's session cookie resolves to a user. A guest session
+   * (`POST /api/auth/guest`) counts: check the user with `useSession()`.
+   */
+  exists: boolean;
+}
+
 export interface PageAuth {
   /** The signed-in user's id, or null for an anonymous request. */
   user_id: string | null;
@@ -228,6 +237,13 @@ export interface PageProps<
   searchParams: TSearchParams;
   /** The resolved auth context for the request. */
   auth: PageAuth;
+  /**
+   * Whether the request has a live session cookie, without whose it is.
+   * A page that exports `navigation = "client"` reads this, not `auth`:
+   * it renders a signed-in or signed-out shell on the first load, and a
+   * client navigation keeps the value from the page before it.
+   */
+  session: PageSession;
   /** The HTTP response controller (status / headers / cookies / redirect). */
   response: SsrResponse;
   /** Read-only database handle for in-render data (use with `use()`). */

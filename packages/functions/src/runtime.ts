@@ -15,6 +15,7 @@
  *   needs to queue multiple RPCs per call_id.
  */
 
+import { RPC_TIMEOUT_MS, rpcTimeoutForFunction } from "./rpc-timeout";
 import { createLineSplitter } from "./ndjson-lines";
 import type {
   DbReader,
@@ -199,18 +200,13 @@ function nextOpId(callId: string): string {
   return `${callId}#${opSeq}`;
 }
 
-/**
- * Upper bound on how long an individual host → TS RPC (e.g. `ctx.db.get`)
- * can wait for a reply. The Rust side enforces its own per-handler timeout
- * (PYLON_FN_CALL_TIMEOUT, default 30s), but if a protocol frame gets
- * truncated or dropped, the awaiting promise would hang forever. This is
- * the safety net.
- *
- * 60s is deliberately longer than the Rust-side call timeout so that the
- * host always gets to time out first (with a meaningful error), not the
- * TS side (with a generic orphaned-rpc error).
- */
-const RPC_TIMEOUT_MS = 60_000;
+/** The RPC safety net of calls whose function declares a `timeout`. */
+const callRpcTimeouts = new Map<string, number>();
+
+/** How long one RPC of `callId` may wait for its reply, in ms. */
+function rpcTimeoutFor(callId: string): number {
+  return callRpcTimeouts.get(callId) ?? RPC_TIMEOUT_MS;
+}
 
 async function readerLoop(): Promise<void> {
   const reader = Bun.stdin.stream().getReader();
@@ -371,17 +367,18 @@ function rpcDb(
 ): Promise<unknown> {
   throwIfCancelled(callId);
   const opId = nextOpId(callId);
+  const limit = rpcTimeoutFor(callId);
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       if (pendingRpcs.has(opId)) {
         pendingRpcs.delete(opId);
         reject(
           new Error(
-            `RPC timed out after ${RPC_TIMEOUT_MS}ms (call_id=${callId} op_id=${opId})`,
+            `RPC timed out after ${limit}ms (call_id=${callId} op_id=${opId})`,
           ),
         );
       }
-    }, RPC_TIMEOUT_MS);
+    }, limit);
     pendingRpcs.set(opId, { resolve, reject, timeout });
     send({ ...msg, call_id: callId, op_id: opId });
   });
@@ -419,6 +416,7 @@ function rpcStreaming(
   throwIfCancelled(callId);
   if (signal?.aborted) return Promise.reject(streamCancelledError(signal));
   const opId = nextOpId(callId);
+  const limit = rpcTimeoutFor(callId);
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       const pending = pendingRpcs.get(opId);
@@ -438,7 +436,7 @@ function rpcStreaming(
         send({ type: cancelFrame, call_id: callId, op_id: opId });
         reject(
           new Error(
-            `RPC timed out after ${RPC_TIMEOUT_MS}ms with no stream activity (call_id=${callId} op_id=${opId})`,
+            `RPC timed out after ${limit}ms with no stream activity (call_id=${callId} op_id=${opId})`,
           ),
         );
       }
@@ -454,13 +452,13 @@ function rpcStreaming(
         signal?.removeEventListener("abort", onAbort);
         reject(err);
       },
-      timeout: setTimeout(fail, RPC_TIMEOUT_MS),
+      timeout: setTimeout(fail, limit),
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     pendingRpcs.set(opId, entry);
     streamSinks.set(opId, (event) => {
       clearTimeout(entry.timeout);
-      entry.timeout = setTimeout(fail, RPC_TIMEOUT_MS);
+      entry.timeout = setTimeout(fail, limit);
       // A throwing sink must not abandon the pending RPC — the host is
       // still going to send a terminal result, and swallowing here
       // keeps the handler's own error the one that surfaces.
@@ -537,16 +535,17 @@ function rpc(callId: string, msg: Record<string, unknown>): Promise<unknown> {
     .then(
       () =>
         new Promise((resolve, reject) => {
+          const limit = rpcTimeoutFor(callId);
           const timeout = setTimeout(() => {
             if (pendingRpcs.has(callId)) {
               pendingRpcs.delete(callId);
               reject(
                 new Error(
-                  `RPC timed out after ${RPC_TIMEOUT_MS}ms (call_id=${callId})`,
+                  `RPC timed out after ${limit}ms (call_id=${callId})`,
                 ),
               );
             }
-          }, RPC_TIMEOUT_MS);
+          }, limit);
           pendingRpcs.set(callId, { resolve, reject, timeout });
           send({ ...msg, call_id: callId });
         }),
@@ -721,6 +720,21 @@ function buildServices(callId: string): Services {
         name,
         key,
         fetch: (path, init) => serviceFetch(callId, name, key, path, init),
+        async store(path, opts) {
+          if (typeof path !== "string" || !path.startsWith("/")) {
+            throw serviceError("INVALID_ARGS", 'store: the path must start with "/"');
+          }
+          return (await op({
+            op: "store",
+            name,
+            key,
+            method: "GET",
+            path,
+            file_name: opts.name,
+            content_type: opts.contentType ?? null,
+            public: opts.public ?? false,
+          })) as StoredFile;
+        },
       };
     },
     async destroy(name, key) {
@@ -831,6 +845,25 @@ export function buildActionFiles(callId: string): ActionFiles {
         public: opts.public ?? false,
         data_base64: toBase64(data),
       }) as Promise<StoredFile>;
+    },
+    async storeFromUrl(url, opts) {
+      return rpc(callId, {
+        type: "files_op",
+        op: "store_from_url",
+        url,
+        name: opts.name,
+        content_type: opts.contentType ?? null,
+        public: opts.public ?? false,
+      }) as Promise<StoredFile>;
+    },
+    async externalUrl(fileId, opts) {
+      const out = (await rpc(callId, {
+        type: "files_op",
+        op: "external_url",
+        file_id: fileId,
+        ttl_secs: opts?.ttlSecs ?? null,
+      })) as { url: string };
+      return out.url;
     },
     async delete(fileId) {
       return rpc(callId, {
@@ -1757,6 +1790,16 @@ function agentInvocationRefusal(
 }
 
 async function handleCall(msg: CallMessage): Promise<void> {
+  const limit = rpcTimeoutForFunction(registry.get(msg.fn_name)?.timeout);
+  if (limit !== RPC_TIMEOUT_MS) callRpcTimeouts.set(msg.call_id, limit);
+  try {
+    await runCall(msg);
+  } finally {
+    callRpcTimeouts.delete(msg.call_id);
+  }
+}
+
+async function runCall(msg: CallMessage): Promise<void> {
   const def = registry.get(msg.fn_name);
 
   if (!def) {

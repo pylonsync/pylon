@@ -3165,15 +3165,77 @@ pub(crate) fn file_id_is_valid(id: &str, in_url: bool) -> bool {
 /// Run one `ctx.files` write against `storage`. A stored file is owned by
 /// the calling user (and tenant); a call with no user makes a system-owned
 /// file that only a signed URL, an unscoped admin, or `public` can read.
+/// Size limits for `ctx.files`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilesLimits {
+    /// Bytes that travel through the function runtime: `store` and `read`.
+    pub inline: usize,
+    /// Bytes `storeFromUrl` fetches on the host. They never reach the
+    /// function, so this is the upload limit, not the runtime's frame limit.
+    pub fetch: u64,
+}
+
+impl FilesLimits {
+    pub(crate) fn from_env() -> Self {
+        let upload = crate::server::upload_max_bytes();
+        Self {
+            inline: FILES_STORE_MAX_BYTES.min(upload),
+            fetch: upload as u64,
+        }
+    }
+}
+
+/// Default and longest lifetime of a `ctx.files.externalUrl` URL.
+pub(crate) const EXTERNAL_URL_DEFAULT_TTL_SECS: u64 = 3600;
+pub(crate) const EXTERNAL_URL_MAX_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Check a `ctx.files` file name: 1-255 characters, no path separators.
+fn check_file_name(name: &str) -> Result<&str, (String, String)> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+        return Err((
+            "INVALID_FILE_NAME".into(),
+            "name must be 1-255 characters with no path separators".into(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Record the caller as the owner of a file just stored, or delete the file:
+/// an unowned file on a backend that tracks owners would 404 for everyone.
+fn own_stored_file(
+    storage: &dyn pylon_storage::files::FileStorage,
+    stored: pylon_storage::files::StoredFile,
+    auth: &pylon_functions::protocol::AuthInfo,
+    public: bool,
+) -> Result<serde_json::Value, (String, String)> {
+    let owner = pylon_storage::files::FileOwner {
+        user_id: auth.user_id.clone().unwrap_or_default(),
+        tenant_id: auth.tenant_id.clone(),
+        public,
+    };
+    if let Err(e) = storage.record_owner(&stored.id, &owner) {
+        let _ = storage.delete(&stored.id);
+        return Err((e.code, e.message));
+    }
+    Ok(serde_json::json!({
+        "id": stored.id,
+        "url": stored.url,
+        "size": stored.size,
+    }))
+}
+
 pub(crate) fn run_files_op(
     storage: &dyn pylon_storage::files::FileStorage,
     op: &pylon_functions::protocol::FilesOp,
     auth: &pylon_functions::protocol::AuthInfo,
-    max_bytes: usize,
+    limits: FilesLimits,
 ) -> Result<serde_json::Value, (String, String)> {
     use base64::Engine as _;
     use pylon_functions::protocol::FilesOp;
+    use pylon_storage::files::Visibility;
     let bad = |code: &str, msg: String| (code.to_string(), msg);
+    let max_bytes = limits.inline;
     match op {
         FilesOp::Store {
             name,
@@ -3181,13 +3243,7 @@ pub(crate) fn run_files_op(
             data_base64,
             public,
         } => {
-            let name = name.trim();
-            if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
-                return Err(bad(
-                    "INVALID_FILE_NAME",
-                    "name must be 1-255 characters with no path separators".into(),
-                ));
-            }
+            let name = check_file_name(name)?;
             // Reject before decoding: base64 is 4 bytes per 3.
             if data_base64.len() / 4 * 3 > max_bytes + 3 {
                 return Err(bad(
@@ -3215,23 +3271,50 @@ pub(crate) fn run_files_op(
                 .filter(|c| !c.is_empty())
                 .unwrap_or("application/octet-stream");
             let stored = storage
-                .store(name, &bytes, content_type)
+                .store(name, &bytes, content_type, Visibility::from_public(*public))
                 .map_err(|e| bad(&e.code, e.message))?;
-            let owner = pylon_storage::files::FileOwner {
-                user_id: auth.user_id.clone().unwrap_or_default(),
-                tenant_id: auth.tenant_id.clone(),
-                public: *public,
-            };
-            if let Err(e) = storage.record_owner(&stored.id, &owner) {
-                // An unowned local file would 404 for everyone; undo it.
-                let _ = storage.delete(&stored.id);
-                return Err(bad(&e.code, e.message));
+            own_stored_file(storage, stored, auth, *public)
+        }
+        FilesOp::StoreFromUrl {
+            url,
+            name,
+            content_type,
+            public,
+        } => {
+            let name = check_file_name(name)?;
+            let mut fetched = crate::url_fetch::fetch_to_temp(url, limits.fetch)?;
+            let content_type = content_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .or(fetched.content_type.take())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let stored = storage
+                .store_reader(
+                    name,
+                    &mut fetched.file,
+                    fetched.size,
+                    &content_type,
+                    Visibility::from_public(*public),
+                )
+                .map_err(|e| bad(&e.code, e.message))?;
+            own_stored_file(storage, stored, auth, *public)
+        }
+        FilesOp::ExternalUrl { file_id, ttl_secs } => {
+            if !file_id_is_valid(file_id, false) {
+                return Err(bad("INVALID_FILE_ID", "not a file id".into()));
             }
-            Ok(serde_json::json!({
-                "id": stored.id,
-                "url": stored.url,
-                "size": stored.size,
-            }))
+            let ttl = ttl_secs
+                .unwrap_or(EXTERNAL_URL_DEFAULT_TTL_SECS)
+                .clamp(1, EXTERNAL_URL_MAX_TTL_SECS);
+            match storage
+                .external_url(file_id, ttl)
+                .map_err(|e| bad(&e.code, e.message))?
+            {
+                Some(url) => Ok(serde_json::json!({ "url": url })),
+                None => Err(bad("NOT_FOUND", "no such file".into())),
+            }
         }
         FilesOp::Delete { file_id } => {
             if !file_id_is_valid(file_id, false) {
@@ -3573,6 +3656,77 @@ mod file_ownership_tests {
         }
     }
 
+    fn limits(n: usize) -> FilesLimits {
+        FilesLimits {
+            inline: n,
+            fetch: n as u64,
+        }
+    }
+
+    /// A local file id for a test of `ctx.files.externalUrl`.
+    fn stored_id(storage: &dyn pylon_storage::files::FileStorage) -> String {
+        run_files_op(
+            storage,
+            &store_op("a.jpg", b"x", false),
+            &auth(Some("u1")),
+            limits(1024),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn external_urls_need_a_backend_with_them() {
+        let (storage, dir) = temp_storage("fn_external_local");
+        let id = stored_id(storage.as_ref());
+        let op = pylon_functions::protocol::FilesOp::ExternalUrl {
+            file_id: id,
+            ttl_secs: None,
+        };
+        let err = run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(1024)).unwrap_err();
+        assert_eq!(err.0, "NO_EXTERNAL_URL");
+        let bad = pylon_functions::protocol::FilesOp::ExternalUrl {
+            file_id: "".into(),
+            ttl_secs: None,
+        };
+        assert_eq!(
+            run_files_op(storage.as_ref(), &bad, &auth(Some("u1")), limits(1024))
+                .unwrap_err()
+                .0,
+            "INVALID_FILE_ID"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_from_url_checks_its_input_before_fetching() {
+        let (storage, dir) = temp_storage("fn_store_url_bad");
+        let op = |url: &str, name: &str| pylon_functions::protocol::FilesOp::StoreFromUrl {
+            url: url.into(),
+            name: name.into(),
+            content_type: None,
+            public: false,
+        };
+        let err = |op: pylon_functions::protocol::FilesOp| {
+            run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(1024))
+                .unwrap_err()
+                .0
+        };
+        assert_eq!(
+            err(op("https://example.com/a.mp4", "../a.mp4")),
+            "INVALID_FILE_NAME"
+        );
+        assert_eq!(err(op("file:///etc/passwd", "a.mp4")), "INVALID_URL");
+        // The host's own network is refused.
+        assert_eq!(
+            err(op("http://169.254.169.254/latest/meta-data/", "a")),
+            "FETCH_FAILED"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn store_op(name: &str, data: &[u8], public: bool) -> pylon_functions::protocol::FilesOp {
         use base64::Engine as _;
         pylon_functions::protocol::FilesOp::Store {
@@ -3590,7 +3744,7 @@ mod file_ownership_tests {
             storage.as_ref(),
             &store_op("race.jpg", b"jpegbytes", false),
             &auth(Some("u1")),
-            1024,
+            limits(1024),
         )
         .unwrap();
         let id = out["id"].as_str().unwrap().to_string();
@@ -3605,11 +3759,11 @@ mod file_ownership_tests {
             file_id: id.clone(),
         };
         assert_eq!(
-            run_files_op(storage.as_ref(), &del, &auth(None), 1024).unwrap()["deleted"],
+            run_files_op(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
             true
         );
         assert_eq!(
-            run_files_op(storage.as_ref(), &del, &auth(None), 1024).unwrap()["deleted"],
+            run_files_op(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
             false
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -3623,7 +3777,7 @@ mod file_ownership_tests {
             storage.as_ref(),
             &store_op("race.jpg", b"jpegbytes", false),
             &auth(Some("u1")),
-            1024,
+            limits(1024),
         )
         .unwrap()["id"]
             .as_str()
@@ -3632,7 +3786,7 @@ mod file_ownership_tests {
         let info = pylon_functions::protocol::FilesOp::Info {
             file_id: id.clone(),
         };
-        let out = run_files_op(storage.as_ref(), &info, &auth(None), 1024).unwrap();
+        let out = run_files_op(storage.as_ref(), &info, &auth(None), limits(1024)).unwrap();
         assert_eq!(out["ownerId"], "u1");
         assert_eq!(out["ownerTracked"], true);
         assert_eq!(out["public"], false);
@@ -3641,7 +3795,7 @@ mod file_ownership_tests {
         let read = pylon_functions::protocol::FilesOp::Read {
             file_id: id.clone(),
         };
-        let out = run_files_op(storage.as_ref(), &read, &auth(None), 1024).unwrap();
+        let out = run_files_op(storage.as_ref(), &read, &auth(None), limits(1024)).unwrap();
         assert_eq!(out["size"], 9);
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(out["data_base64"].as_str().unwrap())
@@ -3649,7 +3803,7 @@ mod file_ownership_tests {
         assert_eq!(bytes, b"jpegbytes");
         // Larger than the limit: refused.
         assert_eq!(
-            run_files_op(storage.as_ref(), &read, &auth(None), 4)
+            run_files_op(storage.as_ref(), &read, &auth(None), limits(4))
                 .unwrap_err()
                 .0,
             "FILE_TOO_LARGE"
@@ -3659,9 +3813,11 @@ mod file_ownership_tests {
         let missing = pylon_functions::protocol::FilesOp::Info {
             file_id: format!("{}x", &id[..id.len() - 1]),
         };
-        assert!(run_files_op(storage.as_ref(), &missing, &auth(None), 1024)
-            .unwrap()
-            .is_null());
+        assert!(
+            run_files_op(storage.as_ref(), &missing, &auth(None), limits(1024))
+                .unwrap()
+                .is_null()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3689,7 +3845,7 @@ mod file_ownership_tests {
             storage.as_ref(),
             &store_op("a.bin", b"x", true),
             &auth(None),
-            1024,
+            limits(1024),
         )
         .unwrap();
         let owner = storage
@@ -3705,7 +3861,7 @@ mod file_ownership_tests {
     fn function_store_rejects_bad_input() {
         let (storage, dir) = temp_storage("fn_store_bad");
         let err = |op: pylon_functions::protocol::FilesOp| {
-            run_files_op(storage.as_ref(), &op, &auth(Some("u1")), 4)
+            run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(4))
                 .unwrap_err()
                 .0
         };
@@ -3742,7 +3898,14 @@ mod file_ownership_tests {
     #[test]
     fn rejects_other_users_file_id() {
         let (storage, dir) = temp_storage("rejects_other");
-        let stored = storage.store("a.txt", b"secret", "text/plain").unwrap();
+        let stored = storage
+            .store(
+                "a.txt",
+                b"secret",
+                "text/plain",
+                pylon_storage::files::Visibility::Private,
+            )
+            .unwrap();
         storage
             .record_owner(
                 &stored.id,
@@ -3773,7 +3936,14 @@ mod file_ownership_tests {
     #[test]
     fn public_file_is_readable_by_anyone() {
         let (storage, dir) = temp_storage("public_file");
-        let stored = storage.store("a.jpg", b"photo", "image/jpeg").unwrap();
+        let stored = storage
+            .store(
+                "a.jpg",
+                b"photo",
+                "image/jpeg",
+                pylon_storage::files::Visibility::Private,
+            )
+            .unwrap();
         storage
             .record_owner(
                 &stored.id,
@@ -3800,7 +3970,14 @@ mod file_ownership_tests {
     #[test]
     fn allows_owner_and_admin() {
         let (storage, dir) = temp_storage("allows_owner_admin");
-        let stored = storage.store("a.txt", b"hello", "text/plain").unwrap();
+        let stored = storage
+            .store(
+                "a.txt",
+                b"hello",
+                "text/plain",
+                pylon_storage::files::Visibility::Private,
+            )
+            .unwrap();
         storage
             .record_owner(
                 &stored.id,
@@ -3832,7 +4009,14 @@ mod file_ownership_tests {
         // Files predating the ownership machinery have no sidecar. Until the
         // operator runs a backfill, those reads must continue to work.
         let (storage, dir) = temp_storage("legacy_unowned");
-        let stored = storage.store("a.txt", b"legacy", "text/plain").unwrap();
+        let stored = storage
+            .store(
+                "a.txt",
+                b"legacy",
+                "text/plain",
+                pylon_storage::files::Visibility::Private,
+            )
+            .unwrap();
 
         let adapter = FileOpsAdapter {
             storage: storage.clone(),
@@ -6819,8 +7003,8 @@ pub fn try_spawn_functions(
         // without the hook the runner answers SERVICES_NOT_CONFIGURED.
         if let Some(services) = &services {
             let services = Arc::clone(services);
-            runner.set_services_op_hook(Box::new(move |request, on_event, cancel| {
-                services.handle_op(request, on_event, cancel)
+            runner.set_services_op_hook(Box::new(move |request, auth, on_event, cancel| {
+                services.handle_op(request, auth, on_event, cancel)
             }));
         }
         install_llm_embed_hook(runner, embeddings_client.clone());
@@ -6870,6 +7054,27 @@ pub fn try_spawn_functions(
     // to reach the runtime/notifier/plugins.
     let files_storage: Arc<dyn pylon_storage::files::FileStorage> =
         Arc::from(pylon_storage::files::select_from_env());
+    // `instance.store(path, opts)` — a file an instance made goes into the
+    // same storage as `ctx.files`, owned by the caller.
+    if let Some(services) = &services {
+        let storage = Arc::clone(&files_storage);
+        services.set_file_store(
+            FilesLimits::from_env().fetch,
+            Arc::new(move |file, size, name, content_type, public, auth| {
+                let name = check_file_name(name)?;
+                let stored = storage
+                    .store_reader(
+                        name,
+                        file,
+                        size,
+                        content_type,
+                        pylon_storage::files::Visibility::from_public(public),
+                    )
+                    .map_err(|e| (e.code, e.message))?;
+                own_stored_file(storage.as_ref(), stored, auth, public)
+            }),
+        );
+    }
     for runner in ops.pool.runners() {
         install_nested_call_hook(&ops, runner);
         // `ctx.files.signedUrl` — the runtime owns the signing secret, the
@@ -6884,8 +7089,7 @@ pub fn try_spawn_functions(
         // storage backend, the same one `/api/files` uses.
         let files_storage = Arc::clone(&files_storage);
         runner.set_files_op_hook(Box::new(move |op, auth| {
-            let max = FILES_STORE_MAX_BYTES.min(crate::server::upload_max_bytes());
-            run_files_op(files_storage.as_ref(), op, auth, max)
+            run_files_op(files_storage.as_ref(), op, auth, FilesLimits::from_env())
         }));
         // `ctx.crdt` — reads and merges into a row's live document, through
         // the same path as `POST /api/crdt` (see `run_crdt_op`).
@@ -7262,7 +7466,7 @@ fn llm_preflight<'a>(
         (
             "LLM_NOT_CONFIGURED".to_string(),
             format!(
-                "{surface}: no LLM provider configured. Set PYLON_LLM_PROVIDER + ANTHROPIC_API_KEY (or OPENAI_API_KEY)."
+                "{surface}: no LLM provider configured. Set PYLON_LLM_PROVIDER + ANTHROPIC_API_KEY (or OPENAI_API_KEY), or declare providers with llm({{ providers }})."
             ),
         )
     })?;

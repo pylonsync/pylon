@@ -570,10 +570,12 @@ export interface EmailSender {
  * mutation, action) because agent loops often run as queries —
  * read tool args from the message, ship the response back.
  *
- * Provider is configured at the server boot (PYLON_LLM_PROVIDER +
- * ANTHROPIC_API_KEY or OPENAI_API_KEY). The wire shape is Anthropic
- * Messages — OpenAI calls translate at the transport boundary, so
- * the same caller code works against either provider.
+ * The provider is chosen by the request's model: a provider declared
+ * with `llm({ providers })` in app.ts that lists the model, else the
+ * one configured from env (PYLON_LLM_PROVIDER + ANTHROPIC_API_KEY or
+ * OPENAI_API_KEY). The wire shape is Anthropic Messages — OpenAI-
+ * compatible providers translate at the transport boundary, so the
+ * same caller code works against any of them.
  *
  * The framework does NOT expose this surface to the browser; clients
  * that need streaming should call POST /api/ai/stream directly.
@@ -682,6 +684,8 @@ export interface Llm {
  */
 export type LlmStreamEvent =
   | { type: "text_delta"; text: string }
+  /** Part of the reasoning summary, for a request with `thoughts: true`. */
+  | { type: "thinking_delta"; thinking: string }
   | { type: "tool_use_start"; id: string; name: string }
   | { type: "tool_input_delta"; partial_json: string }
   | {
@@ -950,6 +954,12 @@ export type LlmContentBlock =
       id: string;
       name: string;
       input: Record<string, unknown>;
+      /**
+       * Provider data for the call, from an OpenAI-protocol reply. Send
+       * the block back unchanged: Gemini keeps its thought signature here
+       * and refuses a follow-up request without it.
+       */
+      extra_content?: unknown;
     }
   | {
       type: "tool_result";
@@ -963,7 +973,13 @@ export type LlmContentBlock =
    * A document the model reads: a PDF or plain text, as base64. Anthropic
    * only: the OpenAI provider refuses it (LLM_UNSUPPORTED_CONTENT).
    */
-  | { type: "document"; source: LlmMediaSource; title?: string };
+  | { type: "document"; source: LlmMediaSource; title?: string }
+  /**
+   * The model's summary of its reasoning, in a reply to a request with
+   * `thoughts: true`. It comes before the reply's text and tool calls. It
+   * can go back in a follow-up request; no provider gets it.
+   */
+  | { type: "thinking"; thinking: string };
 
 /** The bytes of an image or document block. */
 export interface LlmMediaSource {
@@ -1008,6 +1024,13 @@ export interface LlmCompleteRequest {
    * Forcing a tool is the dependable way to get structured output.
    */
   tool_choice?: LlmToolChoice;
+  /**
+   * Asks the model for a summary of its reasoning. It arrives as
+   * `thinking` blocks, and as `thinking_delta` events in a stream. Only
+   * Gemini through the OpenAI protocol sends one; other providers refuse
+   * the request with LLM_UNSUPPORTED.
+   */
+  thoughts?: boolean;
 }
 
 export type LlmToolChoice =
@@ -1257,11 +1280,11 @@ export interface Files {
   signedUrl(fileId: string, opts?: { ttlSecs?: number }): Promise<string>;
   /**
    * What the host knows of a stored file, in any function. On a backend
-   * that tracks owners (local disk, a private S3 bucket) `ownerId` is who
-   * uploaded or stored it, and a file that does not exist is null. A
-   * backend that does not (`ownerTracked: false`, the Stack0 CDN) knows no
-   * owner: there a file id is a capability, so check who may use it
-   * yourself, for example by recording uploads in your own rows.
+   * that tracks owners (local disk, Stack0, a private S3 bucket) `ownerId`
+   * is who uploaded or stored it, and a file that does not exist is null.
+   * A backend that does not (`ownerTracked: false`, a public S3 bucket)
+   * knows no owner: there a file id is a capability, so check who may use
+   * it yourself, for example by recording uploads in your own rows.
    */
   info(fileId: string): Promise<FileInfo | null>;
 }
@@ -1324,8 +1347,31 @@ export interface ActionFiles extends Files {
     data: Uint8Array | ArrayBuffer | string,
     opts: StoreFileOptions,
   ): Promise<StoredFile>;
+  /**
+   * Fetch a URL on the host and store the response as a new file, for
+   * results a provider serves from its own URL (a generated video). The
+   * bytes go from the source to storage and never through the function, so
+   * the limit is the upload limit (200 MiB, or `PYLON_MAX_UPLOAD_BYTES`).
+   *
+   * Only `http` and `https`. The host refuses addresses on its own network
+   * (loopback, private, link-local), also after a redirect. `contentType`
+   * defaults to the response's. The call lasts as long as the download and
+   * the upload: give the action a `timeout` that covers a large file.
+   */
+  storeFromUrl(url: string, opts: StoreFileOptions): Promise<StoredFile>;
   /** Delete a stored file. `deleted` is false when it did not exist. */
   delete(fileId: string): Promise<{ deleted: boolean }>;
+  /**
+   * A URL that a service outside the app can fetch the file from, with no
+   * session: the CDN URL of a public file, or a presigned URL for a private
+   * one. Use it to hand a file to a provider (an image-to-video model). It
+   * is a bearer capability: give it only to the service that needs it.
+   *
+   * `ttlSecs` defaults to 3600 and is capped at 7 days. Stack0 issues
+   * private URLs for at least an hour. Local disk has no such URL and
+   * throws `NO_EXTERNAL_URL`. A file that does not exist throws `NOT_FOUND`.
+   */
+  externalUrl(fileId: string, opts?: { ttlSecs?: number }): Promise<string>;
   /**
    * A stored file's bytes, with server trust: the function decides who may
    * read it. At most the host's upload limit (25 MiB, or
@@ -1356,6 +1402,16 @@ export interface ServiceInstance {
    * body streams. A sleeping instance wakes on the request.
    */
   fetch(path: string, init?: ServiceFetchInit): Promise<Response>;
+  /**
+   * GET `path` from the instance and store the response body in the app's
+   * file storage, as {@link ActionFiles.store} does. The host downloads
+   * the body, so it never passes through the function: the limit is the
+   * server's upload limit (`PYLON_MAX_UPLOAD_BYTES`), not 16 MB. The file
+   * is owned by the calling user. `contentType` defaults to the response's
+   * type. Throws with `code` `SERVICE_REQUEST_FAILED` (a status that is
+   * not 2xx, or no answer), `FILE_TOO_LARGE` or `INVALID_FILE_NAME`.
+   */
+  store(path: string, opts: StoreFileOptions): Promise<StoredFile>;
 }
 
 /**

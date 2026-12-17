@@ -197,7 +197,12 @@ pub(super) fn try_handle(
         }
 
         let storage = &file_ops.storage;
-        let (status, body) = match storage.init_upload(filename, mime_type, size) {
+        let (status, body) = match storage.init_upload(
+            filename,
+            mime_type,
+            size,
+            pylon_storage::files::Visibility::from_public(public),
+        ) {
             Ok(init) => {
                 // Bind the freshly-minted asset to its initiator NOW so the
                 // `local-put` byte-receiver can reject a write from any
@@ -484,7 +489,7 @@ pub(super) fn try_handle(
             // Only the local backend receives bytes here. With S3 or
             // Stack0 active, uploads go to the provider; without this,
             // any signed-in user could fill the machine's disk.
-            if !file_ops.storage.requires_owner_check() {
+            if !file_ops.storage.accepts_local_put() {
                 let err = json_error("NOT_FOUND", "Not found");
                 let response = with_security_headers(
                     Response::from_string(&err)
@@ -841,6 +846,13 @@ pub(super) fn try_handle(
                     None
                 };
                 let public_ok = owner_lookup.as_ref().is_some_and(file_is_public);
+                // Storage could not say who owns the file: refuse for now
+                // and ask the client to try again, instead of a 404.
+                if owner_lookup.as_ref().is_some_and(file_owner_unavailable) {
+                    let _ = request.respond(storage_busy(&cors_origin));
+                    mt.record_request("GET", 503);
+                    return None;
+                }
                 if !signed_ok && !public_ok && auth_ctx.user_id.is_none() {
                     let err = json_error(
                         "AUTH_REQUIRED",
@@ -940,6 +952,11 @@ pub(super) fn try_handle(
                         return None;
                     }
                     Ok(None) => {}
+                    Err(e) if e.is_unavailable() => {
+                        let _ = request.respond(storage_busy(&cors_origin));
+                        mt.record_request("GET", 503);
+                        return None;
+                    }
                     Err(e) => {
                         let err = json_error(&e.code, &e.message);
                         let response = with_security_headers(
@@ -1074,4 +1091,27 @@ pub(super) fn try_handle(
     }
 
     Some(request)
+}
+
+/// 503 for a file read when the storage backend cannot answer for now
+/// (rate limited, failing, or not reachable). The file may exist, so this
+/// is not a 404, and the client may try again after `Retry-After`.
+fn storage_busy(cors_origin: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let err = json_error(
+        "STORAGE_UNAVAILABLE",
+        "File storage is busy. Try again in a few seconds.",
+    );
+    with_security_headers(
+        Response::from_string(&err)
+            .with_status_code(503u16)
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(Header::from_bytes("Retry-After", "5").unwrap())
+            .with_header(
+                Header::from_bytes(
+                    "Access-Control-Allow-Origin",
+                    cors_origin.as_bytes().to_vec(),
+                )
+                .unwrap(),
+            ),
+    )
 }

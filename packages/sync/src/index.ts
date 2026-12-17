@@ -3346,7 +3346,15 @@ export class SyncEngine {
    * Throws (`Error & {status, code?}`) on non-2xx with the server's
    * error envelope. Returns the parsed JSON response.
    */
-  async fn<T = unknown>(name: string, args: unknown = {}): Promise<T> {
+  /**
+   * Call a server function. `timeoutMs` replaces the 30-second request
+   * timeout: give a long action one that covers its own `timeout`.
+   */
+  async fn<T = unknown>(
+    name: string,
+    args: unknown = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<T> {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
       // Guard against accidentally embedding URL slashes/query in the
       // function name. The framework validates server-side too, but
@@ -3357,6 +3365,7 @@ export class SyncEngine {
       "POST",
       `/api/fn/${name}`,
       args,
+      options.timeoutMs,
     );
   }
 
@@ -3371,6 +3380,7 @@ export class SyncEngine {
     method: string,
     path: string,
     body?: unknown,
+    timeoutMs?: number,
   ): Promise<T> {
     return pylonFetch<T>(
       {
@@ -3390,6 +3400,7 @@ export class SyncEngine {
       {
         method: method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
         json: body,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       },
     );
   }

@@ -1110,12 +1110,39 @@ pub struct ManifestLlmConfig {
     /// the manifest list is merged with whatever env carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_models: Vec<String>,
+    /// Named providers declared with `llm({ providers })`. A request
+    /// whose model one of them lists goes to that provider; any other
+    /// model goes to the provider configured from env.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ManifestLlmProvider>,
 }
 
 impl ManifestLlmConfig {
     pub fn is_default(&self) -> bool {
-        self.provider.is_none() && self.default_model.is_none() && self.allowed_models.is_empty()
+        self.provider.is_none()
+            && self.default_model.is_none()
+            && self.allowed_models.is_empty()
+            && self.providers.is_empty()
     }
+}
+
+/// One named LLM provider. The manifest holds where requests go and
+/// which env var holds the key; the key itself stays in env.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestLlmProvider {
+    /// Name used in logs and errors, e.g. `gemini`.
+    pub name: String,
+    /// Wire protocol the endpoint speaks.
+    pub protocol: LlmProviderName,
+    /// URL prefix including the API version, e.g.
+    /// `https://generativelanguage.googleapis.com/v1beta/openai`. The
+    /// runtime appends `/chat/completions` (openai) or `/messages`
+    /// (anthropic).
+    pub base_url: String,
+    /// Name of the env var that holds the API key.
+    pub api_key_env: String,
+    /// Models this provider serves. Exact names.
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

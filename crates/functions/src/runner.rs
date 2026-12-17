@@ -299,12 +299,14 @@ pub type LlmStreamHookFn = dyn Fn(
 pub type LlmStreamHook = Box<LlmStreamHookFn>;
 
 /// Callback for `ctx.services` (`services_op`): the machines of a service
-/// declared with `per`. Gets the request, a sink for events (the response
-/// head and body chunks of a `fetch`), and a flag that turns true when
-/// the handler stopped waiting. Runs on its own thread, so it may block
-/// for as long as the instance takes.
+/// declared with `per`. Gets the request, the caller (the owner of a file
+/// that `instance.store` writes), a sink for events (the response head and
+/// body chunks of a `fetch`), and a flag that turns true when the handler
+/// stopped waiting. Runs on its own thread, so it may block for as long as
+/// the instance takes.
 pub type ServicesOpHookFn = dyn Fn(
         &serde_json::Value,
+        &AuthInfo,
         &mut dyn FnMut(serde_json::Value),
         &AtomicBool,
     ) -> Result<serde_json::Value, (String, String)>
@@ -2650,6 +2652,10 @@ impl FnRunner {
                     let stdin = Arc::clone(&self.stdin);
                     let op_call_id = call_id.clone();
                     let op_id = req.op_id.clone();
+                    let op_auth = AuthInfo {
+                        is_admin: caller_is_admin,
+                        ..auth_for_hooks.clone()
+                    };
                     let spawned = std::thread::Builder::new()
                         .name("pylon-services-op".into())
                         .spawn(move || {
@@ -2665,7 +2671,7 @@ impl FnRunner {
                                 );
                                 let _ = write_frame(&stdin, &msg);
                             };
-                            let result = hook(&req.request, &mut on_event, &cancel);
+                            let result = hook(&req.request, &op_auth, &mut on_event, &cancel);
                             if cancel.load(Ordering::SeqCst) {
                                 return;
                             }

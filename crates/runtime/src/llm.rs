@@ -27,6 +27,26 @@ use std::time::Duration;
 // Public types — Anthropic-shaped, used by ctx.llm + HTTP routes
 // ---------------------------------------------------------------------------
 
+/// The default time one model call may take, from sending the request to
+/// reading the whole reply.
+const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
+
+/// The time one model call may take. `PYLON_LLM_TIMEOUT_SECS` raises or
+/// lowers it, so a function with a long `timeout` can wait for a long
+/// reply. Unset, zero or unparsable values keep the default.
+fn call_timeout() -> Duration {
+    Duration::from_secs(parse_call_timeout(
+        std::env::var("PYLON_LLM_TIMEOUT_SECS").ok().as_deref(),
+    ))
+}
+
+fn parse_call_timeout(value: Option<&str>) -> u64 {
+    value
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS)
+}
+
 /// Provider identity. Loaded from `PYLON_LLM_PROVIDER` env (default
 /// `anthropic` when an `ANTHROPIC_API_KEY` is present, else `openai`
 /// if `OPENAI_API_KEY` is present, else `None`).
@@ -106,6 +126,11 @@ pub enum ContentBlock {
         id: String,
         name: String,
         input: serde_json::Value,
+        /// The tool call's `extra_content` from an OpenAI-protocol reply,
+        /// sent back unchanged with the call. Gemini puts its thought
+        /// signature here and refuses a follow-up call without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_content: Option<serde_json::Value>,
     },
     ToolResult {
         tool_use_id: String,
@@ -122,6 +147,13 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// The model's summary of its reasoning, in a reply to a request with
+    /// `thoughts: true`. It comes before the reply's text and tool calls.
+    /// A follow-up request may carry it back: no provider gets it, because
+    /// Gemini keeps its reasoning in the tool call's thought signature.
+    Thinking {
+        thinking: String,
+    },
 }
 
 /// The bytes of an image or document block: `{ type: "base64",
@@ -132,6 +164,33 @@ pub struct MediaSource {
     pub kind: String,
     pub media_type: String,
     pub data: String,
+}
+
+/// The host of Gemini's OpenAI-protocol endpoint. Only it takes the
+/// request for a reasoning summary.
+const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+
+/// Refuse `thoughts: true` for a provider that sends no reasoning summary,
+/// so the caller does not wait for blocks that never come.
+fn check_thoughts(req: &LlmCompleteRequest, endpoint: &Endpoint) -> Result<(), LlmError> {
+    if req.thoughts != Some(true) || is_gemini(endpoint) {
+        return Ok(());
+    }
+    Err(LlmError {
+        code: "LLM_UNSUPPORTED".into(),
+        message: format!(
+            "thoughts: true needs a Gemini model through the OpenAI protocol; provider {} does not send a reasoning summary",
+            endpoint.name
+        ),
+    })
+}
+
+fn is_gemini(endpoint: &Endpoint) -> bool {
+    matches!(endpoint.protocol, LlmProvider::Openai)
+        && url::Url::parse(&endpoint.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h == GEMINI_HOST))
+            .unwrap_or(false)
 }
 
 /// Image types the providers read.
@@ -248,6 +307,12 @@ pub struct LlmCompleteRequest {
     /// Which tool the model must call. Default: the model decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Asks the model for a summary of its reasoning. It arrives as
+    /// `thinking` blocks, and as `thinking_delta` events in a stream.
+    /// Only Gemini (OpenAI protocol) sends one; other providers refuse
+    /// the request with `LLM_UNSUPPORTED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thoughts: Option<bool>,
 }
 
 /// Anthropic's `tool_choice`: `auto` (the model decides), `any` (some
@@ -329,8 +394,15 @@ fn anthropic_usage(u: &serde_json::Value) -> LlmUsage {
 /// Usage from an OpenAI `usage` object. OpenAI counts cached tokens
 /// inside `prompt_tokens`; they move to `cache_read_input_tokens` so the
 /// fields mean the same thing for both providers.
+///
+/// Output is `total_tokens - prompt_tokens` when that is larger than
+/// `completion_tokens`. Gemini's OpenAI endpoint leaves thinking tokens out
+/// of `completion_tokens` but counts them in `total_tokens`, and bills them
+/// as output. OpenAI's own totals are prompt + completion, so for OpenAI
+/// both give the same number.
 fn openai_usage(u: &serde_json::Value) -> LlmUsage {
-    let prompt = u.get("prompt_tokens").and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+    let n = |key: &str| u.get(key).and_then(|t| t.as_u64()).unwrap_or(0) as u32;
+    let prompt = n("prompt_tokens");
     let cached = u
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
@@ -339,10 +411,7 @@ fn openai_usage(u: &serde_json::Value) -> LlmUsage {
     let cached = cached.min(prompt);
     LlmUsage {
         input_tokens: prompt - cached,
-        output_tokens: u
-            .get("completion_tokens")
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0) as u32,
+        output_tokens: n("completion_tokens").max(n("total_tokens").saturating_sub(prompt)),
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: cached,
     }
@@ -356,6 +425,9 @@ pub enum StreamEvent {
     /// Plain text delta. The common case — append to whatever text
     /// block is currently open.
     TextDelta { text: String },
+    /// Part of the model's reasoning summary, for a request with
+    /// `thoughts: true`. Append to the open thinking block.
+    ThinkingDelta { thinking: String },
     /// Start of a tool_use block. Subsequent ToolInputDelta events
     /// stream the JSON arguments until the block is closed.
     ToolUseStart { id: String, name: String },
@@ -380,8 +452,12 @@ pub struct LlmClient {
 }
 
 struct LlmClientInner {
-    provider: LlmProvider,
-    api_key: String,
+    /// Provider configured from env (`PYLON_LLM_PROVIDER` and its key).
+    /// Serves every model that no named provider lists.
+    default: Option<Endpoint>,
+    /// Providers declared with `llm({ providers })`, each with the
+    /// exact models it serves.
+    named: Vec<(Endpoint, Vec<String>)>,
     /// Model declared by the app, via `llm({ defaultModel })` in the
     /// manifest. `None` means the app never declared one, and every
     /// request must name its own model. There is deliberately no
@@ -389,10 +465,6 @@ struct LlmClientInner {
     /// the provider ships a new generation, and silently routing an
     /// app to a retired model is worse than refusing the call.
     configured_model: Option<String>,
-    /// Optional base URL override for custom OpenAI-compatible endpoints
-    /// (Together, Groq, local Ollama via HTTP). Default uses the
-    /// provider's canonical host.
-    base_url: Option<String>,
     /// ureq agent — pooled across calls for keep-alive.
     agent: ureq::Agent,
     /// Manifest-declared allowlist for caller-supplied models (codex P1-1).
@@ -400,6 +472,178 @@ struct LlmClientInner {
     /// Cap applied to `max_tokens` for non-admin callers (codex P1-5).
     /// None = no manifest/env cap.
     max_tokens_cap: Option<u32>,
+}
+
+/// Where requests for one provider go.
+#[derive(Debug, Clone)]
+struct Endpoint {
+    /// `default` for the provider configured from env, else the name
+    /// declared in the manifest. Used in errors and logs.
+    name: String,
+    protocol: LlmProvider,
+    /// Full URL that requests are posted to.
+    url: String,
+    /// `None` when `key_env` is unset. Calls routed here fail with
+    /// `LLM_NOT_CONFIGURED` instead of reaching the provider.
+    api_key: Option<String>,
+    /// Env var the key is read from, named in errors.
+    key_env: String,
+    /// Send `max_tokens` rather than `max_completion_tokens`. See
+    /// [`openai_request_body`].
+    legacy_token_param: bool,
+}
+
+impl Endpoint {
+    /// The provider configured from env. `base_url` keeps the meaning
+    /// `PYLON_LLM_BASE_URL` has always had: a host, after which the
+    /// runtime appends `/v1/messages` or `/v1/chat/completions`.
+    fn from_env_parts(protocol: LlmProvider, api_key: String, base_url: Option<&str>) -> Self {
+        let (path, canonical, key_env) = match protocol {
+            LlmProvider::Anthropic => (
+                "/v1/messages",
+                "https://api.anthropic.com/v1/messages",
+                "ANTHROPIC_API_KEY",
+            ),
+            LlmProvider::Openai => (
+                "/v1/chat/completions",
+                "https://api.openai.com/v1/chat/completions",
+                "OPENAI_API_KEY",
+            ),
+        };
+        Self {
+            name: "default".into(),
+            protocol,
+            url: match base_url {
+                Some(base) => format!("{}{path}", base.trim_end_matches('/')),
+                None => canonical.into(),
+            },
+            api_key: Some(api_key),
+            key_env: key_env.into(),
+            legacy_token_param: base_url.is_some(),
+        }
+    }
+
+    /// A provider declared in the manifest. Its `base_url` includes the
+    /// API version, as with the provider SDKs' own `base_url`.
+    fn from_manifest(p: &pylon_kernel::ManifestLlmProvider) -> Self {
+        let protocol = match p.protocol {
+            pylon_kernel::LlmProviderName::Anthropic => LlmProvider::Anthropic,
+            pylon_kernel::LlmProviderName::Openai => LlmProvider::Openai,
+        };
+        let path = match protocol {
+            LlmProvider::Anthropic => "/messages",
+            LlmProvider::Openai => "/chat/completions",
+        };
+        let url = format!("{}{path}", p.base_url.trim_end_matches('/'));
+        Self {
+            name: p.name.clone(),
+            protocol,
+            legacy_token_param: !url.starts_with("https://api.openai.com/"),
+            url,
+            api_key: std::env::var(&p.api_key_env)
+                .ok()
+                .filter(|k| !k.trim().is_empty()),
+            key_env: p.api_key_env.clone(),
+        }
+    }
+}
+
+/// Checks the LLM settings that must be right for the server to start:
+/// `PYLON_LLM_PROVIDER` and the providers declared with
+/// `llm({ providers })`. A missing API key is not an error here; calls
+/// that need it fail with `LLM_NOT_CONFIGURED`.
+pub fn check_config(cfg: &pylon_kernel::ManifestLlmConfig) -> Result<(), String> {
+    check_config_with(cfg, std::env::var("PYLON_LLM_PROVIDER").ok().as_deref())
+}
+
+fn check_config_with(
+    cfg: &pylon_kernel::ManifestLlmConfig,
+    env_provider: Option<&str>,
+) -> Result<(), String> {
+    let mut problems: Vec<String> = Vec::new();
+    if let Some(v) = env_provider {
+        if !v.is_empty() && v != "anthropic" && v != "openai" {
+            problems.push(format!(
+                "PYLON_LLM_PROVIDER must be \"anthropic\" or \"openai\" (got \"{v}\"). Declare other providers with llm({{ providers }})"
+            ));
+        }
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut models = std::collections::HashSet::new();
+    for p in &cfg.providers {
+        let name = p.name.as_str();
+        let valid_name = !name.is_empty()
+            && name.len() <= 40
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !valid_name || name == "default" {
+            problems.push(format!(
+                "llm provider \"{name}\": the name must be 1-40 lowercase letters, digits, - or _, and not \"default\""
+            ));
+        }
+        if !names.insert(name) {
+            problems.push(format!("llm provider \"{name}\" is declared twice"));
+        }
+        if let Err(why) = check_base_url(&p.base_url) {
+            problems.push(format!("llm provider \"{name}\": baseUrl {why}"));
+        }
+        let env = p.api_key_env.as_bytes();
+        let valid_env = !env.is_empty()
+            && (env[0].is_ascii_uppercase() || env[0] == b'_')
+            && env
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+        if !valid_env {
+            problems.push(format!(
+                "llm provider \"{name}\": apiKeyEnv must be an env var name such as GEMINI_API_KEY (got \"{}\")",
+                p.api_key_env
+            ));
+        }
+        if p.models.is_empty() {
+            problems.push(format!("llm provider \"{name}\": list at least one model"));
+        }
+        for m in &p.models {
+            if m.trim().is_empty() || m.trim() != m {
+                problems.push(format!(
+                    "llm provider \"{name}\": model names must be non-empty with no surrounding spaces"
+                ));
+            } else if !models.insert(m.as_str()) {
+                problems.push(format!(
+                    "llm model \"{m}\" is listed by more than one provider"
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// A provider URL must use HTTPS, because requests carry the API key.
+/// Plain HTTP is allowed only to this machine, for local model servers.
+fn check_base_url(raw: &str) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|e| format!("is not a URL ({e})"))?;
+    let local = matches!(
+        url.host(),
+        Some(url::Host::Domain("localhost"))
+            | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+    );
+    match url.scheme() {
+        "https" => {}
+        "http" if local => {}
+        _ => return Err("must use https (http is allowed only for localhost)".into()),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not contain credentials; use apiKeyEnv".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("must not have a query or fragment".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -458,22 +702,24 @@ impl LlmClient {
                 );
             }
         }
-        let (provider, api_key) = LlmProvider::from_env()?;
+        let env_provider = LlmProvider::from_env();
         // Loud telemetry when both keys exist but no explicit provider
         // was selected — codex P2-A.
-        if env_explicit_provider.is_none()
-            && std::env::var("ANTHROPIC_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .is_some()
-            && std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .is_some()
-        {
-            tracing::warn!(
+        if let Some((provider, _)) = &env_provider {
+            if env_explicit_provider.is_none()
+                && std::env::var("ANTHROPIC_API_KEY")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                && std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+            {
+                tracing::warn!(
                 "[llm] Both ANTHROPIC_API_KEY and OPENAI_API_KEY are set with no PYLON_LLM_PROVIDER; auto-selected provider={provider:?}. Set PYLON_LLM_PROVIDER to pin."
             );
+            }
         }
         // Model resolution is code-only: the manifest declares it via
         // `llm({ defaultModel })`, or each call names its own. It is
@@ -504,23 +750,43 @@ impl LlmClient {
             .or_else(|_| std::env::var("PYLON_AI_BASE_URL"))
             .ok()
             .filter(|s| !s.is_empty());
+        let default = env_provider.map(|(provider, api_key)| {
+            Endpoint::from_env_parts(provider, api_key, base_url.as_deref())
+        });
+        let named: Vec<(Endpoint, Vec<String>)> = manifest_llm
+            .map(|m| m.providers.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|p| (Endpoint::from_manifest(p), p.models.clone()))
+            .collect();
+        for (endpoint, _) in &named {
+            if endpoint.api_key.is_none() {
+                tracing::warn!(
+                    "[llm] provider {:?} is declared but {} is unset; calls to its models fail with LLM_NOT_CONFIGURED",
+                    endpoint.name,
+                    endpoint.key_env
+                );
+            }
+        }
+        if default.is_none() && named.is_empty() {
+            return None;
+        }
         let manifest_allowed = manifest_llm
             .map(|m| m.allowed_models.clone())
             .unwrap_or_default();
         let agent = ureq::AgentBuilder::new()
             // Separate connect timeout (10s) catches TLS handshake stalls
-            // without holding the worker thread for the full 120s read
-            // budget. Read timeout caps total round-trip for the
+            // without holding the worker thread for the full read budget.
+            // The read timeout caps total round-trip for the
             // non-streaming complete path.
             .timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .timeout(call_timeout())
             .build();
         Some(Self {
             inner: Arc::new(LlmClientInner {
-                provider,
-                api_key,
+                default,
+                named,
                 configured_model,
-                base_url,
                 agent,
                 manifest_allowed,
                 max_tokens_cap: std::env::var("PYLON_LLM_MAX_TOKENS_CAP")
@@ -558,14 +824,13 @@ impl LlmClient {
     ) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .timeout(call_timeout())
             .build();
         Self {
             inner: Arc::new(LlmClientInner {
-                provider,
-                api_key: api_key.into(),
+                default: Some(Endpoint::from_env_parts(provider, api_key.into(), None)),
+                named: Vec::new(),
                 configured_model: Some(default_model.into()),
-                base_url: None,
                 agent,
                 manifest_allowed: Vec::new(),
                 max_tokens_cap: None,
@@ -573,9 +838,6 @@ impl LlmClient {
         }
     }
 
-    pub fn provider(&self) -> LlmProvider {
-        self.inner.provider
-    }
     /// The app-declared model, if the manifest set one. `None` means
     /// every request must carry its own `model`.
     pub fn default_model(&self) -> Option<&str> {
@@ -597,12 +859,42 @@ impl LlmClient {
             })
     }
 
+    /// The provider for `model`: the named provider that lists it, else
+    /// the provider configured from env. Returns the endpoint and its
+    /// key, or `LLM_NOT_CONFIGURED` naming what to set.
+    fn endpoint_for(&self, model: &str) -> Result<(&Endpoint, &str), LlmError> {
+        let endpoint = self
+            .inner
+            .named
+            .iter()
+            .find(|(_, models)| models.iter().any(|m| m == model))
+            .map(|(e, _)| e)
+            .or(self.inner.default.as_ref())
+            .ok_or_else(|| LlmError {
+                code: "LLM_NOT_CONFIGURED".into(),
+                message: format!(
+                    "No provider serves model \"{model}\". List it in a provider's models with llm({{ providers }}), or set PYLON_LLM_PROVIDER and its API key."
+                ),
+            })?;
+        let key = endpoint.api_key.as_deref().ok_or_else(|| LlmError {
+            code: "LLM_NOT_CONFIGURED".into(),
+            message: format!(
+                "Provider \"{}\" serves model \"{model}\", but {} is not set.",
+                endpoint.name, endpoint.key_env
+            ),
+        })?;
+        Ok((endpoint, key))
+    }
+
     /// Non-streaming completion. Returns the full response in one
     /// shot. Use this when the caller doesn't need progressive output
     /// (agent tool-use loops, batch generation, internal jobs).
     pub fn complete(&self, mut req: LlmCompleteRequest) -> Result<LlmCompleteResponse, LlmError> {
-        check_media(&req, &self.inner.provider)?;
-        req.model = Some(self.resolve_model(&req)?);
+        let model = self.resolve_model(&req)?;
+        let (endpoint, key) = self.endpoint_for(&model)?;
+        check_media(&req, &endpoint.protocol)?;
+        check_thoughts(&req, endpoint)?;
+        req.model = Some(model);
         // Clamp max_tokens against the configured cap. Codex P1-5:
         // a caller can request `max_tokens: 200000` against a premium
         // model and burn the entire budget on one request. With the
@@ -614,9 +906,9 @@ impl LlmClient {
             None => requested_max,
         };
         req.max_tokens = Some(capped_max);
-        match self.inner.provider {
-            LlmProvider::Anthropic => self.complete_anthropic(req),
-            LlmProvider::Openai => self.complete_openai(req),
+        match endpoint.protocol {
+            LlmProvider::Anthropic => self.complete_anthropic(endpoint, key, req),
+            LlmProvider::Openai => self.complete_openai(endpoint, key, req),
         }
     }
 
@@ -645,16 +937,19 @@ impl LlmClient {
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled_error());
         }
-        check_media(&req, &self.inner.provider)?;
-        req.model = Some(self.resolve_model(&req)?);
+        let model = self.resolve_model(&req)?;
+        let (endpoint, key) = self.endpoint_for(&model)?;
+        check_media(&req, &endpoint.protocol)?;
+        check_thoughts(&req, endpoint)?;
+        req.model = Some(model);
         let requested_max = req.max_tokens.unwrap_or(4096);
         req.max_tokens = Some(match self.inner.max_tokens_cap {
             Some(cap) => requested_max.min(cap),
             None => requested_max,
         });
-        match self.inner.provider {
-            LlmProvider::Anthropic => self.stream_anthropic(req, on_event, cancel),
-            LlmProvider::Openai => self.stream_openai(req, on_event, cancel),
+        match endpoint.protocol {
+            LlmProvider::Anthropic => self.stream_anthropic(endpoint, key, req, on_event, cancel),
+            LlmProvider::Openai => self.stream_openai(endpoint, key, req, on_event, cancel),
         }
     }
 
@@ -662,20 +957,18 @@ impl LlmClient {
     // Anthropic transport
     // -----------------------------------------------------------------------
 
-    fn anthropic_url(&self) -> String {
-        match &self.inner.base_url {
-            Some(base) => format!("{}/v1/messages", base.trim_end_matches('/')),
-            None => "https://api.anthropic.com/v1/messages".into(),
-        }
-    }
-
-    fn complete_anthropic(&self, req: LlmCompleteRequest) -> Result<LlmCompleteResponse, LlmError> {
+    fn complete_anthropic(
+        &self,
+        endpoint: &Endpoint,
+        key: &str,
+        req: LlmCompleteRequest,
+    ) -> Result<LlmCompleteResponse, LlmError> {
         let body = anthropic_request_body(&req, false);
         let resp = self
             .inner
             .agent
-            .post(&self.anthropic_url())
-            .set("x-api-key", &self.inner.api_key)
+            .post(&endpoint.url)
+            .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .set("content-type", "application/json")
             .send_json(body)
@@ -689,6 +982,8 @@ impl LlmClient {
 
     fn stream_anthropic(
         &self,
+        endpoint: &Endpoint,
+        key: &str,
         req: LlmCompleteRequest,
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
@@ -697,8 +992,8 @@ impl LlmClient {
         let resp = self
             .inner
             .agent
-            .post(&self.anthropic_url())
-            .set("x-api-key", &self.inner.api_key)
+            .post(&endpoint.url)
+            .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .set("content-type", "application/json")
             .set("accept", "text/event-stream")
@@ -791,6 +1086,7 @@ impl LlmClient {
                                 id: id.clone(),
                                 name: name.clone(),
                                 input: serde_json::json!({}),
+                                extra_content: None,
                             });
                             on_event(StreamEvent::ToolUseStart { id, name });
                             open = OpenBlock::ToolUse {
@@ -878,27 +1174,19 @@ impl LlmClient {
     // OpenAI transport (translation to/from Anthropic shape)
     // -----------------------------------------------------------------------
 
-    fn openai_url(&self) -> String {
-        match &self.inner.base_url {
-            Some(base) => format!("{}/v1/chat/completions", base.trim_end_matches('/')),
-            None => "https://api.openai.com/v1/chat/completions".into(),
-        }
-    }
-
-    /// True when requests go to a custom OpenAI-compatible endpoint
-    /// rather than api.openai.com. Those get the legacy `max_tokens`
-    /// field; see [`openai_request_body`].
-    fn uses_legacy_token_param(&self) -> bool {
-        self.inner.base_url.is_some()
-    }
-
-    fn complete_openai(&self, req: LlmCompleteRequest) -> Result<LlmCompleteResponse, LlmError> {
-        let body = openai_request_body(&req, false, self.uses_legacy_token_param());
+    fn complete_openai(
+        &self,
+        endpoint: &Endpoint,
+        key: &str,
+        req: LlmCompleteRequest,
+    ) -> Result<LlmCompleteResponse, LlmError> {
+        let body = openai_request_body(&req, false, endpoint.legacy_token_param);
+        let thoughts = req.thoughts == Some(true);
         let resp = self
             .inner
             .agent
-            .post(&self.openai_url())
-            .set("Authorization", &format!("Bearer {}", self.inner.api_key))
+            .post(&endpoint.url)
+            .set("Authorization", &format!("Bearer {key}"))
             .set("Content-Type", "application/json")
             .send_json(body)
             .map_err(map_ureq_err)?;
@@ -906,29 +1194,33 @@ impl LlmClient {
             code: "INVALID_RESPONSE".into(),
             message: format!("Failed to parse provider response: {e}"),
         })?;
-        parse_openai_completion(parsed)
+        parse_openai_completion(parsed, thoughts)
     }
 
     fn stream_openai(
         &self,
+        endpoint: &Endpoint,
+        key: &str,
         req: LlmCompleteRequest,
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<LlmCompleteResponse, LlmError> {
-        let body = openai_request_body(&req, true, self.uses_legacy_token_param());
+        let body = openai_request_body(&req, true, endpoint.legacy_token_param);
         let resp = self
             .inner
             .agent
-            .post(&self.openai_url())
-            .set("Authorization", &format!("Bearer {}", self.inner.api_key))
+            .post(&endpoint.url)
+            .set("Authorization", &format!("Bearer {key}"))
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream")
             .send_json(body)
             .map_err(map_ureq_err)?;
 
         let mut model = req.model.clone().unwrap_or_default();
-        let mut text_buf = String::new();
-        let mut tool_calls: Vec<(String, String, String)> = Vec::new(); // (id, name, raw_args)
+        let mut split = ThoughtSplitter::new(req.thoughts == Some(true));
+        // (id, name, raw_args, extra_content)
+        #[allow(clippy::type_complexity)]
+        let mut tool_calls: Vec<(String, String, String, Option<serde_json::Value>)> = Vec::new();
         let mut stop_reason = String::from("end_turn");
         // Usage arrives in the final chunk when stream_options.include_usage
         // is set — codex P1-8 fix. Mutable so we can populate from the
@@ -969,17 +1261,24 @@ impl LlmClient {
             if let Some(c) = choice {
                 if let Some(delta) = c.get("delta") {
                     if let Some(t) = delta.get("content").and_then(|v| v.as_str()) {
-                        text_buf.push_str(t);
-                        on_event(StreamEvent::TextDelta {
-                            text: t.to_string(),
-                        });
+                        for event in split.push(t) {
+                            on_event(event);
+                        }
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                         for tc in tcs {
                             let idx =
                                 tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             while tool_calls.len() <= idx {
-                                tool_calls.push((String::new(), String::new(), String::new()));
+                                tool_calls.push((
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    None,
+                                ));
+                            }
+                            if let Some(extra) = tc.get("extra_content") {
+                                tool_calls[idx].3 = Some(extra.clone());
                             }
                             if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                                 tool_calls[idx].0 = id.to_string();
@@ -1021,17 +1320,19 @@ impl LlmClient {
             }
         }
 
-        let mut content: Vec<ContentBlock> = Vec::new();
-        if !text_buf.is_empty() {
-            content.push(ContentBlock::Text {
-                text: text_buf,
-                cache_control: None,
-            });
+        for event in split.finish() {
+            on_event(event);
         }
-        for (id, name, raw_args) in tool_calls {
+        let mut content = split.into_blocks();
+        for (id, name, raw_args, extra_content) in tool_calls {
             let input = serde_json::from_str::<serde_json::Value>(&raw_args)
                 .unwrap_or(serde_json::Value::Object(Default::default()));
-            content.push(ContentBlock::ToolUse { id, name, input });
+            content.push(ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                extra_content,
+            });
         }
 
         on_event(StreamEvent::Done {
@@ -1091,9 +1392,15 @@ fn serialize_messages_anthropic(messages: &[LlmMessage]) -> Vec<serde_json::Valu
         .map(|m| {
             let content = match &m.content {
                 LlmContent::Text(s) => serde_json::Value::String(s.clone()),
-                LlmContent::Blocks(blocks) => {
-                    serde_json::Value::Array(blocks.iter().map(anthropic_block).collect())
-                }
+                // A reasoning summary from Gemini has no Anthropic signature,
+                // and Anthropic refuses a thinking block without one.
+                LlmContent::Blocks(blocks) => serde_json::Value::Array(
+                    blocks
+                        .iter()
+                        .filter(|b| !matches!(b, ContentBlock::Thinking { .. }))
+                        .map(anthropic_block)
+                        .collect(),
+                ),
             };
             serde_json::json!({"role": m.role, "content": content})
         })
@@ -1104,6 +1411,12 @@ fn serialize_messages_anthropic(messages: &[LlmMessage]) -> Vec<serde_json::Valu
 /// (`source.type: "text"`), which Anthropic requires; check_media made
 /// sure it decodes.
 fn anthropic_block(block: &ContentBlock) -> serde_json::Value {
+    if let ContentBlock::ToolUse {
+        id, name, input, ..
+    } = block
+    {
+        return serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    }
     if let ContentBlock::Document { source, title } = block {
         if source.media_type == "text/plain" {
             let text = plain_text(&source.data).unwrap_or_default();
@@ -1229,6 +1542,13 @@ fn openai_request_body(
             }))
             .collect::<Vec<_>>());
     }
+    if req.thoughts == Some(true) {
+        // Gemini's field for a reasoning summary. check_thoughts made sure
+        // the endpoint is Gemini. The summary comes back in the content,
+        // inside <thought> tags.
+        body["extra_body"] =
+            serde_json::json!({"google": {"thinking_config": {"include_thoughts": true}}});
+    }
     if let Some(choice) = &req.tool_choice {
         body["tool_choice"] = match choice {
             ToolChoice::Auto => serde_json::json!("auto"),
@@ -1297,22 +1617,31 @@ fn serialize_messages_openai(m: &LlmMessage) -> Vec<serde_json::Value> {
                         text_chunks.push(text.clone());
                         parts.push(serde_json::json!({"type": "text", "text": text}));
                     }
-                    ContentBlock::ToolUse { id, name, input } => {
-                        tool_calls.push(serde_json::json!({
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        extra_content,
+                    } => {
+                        let mut call = serde_json::json!({
                             "id": id,
                             "type": "function",
                             "function": {
                                 "name": name,
                                 "arguments": input.to_string(),
                             }
-                        }));
+                        });
+                        if let Some(extra) = extra_content {
+                            call["extra_content"] = extra.clone();
+                        }
+                        tool_calls.push(call);
                     }
                     ContentBlock::ToolResult { .. } => {} // handled above
                     ContentBlock::Image { source } => parts.push(serde_json::json!({
                         "type": "image_url",
                         "image_url": { "url": format!("data:{};base64,{}", source.media_type, source.data) },
                     })),
-                    ContentBlock::Document { .. } => {}
+                    ContentBlock::Document { .. } | ContentBlock::Thinking { .. } => {}
                 }
             }
             // Build the text+tool_calls message if we have either —
@@ -1381,7 +1710,10 @@ fn parse_anthropic_message(v: serde_json::Value) -> Result<LlmCompleteResponse, 
     })
 }
 
-fn parse_openai_completion(v: serde_json::Value) -> Result<LlmCompleteResponse, LlmError> {
+fn parse_openai_completion(
+    v: serde_json::Value,
+    thoughts: bool,
+) -> Result<LlmCompleteResponse, LlmError> {
     let model = v
         .get("model")
         .and_then(|m| m.as_str())
@@ -1401,12 +1733,10 @@ fn parse_openai_completion(v: serde_json::Value) -> Result<LlmCompleteResponse, 
     })?;
     let mut content: Vec<ContentBlock> = Vec::new();
     if let Some(text) = message.get("content").and_then(|c| c.as_str()) {
-        if !text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: text.into(),
-                cache_control: None,
-            });
-        }
+        let mut split = ThoughtSplitter::new(thoughts);
+        split.push(text);
+        split.finish();
+        content.extend(split.into_blocks());
     }
     if let Some(tcs) = message.get("tool_calls").and_then(|c| c.as_array()) {
         for tc in tcs {
@@ -1428,7 +1758,13 @@ fn parse_openai_completion(v: serde_json::Value) -> Result<LlmCompleteResponse, 
                 .unwrap_or("{}");
             let input = serde_json::from_str(args_str)
                 .unwrap_or(serde_json::Value::Object(Default::default()));
-            content.push(ContentBlock::ToolUse { id, name, input });
+            let extra_content = tc.get("extra_content").cloned();
+            content.push(ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                extra_content,
+            });
         }
     }
     let stop_reason = match choice.get("finish_reason").and_then(|v| v.as_str()) {
@@ -1444,6 +1780,127 @@ fn parse_openai_completion(v: serde_json::Value) -> Result<LlmCompleteResponse, 
         stop_reason,
         usage,
     })
+}
+
+/// Splits Gemini's reply content into its reasoning summary and its text.
+/// With `include_thoughts`, Gemini puts the summary first, inside
+/// `<thought>` and `</thought>`. A stream can cut a tag between two
+/// chunks, so a possible start of a tag waits for the next chunk.
+/// Without `thoughts`, all content is text.
+struct ThoughtSplitter {
+    thoughts: bool,
+    in_thought: bool,
+    /// Content held back because it may be the start of a tag.
+    pending: String,
+    thinking: String,
+    text: String,
+}
+
+const THOUGHT_OPEN: &str = "<thought>";
+const THOUGHT_CLOSE: &str = "</thought>";
+
+impl ThoughtSplitter {
+    fn new(thoughts: bool) -> Self {
+        Self {
+            thoughts,
+            in_thought: false,
+            pending: String::new(),
+            thinking: String::new(),
+            text: String::new(),
+        }
+    }
+
+    /// Adds a chunk of content. Returns the events for the part that is
+    /// certain.
+    fn push(&mut self, chunk: &str) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !self.thoughts {
+            self.emit_text(chunk, &mut events);
+            return events;
+        }
+        self.pending.push_str(chunk);
+        loop {
+            let tag = if self.in_thought {
+                THOUGHT_CLOSE
+            } else {
+                THOUGHT_OPEN
+            };
+            if let Some(at) = self.pending.find(tag) {
+                let before: String = self.pending[..at].to_string();
+                self.pending.drain(..at + tag.len());
+                self.emit(&before, &mut events);
+                self.in_thought = !self.in_thought;
+                continue;
+            }
+            // Keep the longest end of `pending` that starts the tag.
+            let keep = (1..tag.len())
+                .rev()
+                .find(|&n| self.pending.ends_with(&tag[..n]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            let sure: String = self.pending[..cut].to_string();
+            self.pending.drain(..cut);
+            self.emit(&sure, &mut events);
+            return events;
+        }
+    }
+
+    /// Ends the content: what was held back is content, not a tag.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        let rest = std::mem::take(&mut self.pending);
+        self.emit(&rest, &mut events);
+        events
+    }
+
+    fn emit(&mut self, part: &str, events: &mut Vec<StreamEvent>) {
+        if part.is_empty() {
+            return;
+        }
+        if self.in_thought {
+            self.thinking.push_str(part);
+            events.push(StreamEvent::ThinkingDelta {
+                thinking: part.to_string(),
+            });
+        } else {
+            self.emit_text(part, events);
+        }
+    }
+
+    fn emit_text(&mut self, part: &str, events: &mut Vec<StreamEvent>) {
+        if part.is_empty() {
+            return;
+        }
+        self.text.push_str(part);
+        events.push(StreamEvent::TextDelta {
+            text: part.to_string(),
+        });
+    }
+
+    /// The thinking block, then the text block, each when not empty.
+    /// Text is trimmed at the start when a thought came before it, as
+    /// Gemini puts blank lines after the tag.
+    fn into_blocks(self) -> Vec<ContentBlock> {
+        let mut blocks = Vec::new();
+        let thinking = self.thinking.trim();
+        if !thinking.is_empty() {
+            blocks.push(ContentBlock::Thinking {
+                thinking: thinking.to_string(),
+            });
+        }
+        let text = if thinking.is_empty() {
+            self.text.as_str()
+        } else {
+            self.text.trim_start()
+        };
+        if !text.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            });
+        }
+        blocks
+    }
 }
 
 fn cancelled_error() -> LlmError {
@@ -1822,6 +2279,15 @@ fn parse_embed_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn call_timeout_reads_the_env_value_or_keeps_the_default() {
+        assert_eq!(super::parse_call_timeout(None), 120);
+        assert_eq!(super::parse_call_timeout(Some("300")), 300);
+        assert_eq!(super::parse_call_timeout(Some(" 45 ")), 45);
+        assert_eq!(super::parse_call_timeout(Some("0")), 120);
+        assert_eq!(super::parse_call_timeout(Some("five")), 120);
+    }
+
     use super::*;
 
     #[test]
@@ -1881,6 +2347,134 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    fn endpoint(protocol: LlmProvider, url: &str) -> Endpoint {
+        Endpoint {
+            name: "test".into(),
+            protocol,
+            url: url.into(),
+            api_key: None,
+            key_env: "KEY".into(),
+            legacy_token_param: true,
+        }
+    }
+
+    fn split_all(thoughts: bool, chunks: &[&str]) -> (Vec<StreamEvent>, Vec<ContentBlock>) {
+        let mut s = ThoughtSplitter::new(thoughts);
+        let mut events = Vec::new();
+        for c in chunks {
+            events.extend(s.push(c));
+        }
+        events.extend(s.finish());
+        (events, s.into_blocks())
+    }
+
+    fn joined(events: &[StreamEvent]) -> (String, String) {
+        let (mut thinking, mut text) = (String::new(), String::new());
+        for e in events {
+            match e {
+                StreamEvent::ThinkingDelta { thinking: t } => thinking.push_str(t),
+                StreamEvent::TextDelta { text: t } => text.push_str(t),
+                _ => {}
+            }
+        }
+        (thinking, text)
+    }
+
+    #[test]
+    fn a_reasoning_summary_becomes_a_thinking_block() {
+        let (events, blocks) = split_all(
+            true,
+            &["<thought>**Plan**\n\nFactor 1001.\n\n</thought>\n\nIt is 7 x 11 x 13."],
+        );
+        assert_eq!(joined(&events).0, "**Plan**\n\nFactor 1001.\n\n");
+        let json = serde_json::to_value(&blocks).unwrap();
+        assert_eq!(
+            json[0],
+            serde_json::json!({"type": "thinking", "thinking": "**Plan**\n\nFactor 1001."})
+        );
+        assert_eq!(json[1]["text"], "It is 7 x 11 x 13.");
+    }
+
+    #[test]
+    fn a_tag_cut_between_chunks_is_still_found() {
+        let (events, blocks) = split_all(true, &["<tho", "ught>abc</th", "ought>", "done"]);
+        assert_eq!(joined(&events), ("abc".into(), "done".into()));
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_tag_start_stays_text() {
+        let (events, blocks) = split_all(true, &["a <th", "ing> b <"]);
+        assert_eq!(joined(&events), (String::new(), "a <thing> b <".into()));
+        assert!(matches!(&blocks[0], ContentBlock::Text { text, .. } if text == "a <thing> b <"));
+    }
+
+    #[test]
+    fn without_thoughts_tags_are_plain_text() {
+        let (_, blocks) = split_all(false, &["<thought>x</thought>y"]);
+        assert!(
+            matches!(&blocks[..], [ContentBlock::Text { text, .. }] if text == "<thought>x</thought>y")
+        );
+    }
+
+    #[test]
+    fn thoughts_go_only_to_gemini() {
+        let mut req = with_blocks(vec![]);
+        req.thoughts = Some(true);
+        let gemini = endpoint(
+            LlmProvider::Openai,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        );
+        assert!(check_thoughts(&req, &gemini).is_ok());
+        let body = openai_request_body(&req, false, true);
+        assert_eq!(
+            body["extra_body"]["google"]["thinking_config"]["include_thoughts"],
+            true
+        );
+        for other in [
+            endpoint(
+                LlmProvider::Openai,
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            endpoint(
+                LlmProvider::Anthropic,
+                "https://api.anthropic.com/v1/messages",
+            ),
+        ] {
+            assert_eq!(
+                check_thoughts(&req, &other).unwrap_err().code,
+                "LLM_UNSUPPORTED"
+            );
+        }
+        req.thoughts = None;
+        assert!(openai_request_body(&req, false, true)
+            .get("extra_body")
+            .is_none());
+    }
+
+    #[test]
+    fn a_thinking_block_is_not_sent_back() {
+        let req = LlmCompleteRequest {
+            messages: vec![LlmMessage {
+                role: "assistant".into(),
+                content: LlmContent::Blocks(vec![
+                    ContentBlock::Thinking {
+                        thinking: "why".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "ok".into(),
+                        cache_control: None,
+                    },
+                ]),
+            }],
+            ..Default::default()
+        };
+        let openai = openai_request_body(&req, false, true).to_string();
+        let anthropic = anthropic_request_body(&req, false).to_string();
+        assert!(!openai.contains("why") && openai.contains("ok"));
+        assert!(!anthropic.contains("why") && anthropic.contains("ok"));
     }
 
     #[test]
@@ -1989,6 +2583,7 @@ mod tests {
                 id: "t1".into(),
                 name: "look".into(),
                 input: serde_json::json!({}),
+                extra_content: None,
             },
         ]);
         // In a user message too: OpenAI could not send both.
@@ -2098,6 +2693,7 @@ mod tests {
                             id: "tool_use_1".into(),
                             name: "get_weather".into(),
                             input: serde_json::json!({"city": "SF"}),
+                            extra_content: None,
                         },
                     ]),
                 },
@@ -2127,6 +2723,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "lookup".into(),
                     input: serde_json::json!({"q": "x"}),
+                    extra_content: None,
                 }]),
             }],
             ..Default::default()
@@ -2181,13 +2778,62 @@ mod tests {
         assert_eq!(parsed.usage.input_tokens, 10);
         assert_eq!(parsed.content.len(), 2);
         match &parsed.content[1] {
-            ContentBlock::ToolUse { id, name, input } => {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
                 assert_eq!(id, "tu_1");
                 assert_eq!(name, "foo");
                 assert_eq!(input["a"], 1);
             }
             other => panic!("expected ToolUse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gemini_thought_signature_goes_back_with_its_tool_call() {
+        // Gemini's OpenAI endpoint signs the first tool call of a step and
+        // refuses a follow-up request that drops the signature.
+        let resp = serde_json::json!({
+            "model": "gemini-4-neon",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+                            "extra_content": {"google": {"thought_signature": "sig-A"}}
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{\"city\":\"Rome\"}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let parsed = parse_openai_completion(resp, false).unwrap();
+        // The blocks go to the function as JSON and come back as JSON.
+        let through_js: Vec<ContentBlock> =
+            serde_json::from_value(serde_json::to_value(&parsed.content).unwrap()).unwrap();
+        let sent = serialize_messages_openai(&LlmMessage {
+            role: "assistant".into(),
+            content: LlmContent::Blocks(through_js.clone()),
+        });
+        let calls = &sent[0]["tool_calls"];
+        assert_eq!(
+            calls[0]["extra_content"]["google"]["thought_signature"],
+            "sig-A"
+        );
+        assert!(calls[1].get("extra_content").is_none());
+        // Anthropic does not take the field.
+        let anthropic = anthropic_block(&through_js[0]);
+        assert!(anthropic.get("extra_content").is_none());
+        assert_eq!(anthropic["type"], "tool_use");
+        assert_eq!(anthropic["input"]["city"], "Paris");
     }
 
     #[test]
@@ -2208,7 +2854,7 @@ mod tests {
             }],
             "usage": {"prompt_tokens": 10, "completion_tokens": 20}
         });
-        let parsed = parse_openai_completion(resp).unwrap();
+        let parsed = parse_openai_completion(resp, false).unwrap();
         assert_eq!(parsed.stop_reason, "tool_use");
         assert_eq!(parsed.content.len(), 1);
         match &parsed.content[0] {
@@ -2377,6 +3023,24 @@ mod tests {
     }
 
     #[test]
+    fn gemini_thinking_tokens_count_as_output() {
+        // Gemini's OpenAI endpoint: 94 thinking tokens are only in the total.
+        let u = openai_usage(&serde_json::json!({
+            "completion_tokens": 2, "prompt_tokens": 40, "total_tokens": 136
+        }));
+        assert_eq!((u.input_tokens, u.output_tokens), (40, 96));
+        // OpenAI: reasoning is already inside completion_tokens.
+        let u = openai_usage(&serde_json::json!({
+            "completion_tokens": 50, "prompt_tokens": 40, "total_tokens": 90,
+            "completion_tokens_details": { "reasoning_tokens": 30 }
+        }));
+        assert_eq!(u.output_tokens, 50);
+        // No total reported.
+        let u = openai_usage(&serde_json::json!({ "completion_tokens": 7, "prompt_tokens": 3 }));
+        assert_eq!(u.output_tokens, 7);
+    }
+
+    #[test]
     fn openai_cached_tokens_move_out_of_input_tokens() {
         let parsed = parse_openai_completion(serde_json::json!({
             "model": "gpt-4o",
@@ -2386,7 +3050,7 @@ mod tests {
                 "completion_tokens": 5,
                 "prompt_tokens_details": { "cached_tokens": 1536 }
             }
-        }))
+        }), false)
         .unwrap();
         assert_eq!(parsed.usage.input_tokens, 464);
         assert_eq!(parsed.usage.cache_read_input_tokens, 1536);
@@ -2488,6 +3152,7 @@ mod tests {
                 id: "call_x".into(),
                 name: "do_thing".into(),
                 input: serde_json::json!({}),
+                extra_content: None,
             }]),
         };
         let out = serialize_messages_openai(&msg);
@@ -2520,10 +3185,13 @@ mod tests {
         // clamp down to the configured cap.
         let client = LlmClient {
             inner: Arc::new(LlmClientInner {
-                provider: LlmProvider::Anthropic,
-                api_key: "test".into(),
+                default: Some(Endpoint::from_env_parts(
+                    LlmProvider::Anthropic,
+                    "test".into(),
+                    None,
+                )),
+                named: Vec::new(),
                 configured_model: Some("claude-test".into()),
-                base_url: None,
                 agent: ureq::Agent::new(),
                 manifest_allowed: Vec::new(),
                 max_tokens_cap: Some(8000),
@@ -2750,10 +3418,13 @@ mod tests {
         // than an actionable error.
         let client = LlmClient {
             inner: Arc::new(LlmClientInner {
-                provider: LlmProvider::Openai,
-                api_key: "k".into(),
+                default: Some(Endpoint::from_env_parts(
+                    LlmProvider::Openai,
+                    "k".into(),
+                    None,
+                )),
+                named: Vec::new(),
                 configured_model: None,
-                base_url: None,
                 agent: ureq::AgentBuilder::new().build(),
                 manifest_allowed: vec![],
                 max_tokens_cap: None,
@@ -2823,10 +3494,13 @@ mod tests {
     fn client_for(base: &str) -> LlmClient {
         LlmClient {
             inner: Arc::new(LlmClientInner {
-                provider: LlmProvider::Anthropic,
-                api_key: "k".into(),
+                default: Some(Endpoint::from_env_parts(
+                    LlmProvider::Anthropic,
+                    "k".into(),
+                    Some(base),
+                )),
+                named: Vec::new(),
                 configured_model: Some("m".into()),
-                base_url: Some(base.into()),
                 agent: ureq::AgentBuilder::new().build(),
                 manifest_allowed: vec![],
                 max_tokens_cap: None,
@@ -2954,5 +3628,331 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, "LLM_CANCELLED");
+    }
+
+    fn provider(
+        name: &str,
+        base_url: &str,
+        key_env: &str,
+        models: &[&str],
+    ) -> pylon_kernel::ManifestLlmProvider {
+        pylon_kernel::ManifestLlmProvider {
+            name: name.into(),
+            protocol: pylon_kernel::LlmProviderName::Openai,
+            base_url: base_url.into(),
+            api_key_env: key_env.into(),
+            models: models.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    fn config(
+        providers: Vec<pylon_kernel::ManifestLlmProvider>,
+    ) -> pylon_kernel::ManifestLlmConfig {
+        pylon_kernel::ManifestLlmConfig {
+            providers,
+            ..Default::default()
+        }
+    }
+
+    fn client_with(
+        default: Option<Endpoint>,
+        named: &[pylon_kernel::ManifestLlmProvider],
+    ) -> LlmClient {
+        LlmClient {
+            inner: Arc::new(LlmClientInner {
+                default,
+                named: named
+                    .iter()
+                    .map(|p| (Endpoint::from_manifest(p), p.models.clone()))
+                    .collect(),
+                configured_model: None,
+                agent: ureq::AgentBuilder::new().build(),
+                manifest_allowed: vec![],
+                max_tokens_cap: None,
+            }),
+        }
+    }
+
+    fn hi(model: &str) -> LlmCompleteRequest {
+        LlmCompleteRequest {
+            model: Some(model.into()),
+            messages: vec![LlmMessage {
+                role: "user".into(),
+                content: LlmContent::Text("hi".into()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// An OpenAI-compatible server that answers one request and reports
+    /// its request line, Authorization header and JSON body.
+    fn fake_openai_server() -> (
+        String,
+        std::sync::mpsc::Receiver<(String, String, serde_json::Value)>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let head_end = loop {
+                let n = sock.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&got[..head_end]).to_string();
+            let header = |name: &str| {
+                head.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            };
+            let length: usize = header("content-length").parse().unwrap();
+            while got.len() < head_end + length {
+                let n = sock.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&got[head_end..head_end + length]).unwrap();
+            let reply = serde_json::json!({
+                "model": "gemini-4-neon",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            sock.write_all(response.as_bytes()).unwrap();
+            let request_line = head.lines().next().unwrap_or_default().to_string();
+            let _ = tx.send((request_line, header("authorization"), body));
+        });
+        (base, rx)
+    }
+
+    #[test]
+    fn named_provider_receives_its_models_at_its_own_url_and_key() {
+        let (base, seen) = fake_openai_server();
+        let key_env = "PYLON_TEST_LLM_NAMED_ROUTE_KEY";
+        std::env::set_var(key_env, "named-secret");
+        let gemini = provider(
+            "gemini",
+            &format!("{base}/v1beta/openai/"),
+            key_env,
+            &["gemini-4-neon"],
+        );
+        // The env provider must not be used for a model the named one lists.
+        let default = Endpoint::from_env_parts(LlmProvider::Anthropic, "env-key".into(), None);
+        let client = client_with(Some(default), &[gemini]);
+
+        let resp = client.complete(hi("gemini-4-neon")).unwrap();
+        assert_eq!(resp.content.len(), 1);
+        let (line, auth, body) = seen.recv().unwrap();
+        assert_eq!(line, "POST /v1beta/openai/chat/completions HTTP/1.1");
+        assert_eq!(auth, "Bearer named-secret");
+        assert_eq!(body["model"], "gemini-4-neon");
+        assert!(body.get("max_tokens").is_some());
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn unlisted_models_go_to_the_env_provider() {
+        let key_env = "PYLON_TEST_LLM_UNLISTED_KEY";
+        std::env::set_var(key_env, "k");
+        let named = provider(
+            "gemini",
+            "https://example.com/v1",
+            key_env,
+            &["gemini-4-neon"],
+        );
+        let default = Endpoint::from_env_parts(LlmProvider::Anthropic, "env-key".into(), None);
+        let client = client_with(Some(default), &[named]);
+        let (endpoint, key) = client.endpoint_for("claude-opus-5-5").unwrap();
+        assert_eq!(endpoint.name, "default");
+        assert_eq!(key, "env-key");
+        let (endpoint, _) = client.endpoint_for("gemini-4-neon").unwrap();
+        assert_eq!(endpoint.name, "gemini");
+    }
+
+    #[test]
+    fn routing_errors_name_what_to_set() {
+        let named = provider(
+            "gemini",
+            "https://example.com/v1",
+            "PYLON_TEST_LLM_KEY_THAT_IS_NEVER_SET",
+            &["gemini-4-neon"],
+        );
+        let client = client_with(None, &[named]);
+
+        let err = client.complete(hi("gemini-4-neon")).unwrap_err();
+        assert_eq!(err.code, "LLM_NOT_CONFIGURED");
+        assert!(err.message.contains("PYLON_TEST_LLM_KEY_THAT_IS_NEVER_SET"));
+
+        let err = client.complete(hi("claude-opus-5-5")).unwrap_err();
+        assert_eq!(err.code, "LLM_NOT_CONFIGURED");
+        assert!(err.message.contains("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn env_base_url_keeps_its_meaning() {
+        // PYLON_LLM_BASE_URL is a host; deploys that set it before named
+        // providers existed must reach the same URL.
+        let e = Endpoint::from_env_parts(
+            LlmProvider::Openai,
+            "k".into(),
+            Some("https://openrouter.ai/api"),
+        );
+        assert_eq!(e.url, "https://openrouter.ai/api/v1/chat/completions");
+        assert!(e.legacy_token_param);
+        let e = Endpoint::from_env_parts(LlmProvider::Anthropic, "k".into(), None);
+        assert_eq!(e.url, "https://api.anthropic.com/v1/messages");
+        let e = Endpoint::from_env_parts(LlmProvider::Openai, "k".into(), None);
+        assert_eq!(e.url, "https://api.openai.com/v1/chat/completions");
+        assert!(!e.legacy_token_param);
+    }
+
+    #[test]
+    fn named_provider_urls_include_the_version() {
+        let e = Endpoint::from_manifest(&provider(
+            "openai",
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+            &["gpt-6.3-astra"],
+        ));
+        assert_eq!(e.url, "https://api.openai.com/v1/chat/completions");
+        assert!(
+            !e.legacy_token_param,
+            "OpenAI's own host takes max_completion_tokens"
+        );
+        let mut anthropic = provider("proxy", "https://llm.example.com/v1/", "PROXY_KEY", &["m"]);
+        anthropic.protocol = pylon_kernel::LlmProviderName::Anthropic;
+        assert_eq!(
+            Endpoint::from_manifest(&anthropic).url,
+            "https://llm.example.com/v1/messages"
+        );
+    }
+
+    #[test]
+    fn check_config_accepts_a_valid_declaration() {
+        let cfg = config(vec![
+            provider(
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+                &["gemini-4-neon"],
+            ),
+            provider(
+                "local",
+                "http://localhost:11434/v1",
+                "OLLAMA_KEY",
+                &["llama"],
+            ),
+            provider(
+                "loopback",
+                "http://127.0.0.1:8080/v1",
+                "_LOCAL_KEY_2",
+                &["qwen"],
+            ),
+        ]);
+        assert_eq!(check_config_with(&cfg, Some("anthropic")), Ok(()));
+        assert_eq!(check_config_with(&cfg, None), Ok(()));
+        assert_eq!(check_config_with(&config(vec![]), Some("")), Ok(()));
+    }
+
+    #[test]
+    fn check_config_rejects_bad_declarations() {
+        let cases: Vec<(Vec<pylon_kernel::ManifestLlmProvider>, &str)> = vec![
+            (
+                vec![provider("Gemini", "https://x.dev/v1", "K", &["m"])],
+                "lowercase",
+            ),
+            (
+                vec![provider("default", "https://x.dev/v1", "K", &["m"])],
+                "not \"default\"",
+            ),
+            (
+                vec![
+                    provider("a", "https://x.dev/v1", "K", &["m"]),
+                    provider("a", "https://y.dev/v1", "K", &["n"]),
+                ],
+                "declared twice",
+            ),
+            (
+                vec![provider("a", "http://x.dev/v1", "K", &["m"])],
+                "must use https",
+            ),
+            (
+                vec![provider("a", "https://user:pw@x.dev/v1", "K", &["m"])],
+                "credentials",
+            ),
+            (
+                vec![provider("a", "https://x.dev/v1?key=1", "K", &["m"])],
+                "query",
+            ),
+            (vec![provider("a", "not a url", "K", &["m"])], "not a URL"),
+            (
+                vec![provider("a", "https://x.dev/v1", "gemini-key", &["m"])],
+                "apiKeyEnv",
+            ),
+            (
+                vec![provider("a", "https://x.dev/v1", "K", &[])],
+                "at least one model",
+            ),
+            (
+                vec![provider("a", "https://x.dev/v1", "K", &[" m"])],
+                "surrounding spaces",
+            ),
+            (
+                vec![
+                    provider("a", "https://x.dev/v1", "K", &["m"]),
+                    provider("b", "https://y.dev/v1", "K", &["m"]),
+                ],
+                "more than one provider",
+            ),
+        ];
+        for (providers, expected) in cases {
+            let err = check_config_with(&config(providers.clone()), None)
+                .expect_err(&format!("{providers:?} should be rejected"));
+            assert!(
+                err.contains(expected),
+                "{err:?} should mention {expected:?}"
+            );
+        }
+        let err = check_config_with(&config(vec![]), Some("google")).unwrap_err();
+        assert!(err.contains("PYLON_LLM_PROVIDER"));
+    }
+
+    #[test]
+    fn manifest_providers_parse_from_the_sdk_shape() {
+        // The JSON `llm()` in packages/sdk emits; its test
+        // (llm-config.test.ts) asserts the same shape.
+        let cfg: pylon_kernel::ManifestLlmConfig = serde_json::from_value(serde_json::json!({
+            "default_model": "gemini-4-neon",
+            "providers": [{
+                "name": "gemini",
+                "protocol": "openai",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "api_key_env": "GEMINI_API_KEY",
+                "models": ["gemini-4-neon"]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(cfg.providers.len(), 1);
+        assert_eq!(
+            cfg.providers[0].protocol,
+            pylon_kernel::LlmProviderName::Openai
+        );
+        assert_eq!(check_config_with(&cfg, None), Ok(()));
     }
 }

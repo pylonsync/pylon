@@ -20,6 +20,11 @@
 //!   moves it when it is asked for), how the backend learns the instance
 //!   is still in use (`deleteAfterIdleDays`), and how an instance that was
 //!   deleted elsewhere is found out.
+//! - **Files an instance made.** `instance.store(path, opts)` has the host
+//!   GET `path` from the instance into a temporary file and store it with
+//!   the app's file storage, owned by the caller. The bytes never pass
+//!   through the function, so the limit is the upload limit, not the 16 MB
+//!   of a request body.
 //! - **Deleted rows.** A write to a row of a `per` entity notes the row in
 //!   the afterEdit outbox. When the row is gone at the end of the window,
 //!   the dispatcher queues the instance with the row's id as its key for
@@ -31,7 +36,7 @@
 //! response is awaited.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -64,6 +69,26 @@ const CHUNK_BYTES: usize = 48 * 1024;
 
 pub type OpError = (String, String);
 
+/// Stores a file for `instance.store`: the file (at its start), its size,
+/// its name, its content type, whether it is public, and the caller, who
+/// owns it.
+pub type StoreFileFn = dyn Fn(
+        &mut std::fs::File,
+        u64,
+        &str,
+        &str,
+        bool,
+        &pylon_functions::protocol::AuthInfo,
+    ) -> Result<serde_json::Value, OpError>
+    + Send
+    + Sync;
+
+/// Where `instance.store` puts files, and the most bytes one may hold.
+struct FileStore {
+    max_bytes: u64,
+    store: Arc<StoreFileFn>,
+}
+
 fn err(code: &str, message: impl Into<String>) -> OpError {
     (code.to_string(), message.into())
 }
@@ -95,6 +120,8 @@ pub struct Services {
     /// One lock per key: two calls for the same key ask the backend once.
     making: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     http: ureq::Agent,
+    /// Set by the runtime once file storage exists.
+    files: std::sync::OnceLock<FileStore>,
 }
 
 /// One event of a `fetch`, from the worker thread to the event sink.
@@ -123,6 +150,7 @@ impl Services {
             backend,
             cache: Mutex::new(HashMap::new()),
             making: Mutex::new(HashMap::new()),
+            files: std::sync::OnceLock::new(),
             http: ureq::AgentBuilder::new()
                 // A redirect would send the instance's token to another host.
                 .redirects(0)
@@ -147,6 +175,11 @@ impl Services {
             None
         };
         Self::new(manifest, backend)
+    }
+
+    /// Where `instance.store` puts files. A second call does nothing.
+    pub fn set_file_store(&self, max_bytes: u64, store: Arc<StoreFileFn>) {
+        let _ = self.files.set(FileStore { max_bytes, store });
     }
 
     fn backend(&self) -> Result<&Arc<dyn Backend>, OpError> {
@@ -241,6 +274,7 @@ impl Services {
     pub fn handle_op(
         self: &Arc<Self>,
         request: &serde_json::Value,
+        auth: &pylon_functions::protocol::AuthInfo,
         on_event: &mut dyn FnMut(serde_json::Value),
         cancel: &AtomicBool,
     ) -> Result<serde_json::Value, OpError> {
@@ -286,6 +320,37 @@ impl Services {
                     let events = tx;
                     me.fetch(&name, &key, &fetch, &events)
                         .map(|_| serde_json::json!({ "done": true }))
+                })
+            }
+            "store" => {
+                let fetch = FetchRequest::parse(request)?;
+                if fetch.method != "GET" || fetch.body.is_some() {
+                    return Err(err(
+                        "INVALID_ARGS",
+                        "store: the request is a GET with no body",
+                    ));
+                }
+                let file_name = text("file_name")?;
+                let content_type = request
+                    .get("content_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let public = request
+                    .get("public")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let auth = auth.clone();
+                Box::new(move || {
+                    let _events = tx;
+                    me.store(
+                        &name,
+                        &key,
+                        &fetch,
+                        &file_name,
+                        content_type.as_deref(),
+                        public,
+                        &auth,
+                    )
                 })
             }
             other => {
@@ -442,6 +507,149 @@ impl Services {
             }
         }
     }
+}
+
+impl Services {
+    /// GET `req.path` from the instance into a temporary file, then store
+    /// the file. Retried once on a stale instance, as `fetch` is.
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &self,
+        name: &str,
+        key: &str,
+        req: &FetchRequest,
+        file_name: &str,
+        content_type: Option<&str>,
+        public: bool,
+        auth: &pylon_functions::protocol::AuthInfo,
+    ) -> Result<serde_json::Value, OpError> {
+        let files = self.files.get().ok_or_else(|| {
+            err(
+                "SERVICES_OP_FAILED",
+                "this host has no file storage for instance.store",
+            )
+        })?;
+        let backend = Arc::clone(self.backend()?);
+        let mut retried = false;
+        let (mut file, size, sent_type) = loop {
+            let instance = self.ensure(name, key)?;
+            backend.in_use(name, key, true);
+            let outcome = self.download(&instance, req, files.max_bytes);
+            backend.in_use(name, key, false);
+            match outcome {
+                Ok(downloaded) => break downloaded,
+                Err(DownloadError::Stale(_)) if !retried => {
+                    retried = true;
+                    self.forget(name, key);
+                }
+                Err(DownloadError::Stale(why)) => return Err(err("SERVICE_REQUEST_FAILED", why)),
+                Err(DownloadError::Failed(e)) => return Err(e),
+            }
+        };
+        let content_type = content_type
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .or(sent_type)
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        (files.store)(&mut file, size, file_name, &content_type, public, auth)
+    }
+
+    /// The body of a GET to the instance, in a temporary file at its start,
+    /// with its size and its media type. Refuses a status that is not 2xx
+    /// and a body over `max_bytes`.
+    fn download(
+        &self,
+        instance: &Instance,
+        req: &FetchRequest,
+        max_bytes: u64,
+    ) -> Result<(std::fs::File, u64, Option<String>), DownloadError> {
+        let failed = |code: &str, why: String| DownloadError::Failed(err(code, why));
+        let too_large = || {
+            failed(
+                "FILE_TOO_LARGE",
+                format!("instance.store accepts at most {max_bytes} bytes"),
+            )
+        };
+        let url = format!("{}{}", instance.url, req.path);
+        let mut call = self.http.get(&url);
+        for (name, value) in &req.headers {
+            call = call.set(name, value);
+        }
+        let response = match call
+            .set("authorization", &format!("Bearer {}", instance.token))
+            .set("accept-encoding", "identity")
+            .call()
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(401, _)) => {
+                return Err(DownloadError::Stale(
+                    "the instance refused its token".into(),
+                ))
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(failed(
+                    "SERVICE_REQUEST_FAILED",
+                    format!("the instance answered HTTP {code}"),
+                ))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let why = format!("the instance could not be reached: {t}");
+                return Err(match t.kind() {
+                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                        DownloadError::Stale(why)
+                    }
+                    _ => failed("SERVICE_REQUEST_FAILED", why),
+                });
+            }
+        };
+        // Redirects are not followed: one would send the token elsewhere.
+        if !(200..300).contains(&response.status()) {
+            return Err(failed(
+                "SERVICE_REQUEST_FAILED",
+                format!("the instance answered HTTP {}", response.status()),
+            ));
+        }
+        if response
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|declared| declared > max_bytes)
+        {
+            return Err(too_large());
+        }
+        let content_type = response
+            .header("content-type")
+            .and_then(pylon_storage::files::normalize_media_type);
+        let mut file = tempfile::tempfile().map_err(|e| {
+            failed(
+                "SERVICES_OP_FAILED",
+                format!("could not create a temporary file: {e}"),
+            )
+        })?;
+        let size = std::io::copy(&mut response.into_reader().take(max_bytes + 1), &mut file)
+            .map_err(|e| {
+                failed(
+                    "SERVICE_REQUEST_FAILED",
+                    format!("the response ended early: {e}"),
+                )
+            })?;
+        if size > max_bytes {
+            return Err(too_large());
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|e| {
+            failed(
+                "SERVICES_OP_FAILED",
+                format!("could not read the temporary file: {e}"),
+            )
+        })?;
+        Ok((file, size, content_type))
+    }
+}
+
+enum DownloadError {
+    /// The cached URL or token no longer works. Worth one more try.
+    Stale(String),
+    Failed(OpError),
 }
 
 enum SendError {
@@ -817,7 +1025,12 @@ mod tests {
         request: serde_json::Value,
     ) -> (Result<serde_json::Value, OpError>, Vec<serde_json::Value>) {
         let mut events = Vec::new();
-        let result = services.handle_op(&request, &mut |e| events.push(e), &AtomicBool::new(false));
+        let result = services.handle_op(
+            &request,
+            &pylon_functions::protocol::AuthInfo::default(),
+            &mut |e| events.push(e),
+            &AtomicBool::new(false),
+        );
         (result, events)
     }
 
@@ -1069,10 +1282,114 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let result = services.handle_op(
             &serde_json::json!({ "op": "instance", "name": "editor", "key": "a" }),
+            &pylon_functions::protocol::AuthInfo::default(),
             &mut |_| {},
             &cancel,
         );
         assert_eq!(result.unwrap_err().0, "SERVICE_REQUEST_CANCELLED");
+    }
+
+    /// What a test file store was given: name, content type, public, owner, bytes.
+    type Stored = Arc<Mutex<Vec<(String, String, bool, Option<String>, Vec<u8>)>>>;
+
+    fn with_store(services: &Arc<Services>, max_bytes: u64) -> Stored {
+        let stored: Stored = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&stored);
+        services.set_file_store(
+            max_bytes,
+            Arc::new(move |file, size, name, content_type, public, auth| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes.len() as u64, size);
+                log.lock().unwrap().push((
+                    name.to_string(),
+                    content_type.to_string(),
+                    public,
+                    auth.user_id.clone(),
+                    bytes,
+                ));
+                Ok(serde_json::json!({ "id": "f1", "url": "/api/files/f1", "size": size }))
+            }),
+        );
+        stored
+    }
+
+    fn store_op(path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "op": "store", "name": "editor", "key": "a", "path": path,
+            "file_name": "cut.mp4", "public": false,
+        })
+    }
+
+    #[test]
+    fn store_saves_the_body_for_the_caller_with_the_token() {
+        let (url, seen) = server(|_| {
+            "HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\nconnection: close\r\ncontent-length: 5\r\n\r\nmovie".into()
+        });
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "tok"))).unwrap();
+        let stored = with_store(&services, 1024);
+        let auth = pylon_functions::protocol::AuthInfo {
+            user_id: Some("u1".into()),
+            ..Default::default()
+        };
+        let result = services.handle_op(
+            &store_op("/exports/1.mp4"),
+            &auth,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result.unwrap()["id"], "f1");
+        let stored = stored.lock().unwrap();
+        assert_eq!(
+            stored[0],
+            (
+                "cut.mp4".to_string(),
+                "video/mp4".to_string(),
+                false,
+                Some("u1".to_string()),
+                b"movie".to_vec()
+            )
+        );
+        let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(request.starts_with("get /exports/1.mp4 "), "{request}");
+        assert!(request.contains("authorization: bearer tok"), "{request}");
+    }
+
+    #[test]
+    fn store_refuses_an_error_a_large_body_and_a_request_with_a_body() {
+        let (url, _) = server(|_| {
+            "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".into()
+        });
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        let stored = with_store(&services, 1024);
+        assert_eq!(
+            run(&services, store_op("/missing")).0.unwrap_err().0,
+            "SERVICE_REQUEST_FAILED"
+        );
+
+        let (url, _) = server(|_| ok("0123456789"));
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        let small = with_store(&services, 4);
+        assert_eq!(
+            run(&services, store_op("/big")).0.unwrap_err().0,
+            "FILE_TOO_LARGE"
+        );
+
+        let mut posted = store_op("/x");
+        posted["method"] = "POST".into();
+        assert_eq!(run(&services, posted).0.unwrap_err().0, "INVALID_ARGS");
+        assert!(stored.lock().unwrap().is_empty());
+        assert!(small.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn store_needs_file_storage() {
+        let (url, _) = server(|_| ok("x"));
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        assert_eq!(
+            run(&services, store_op("/x")).0.unwrap_err().0,
+            "SERVICES_OP_FAILED"
+        );
     }
 
     fn editor() -> ManifestService {

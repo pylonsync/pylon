@@ -218,6 +218,20 @@ The key is 1 to 64 characters: letters, digits, `_`, and `-`. Use the id of the 
 
 The host adds `Authorization: Bearer <token>` to each request. The token does not reach the function code of the app.
 
+### Store a file that an instance made
+
+`instance.store(path, { name, contentType, public })` sends a GET for `path` to the instance and stores the response body in the app's file storage. It returns the same `{ id, url, size }` as `ctx.files.store`.
+
+```ts
+const editor = await ctx.services.instance("editor", film.id);
+const file = await editor.store(`/exports/${exportId}.mp4`, { name: "cut.mp4" });
+```
+
+- The host downloads the body. The bytes do not go through the function, so the file can be as large as the upload limit (`PYLON_MAX_UPLOAD_BYTES`).
+- The calling user owns the file.
+- `contentType` defaults to the content type of the response.
+- A status that is not 2xx throws `SERVICE_REQUEST_FAILED`. A body over the limit throws `FILE_TOO_LARGE`.
+
 ### Write the service
 
 The service must check `Authorization: Bearer $PYLON_SERVICE_TOKEN` on each request except the health path.
@@ -314,6 +328,7 @@ A deleted instance loses its files. The next `ctx.services.instance` call for th
 | New instances of one service | 30 each minute |
 | New instances in one workspace | 60 each minute |
 | Request body | 16 MB |
+| File from `instance.store` | The upload limit |
 
 `ctx.services.instance` throws an error with one of these codes:
 

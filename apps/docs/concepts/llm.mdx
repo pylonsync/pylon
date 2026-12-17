@@ -1,12 +1,11 @@
 ---
 title: "LLM calls"
-description: "ctx.llm calls Anthropic, OpenAI, or a custom HTTPS endpoint from mutations and actions with one call shape."
+description: "ctx.llm calls Anthropic, OpenAI, or any provider with a compatible API from mutations and actions with one call shape."
 ---
 
 A server-side LLM client for `ctx.llm.complete(...)` calls from
-mutations and actions. Configure it once at boot from env, then use the same
-call shape for Anthropic, OpenAI, or a custom HTTPS endpoint set through the
-base-URL override.
+mutations and actions. Configure one provider from env, declare more in
+app.ts, and use the same call shape for all of them.
 
 ## Quick start
 
@@ -14,7 +13,16 @@ base-URL override.
 # .env
 PYLON_LLM_PROVIDER=anthropic
 ANTHROPIC_API_KEY=sk-ant-...
-PYLON_LLM_MODEL=claude-sonnet-4-5
+```
+
+```ts
+// app.ts
+import { llm } from "@pylonsync/sdk";
+
+export default {
+  // ...
+  llm: llm({ defaultModel: "claude-sonnet-5-5" }),
+};
 ```
 
 ```ts
@@ -60,15 +68,17 @@ The runtime resolves provider + key in this order:
 
 1. `PYLON_LLM_PROVIDER` env (`anthropic` | `openai`) +
    the corresponding key (`ANTHROPIC_API_KEY` /
-   `OPENAI_API_KEY`).
+   `OPENAI_API_KEY`). Any other value stops the server at boot with
+   `INVALID_LLM_CONFIG`.
 2. Legacy `PYLON_AI_PROVIDER` + `PYLON_AI_API_KEY` (kept for
    compat with the existing `/api/ai/stream` endpoint).
 3. Auto-detect: `ANTHROPIC_API_KEY` → anthropic; otherwise
    `OPENAI_API_KEY` → openai.
 
-When none of these are set, `ctx.llm.complete` rejects with
-`LLM_NOT_CONFIGURED` so the gap surfaces in logs instead of
-silently no-op'ing.
+This provider serves every model that no provider in
+`llm({ providers })` lists. When no provider serves a request's model,
+`ctx.llm.complete` rejects with `LLM_NOT_CONFIGURED` so the gap surfaces
+in logs instead of silently no-op'ing.
 
 ### app.ts declaration
 
@@ -87,8 +97,42 @@ export default {
 };
 ```
 
-Env takes precedence when set, so operators can override per deploy
-without changing the bundle.
+The model is set only in code: `defaultModel` here, or `model` on each
+call. A model choice changes cost and behavior, so it stays in reviewed
+code next to the prompt.
+
+### Other providers
+
+Declare more providers in `llm({ providers })`. A request goes to the
+provider whose `models` lists its model. Any provider that speaks the
+Anthropic Messages API or the OpenAI Chat Completions API works, with no
+new Pylon release.
+
+```ts
+llm({
+  defaultModel: "gemini-4-neon",
+  providers: {
+    gemini: {
+      protocol: "openai",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKeyEnv: "GEMINI_API_KEY",
+      models: ["gemini-4-neon"],
+    },
+  },
+}),
+```
+
+| Field       | Purpose |
+| ----------- | ------- |
+| `protocol`  | `openai` (Chat Completions) or `anthropic` (Messages). |
+| `baseUrl`   | URL prefix that includes the API version. Pylon appends `/chat/completions` or `/messages`. HTTPS is required, except for `localhost`. |
+| `apiKeyEnv` | Name of the env var that holds the key. The key stays out of code. |
+| `models`    | Exact model names this provider serves. A model can be listed by one provider only. |
+
+The runtime checks these declarations at boot and refuses to start with
+`INVALID_LLM_CONFIG` when one is wrong. A provider whose key env var is
+unset does not stop the server: it logs a warning, and calls to its
+models fail with `LLM_NOT_CONFIGURED`, naming the env var.
 
 ### Env reference
 
@@ -97,9 +141,9 @@ without changing the bundle.
 | `PYLON_LLM_PROVIDER`         | `anthropic` \| `openai`. Auto-detected from keys if unset. |
 | `ANTHROPIC_API_KEY`          | Used when provider is anthropic.                          |
 | `OPENAI_API_KEY`             | Used when provider is openai.                             |
-| `PYLON_LLM_MODEL`            | Default model when caller doesn't supply `model`.         |
-| `PYLON_LLM_BASE_URL`         | Override the provider host (Together, Groq, local proxy). |
+| `PYLON_LLM_BASE_URL`         | Host for the env provider (Together, Groq, local proxy). Pylon appends `/v1/messages` or `/v1/chat/completions`. To set the full path, declare the provider in `llm({ providers })`. |
 | `PYLON_LLM_MAX_TOKENS_CAP`   | Cap applied to `max_tokens` on every request.             |
+| `PYLON_LLM_TIMEOUT_SECS`     | Seconds one model call can take. Default 120.             |
 | `PYLON_AI_MODELS_ALLOWED`    | Comma-separated allowlist for caller-supplied `model`. Merged with manifest `llm({ allowedModels })`. |
 | `PYLON_AI_RATE_LIMIT_MAX`    | Per-user requests in window. Default 30.                  |
 | `PYLON_AI_RATE_LIMIT_WINDOW` | Window in seconds. Default 3600 (1h).                     |
@@ -118,6 +162,7 @@ without changing the bundle.
   temperature?: number;
   cache_control?: { type: "ephemeral"; ttl?: "5m" | "1h" }; // automatic prompt caching
   tool_choice?: { type: "auto" } | { type: "any" } | { type: "tool"; name: string } | { type: "none" };
+  thoughts?: boolean;      // ask for a reasoning summary (Gemini only, see below)
 }
 ```
 
@@ -128,7 +173,8 @@ A message is `{ role, content }` where `content` is either a string
 type LlmContentBlock =
   | { type: "text"; text: string; cache_control?: { type: "ephemeral"; ttl?: "5m" | "1h" } }
   | { type: "tool_use"; id: string; name: string; input: object }
-  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
+  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean }
+  | { type: "thinking"; thinking: string };   // reasoning summary, in replies only
 ```
 
 The response:
@@ -151,6 +197,25 @@ OpenAI requests translate at the transport boundary. `tool_use`
 blocks emit as `tool_calls`, `tool_result` blocks emit as
 `role: "tool"` follow-ups, and the response shape comes back in the
 canonical Anthropic format.
+
+## Reasoning summaries
+
+Set `thoughts: true` to get the model's summary of its reasoning. The
+reply has a `thinking` block before its text and tool calls, and a
+stream sends `thinking_delta` events before the text. Show it to the
+person who waits for the reply; do not parse it.
+
+```ts
+const res = await ctx.llm.complete({ model: "gemini-4-neon", messages, tools, thoughts: true });
+const summary = res.content.find((b) => b.type === "thinking")?.thinking;
+```
+
+Only Gemini, through its OpenAI-protocol endpoint, sends a summary.
+Pylon asks for it with `extra_body.google.thinking_config.include_thoughts`
+and takes it out of the `<thought>` tags Gemini puts in the content. Any
+other provider refuses the request with `LLM_UNSUPPORTED`. A `thinking`
+block can go back in a follow-up request, for example with the rest of a
+tool-use reply; Pylon leaves it out of what it sends to the provider.
 
 ## Prompt caching
 
@@ -253,6 +318,7 @@ with existing clients. Use this for progressive UI.
 | `PROVIDER_UNREACHABLE`      | 504  | Network failure connecting to the provider.                      |
 | `INVALID_REQUEST`           | 400  | Request body didn't deserialize.                                 |
 | `INVALID_RESPONSE`          | 500  | Provider returned a body we couldn't parse.                      |
+| `LLM_UNSUPPORTED`           | -    | `thoughts: true` for a provider that sends no reasoning summary. |
 
 Provider error bodies are redacted before reaching the caller. Any
 substring that looks like an API key (`sk-ant-*`, `sk-proj-*`,
