@@ -42,6 +42,7 @@ pub mod sealing_bus;
 mod search_reconcile;
 pub mod service_rows;
 pub mod services;
+mod url_fetch;
 
 /// What [`Runtime::prune_crdt_snapshots`] removed, per entity.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -603,6 +604,16 @@ fn validate_connections(manifest: &AppManifest) -> Result<(), RuntimeError> {
             message: violations.join("; "),
         })
     }
+}
+
+/// Rejects LLM settings the server cannot run with: an unknown
+/// `PYLON_LLM_PROVIDER`, or a bad `llm({ providers })` declaration. See
+/// [`llm::check_config`].
+fn validate_llm(manifest: &AppManifest) -> Result<(), RuntimeError> {
+    llm::check_config(&manifest.llm).map_err(|message| RuntimeError {
+        code: "INVALID_LLM_CONFIG".into(),
+        message,
+    })
 }
 
 fn validate_encrypted_fields(manifest: &AppManifest) -> Result<(), RuntimeError> {
@@ -1293,6 +1304,7 @@ impl Runtime {
         }
         validate_encrypted_fields(&manifest)?;
         validate_connections(&manifest)?;
+        validate_llm(&manifest)?;
         retention::rules_from_manifest(&manifest)?;
         validate_search_fields(&manifest)?;
         // Encryption-key check happens after key load — see below.
@@ -2052,6 +2064,7 @@ impl Runtime {
         validate_manifest_org_roles(&manifest)?;
         validate_encrypted_fields(&manifest)?;
         validate_connections(&manifest)?;
+        validate_llm(&manifest)?;
         retention::rules_from_manifest(&manifest)?;
         validate_search_fields(&manifest)?;
         // Encryption key + connections requirement check must run

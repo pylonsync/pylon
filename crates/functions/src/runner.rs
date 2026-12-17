@@ -197,10 +197,11 @@ pub type NestedCallHook = Box<NestedCallHookFn>;
 pub type FileUrlSigner =
     Box<dyn Fn(&str, Option<u64>) -> Result<String, (String, String)> + Send + Sync>;
 
-/// Callback for `ctx.files.store` / `ctx.files.delete`. Takes the op and the
-/// calling user's auth; returns the JSON result or an error pair. Installed
-/// by the runtime, which owns the storage backend.
-pub type FilesOpHookFn = dyn Fn(&crate::protocol::FilesOp, &AuthInfo) -> Result<serde_json::Value, (String, String)>
+/// Callback for `ctx.files.store` / `ctx.files.delete`. Takes the op, the
+/// calling user's auth, and the instant the call stops waiting for the op;
+/// returns the JSON result or an error pair. Installed by the runtime, which
+/// owns the storage backend.
+pub type FilesOpHookFn = dyn Fn(&crate::protocol::FilesOp, &AuthInfo, Instant) -> Result<serde_json::Value, (String, String)>
     + Send
     + Sync;
 pub type FilesOpHook = Box<FilesOpHookFn>;
@@ -299,12 +300,14 @@ pub type LlmStreamHookFn = dyn Fn(
 pub type LlmStreamHook = Box<LlmStreamHookFn>;
 
 /// Callback for `ctx.services` (`services_op`): the machines of a service
-/// declared with `per`. Gets the request, a sink for events (the response
-/// head and body chunks of a `fetch`), and a flag that turns true when
-/// the handler stopped waiting. Runs on its own thread, so it may block
-/// for as long as the instance takes.
+/// declared with `per`. Gets the request, the caller (the owner of a file
+/// that `instance.store` writes), a sink for events (the response head and
+/// body chunks of a `fetch`), and a flag that turns true when the handler
+/// stopped waiting. Runs on its own thread, so it may block for as long as
+/// the instance takes.
 pub type ServicesOpHookFn = dyn Fn(
         &serde_json::Value,
+        &AuthInfo,
         &mut dyn FnMut(serde_json::Value),
         &AtomicBool,
     ) -> Result<serde_json::Value, (String, String)>
@@ -2073,9 +2076,14 @@ impl FnRunner {
                 }
 
                 TsMessage::FilesOp(req) if req.call_id == call_id => {
+                    // The reply echoes the op's id, so a reply that arrives
+                    // after the handler gave up on the op cannot settle a
+                    // later op of the same call.
+                    let op_id = req.op_id.clone();
                     let reply = if fn_type != FnType::Action && req.op.action_only() {
-                        DbResultMessage::err(
+                        DbResultMessage::err_with_op(
                             call_id.clone(),
+                            op_id,
                             "FILES_WRITE_NOT_ALLOWED",
                             "ctx.files.store, ctx.files.delete and ctx.files.read run only in actions: file bytes cannot roll back with a query or mutation",
                         )
@@ -2084,17 +2092,25 @@ impl FnRunner {
                             is_admin: caller_is_admin,
                             ..auth_for_hooks.clone()
                         };
+                        // The op may run as long as the call would wait for
+                        // its next frame (`storeFromUrl` downloads on this
+                        // thread), and never past the call's hard deadline.
+                        let op_deadline = deadline.min(hard_deadline);
                         let result = {
                             let hook = self.files_op_hook.lock().unwrap().clone();
-                            hook.as_ref().map(|cb| cb(&req.op, &auth_now))
+                            hook.as_ref().map(|cb| cb(&req.op, &auth_now, op_deadline))
                         };
+                        // The host's work was activity: the handler gets its
+                        // full idle budget to go on from the reply.
+                        deadline = Instant::now() + timeout;
                         match result {
-                            Some(Ok(v)) => DbResultMessage::ok(call_id.clone(), v),
+                            Some(Ok(v)) => DbResultMessage::ok_with_op(call_id.clone(), op_id, v),
                             Some(Err((code, msg))) => {
-                                DbResultMessage::err(call_id.clone(), &code, &msg)
+                                DbResultMessage::err_with_op(call_id.clone(), op_id, &code, &msg)
                             }
-                            None => DbResultMessage::err(
+                            None => DbResultMessage::err_with_op(
                                 call_id.clone(),
+                                op_id,
                                 "FILES_NOT_CONFIGURED",
                                 "this host does not support file storage from functions",
                             ),
@@ -2650,6 +2666,10 @@ impl FnRunner {
                     let stdin = Arc::clone(&self.stdin);
                     let op_call_id = call_id.clone();
                     let op_id = req.op_id.clone();
+                    let op_auth = AuthInfo {
+                        is_admin: caller_is_admin,
+                        ..auth_for_hooks.clone()
+                    };
                     let spawned = std::thread::Builder::new()
                         .name("pylon-services-op".into())
                         .spawn(move || {
@@ -2665,7 +2685,7 @@ impl FnRunner {
                                 );
                                 let _ = write_frame(&stdin, &msg);
                             };
-                            let result = hook(&req.request, &mut on_event, &cancel);
+                            let result = hook(&req.request, &op_auth, &mut on_event, &cancel);
                             if cancel.load(Ordering::SeqCst) {
                                 return;
                             }

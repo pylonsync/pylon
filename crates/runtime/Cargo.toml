@@ -64,6 +64,8 @@ tracing = { workspace = true }
 # on Pylon Cloud builds (always-on at the binary level — gated at
 # runtime by the absence of PYLON_TINYBIRD_TOKEN env, not at compile).
 ureq = { workspace = true }
+# ctx.files.storeFromUrl spools a fetched body to disk before uploading it.
+tempfile = "3"
 # WebSocket handshake on the multiplexed HTTP port: sha1 + base64
 # compute Sec-WebSocket-Accept for the 101 Switching Protocols upgrade
 # response before handing the upgraded stream to tungstenite.

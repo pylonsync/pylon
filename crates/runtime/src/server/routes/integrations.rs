@@ -437,7 +437,7 @@ pub(super) fn try_handle(
             None => {
                 let err = json_error(
                     "LLM_NOT_CONFIGURED",
-                    "Set PYLON_LLM_PROVIDER + ANTHROPIC_API_KEY (or OPENAI_API_KEY)",
+                    "Set PYLON_LLM_PROVIDER + ANTHROPIC_API_KEY (or OPENAI_API_KEY), or declare providers with llm({ providers })",
                 );
                 let response = with_security_headers(
                     Response::from_string(&err)

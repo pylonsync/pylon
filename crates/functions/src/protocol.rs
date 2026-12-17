@@ -1004,6 +1004,10 @@ pub struct SignFileUrlMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilesOpMessage {
     pub call_id: String,
+    /// Echoed on the reply, so each op's reply settles only that op. Absent
+    /// from older TS runtimes, whose replies match by `call_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     #[serde(flatten)]
     pub op: FilesOp,
 }
@@ -1054,6 +1058,19 @@ pub enum FilesOp {
         #[serde(default)]
         public: bool,
     },
+    /// Fetch a URL on the host and store the response as a new file. The
+    /// bytes go from the source to storage without passing through the
+    /// function. Reply: `{ id, url, size }`, as for `store`.
+    StoreFromUrl {
+        url: String,
+        name: String,
+        /// Unset: the response's `Content-Type`.
+        #[serde(default)]
+        content_type: Option<String>,
+        /// Readable by anyone, signed in or not.
+        #[serde(default)]
+        public: bool,
+    },
     /// Delete a stored file.
     Delete { file_id: String },
     /// What the host knows of a stored file: its content type and, on a
@@ -1064,11 +1081,21 @@ pub enum FilesOp {
     /// A stored file's bytes (base64). Reply: `{ id, contentType, size,
     /// data_base64 }`.
     Read { file_id: String },
+    /// A URL a service outside the app can fetch the file from, with no
+    /// session. Reply: `{ url }`.
+    ExternalUrl {
+        file_id: String,
+        /// Unset: one hour.
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
 }
 
 impl FilesOp {
     /// Store, delete and read move bytes outside the transaction, so they
-    /// run only in actions. Info only reads metadata.
+    /// run only in actions. An external URL is a capability that outlives
+    /// the call and may call the storage provider, so it is actions only
+    /// too. Info only reads metadata.
     pub fn action_only(&self) -> bool {
         !matches!(self, FilesOp::Info { .. })
     }
@@ -1419,6 +1446,53 @@ pub struct ErrorInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn files_ops_from_the_ts_runtime_parse() {
+        // The frames runtime.ts sends (runtime-files.test.ts pins them).
+        let store: TsMessage = serde_json::from_str(
+            r#"{"type":"files_op","call_id":"c_u","op":"store_from_url","url":"https://media.example.com/take.mp4","name":"take.mp4","content_type":null,"public":false}"#,
+        )
+        .unwrap();
+        match store {
+            TsMessage::FilesOp(m) => match m.op {
+                FilesOp::StoreFromUrl {
+                    url,
+                    name,
+                    content_type,
+                    public,
+                } => {
+                    assert_eq!(url, "https://media.example.com/take.mp4");
+                    assert_eq!(name, "take.mp4");
+                    assert_eq!(content_type, None);
+                    assert!(!public);
+                    assert!(FilesOp::StoreFromUrl {
+                        url,
+                        name,
+                        content_type,
+                        public
+                    }
+                    .action_only());
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        let external: TsMessage = serde_json::from_str(
+            r#"{"type":"files_op","call_id":"c_e","op":"external_url","file_id":"private_f1","ttl_secs":null}"#,
+        )
+        .unwrap();
+        match external {
+            TsMessage::FilesOp(m) => {
+                assert!(m.op.action_only());
+                assert!(
+                    matches!(m.op, FilesOp::ExternalUrl { ref file_id, ttl_secs: None } if file_id == "private_f1")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     use super::*;
 
     /// `is_guest` is the only thing separating an anonymous guest session

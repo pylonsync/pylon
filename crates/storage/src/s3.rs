@@ -31,7 +31,7 @@
 //! request-derived, so there is no SSRF surface here — unlike the image
 //! optimizer / OIDC discovery paths that fetch user-influenced URLs.
 
-use crate::files::{FileOwner, FileStorage, FileStorageError, StoredFile, UploadInit};
+use crate::files::{FileOwner, FileStorage, FileStorageError, StoredFile, UploadInit, Visibility};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -48,6 +48,8 @@ const UPLOAD_URL_EXPIRES: i64 = 3600;
 const DOWNLOAD_URL_EXPIRES: i64 = 300;
 /// Server-side one-shot ops (HEAD/PUT/GET/DELETE we issue ourselves).
 const OP_URL_EXPIRES: i64 = 60;
+/// Longest lifetime SigV4 allows a presigned URL (7 days).
+const MAX_PRESIGN_EXPIRES: i64 = 7 * 24 * 3600;
 
 /// Upper bound on bytes read by the rarely-used server-side [`FileStorage::get`]
 /// path (the browser path 302s to S3 and never touches this). Guards against a
@@ -267,6 +269,8 @@ impl FileStorage for S3FileStorage {
         name: &str,
         _content_type: &str,
         size: usize,
+        // One bucket: visibility is the owner sidecar's (`record_owner`).
+        _visibility: Visibility,
     ) -> Result<UploadInit, FileStorageError> {
         // Presigned PUT: the client uploads bytes straight to S3. Content-Length
         // is signed so this reusable one-hour capability cannot overwrite the
@@ -310,6 +314,7 @@ impl FileStorage for S3FileStorage {
         name: &str,
         content: &[u8],
         content_type: &str,
+        _visibility: Visibility,
     ) -> Result<StoredFile, FileStorageError> {
         // Server-side upload for callers holding bytes already (jobs, fixtures,
         // codegen). Presign a PUT and push the bytes ourselves.
@@ -324,6 +329,35 @@ impl FileStorage for S3FileStorage {
             id: key.clone(),
             url: self.served_url(&key),
             size: content.len(),
+        })
+    }
+
+    fn store_reader(
+        &self,
+        name: &str,
+        content: &mut dyn Read,
+        size: u64,
+        content_type: &str,
+        _visibility: Visibility,
+    ) -> Result<StoredFile, FileStorageError> {
+        // The signed Content-Length makes S3 refuse a body of any other
+        // length, so a short reader cannot leave a truncated object.
+        let key = self.mint_key(name);
+        let url = self.presign_upload(&key, UPLOAD_URL_EXPIRES, size as usize);
+        let mut counted = crate::files::ExactReader::new(content, size);
+        self.agent()
+            .put(&url)
+            .set("Content-Type", content_type)
+            .set("Content-Length", &size.to_string())
+            .send(&mut counted)
+            .map_err(|e| match counted.mismatch() {
+                Some(err) => err,
+                None => s3_err("S3_PUT_FAILED", e),
+            })?;
+        Ok(StoredFile {
+            id: key.clone(),
+            url: self.served_url(&key),
+            size: size as usize,
         })
     }
 
@@ -387,6 +421,16 @@ impl FileStorage for S3FileStorage {
         match &self.cfg.public_url_prefix {
             Some(prefix) => Ok(Some(format!("{}/{}", prefix.trim_end_matches('/'), id))),
             None => Ok(Some(self.presign("GET", id, DOWNLOAD_URL_EXPIRES))),
+        }
+    }
+
+    fn external_url(&self, id: &str, ttl_secs: u64) -> Result<Option<String>, FileStorageError> {
+        match &self.cfg.public_url_prefix {
+            Some(prefix) => Ok(Some(format!("{}/{}", prefix.trim_end_matches('/'), id))),
+            None => {
+                let ttl = ttl_secs.clamp(1, MAX_PRESIGN_EXPIRES as u64) as i64;
+                Ok(Some(self.presign("GET", id, ttl)))
+            }
         }
     }
 
@@ -792,7 +836,12 @@ mod tests {
     fn init_upload_requires_the_declared_content_length_header() {
         let storage = S3FileStorage::new(cfg(None, None));
         let init = storage
-            .init_upload("upload.bin", "application/octet-stream", 42)
+            .init_upload(
+                "upload.bin",
+                "application/octet-stream",
+                42,
+                Visibility::Private,
+            )
             .unwrap();
 
         assert!(

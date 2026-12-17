@@ -297,6 +297,16 @@ pub(super) fn file_confirm_authorized(
     )
 }
 
+/// True when the owner lookup failed because the storage backend could not
+/// answer for now. `GET /api/files/<id>` answers 503 then, not 404: the file
+/// may exist, and a 404 tells the client to stop asking. No bytes are served
+/// either way.
+pub(super) fn file_owner_unavailable(
+    owner: &Result<Option<pylon_storage::files::FileOwner>, pylon_storage::files::FileStorageError>,
+) -> bool {
+    matches!(owner, Err(e) if e.is_unavailable())
+}
+
 /// `visibility` on `POST /api/files/init`: absent or `"private"` keeps the
 /// owner-only read rule; `"public"` lets anyone read the file. Anything else
 /// is refused rather than guessed.
@@ -390,9 +400,9 @@ pub(super) fn upload_size_allowed(actual: usize, maximum: usize) -> bool {
 mod file_auth_tests {
     use super::super::auth_stores::ephemeral_sessions_boot_check;
     use super::{
-        file_confirm_authorized, file_is_public, file_read_authorized, local_put_owned_by_other,
-        parse_file_visibility, upload_max_bytes_from, upload_size_allowed,
-        DEFAULT_UPLOAD_MAX_BYTES,
+        file_confirm_authorized, file_is_public, file_owner_unavailable, file_read_authorized,
+        local_put_owned_by_other, parse_file_visibility, upload_max_bytes_from,
+        upload_size_allowed, DEFAULT_UPLOAD_MAX_BYTES,
     };
     use pylon_storage::files::{FileOwner, FileStorageError};
 
@@ -448,6 +458,24 @@ mod file_auth_tests {
         })));
         // Public never grants a write: the put gate ignores the flag.
         assert!(local_put_owned_by_other(&public, "u2", None, false));
+    }
+
+    #[test]
+    fn busy_storage_is_unavailable_and_never_opens_a_file() {
+        let busy: Result<Option<FileOwner>, FileStorageError> = Err(FileStorageError {
+            code: pylon_storage::files::STORAGE_UNAVAILABLE.into(),
+            message: "status code 429".into(),
+        });
+        assert!(file_owner_unavailable(&busy));
+        assert!(!file_read_authorized(&busy, Some("u1"), None));
+        assert!(!file_is_public(&busy));
+        // An unreadable record is an answer: it stays a 404.
+        assert!(!file_owner_unavailable(&Err(FileStorageError {
+            code: "OWNERSHIP_READ_FAILED".into(),
+            message: "io".into(),
+        })));
+        assert!(!file_owner_unavailable(&Ok(None)));
+        assert!(!file_owner_unavailable(&owner("u1")));
     }
 
     #[test]
