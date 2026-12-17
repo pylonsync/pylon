@@ -373,9 +373,10 @@ export function notFound(): never {
 /** Options for `router.push` and `router.replace`. */
 export interface NavigateOptions {
   /**
-   * Scroll to the top of the page after the navigation. Default true. Set
-   * `false` when the navigation changes only part of the page, such as a
-   * `?task=` param that opens a sheet.
+   * Scroll to the top of the page after the navigation. By default the page
+   * scrolls to the top when the path changes and keeps its position when
+   * only the query or hash changes (a `?task=` param that opens a sheet).
+   * `true` or `false` overrides that.
    */
   scroll?: boolean;
 }

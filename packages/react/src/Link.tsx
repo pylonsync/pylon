@@ -54,7 +54,9 @@ declare global {
           push?: boolean;
           replace?: boolean;
           seed?: unknown;
-          /** false keeps the scroll position. Default: scroll to the top. */
+          /** false keeps the scroll position; true scrolls to the top.
+           *  Default: to the top when the path changes, kept when only the
+           *  query or hash changes. */
           scroll?: boolean;
         },
       ) => Promise<void>;
@@ -96,9 +98,10 @@ export interface LinkProps
    */
   seed?: unknown;
   /**
-   * Scroll to the top of the page after the navigation. Default true. Set
-   * `false` for a link that changes only part of the page, such as a
-   * `?task=` param that opens a sheet.
+   * Scroll to the top of the page after the navigation. By default the page
+   * scrolls to the top when the path changes and keeps its position when
+   * only the query or hash changes (a `?task=` param that opens a sheet).
+   * `true` or `false` overrides that.
    */
   scroll?: boolean;
   /**
@@ -113,7 +116,7 @@ export function Link({
   href,
   prefetch = true,
   seed,
-  scroll = true,
+  scroll,
   ref: callerRef,
   children,
   ...rest
@@ -225,7 +228,7 @@ export function Link({
       ref={setRef}
       href={href}
       data-pylon-link=""
-      data-pylon-scroll={scroll ? undefined : "false"}
+      data-pylon-scroll={scroll === undefined ? undefined : String(scroll)}
       {...rest}
     >
       {children}

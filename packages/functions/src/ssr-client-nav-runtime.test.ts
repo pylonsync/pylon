@@ -80,6 +80,21 @@ describe("instant client navigation", () => {
     expect(keepRouter.scrolls).toEqual([]);
   });
 
+  test("a change of only the query keeps the position unless scroll: true", () => {
+    expect(report.sameQuery.pathname).toBe("/fast");
+    expect(report.sameQuery.scrolls).toEqual([]);
+    expect(report.forceTop.scrolls).toEqual([0]);
+  });
+
+  test("Back restores the position the page had, and Forward the top", () => {
+    expect(report.leaveScrolled.pathname).toBe("/slow");
+    expect(report.leaveScrolled.scrolls).toEqual([0]);
+    expect(report.backScrolled.pathname).toBe("/fast");
+    expect(report.backScrolled.scrolls.at(-1)).toBe(500);
+    expect(report.forwardTop.pathname).toBe("/slow");
+    expect(report.forwardTop.scrolls.at(-1)).toBe(0);
+  });
+
   test("back and forward re-render without new history entries, fetching only /slow", () => {
     const { slow, back1, back2, forward1, forward2 } = report;
     expect([back1.pathname, back1.heading]).toEqual(["/offline", "offline /offline"]);

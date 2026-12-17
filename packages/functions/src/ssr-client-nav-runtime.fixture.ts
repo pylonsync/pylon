@@ -195,7 +195,13 @@ async function setUp() {
   g.MutationObserver = win.MutationObserver;
   g.requestAnimationFrame = (cb: any) => setTimeout(() => cb(Date.now()), 0);
   g.cancelAnimationFrame = (id: any) => clearTimeout(id);
-  win.scrollTo = (_x: number, y: number) => scrolls.push(y);
+  // Record each scroll, and keep scrollY where the last one left it.
+  let scrollY = 0;
+  Object.defineProperty(win, "scrollY", { configurable: true, get: () => scrollY });
+  win.scrollTo = (_x: number, y: number) => {
+    scrolls.push(y);
+    scrollY = y;
+  };
   // Record full page loads instead of letting happy-dom navigate.
   const hrefDescriptor = Object.getOwnPropertyDescriptor(
     Object.getPrototypeOf(win.location),
@@ -458,10 +464,26 @@ async function defaultFlow() {
   await win.__pylon.navigate("/fast?task=2", { push: true, scroll: false });
   await settle();
   report.keepRouter = observe();
-  // The deploy steps below start on /slow.
+  // Only the query changes and no option is given: the position stays.
+  await win.__pylon.navigate("/fast?task=3", { push: true });
+  await settle();
+  report.sameQuery = observe();
+  // scroll: true scrolls to the top on the same path.
+  await win.__pylon.navigate("/fast?task=4", { push: true, scroll: true });
+  await settle();
+  report.forceTop = observe();
+  // The reader scrolls down, opens another page, and goes back.
+  win.scrollTo(0, 500);
+  win.dispatchEvent(new win.Event("scroll"));
+  observe();
   click("toslow");
   await settle();
-  observe();
+  report.leaveScrolled = observe();
+  await traverse("back");
+  report.backScrolled = observe();
+  await traverse("forward");
+  report.forwardTop = observe();
+  // The deploy steps below start on /slow (forwardTop left it there).
   report.prefetch = await prefetchTiming();
   report.deploy = await afterDeploy();
 }

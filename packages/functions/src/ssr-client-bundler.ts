@@ -972,6 +972,58 @@ function renderPendingPlaceholder(pathname, manifest, myEpoch) {
   return true;
 }
 
+// Scroll positions by history entry. Every entry the runtime writes
+// carries a key; a scroll listener records the position under the current
+// entry's key, and Back and Forward restore it.
+let entryKey = "";
+const scrollByKey = new Map();
+
+function newEntryKey() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function pushEntry(component, target) {
+  if (entryKey) scrollByKey.set(entryKey, window.scrollY);
+  entryKey = newEntryKey();
+  history.pushState({ component, key: entryKey }, "", target);
+}
+
+function replaceEntry(component, target) {
+  history.replaceState({ component, key: entryKey }, "", target);
+}
+
+// Where a navigation leaves the page scrolled, decided before the URL
+// changes. Back and Forward restore the entry's saved position. Otherwise
+// scroll: true or a new path scrolls to the top, and scroll: false or a
+// change of only the query or hash keeps the position. null keeps it.
+function planScroll(url, opts) {
+  if (opts && opts.restoreScroll) {
+    const y = scrollByKey.get(entryKey);
+    return { y: typeof y === "number" ? y : 0 };
+  }
+  if (opts && opts.scroll === false) return null;
+  if (opts && opts.scroll === true) return { y: 0 };
+  return url.pathname === location.pathname ? null : { y: 0 };
+}
+
+// Applies the plan after the new page is rendered. React commits a render
+// a moment after render() returns, so a position below the old page's
+// height is set again on the next frames until it holds, or a newer
+// navigation starts.
+function applyScroll(opts, myEpoch) {
+  const plan = opts && opts.scrollPlan;
+  if (!plan) return;
+  window.scrollTo(0, plan.y);
+  if (plan.y <= 0 || typeof requestAnimationFrame !== "function") return;
+  let frames = 0;
+  const again = () => {
+    if (myEpoch !== navEpoch || window.scrollY === plan.y || frames++ > 10) return;
+    window.scrollTo(0, plan.y);
+    requestAnimationFrame(again);
+  };
+  requestAnimationFrame(again);
+}
+
 // The path and query the page last rendered. A popstate that keeps them and
 // only changes the hash is a same-page jump (an anchor link, a back press
 // between anchors), not a navigation: re-rendering for it would reset the
@@ -985,6 +1037,9 @@ async function navigate(href, opts) {
     window.location.href = href;
     return;
   }
+  // Decided before the URL changes: the plan compares the new path with
+  // the current one.
+  opts = Object.assign({}, opts, { scrollPlan: planScroll(url, opts) });
   const target = url.pathname + url.search;
 
   // Claim an epoch for this navigation. A later navigate() bumps navEpoch, so
@@ -1072,13 +1127,13 @@ async function navigate(href, opts) {
         currentComponent = matched.component;
         activeRoot.render(tree);
         if (opts && opts.replace) {
-          history.replaceState({ component: matched.component }, "", target);
+          replaceEntry(matched.component, target);
         } else if (push) {
-          history.pushState({ component: matched.component }, "", target);
+          pushEntry(matched.component, target);
         }
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
-        if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
+        applyScroll(opts, myEpoch);
         didOptimistic = true;
       }
     } catch (e) {
@@ -1103,7 +1158,7 @@ async function navigate(href, opts) {
         if (navState.settled || myEpoch !== navEpoch) return;
         if (renderPendingPlaceholder(url.pathname, manifest, myEpoch)) {
           renderedPath = location.pathname + location.search;
-          if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
+          applyScroll(opts, myEpoch);
         }
       });
     }, PENDING_PLACEHOLDER_MS);
@@ -1141,7 +1196,7 @@ async function navigate(href, opts) {
       // offline. Reloading would get the same kept page again; show its URL.
       navState.settled = true;
       if (placeholderTimer) clearTimeout(placeholderTimer);
-      history.replaceState({ component: currentComponent }, "", opts.shellPath);
+      replaceEntry(currentComponent, opts.shellPath);
       renderedPath = location.pathname + location.search;
       window.dispatchEvent(new Event("pylon:navigation"));
       return;
@@ -1222,21 +1277,19 @@ async function navigate(href, opts) {
   if (didOptimistic) {
     // URL + scroll already handled during the optimistic paint; only keep the
     // history entry's component in sync with the authoritative SSR component.
-    history.replaceState({ component: data.component }, "", target);
+    replaceEntry(data.component, target);
   } else {
     if (opts && opts.replace) {
-      history.replaceState({ component: data.component }, "", target);
+      replaceEntry(data.component, target);
     } else if (push) {
-      history.pushState({ component: data.component }, "", target);
+      pushEntry(data.component, target);
     }
     // Notify the router hooks (useSearchParams / usePathname) so deep children
     // re-read location after a Link click or a router.push(). popstate already
     // covers back/forward, but pushState/replaceState fire no event.
     window.dispatchEvent(new Event("pylon:navigation"));
     renderedPath = location.pathname + location.search;
-    // After a successful nav, scroll to top (Next.js default), unless the
-    // caller passed scroll: false.
-    if (!opts || opts.scroll !== false) if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
+    applyScroll(opts, myEpoch);
   }
 }
 
@@ -1305,16 +1358,37 @@ function renderFromClient(url, matched, route, myEpoch, opts, push) {
     if (pendingNav === target) pendingNav = null;
   }, 0);
   if (opts && opts.replace) {
-    history.replaceState({ component: data.component }, "", target);
+    replaceEntry(data.component, target);
   } else if (push) {
-    history.pushState({ component: data.component }, "", target);
+    pushEntry(data.component, target);
   }
   window.dispatchEvent(new Event("pylon:navigation"));
   renderedPath = location.pathname + location.search;
-  if (!opts || opts.scroll !== false) window.scrollTo(0, 0);
+  applyScroll(opts, myEpoch);
+}
+
+// The current history entry's key, given one if it has none (the first
+// entry, or one written by code outside the runtime).
+function keyOfCurrentEntry() {
+  const state = history.state;
+  if (state && typeof state.key === "string") return state.key;
+  const key = newEntryKey();
+  history.replaceState(Object.assign({}, state, { key }), "");
+  return key;
 }
 
 function installNavHandlers() {
+  // The runtime restores positions itself; the browser's own restore would
+  // run before the new page renders.
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  entryKey = keyOfCurrentEntry();
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (entryKey) scrollByKey.set(entryKey, window.scrollY);
+    },
+    { passive: true },
+  );
   document.addEventListener("click", (e) => {
     if (e.defaultPrevented) return;
     if (e.button !== 0) return;
@@ -1336,18 +1410,21 @@ function installNavHandlers() {
     const seeds =
       typeof window !== "undefined" ? window.__pylonLinkSeeds : undefined;
     const seed = seeds ? seeds.get(link) : undefined;
-    // <Link scroll={false}> keeps the scroll position.
-    const keepScroll = link.getAttribute("data-pylon-scroll") === "false";
+    // <Link scroll={false}> keeps the scroll position; scroll={true}
+    // scrolls to the top even when only the query changes.
+    const scrollAttr = link.getAttribute("data-pylon-scroll");
     const navOpts = {};
     if (seed != null) navOpts.seed = seed;
-    if (keepScroll) navOpts.scroll = false;
-    navigate(href, seed != null || keepScroll ? navOpts : undefined);
+    if (scrollAttr === "false") navOpts.scroll = false;
+    if (scrollAttr === "true") navOpts.scroll = true;
+    navigate(href, navOpts);
   });
   renderedPath = location.pathname + location.search;
   window.addEventListener("popstate", () => {
     const next = location.pathname + location.search;
     if (next === renderedPath) return;
-    navigate(next, { push: false });
+    entryKey = keyOfCurrentEntry();
+    navigate(next, { push: false, restoreScroll: true });
   });
   // Progressive-enhancement form submit (#276): intercept <form data-pylon-form>
   // so the page doesn't full-reload. fetch the same route.ts endpoint, follow
