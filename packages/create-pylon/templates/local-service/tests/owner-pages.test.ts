@@ -77,10 +77,30 @@ describe("pageByKey", () => {
       }
       expect(seen.map((r) => r.id).sort()).toEqual(table("Row").map((r) => r.id).sort());
       expect(new Set(seen.map((r) => r.id)).size).toBe(30);
-      const keys = seen.map((r) => r.at);
-      const sorted = [...keys].sort();
-      expect(keys).toEqual(dir === "asc" ? sorted : sorted.reverse());
+      // By key in `dir`, then by id ascending inside a group of equal keys.
+      const sign = dir === "asc" ? 1 : -1;
+      const want = [...seen].sort((a, b) => sign * a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+      expect(seen.map((r) => r.id)).toEqual(want.map((r) => r.id));
     }
+  });
+
+  test("a page that continues inside a group of equal keys is full", async () => {
+    const { db } = fakeDb(100);
+    const base = Date.UTC(2026, 0, 1);
+    // Three groups of four rows with the same key.
+    for (let i = 0; i < 12; i++) await db.insert("Row", { at: iso(base + Math.floor(i / 4) * HOUR) });
+    const opts = { entity: "Row", filter: {}, key: "at", dir: "asc" as const, size: 6 };
+    const first = await pageByKey<{ id: string; at: string }>(db, { ...opts, after: null });
+    const second = await pageByKey<{ id: string; at: string }>(db, { ...opts, after: first.next });
+    expect(first.rows).toHaveLength(6);
+    expect(second.rows).toHaveLength(6);
+    expect(second.next).toBeNull();
+  });
+
+  test("the fake db refuses a $order object with two fields, like the server", async () => {
+    const { db } = fakeDb(10);
+    await expect(db.query("Row", { $order: { at: "asc", id: "asc" } })).rejects.toMatchObject({ code: "INVALID_ORDER" });
+    expect(await db.query("Row", { $order: [{ at: "asc" }, { id: "asc" }] })).toEqual([]);
   });
 
   test("a row added before the cursor does not repeat a row on the next page", async () => {

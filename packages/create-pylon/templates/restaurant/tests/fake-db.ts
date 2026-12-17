@@ -1,8 +1,9 @@
 // An in-memory stand-in for `ctx.db` in function tests. It reads filters the
-// way the server does: equality, $gt, $gte, $lt, $lte, $not and $in, one
-// `$order` field (several are applied in sorted key order, as the server
-// does), and $offset. Like a server with a small PYLON_QUERY_MAX_LIMIT, it
-// returns at most `maxLimit` rows from any query, whatever `$limit` asks for.
+// way the server does: equality, $gt, $gte, $lt, $lte, $not and $in,
+// `$order` as one field or an array of one-field objects, and $offset. Like
+// the server, it refuses a `$order` object with more than one field. Like a
+// server with a small PYLON_QUERY_MAX_LIMIT, it returns at most `maxLimit`
+// rows from any query, whatever `$limit` asks for.
 
 export type Row = Record<string, unknown> & { id: string };
 type Filter = Record<string, unknown>;
@@ -12,6 +13,19 @@ function compare(a: unknown, b: unknown): number {
   const y = String(b ?? "");
   if (typeof a === "number" && typeof b === "number") return a - b;
   return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** The sort fields of a `$order`, in priority order. */
+function orderOf(spec: unknown): Array<[string, string]> {
+  if (spec === undefined) return [["id", "asc"]];
+  const parts = Array.isArray(spec) ? spec : [spec];
+  return parts.map((part) => {
+    const fields = Object.entries(part as Record<string, string>);
+    if (fields.length !== 1 || (fields[0][1] !== "asc" && fields[0][1] !== "desc")) {
+      throw Object.assign(new Error(`fake db: bad $order ${JSON.stringify(spec)}`), { code: "INVALID_ORDER" });
+    }
+    return fields[0];
+  });
 }
 
 function matches(row: Row, filter: Filter): boolean {
@@ -65,9 +79,7 @@ export function fakeDb(maxLimit: number) {
     },
     async query(entity: string, filter: Filter) {
       log.push(`query ${entity}`);
-      const order = Object.entries((filter.$order as Record<string, string>) ?? { id: "asc" }).sort(([a], [b]) =>
-        compare(a, b),
-      );
+      const order = orderOf(filter.$order);
       const rows = table(entity)
         .filter((r) => matches(r, filter))
         .sort((a, b) => {

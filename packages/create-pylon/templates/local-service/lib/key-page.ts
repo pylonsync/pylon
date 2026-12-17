@@ -2,15 +2,11 @@
 // returned, ordered by (key, id). A row that is added or removed between two
 // pages does not move the next page, and a server that returns fewer rows
 // than asked (PYLON_QUERY_MAX_LIMIT) still moves forward.
-//
-// A `$order` with two fields is not used: the server reads `$order` as a JSON
-// object and sorts its keys, so the order of the two fields is not kept.
-// Rows with the same key are read in a second query, ordered by id.
 
 export interface PageCursor {
   /** The key of the last row on the page. */
   at: string;
-  /** The id of the last row on the page, or "" for "before every id". */
+  /** The id of the last row on the page. */
   id: string;
 }
 
@@ -73,42 +69,41 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
     ...o.filter,
     [o.key]: { ...(own as Filter | undefined), [o.dir === "asc" ? "$gt" : "$lt"]: at },
   });
-  const keyOf = (row: Record<string, unknown>) => String(row[o.key]);
-
   const finish = async (rows: T[], cursor: PageCursor): Promise<KeyPage<T>> => {
     const left =
       (await db.count(o.entity, sameKey(cursor.at, cursor.id))) + (await db.count(o.entity, beyond(cursor.at)));
     return { rows, next: left > 0 ? cursor : null };
   };
 
-  // The rest of the rows that share the cursor's key.
+  let rows: T[] = [];
+  let rest = o.filter;
   if (o.after) {
-    const ties = (await db.query(o.entity, {
+    // The rest of the rows that share the cursor's key.
+    rows = (await db.query(o.entity, {
       ...sameKey(o.after.at, o.after.id),
       $order: { id: "asc" },
       $limit: o.size,
     })) as T[];
-    if (ties.length > 0) return finish(ties, { at: o.after.at, id: ties[ties.length - 1].id });
+    // A short read can be the server's row limit. Fill the page from past
+    // the key only when no row with that key is left.
+    const lastId = rows.at(-1)?.id;
+    if (lastId !== undefined) {
+      const cursor = { at: o.after.at, id: lastId };
+      if (rows.length >= o.size || (await db.count(o.entity, sameKey(cursor.at, cursor.id))) > 0) {
+        return finish(rows, cursor);
+      }
+    }
+    rest = beyond(o.after.at);
   }
 
-  const head = (await db.query(o.entity, {
-    ...(o.after ? beyond(o.after.at) : o.filter),
-    $order: { [o.key]: o.dir },
-    $limit: o.size,
-  })) as T[];
-  if (head.length === 0) return { rows: [], next: null };
-
-  // The page can end inside a group of rows with the same key. Read that
-  // last group again by id, so the cursor can continue inside it.
-  const lastAt = keyOf(head[head.length - 1]);
-  const before = head.filter((row) => keyOf(row) !== lastAt);
-  const group = (await db.query(o.entity, { ...sameKey(lastAt), $order: { id: "asc" }, $limit: o.size })) as T[];
-  const sign = o.dir === "asc" ? 1 : -1;
-  before.sort((a, b) => sign * compare(keyOf(a), keyOf(b)) || compare(a.id, b.id));
-  const rows = [...before, ...group];
-  return finish(rows, { at: lastAt, id: group.length > 0 ? group[group.length - 1].id : "" });
-}
-
-function compare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+  rows.push(
+    ...((await db.query(o.entity, {
+      ...rest,
+      $order: [{ [o.key]: o.dir }, { id: "asc" }],
+      $limit: o.size - rows.length,
+    })) as T[]),
+  );
+  const last = rows.at(-1);
+  if (!last) return { rows: [], next: null };
+  return finish(rows, { at: String(last[o.key as keyof T]), id: last.id });
 }
