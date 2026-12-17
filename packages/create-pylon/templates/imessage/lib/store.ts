@@ -57,6 +57,9 @@ export interface SettingsRow {
 /** A running turn older than this is treated as dead and may be taken over. */
 export const TURN_STALE_MS = 10 * 60 * 1000;
 
+/** The detail on a text whose turn was abandoned. */
+export const ABANDONED_TURN_DETAIL = "The reply took too long and was abandoned";
+
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
 
 export function toContact(row: Row): ContactRow {
@@ -132,6 +135,34 @@ export async function ensureSettings(ctx: WriteCtx): Promise<SettingsRow> {
  */
 export async function lockContact(ctx: WriteCtx, contactId: string): Promise<void> {
   await ctx.db.advisoryLock(`contact:${contactId}`);
+}
+
+/**
+ * Mark the texts of an abandoned turn "failed", in batches. Only that turn's
+ * texts: a newer turn in the same conversation keeps its own. The caller
+ * holds the contact's lock (lockContact). Returns the number of texts.
+ */
+export async function failTurnTexts(
+  ctx: WriteCtx,
+  conversationId: string,
+  turnId: string,
+  detail: string,
+): Promise<number> {
+  let failed = 0;
+  // Each update moves the row out of "processing", so the next batch starts
+  // after it. The server can return fewer rows than $limit (it caps it at
+  // PYLON_QUERY_MAX_LIMIT), so only an empty batch ends the loop.
+  for (;;) {
+    const stuck = await ctx.db.query("Message", {
+      conversationId,
+      turnId,
+      status: "processing",
+      $limit: 200,
+    });
+    if (stuck.length === 0) return failed;
+    for (const m of stuck) await ctx.db.update("Message", String(m.id), { status: "failed", detail });
+    failed += stuck.length;
+  }
 }
 
 /** Lock the contact with this handle and return it, or create it. */

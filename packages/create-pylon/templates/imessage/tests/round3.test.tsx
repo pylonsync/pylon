@@ -68,6 +68,31 @@ test("the settings cannot be edited before they load", () => {
   expect(screen.queryByText("Jordan")).toBeNull();
 });
 
+test("a resync while the settings sheet is open keeps the unsaved edits", async () => {
+  const view = (loaded: boolean) => (
+    <SidebarProvider>
+      <SetupView
+        status={null}
+        transport={null}
+        settings={settings}
+        settingsLoaded={loaded}
+        hasDemo={false}
+        onSaveSettings={async () => {}}
+        onClearDemo={async () => {}}
+      />
+    </SidebarProvider>
+  );
+  const { rerender } = render(view(true));
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.change(await screen.findByLabelText("Your name"), { target: { value: "Sam" } });
+  // A 410 RESYNC_REQUIRED empties the replica: the Settings row is not synced
+  // for a moment, then comes back.
+  rerender(view(false));
+  rerender(view(true));
+  await new Promise((r) => setTimeout(r, 50));
+  expect((screen.getByLabelText("Your name") as HTMLInputElement).value).toBe("Sam");
+});
+
 test("the sample-data confirm says it deletes later content in sample threads", async () => {
   render(
     <SidebarProvider>

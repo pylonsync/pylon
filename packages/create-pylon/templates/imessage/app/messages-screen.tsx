@@ -9,6 +9,7 @@ import { ContactPanel, type ContactStatus, type PanelRun } from "@/components/co
 import { ConversationList, conversationHref, type ConversationSummary } from "@/components/conversation-list";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
+import { RenameContactDialog } from "@/components/rename-contact-dialog";
 import { Thread, type Notice } from "@/components/thread";
 import { conversationActivity, runBelongsTo, type AgentMessageRow, type AgentRunRow } from "@/lib/activity";
 import type { ThreadMessage } from "@/lib/format";
@@ -115,6 +116,9 @@ export function MessagesScreen({
   const [selectedId, setSelectedId] = useState<string | null>(initialConversationId);
   const [query, setQuery] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
+  // The contact the rename dialog is open for. It lives here, outside both
+  // copies of the contact panel, so a resize that closes the sheet keeps it.
+  const [renameFor, setRenameFor] = useState<string | null>(null);
 
   const contactById = useMemo(() => new Map(contacts.map((c) => [c.id, c] as const)), [contacts]);
 
@@ -187,12 +191,7 @@ export function MessagesScreen({
         run={panelRun}
         activity={conversationActivity(conversation, runs ?? [], agentMessages ?? [])}
         onStatus={(s) => onContactStatus(contact.id, s)}
-        onRename={async (name) => {
-          await reportFailure("The name was not saved", () =>
-            call("saveContact", { handle: contact.handle, displayName: name, status: contact.status }),
-          );
-          toast("Name saved");
-        }}
+        onRequestRename={() => setRenameFor(contact.id)}
         onAnswerNow={() =>
           void reportFailure("The assistant did not start", () =>
             call<{ requeued: number }>("answerNow", { conversationId: conversation.id }),
@@ -255,6 +254,21 @@ export function MessagesScreen({
           <aside className="hidden h-full w-[300px] shrink-0 overflow-y-auto border-l bg-rail/60 xl:block" aria-label="Contact details">
             {panel}
           </aside>
+          <RenameContactDialog
+            key={contact.id}
+            open={renameFor === contact.id}
+            onOpenChange={(open) => {
+              if (!open) setRenameFor((current) => (current === contact.id ? null : current));
+            }}
+            currentName={contact.displayName ?? ""}
+            handle={contact.handle}
+            onSave={async (name) => {
+              await reportFailure("The name was not saved", () =>
+                call("saveContact", { handle: contact.handle, displayName: name, status: contact.status }),
+              );
+              toast("Name saved");
+            }}
+          />
           <ContactDetailsSheet
             open={detailsOpen}
             onOpenChange={setDetailsOpen}

@@ -82,7 +82,7 @@ describe("ContactPanel", () => {
     run: null,
     activity: [],
     onStatus: () => {},
-    onRename: async () => {},
+    onRequestRename: () => {},
     onAnswerNow: () => {},
     onCancelReminder: async () => {},
   };

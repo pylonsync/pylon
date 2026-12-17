@@ -29,10 +29,14 @@ test("sweep fails every stuck text in an abandoned turn", async () => {
   const { ctx, table } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
   const db = (ctx as any).db;
   const conversationId = await db.insert("Conversation", {
+    contactId: "contact_x",
     turnState: "running",
+    turnId: "t1",
     turnStartedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
   });
-  for (let i = 0; i < 260; i++) await db.insert("Message", { conversationId, status: "processing", direction: "in" });
+  for (let i = 0; i < 260; i++) {
+    await db.insert("Message", { conversationId, turnId: "t1", status: "processing", direction: "in" });
+  }
   await run(sweep, ctx);
   expect(table("Message").filter((m) => m.status === "processing")).toHaveLength(0);
   expect(table("Conversation")[0].turnState).toBe("idle");

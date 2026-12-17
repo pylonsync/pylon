@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Bell, NotebookPen, Pencil, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,7 +8,6 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { NoteList, type PanelNote } from "@/components/contact-notes";
 import { ReminderList, type PanelReminder } from "@/components/contact-reminders";
 import { PersonAvatar } from "@/components/person-avatar";
-import { RenameContactDialog } from "@/components/rename-contact-dialog";
 import { ago } from "@/lib/format";
 import { formatHandle } from "@/lib/handles";
 
@@ -44,6 +43,9 @@ function statusHelp(status: ContactStatus, optedOut: boolean): string {
 /**
  * Everything about one contact: the name, whether the assistant answers
  * them, what the assistant did, and the notes and reminders it keeps.
+ * `onRequestRename` opens the rename dialog. The page owns that dialog,
+ * because the panel renders twice (a sheet below xl, a side panel at xl) and
+ * a resize closes the sheet.
  */
 export function ContactPanel({
   name,
@@ -56,7 +58,7 @@ export function ContactPanel({
   run,
   activity,
   onStatus,
-  onRename,
+  onRequestRename,
   onAnswerNow,
   onDeleteNote,
   onCancelReminder,
@@ -71,13 +73,11 @@ export function ContactPanel({
   run: PanelRun | null;
   activity: PanelActivity[];
   onStatus: (status: ContactStatus) => void;
-  onRename: (name: string) => Promise<void>;
+  onRequestRename: () => void;
   onAnswerNow: () => void;
   onDeleteNote: (id: string) => Promise<void>;
   onCancelReminder: (id: string) => Promise<void>;
 }) {
-  const [renaming, setRenaming] = useState(false);
-
   return (
     <div className="flex flex-col gap-6 px-4 pt-4 pb-6">
       <div className="flex flex-col items-center pt-2 text-center">
@@ -87,7 +87,7 @@ export function ContactPanel({
           <Button
             variant="ghost"
             size="icon-xs"
-            onClick={() => setRenaming(true)}
+            onClick={onRequestRename}
             aria-label={name ? "Change name" : "Add a name"}
             className="text-muted-foreground"
           >
@@ -165,14 +165,6 @@ export function ContactPanel({
           <ReminderList reminders={reminders} onCancel={onCancelReminder} />
         )}
       </PanelSection>
-
-      <RenameContactDialog
-        open={renaming}
-        onOpenChange={setRenaming}
-        currentName={name ?? ""}
-        handle={handle}
-        onSave={onRename}
-      />
     </div>
   );
 }

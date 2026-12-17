@@ -94,7 +94,10 @@ export function SetupView({
         </div>
       </div>
 
-      <SettingsSheet open={editing && settingsLoaded} onOpenChange={setEditing} settings={settings} onSave={onSaveSettings} />
+      {/* Edit is disabled until the first sync, so the form starts from the
+          stored values. A later resync does not close it: the form keeps
+          its draft. */}
+      <SettingsSheet open={editing} onOpenChange={setEditing} settings={settings} onSave={onSaveSettings} />
       <ConfirmDialog
         open={clearing}
         onOpenChange={setClearing}

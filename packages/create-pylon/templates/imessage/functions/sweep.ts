@@ -1,7 +1,5 @@
 import { mutation } from "@pylonsync/functions";
-import { TURN_STALE_MS } from "../lib/store";
-
-const BATCH = 200;
+import { ABANDONED_TURN_DETAIL, failTurnTexts, lockContact, toConversation, TURN_STALE_MS } from "../lib/store";
 
 // Every five minutes (app.ts crons):
 //   - release turns whose worker died so the conversation can answer again,
@@ -18,24 +16,20 @@ export default mutation({
     const cutoff = new Date(Date.now() - TURN_STALE_MS).toISOString();
     const running = await ctx.db.query("Conversation", { turnState: "running", $limit: 100 });
     let released = 0;
-    for (const conversation of running) {
-      if (String(conversation.turnStartedAt ?? "") > cutoff) continue;
-      // Each update moves the row out of "processing"; loop until none are left.
-      for (;;) {
-        const stuck = await ctx.db.query("Message", {
-          conversationId: String(conversation.id),
-          status: "processing",
-          $limit: BATCH,
-        });
-        for (const m of stuck) {
-          await ctx.db.update("Message", String(m.id), {
-            status: "failed",
-            detail: "The reply took too long and was abandoned",
-          });
-        }
-        if (stuck.length === 0) break;
+    for (const candidate of running) {
+      if (String(candidate.turnStartedAt ?? "") > cutoff) continue;
+      // beginTurn and finishTurn take the same lock, so the turn cannot
+      // change while this releases it. Read the conversation again under it.
+      await lockContact(ctx, String(candidate.contactId));
+      const row = await ctx.db.get("Conversation", String(candidate.id));
+      if (!row) continue;
+      const conversation = toConversation(row);
+      if (conversation.turnState !== "running") continue;
+      if ((conversation.turnStartedAt ?? "") > cutoff) continue;
+      if (conversation.turnId) {
+        await failTurnTexts(ctx, conversation.id, conversation.turnId, ABANDONED_TURN_DETAIL);
       }
-      await ctx.db.update("Conversation", String(conversation.id), {
+      await ctx.db.update("Conversation", conversation.id, {
         turnState: "idle",
         turnId: null,
         turnStartedAt: null,
