@@ -18,7 +18,7 @@ export default mutation<
     projectId: v.id("Project"),
     title: v.string(),
     status: v.string(),
-    assigneeId: v.optional(v.id("User")),
+    assigneeId: v.optional(v.union(v.id("User"), v.null())),
     estimateMinutes: v.number(),
   },
   async handler(ctx, args) {

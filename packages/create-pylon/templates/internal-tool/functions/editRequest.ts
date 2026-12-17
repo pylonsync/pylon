@@ -17,8 +17,8 @@ export default mutation<
   args: {
     requestId: v.id("Request"),
     title: v.optional(v.string()),
-    details: v.optional(v.string()),
-    amountCents: v.optional(v.number()),
+    details: v.optional(v.union(v.string(), v.null())),
+    amountCents: v.optional(v.union(v.number(), v.null())),
     category: v.optional(v.string()),
   },
   async handler(ctx, args) {

@@ -27,7 +27,7 @@ export default mutation<
     ticketId: v.id("Ticket"),
     status: v.optional(v.string()),
     priority: v.optional(v.string()),
-    assigneeId: v.optional(v.id("User")),
+    assigneeId: v.optional(v.union(v.id("User"), v.null())),
   },
   async handler(ctx, args) {
     const ticket = await ctx.db.get("Ticket", args.ticketId);

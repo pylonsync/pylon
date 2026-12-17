@@ -14,8 +14,8 @@ export default mutation<
   auth: "user",
   args: {
     title: v.string(),
-    details: v.optional(v.string()),
-    amountCents: v.optional(v.number()),
+    details: v.optional(v.union(v.string(), v.null())),
+    amountCents: v.optional(v.union(v.number(), v.null())),
     category: v.string(),
   },
   async handler(ctx, args) {
