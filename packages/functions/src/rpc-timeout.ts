@@ -12,13 +12,19 @@
 export const RPC_TIMEOUT_MS = 60_000;
 
 /**
+ * The longest delay `setTimeout` takes. A larger delay runs the timer
+ * after 1 ms, so an RPC would reject before its reply could arrive.
+ */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/**
  * The RPC safety net for a function that declares `timeout` seconds, in
- * ms: that timeout plus 30s, and never less than the default. With a fixed
- * 60s, one `ctx.llm.complete` that ran past 60s failed even though the
- * function allowed it more time.
+ * ms: that timeout plus 30s, and never less than the default or more than
+ * {@link MAX_TIMER_MS}. With a fixed 60s, one `ctx.llm.complete` that ran
+ * past 60s failed even though the function allowed it more time.
  */
 export function rpcTimeoutForFunction(timeout: number | undefined): number {
   return typeof timeout === "number" && timeout > 0
-    ? Math.max(RPC_TIMEOUT_MS, timeout * 1000 + 30_000)
+    ? Math.min(MAX_TIMER_MS, Math.max(RPC_TIMEOUT_MS, timeout * 1000 + 30_000))
     : RPC_TIMEOUT_MS;
 }
