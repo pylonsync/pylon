@@ -75,6 +75,9 @@ jobs:
               - '!packages/swift/**'
               - '!packages/csharp/**'
               - 'examples/**'
+              # Checked by "Generated clients match the codegen".
+              - 'apps/site/pylon.client.ts'
+              - 'apps/site/pylon.manifest.json'
               - 'package.json'
               - 'bun.lockb'
               - 'bun.lock'
@@ -492,6 +495,13 @@ jobs:
       - name: Smoke test
         shell: bash
         run: bash tools/smoke-production-build.sh target/debug/pylon
+      # Every tracked pylon.client.ts matches what this binary generates from
+      # the manifest next to it. It sits here and not beside the agent-doc
+      # check because this job already builds the binary. Linux only: a
+      # Windows checkout can rewrite line endings.
+      - name: Generated clients match the codegen
+        if: matrix.os == 'ubuntu-24.04'
+        run: node tools/check-generated-clients.mjs target/debug/pylon
 
   # The TS and Swift shard clients against a real MessagePack shard (wire
   # protocol v2): snapshots decode, binary inputs apply, acks advance, and a
