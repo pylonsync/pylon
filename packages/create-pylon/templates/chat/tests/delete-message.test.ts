@@ -7,7 +7,7 @@ import deleteMessage from "../functions/deleteMessage";
 type Row = Record<string, unknown> & { id: string };
 type Handler = (ctx: unknown, args: Record<string, unknown>) => Promise<unknown>;
 
-function fakeCtx(userId: string | null, rows: Row[]) {
+function fakeCtx(userId: string | null, rows: Row[], deleteChangesRow = true) {
   const deleted: string[] = [];
   const get = async (_entity: string, id: string) => rows.find((r) => r.id === id) ?? null;
   const ctx = {
@@ -17,7 +17,7 @@ function fakeCtx(userId: string | null, rows: Row[]) {
       unsafe: {
         async delete(_entity: string, id: string) {
           deleted.push(id);
-          return true;
+          return deleteChangesRow;
         },
       },
     },
@@ -43,5 +43,12 @@ test("refuses another person's message", async () => {
 
 test("refuses a message that no longer exists", async () => {
   const { ctx } = fakeCtx("u1", []);
+  await expect(run(ctx, { messageId: "m1" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+});
+
+test("reports NOT_FOUND when a concurrent delete removed the message first", async () => {
+  // The read still sees the row, but another request deleted it before this
+  // delete ran, so the delete changes nothing.
+  const { ctx } = fakeCtx("u1", [{ id: "m1", authorId: "u1" }], false);
   await expect(run(ctx, { messageId: "m1" })).rejects.toMatchObject({ code: "NOT_FOUND" });
 });

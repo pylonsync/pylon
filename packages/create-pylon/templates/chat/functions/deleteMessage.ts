@@ -15,7 +15,10 @@ export default mutation({
     if (message.authorId !== userId) throw ctx.error("FORBIDDEN", "You can delete only your own messages.");
     // The Message policy denies client deletes, so this uses the server-trust
     // surface. The author check above is the gate.
-    await ctx.db.unsafe.delete("Message", messageId);
+    // A concurrent delete can remove the row after the read above. Then this
+    // delete changes nothing, and the caller must not report success.
+    const deleted = await ctx.db.unsafe.delete("Message", messageId);
+    if (!deleted) throw ctx.error("NOT_FOUND", "The message no longer exists.");
     return { ok: true };
   },
 });

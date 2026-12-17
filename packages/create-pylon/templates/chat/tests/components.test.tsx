@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { DeleteMessageDialog } from "../components/chat/delete-message-dialog";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
+import { DeleteMessageConfirm, DeleteMessageDialog } from "../components/chat/delete-message-dialog";
 import { MessageRow } from "../components/chat/message-row";
 import { RenameDialog } from "../components/chat/rename-dialog";
 import { TypingIndicator } from "../components/chat/typing-indicator";
@@ -85,6 +86,59 @@ describe("DeleteMessageDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeDefined());
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
+  });
+});
+
+// Holds the target the way chat-client does.
+function Confirm({
+  ids,
+  onDelete,
+  onTarget,
+}: {
+  ids: string[];
+  onDelete: (id: string) => Promise<void>;
+  onTarget: (set: (t: string | null) => void) => void;
+}) {
+  const [target, setTarget] = useState<string | null>(null);
+  onTarget(setTarget);
+  return (
+    <DeleteMessageConfirm
+      target={target}
+      present={target !== null && ids.includes(target)}
+      onTargetChange={setTarget}
+      onDelete={onDelete}
+    />
+  );
+}
+
+describe("DeleteMessageConfirm", () => {
+  test("a pending delete does not disable the dialog for another message", async () => {
+    let setTarget: (t: string | null) => void = () => {};
+    const onDelete = mock((_id: string) => new Promise<void>(() => {}));
+    const view = render(<Confirm ids={["m1", "m2"]} onDelete={onDelete} onTarget={(s) => (setTarget = s)} />);
+    await act(async () => setTarget("m1"));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    await screen.findByRole("button", { name: "Deleting…" });
+    // m1 leaves the list before its request returns.
+    view.rerender(<Confirm ids={["m2"]} onDelete={onDelete} onTarget={(s) => (setTarget = s)} />);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await act(async () => setTarget("m2"));
+    const button = await screen.findByRole("button", { name: "Delete" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  test("a dialog whose message leaves the list does not come back with it", async () => {
+    let setTarget: (t: string | null) => void = () => {};
+    const onDelete = mock(async (_id: string) => {});
+    const view = render(<Confirm ids={["m1"]} onDelete={onDelete} onTarget={(s) => (setTarget = s)} />);
+    await act(async () => setTarget("m1"));
+    await screen.findByRole("alertdialog");
+    // A resync empties the list, then loads it again.
+    view.rerender(<Confirm ids={[]} onDelete={onDelete} onTarget={(s) => (setTarget = s)} />);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    view.rerender(<Confirm ids={["m1"]} onDelete={onDelete} onTarget={(s) => (setTarget = s)} />);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 });
 

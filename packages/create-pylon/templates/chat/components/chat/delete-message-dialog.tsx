@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -56,5 +56,47 @@ export function DeleteMessageDialog({
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+  );
+}
+
+/**
+ * The delete dialog for the message in `target`. It lives outside the message
+ * list, so it stays when the row moves. A new dialog instance per message, so
+ * a pending delete never shows on another message. When the message leaves
+ * the list (deleted elsewhere, or a resync that empties the list for a
+ * moment), `target` is cleared, so the dialog does not come back with the row.
+ */
+export function DeleteMessageConfirm({
+  target,
+  present,
+  onTargetChange,
+  onDelete,
+}: {
+  target: string | null;
+  /** True while the target message is in the list. */
+  present: boolean;
+  onTargetChange: Dispatch<SetStateAction<string | null>>;
+  /** Resolves when the server has deleted the message; throws to keep the dialog open. */
+  onDelete: (id: string) => Promise<void>;
+}) {
+  const gone = target !== null && !present;
+  useEffect(() => {
+    if (gone) onTargetChange((current) => (current === target ? null : current));
+  }, [gone, target, onTargetChange]);
+  const clear = () => onTargetChange((current) => (current === target ? null : current));
+
+  return (
+    <DeleteMessageDialog
+      key={target ?? "none"}
+      open={target !== null && present}
+      onOpenChange={(open) => {
+        if (!open) clear();
+      }}
+      onConfirm={async () => {
+        if (target === null) return;
+        await onDelete(target);
+        clear();
+      }}
+    />
   );
 }
