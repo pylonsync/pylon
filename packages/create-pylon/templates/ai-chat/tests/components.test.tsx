@@ -195,6 +195,40 @@ test("a delete that finishes late does not close a dialog for another chat", asy
   expect(screen.getByLabelText("Title")).toBeDefined();
 });
 
+test("a dialog whose chat leaves the list does not come back with the chat", async () => {
+  const view = render(<Dialogs initial={{ action: "rename", id: "a" }} />);
+  await screen.findByLabelText("Title");
+  // A resync empties the list, then loads it again.
+  view.rerender(<Dialogs initial={{ action: "rename", id: "a" }} conversations={[]} />);
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+  view.rerender(<Dialogs initial={{ action: "rename", id: "a" }} conversations={rows} />);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(screen.queryByLabelText("Title")).toBeNull();
+});
+
+test("a rename that finishes late does not close a later edit of the same chat", async () => {
+  let finish = () => {};
+  let setTarget: (t: ConversationTarget | null) => void = () => {};
+  const onRename = () => new Promise<void>((resolve) => (finish = resolve));
+  const view = render(
+    <Dialogs initial={{ action: "rename", id: "a" }} onRename={onRename} onTarget={(set) => (setTarget = set)} />,
+  );
+  fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "First" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByRole("button", { name: "Saving…" });
+  // The chat leaves the list and comes back while the save runs.
+  view.rerender(
+    <Dialogs initial={null} conversations={[]} onRename={onRename} onTarget={(set) => (setTarget = set)} />,
+  );
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+  view.rerender(<Dialogs initial={null} onRename={onRename} onTarget={(set) => (setTarget = set)} />);
+  // The user starts a new rename of the same chat.
+  await act(async () => setTarget({ action: "rename", id: "a" }));
+  fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "Second" } });
+  await act(async () => finish());
+  expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Second");
+});
+
 test("a signed-in account gets a Sign out menu", async () => {
   const onSignOut = mock(() => {});
   renderSidebar({ account: { kind: "user", email: "sam@example.com" }, onSignOut });
