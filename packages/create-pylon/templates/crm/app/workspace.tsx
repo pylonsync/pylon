@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { callFn, db, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Building2, CircleDollarSign, User } from "lucide-react";
@@ -8,6 +8,7 @@ import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
 import { isOpen } from "@/lib/pipeline";
+import { useDemoSeed } from "@/lib/use-demo-seed";
 
 export interface CompanyRow {
   id: string;
@@ -106,8 +107,8 @@ export function Workspace({
   const { signOut, userId } = useAuth();
   const { data: companies, loading: loadingCompanies } =
     db.useQuery<CompanyRow>("Company");
-  const { data: contacts } = db.useQuery<ContactRow>("Contact");
-  const { data: deals } = db.useQuery<DealRow>("Deal");
+  const { data: contacts, loading: loadingContacts } = db.useQuery<ContactRow>("Contact");
+  const { data: deals, loading: loadingDeals } = db.useQuery<DealRow>("Deal");
   const { data: activities } = db.useQuery<ActivityRow>("Activity");
   const { data: users } = db.useQuery<UserRow>("User");
   const { data: invites } = db.useQuery<InviteRow>("Invite");
@@ -117,28 +118,22 @@ export function Workspace({
   const me = (users ?? []).find((user) => user.id === userId);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const seeded = useRef(false);
 
   const companyList = companies ?? [];
   const contactList = contacts ?? [];
   const dealList = deals ?? [];
 
   // A brand-new workspace gets a realistic pipeline once, so the app never
-  // opens on an empty board. `seedWorkspace` no-ops when anything exists, and
-  // the ref stops a re-render from firing a second call mid-flight.
-  useEffect(() => {
-    if (loadingCompanies || seeded.current) return;
-    if (companyList.length > 0) {
-      seeded.current = true;
-      return;
-    }
-    seeded.current = true;
-    callFn("seedWorkspace", {}).catch(() => {
-      // A failed seed leaves an empty workspace, which is usable — every view
-      // has an empty state that offers to create the first record.
-      seeded.current = false;
-    });
-  }, [loadingCompanies, companyList.length]);
+  // opens on an empty board. `seedWorkspace` no-ops when anything exists.
+  // Until its rows sync, the views show their loading state.
+  const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
+  const { seeding } = useDemoSeed({
+    loading: replicaLoading,
+    empty: companyList.length === 0,
+    arrived: companyList.length > 0 && dealList.length > 0,
+    seed: () => callFn<{ seeded: boolean }>("seedWorkspace", {}),
+  });
+  const loading = replicaLoading || seeding;
 
   // ⌘K / Ctrl+K anywhere, and "/" when you're not already typing.
   useEffect(() => {
@@ -196,12 +191,15 @@ export function Workspace({
     [dealList, companyList, contactList, byId],
   );
 
-  const navCounts = {
-    "/": dealList.filter(isOpen).length,
-    "/companies": companyList.length,
-    "/contacts": contactList.length,
-    "/team": (users ?? []).length,
-  };
+  // No counts while loading: a 0 there reads as an empty workspace.
+  const navCounts: Record<string, number> = loading
+    ? {}
+    : {
+        "/": dealList.filter(isOpen).length,
+        "/companies": companyList.length,
+        "/contacts": contactList.length,
+        "/team": (users ?? []).length,
+      };
 
   const data: WorkspaceData = {
     companies: companyList,
@@ -217,7 +215,7 @@ export function Workspace({
       return user?.displayName || user?.email || null;
     },
     navCounts,
-    loading: loadingCompanies,
+    loading,
   };
 
   return (

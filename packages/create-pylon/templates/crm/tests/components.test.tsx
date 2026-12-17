@@ -4,6 +4,7 @@ import { PipelineBoard } from "../components/pipeline-board";
 import { DataTable } from "../components/data-table";
 import { CommandPalette } from "../components/command-palette";
 import { EmptyState } from "../components/empty-state";
+import { MetricsBar } from "../components/metrics-bar";
 import type { Deal } from "../lib/pipeline";
 
 afterEach(cleanup);
@@ -241,5 +242,18 @@ describe("CommandPalette", () => {
       target: { value: "acme" },
     });
     expect(screen.queryByText("New deal")).toBeNull();
+  });
+});
+
+describe("MetricsBar", () => {
+  test("shows the totals", () => {
+    render(<MetricsBar deals={deals} />);
+    expect(screen.getByText("2 deals")).toBeTruthy();
+  });
+
+  test("shows no amounts while loading", () => {
+    const { container } = render(<MetricsBar deals={[]} loading />);
+    expect(container.textContent).not.toMatch(/\$0|0%|0 deals/);
+    expect(container.querySelector("dl")!.getAttribute("aria-busy")).toBe("true");
   });
 });

@@ -57,7 +57,7 @@ export function PipelineView({ openNew }: { openNew?: boolean }) {
               </Button>
             </PageHeader>
 
-            <MetricsBar deals={data.deals} />
+            <MetricsBar deals={data.deals} loading={data.loading} />
 
             <div className="min-h-0 flex-1">
               {data.loading ? (
