@@ -17,11 +17,15 @@ export interface OrderHandlers {
 /** Orders as rows: the product and quantity, the customer, the total, and the actions. */
 export function OrderList({
   orders,
-  busyId,
+  busyIds,
   onOpen,
   onFulfill,
   onCancel,
-}: { orders: OrderRow[]; busyId: string | null } & OrderHandlers) {
+}: {
+  orders: OrderRow[];
+  /** The orders with an action in flight. */
+  busyIds: ReadonlySet<string>;
+} & OrderHandlers) {
   return (
     <div className="divide-y overflow-hidden rounded-xl border bg-card">
       {orders.map((order) => {
@@ -50,7 +54,7 @@ export function OrderList({
               {canFulfill(order.status) ? (
                 <Button
                   size="sm"
-                  disabled={busyId === order.id}
+                  disabled={busyIds.has(order.id)}
                   onClick={() => onFulfill(order)}
                   className="max-sm:hidden"
                 >
@@ -61,6 +65,7 @@ export function OrderList({
               <OrderActions
                 label={label}
                 status={order.status}
+                busy={busyIds.has(order.id)}
                 onOpen={() => onOpen(order)}
                 onFulfill={() => onFulfill(order)}
                 onCancel={() => onCancel(order)}

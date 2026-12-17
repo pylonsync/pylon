@@ -22,8 +22,8 @@ async function loadHandler(name: string) {
   const source = (await Bun.file(new URL(`functions/${name}.ts`, root)).text())
     .replace('"@pylonsync/functions"', JSON.stringify(new URL("./index.ts", import.meta.url).pathname))
     .replace('"@pylonsync/stripe"', JSON.stringify(stripePath))
-    .replace('"../lib/shop"', JSON.stringify(new URL("lib/shop.ts", root).pathname))
-    .replace('"../lib/site.config"', JSON.stringify(new URL("lib/site.config.ts", root).pathname));
+    // Every template helper import, such as ../lib/order-lock, points at the template.
+    .replace(/"\.\.\/lib\/([\w.-]+)"/g, (_m, file: string) => JSON.stringify(new URL(`lib/${file}.ts`, root).pathname));
   const path = join(dir, `${name}.ts`);
   await Bun.write(path, source);
   return (await import(path)).default;
@@ -45,19 +45,35 @@ beforeEach(() => {
 function fixture(stripeEnabled = true) {
   const product = { id: "product", slug: "shirt", name: "Shirt", stock: 3, priceCents: 2000 };
   const orders: Record<string, unknown>[] = [];
+  const totals: Record<string, unknown>[] = [];
   const mutations: string[] = [];
+  const rowsOf = (entity: string) => (entity === "Order" ? orders : entity === "SalesTotal" ? totals : [product]);
+  // Equality, `{ $gt }`, `$order: { id }` and `$limit`: the filters the order helpers use.
+  const matches = (row: Record<string, unknown>, filter: Record<string, unknown>) =>
+    Object.entries(filter).every(([field, want]) =>
+      field.startsWith("$") ||
+      (want !== null && typeof want === "object"
+        ? String(row[field]) > String((want as { $gt: unknown }).$gt)
+        : row[field] === want));
   const db = {
     advisoryLock: async () => {},
     unsafe: {
-      lookup: async () => product,
-      list: async () => orders,
-      insert: async (_entity: string, row: Record<string, unknown>) => {
-        const id = `order-${orders.length}`;
-        orders.push({ ...row, id });
+      lookup: async (entity: string, field: string, value: unknown) =>
+        rowsOf(entity).find(row => row[field] === value) ?? null,
+      query: async (entity: string, filter: Record<string, unknown>) =>
+        rowsOf(entity)
+          .filter(row => matches(row, filter))
+          .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+          .slice(0, Number(filter.$limit ?? 10_000))
+          .map(row => ({ ...row })),
+      insert: async (entity: string, row: Record<string, unknown>) => {
+        const rows = rowsOf(entity);
+        const id = `${entity.toLowerCase()}-${rows.length}`;
+        rows.push({ ...row, id });
         return id;
       },
       update: async (entity: string, id: string, patch: Record<string, unknown>) => {
-        Object.assign(entity === "Product" ? product : orders.find(row => row.id === id)!, patch);
+        Object.assign(rowsOf(entity).find(row => row.id === id)!, patch);
       },
     },
   };
@@ -76,7 +92,7 @@ function fixture(stripeEnabled = true) {
     items: [{ slug: "shirt", qty: 3 }], customerName: "Test", customerEmail: "test@example.test",
     successUrl: "https://shop.example.test/success", cancelUrl: "https://shop.example.test/cart",
   };
-  return { ctx, args, product, orders, mutations };
+  return { ctx, args, product, orders, totals, mutations };
 }
 
 for (const field of ["successUrl", "cancelUrl"] as const) {
@@ -107,6 +123,7 @@ test("payment failure restores held stock", async () => {
   await expect(checkout.handler(f.ctx, f.args)).rejects.toMatchObject({ code: "STRIPE_ERROR" });
   expect(f.product.stock).toBe(3);
   expect(f.orders[0].status).toBe("cancelled");
+  expect(f.totals).toEqual([]);
 });
 
 test("manual orders do not require unused payment redirects", async () => {
@@ -116,5 +133,6 @@ test("manual orders do not require unused payment redirects", async () => {
   expect(await checkout.handler(f.ctx, f.args)).toMatchObject({ ok: true, mode: "reserved" });
   expect(f.product.stock).toBe(0);
   expect(f.orders[0].status).toBe("reserved");
+  expect(f.totals).toMatchObject([{ key: "all", units: 3, revenueCents: 6000 }]);
   expect(stripe.requests).toEqual([]);
 });

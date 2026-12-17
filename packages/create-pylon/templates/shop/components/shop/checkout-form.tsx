@@ -8,22 +8,42 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { formatPrice, type CartTotals } from "@/lib/shop";
 
+export interface CheckoutDraft {
+  name: string;
+  setName: (name: string) => void;
+  email: string;
+  setEmail: (email: string) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+}
+
+/** The fields and error of a checkout form, kept by whoever calls it. */
+export function useCheckoutDraft(): CheckoutDraft {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  return { name, setName, email, setEmail, error, setError };
+}
+
 /**
  * The cart's totals and the shopper's name and email. `onSubmit` places the
  * order and returns an error message, or null when the browser moves on.
+ * Pass `draft` to keep the fields and the error when the form unmounts, for
+ * example when the cart empties while an order is placed.
  */
 export function CheckoutForm({
   totals,
   placing,
   onSubmit,
+  draft,
 }: {
   totals: CartTotals;
   placing: boolean;
   onSubmit: (details: { name: string; email: string }) => Promise<string | null>;
+  draft?: CheckoutDraft;
 }) {
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const own = useCheckoutDraft();
+  const { name, setName, email, setEmail, error, setError } = draft ?? own;
 
   async function submit(event: FormEvent) {
     event.preventDefault();

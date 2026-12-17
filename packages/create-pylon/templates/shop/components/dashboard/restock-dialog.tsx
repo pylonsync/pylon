@@ -27,7 +27,7 @@ export function RestockDialog({
   onOpenChange,
   onRestock,
 }: {
-  /** The product to restock. Null closes the dialog. */
+  /** The live product row to restock. Null closes the dialog. */
   product: ProductRow | null;
   onOpenChange: (open: boolean) => void;
   onRestock: (product: ProductRow, add: number) => Promise<void>;
@@ -36,12 +36,15 @@ export function RestockDialog({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
+  // Start again only when another product opens. A live stock change gives
+  // a new row for the same product and keeps what the owner typed.
+  const productId = product?.id ?? null;
   useEffect(() => {
-    if (product) {
+    if (productId) {
       setAmount("10");
       setError(null);
     }
-  }, [product]);
+  }, [productId]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -64,7 +67,7 @@ export function RestockDialog({
   }
 
   return (
-    <Dialog open={product !== null} onOpenChange={onOpenChange}>
+    <Dialog open={product !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <DialogContent className="sm:max-w-sm">
         <form onSubmit={submit} noValidate className="flex flex-col gap-4">
           <DialogHeader>

@@ -46,13 +46,19 @@ export function DashboardView({ email }: { email: string }) {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [summaryDenied, setSummaryDenied] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // The rows with a request in flight, until the list reloads after it. The
+  // ref blocks a second request for the same row.
+  const busyRef = useRef(new Set<string>());
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   // The order in the sheet and the one in the cancel dialog. An order can
   // leave the open tab (a fulfilled order leaves To fulfill), so each keeps
   // its own copy, which the loaded rows replace while they contain it.
   const [opened, setOpened] = useState<OrderRow | null>(null);
   const [cancelling, setCancelling] = useState<OrderRow | null>(null);
-  const [restocking, setRestocking] = useState<ProductRow | null>(null);
+  // The product id only. The dialog reads the live row, so its stock follows
+  // orders placed while it is open.
+  const [restockingId, setRestockingId] = useState<string | null>(null);
+  const restocking = products.find((p) => p.id === restockingId) ?? null;
 
   const list = usePagedList<OrderRow>(
     tab,
@@ -106,31 +112,38 @@ export function DashboardView({ email }: { email: string }) {
     setCancelling(patch);
   };
 
-  async function fulfillOne(order: OrderRow) {
-    setBusyId(order.id);
+  // Runs one request for a row, then loads the list again. The reload also
+  // runs after a failure: another tab may have changed the row.
+  async function whileBusy(id: string, request: () => Promise<void>) {
+    if (busyRef.current.has(id)) return;
+    busyRef.current.add(id);
+    setBusyIds(new Set(busyRef.current));
     try {
+      await request();
+    } finally {
+      try {
+        await reload();
+      } finally {
+        busyRef.current.delete(id);
+        setBusyIds(new Set(busyRef.current));
+      }
+    }
+  }
+
+  const fulfillOne = (order: OrderRow) =>
+    whileBusy(order.id, async () => {
       await reportFailure("The order was not fulfilled", () => callFn("fulfillOrder", { orderId: order.id }));
       setStatus(order.id, "fulfilled");
       toast.success("Order fulfilled", { description: `${order.qty}× ${order.productName}` });
-    } finally {
-      setBusyId(null);
-      // Load again after a failure too: the order may have changed meanwhile.
-      await reload();
-    }
-  }
+    });
   const fulfill = (order: OrderRow) => void fulfillOne(order).catch(() => {});
 
-  async function cancelOne(order: OrderRow) {
-    setBusyId(order.id);
-    try {
+  const cancelOne = (order: OrderRow) =>
+    whileBusy(order.id, async () => {
       await reportFailure("The order was not cancelled", () => callFn("cancelOrder", { orderId: order.id }));
       setStatus(order.id, "cancelled");
       toast.success("Order cancelled", { description: `${order.qty} back on the shelf.` });
-    } finally {
-      setBusyId(null);
-      await reload();
-    }
-  }
+    });
 
   async function restock(product: ProductRow, add: number) {
     const r = await reportFailure("The stock was not added", () =>
@@ -138,6 +151,17 @@ export function DashboardView({ email }: { email: string }) {
     );
     toast.success("Stock added", { description: `${product.name}: ${r.stock} in stock.` });
   }
+
+  // The sheet and the dialogs show only over a loaded, authorized dashboard.
+  // A reload that fails or is refused replaces the list with a message and
+  // closes them.
+  const ready = summary !== null && !summaryDenied && !list.denied && !summaryError && !list.error;
+  useEffect(() => {
+    if (ready) return;
+    setOpened(null);
+    setCancelling(null);
+    setRestockingId(null);
+  }, [ready]);
 
   async function signOutAndLeave() {
     await signOut();
@@ -176,19 +200,19 @@ export function DashboardView({ email }: { email: string }) {
               onShowMore={list.showMore}
               value={tab}
               onValueChange={setTab}
-              busyId={busyId}
+              busyIds={busyIds}
               onOpen={setOpened}
               onFulfill={fulfill}
               onCancel={setCancelling}
             />
-            <StockList products={products} onRestock={setRestocking} />
+            <StockList products={products} onRestock={(product) => setRestockingId(product.id)} />
           </>
         )}
       </main>
 
       <OrderSheet
-        order={open}
-        busy={busyId === open?.id}
+        order={ready ? open : null}
+        busy={open ? busyIds.has(open.id) : false}
         onOpenChange={(next) => {
           if (!next) setOpened(null);
         }}
@@ -196,16 +220,16 @@ export function DashboardView({ email }: { email: string }) {
         onCancel={setCancelling}
       />
       <CancelOrderDialog
-        order={cancelTarget && canCancel(cancelTarget.status) ? cancelTarget : null}
+        order={ready && cancelTarget && canCancel(cancelTarget.status) ? cancelTarget : null}
         onOpenChange={(next) => {
           if (!next) setCancelling(null);
         }}
         onCancel={cancelOne}
       />
       <RestockDialog
-        product={restocking}
+        product={ready ? restocking : null}
         onOpenChange={(next) => {
-          if (!next) setRestocking(null);
+          if (!next) setRestockingId(null);
         }}
         onRestock={restock}
       />

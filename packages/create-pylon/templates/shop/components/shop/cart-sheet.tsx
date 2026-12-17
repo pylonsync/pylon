@@ -1,13 +1,14 @@
 "use client";
 
 import { ShoppingBag } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { EmptyState } from "@/components/empty-state";
 import { formatPrice, type CartEntry, type CartTotals } from "@/lib/shop";
 import { CartLine } from "./cart-line";
-import { CheckoutForm } from "./checkout-form";
+import { CheckoutForm, useCheckoutDraft } from "./checkout-form";
 
 /**
  * The cart, in a sheet from the right. On a phone the sheet fills the screen.
@@ -32,6 +33,9 @@ export function CartSheet({
   onSetQty: (slug: string, qty: number) => void;
   onCheckout: (details: { name: string; email: string }) => Promise<string | null>;
 }) {
+  // The sheet keeps the checkout fields and error. Live stock can empty the
+  // cart while an order is placed; the answer still has a place to show.
+  const draft = useCheckoutDraft();
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full gap-0 bg-background sm:max-w-[460px]">
@@ -43,17 +47,24 @@ export function CartSheet({
         </SheetHeader>
 
         {entries.length === 0 ? (
-          <EmptyState
-            icon={<ShoppingBag />}
-            title="Your cart is empty"
-            description="Add a product from the shelf."
-            className="flex-1"
-            action={
-              <Button variant="outline" className="h-11 rounded-full px-6" onClick={() => onOpenChange(false)}>
-                Back to the shelf
-              </Button>
-            }
-          />
+          <>
+            {draft.error ? (
+              <Alert variant="destructive" className="mx-6 w-auto sm:mx-8">
+                <AlertDescription>{draft.error}</AlertDescription>
+              </Alert>
+            ) : null}
+            <EmptyState
+              icon={<ShoppingBag />}
+              title="Your cart is empty"
+              description="Add a product from the shelf."
+              className="flex-1"
+              action={
+                <Button variant="outline" className="h-11 rounded-full px-6" onClick={() => onOpenChange(false)}>
+                  Back to the shelf
+                </Button>
+              }
+            />
+          </>
         ) : (
           <>
             <div className="px-6 pb-5 sm:px-8">
@@ -83,7 +94,7 @@ export function CartSheet({
               ))}
             </ul>
             <div className="shrink-0 border-t bg-muted px-6 py-6 sm:px-8">
-              <CheckoutForm totals={totals} placing={placing} onSubmit={onCheckout} />
+              <CheckoutForm totals={totals} placing={placing} onSubmit={onCheckout} draft={draft} />
             </div>
           </>
         )}

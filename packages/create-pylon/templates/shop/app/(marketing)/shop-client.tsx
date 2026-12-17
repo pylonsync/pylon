@@ -40,6 +40,10 @@ function Shop() {
   const { data: products, loading } = db.useQuery<ProductRow>("Product");
   const { lines, open } = useCart();
   const [placing, setPlacing] = useState(false);
+  // The cart as it was when checkout started. Holding the stock empties the
+  // live cart when it takes the last units, so the sheet shows this copy
+  // until the checkout answers.
+  const [held, setHeld] = useState<CartEntry[] | null>(null);
 
   // Seed the catalog from config on first visit (idempotent server-side).
   useEffect(() => {
@@ -83,6 +87,11 @@ function Shop() {
   async function checkout(details: { name: string; email: string }): Promise<string | null> {
     if (placing) return null;
     setPlacing(true);
+    setHeld(entries);
+    const settle = () => {
+      setPlacing(false);
+      setHeld(null);
+    };
 
     const origin = window.location.origin;
     let res: CheckoutResult;
@@ -95,7 +104,7 @@ function Shop() {
         cancelUrl: `${origin}/#shop`,
       });
     } catch (err) {
-      setPlacing(false);
+      settle();
       return err instanceof Error ? err.message : "Checkout failed. Try again.";
     }
 
@@ -112,14 +121,14 @@ function Shop() {
       const sold = res.soldOut;
       cart.setLines(() => ({}));
       cart.close();
-      setPlacing(false);
+      settle();
       const qs = new URLSearchParams({ order: "reserved" });
       if (sold.length > 0) qs.set("sold", sold.join(","));
       router.push(`/success?${qs.toString()}`);
       return null;
     }
 
-    setPlacing(false);
+    settle();
     if (res.reason === "sold_out") {
       return `Sold out before checkout: ${res.soldOut.join(", ") || "those items"}. Nothing was ordered.`;
     }
@@ -148,8 +157,8 @@ function Shop() {
       <CartSheet
         open={open}
         onOpenChange={(next) => (next ? cart.open() : cart.close())}
-        entries={entries}
-        totals={cartTotals(entries, terms)}
+        entries={held ?? entries}
+        totals={cartTotals(held ?? entries, terms)}
         freeOverCents={terms.freeOverCents}
         placing={placing}
         onSetQty={setQty}

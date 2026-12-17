@@ -24,7 +24,7 @@ export function OrderTabs({
   onShowMore,
   value,
   onValueChange,
-  busyId,
+  busyIds,
   ...handlers
 }: {
   counts: Record<OrderTab, number>;
@@ -35,7 +35,7 @@ export function OrderTabs({
   onShowMore: () => void;
   value: OrderTab;
   onValueChange: (tab: OrderTab) => void;
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
 } & OrderHandlers) {
   return (
     <Tabs value={value} onValueChange={(next) => onValueChange(next as OrderTab)} className="gap-4">
@@ -62,7 +62,7 @@ export function OrderTabs({
             />
           ) : (
             <div className="flex flex-col gap-4">
-              <OrderList orders={rows} busyId={busyId} {...handlers} />
+              <OrderList orders={rows} busyIds={busyIds} {...handlers} />
               {hasMore ? <ShowMore loading={loadingMore} onClick={onShowMore} /> : null}
             </div>
           )}

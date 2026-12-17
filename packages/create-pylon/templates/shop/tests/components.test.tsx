@@ -2,9 +2,11 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProductCard } from "../components/shop/product-card";
 import { CheckoutForm } from "../components/shop/checkout-form";
+import { CartSheet } from "../components/shop/cart-sheet";
 import { OrderTabs } from "../components/dashboard/order-tabs";
 import { OrderList } from "../components/dashboard/order-list";
 import { RestockDialog } from "../components/dashboard/restock-dialog";
+import { CancelOrderDialog } from "../components/dashboard/cancel-order-dialog";
 import { cartTotals, isSale, parseUnits, tabStatuses, type OrderRow, type ProductRow } from "../lib/shop";
 
 afterEach(cleanup);
@@ -56,6 +58,39 @@ describe("cartTotals", () => {
 
   test("ships free at the threshold", () => {
     expect(cartTotals([{ product: product("fig", 2500, 5), qty: 2 }], terms).shipping).toBe(0);
+  });
+});
+
+describe("CartSheet", () => {
+  test("keeps the checkout fields and error when the cart empties while the order is placed", async () => {
+    const entries = [{ product: product("fig", 1900, 5), qty: 1 }];
+    let answer: (value: string | null) => void = () => {};
+    const onCheckout = mock(() => new Promise<string | null>((resolve) => (answer = resolve)));
+    const sheet = (rows: typeof entries) => (
+      <CartSheet
+        open
+        onOpenChange={() => {}}
+        entries={rows}
+        totals={cartTotals(rows, terms)}
+        freeOverCents={terms.freeOverCents}
+        placing={false}
+        onSetQty={() => {}}
+        onCheckout={onCheckout}
+      />
+    );
+    const view = render(sheet(entries));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ana" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: /Check out/ }));
+    await waitFor(() => expect(onCheckout).toHaveBeenCalledTimes(1));
+
+    // The held stock empties the live cart, then the checkout fails and the stock comes back.
+    view.rerender(sheet([]));
+    answer("Could not place the order. Check your details.");
+    expect(await screen.findByText("Could not place the order. Check your details.")).toBeDefined();
+    view.rerender(sheet(entries));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ana");
+    expect(screen.getByText("Could not place the order. Check your details.")).toBeDefined();
   });
 });
 
@@ -116,7 +151,7 @@ describe("OrderTabs", () => {
     loadingMore: false,
     onShowMore: () => {},
     onValueChange: () => {},
-    busyId: null,
+    busyIds: new Set<string>(),
     onOpen: () => {},
     onFulfill: () => {},
     onCancel: () => {},
@@ -140,12 +175,44 @@ describe("OrderList", () => {
   test("offers Mark fulfilled only for a paid or reserved order", () => {
     const onFulfill = mock((_: OrderRow) => {});
     render(
-      <OrderList orders={orders} busyId={null} onOpen={() => {}} onFulfill={onFulfill} onCancel={() => {}} />,
+      <OrderList orders={orders} busyIds={new Set()} onOpen={() => {}} onFulfill={onFulfill} onCancel={() => {}} />,
     );
     const buttons = screen.getAllByRole("button", { name: "Mark fulfilled" });
     expect(buttons).toHaveLength(2);
     fireEvent.click(buttons[1]);
     expect(onFulfill.mock.calls[0][0].id).toBe("b");
+  });
+
+  test("disables the row menu's Mark fulfilled and Cancel while a request for the order runs", async () => {
+    const onFulfill = mock((_: OrderRow) => {});
+    const onCancel = mock((_: OrderRow) => {});
+    render(
+      <OrderList orders={[orders[0]]} busyIds={new Set(["a"])} onOpen={() => {}} onFulfill={onFulfill} onCancel={onCancel} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Actions for 2× Fig for Customer a" }));
+    for (const name of ["Mark fulfilled", "Cancel order"]) {
+      const item = await screen.findByRole("menuitem", { name });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(item);
+    }
+    expect(onFulfill).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+});
+
+describe("CancelOrderDialog", () => {
+  test("Escape does not close the dialog while the cancel runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<CancelOrderDialog order={orders[0]} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel order" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 });
 
@@ -166,6 +233,30 @@ describe("RestockDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add stock" }));
     expect(screen.getByText("Enter a whole number from 1 to 1000.")).toBeDefined();
     expect(onRestock).not.toHaveBeenCalled();
+  });
+
+  test("follows the live stock and keeps the typed amount", () => {
+    const view = render(<RestockDialog product={fig} onOpenChange={() => {}} onRestock={async () => {}} />);
+    fireEvent.change(screen.getByLabelText("Units to add"), { target: { value: "7" } });
+    expect(screen.getByText("New stock: 11")).toBeDefined();
+    // A shopper buys 3 while the dialog is open: the same product, a new row.
+    view.rerender(<RestockDialog product={{ ...fig, stock: 1 }} onOpenChange={() => {}} onRestock={async () => {}} />);
+    expect((screen.getByLabelText("Units to add") as HTMLInputElement).value).toBe("7");
+    expect(screen.getByText("New stock: 8")).toBeDefined();
+  });
+
+  test("Escape does not close the dialog while the restock runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onRestock = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<RestockDialog product={fig} onOpenChange={onOpenChange} onRestock={onRestock} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add stock" }));
+    await waitFor(() => expect(onRestock).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
   test("closes when the restock succeeds and stays open when it fails", async () => {

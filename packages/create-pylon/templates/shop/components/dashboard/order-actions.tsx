@@ -11,10 +11,14 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { canCancel, canFulfill } from "@/lib/shop";
 
-/** The menu on an order row. Cancel opens a confirmation, so it is safe here. */
+/**
+ * The menu on an order row. Cancel opens a confirmation, so it is safe here.
+ * Mark fulfilled and Cancel are disabled while a request for the order runs.
+ */
 export function OrderActions({
   label,
   status,
+  busy = false,
   onOpen,
   onFulfill,
   onCancel,
@@ -22,6 +26,7 @@ export function OrderActions({
   /** Names the order for the trigger's label, such as "2× Fig Candle for Ana". */
   label: string;
   status: string;
+  busy?: boolean;
   onOpen: () => void;
   onFulfill: () => void;
   onCancel: () => void;
@@ -37,7 +42,7 @@ export function OrderActions({
           Details
         </DropdownMenuItem>
         {canFulfill(status) ? (
-          <DropdownMenuItem onSelect={onFulfill}>
+          <DropdownMenuItem disabled={busy} onSelect={onFulfill}>
             <PackageCheck />
             Mark fulfilled
           </DropdownMenuItem>
@@ -45,7 +50,7 @@ export function OrderActions({
         {canCancel(status) ? (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={onCancel}>
+            <DropdownMenuItem variant="destructive" disabled={busy} onSelect={onCancel}>
               <X />
               Cancel order
             </DropdownMenuItem>

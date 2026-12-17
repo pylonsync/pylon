@@ -26,7 +26,7 @@ export function CancelOrderDialog({
 }) {
   const [pending, setPending] = useState(false);
   return (
-    <AlertDialog open={order !== null} onOpenChange={onOpenChange}>
+    <AlertDialog open={order !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Cancel this order?</AlertDialogTitle>
