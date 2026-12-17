@@ -177,6 +177,15 @@ export interface MutationQueuePersistence {
   /** Optional ordered, atomic delta write. Unchanged entries stay on disk. */
   saveChanges?(upserts: PendingMutation[], removedIds: string[]): Promise<void>;
   /**
+   * True when `saveChanges` starts its write before it returns, and writes
+   * land in the order the calls were made (IndexedDB: a readwrite
+   * transaction opens in the calling task, and transactions on one store
+   * run in creation order). The queue then saves each change at once, also
+   * while an earlier save runs, so a page that closes during a save still
+   * stores its latest writes. Without it, saves run one at a time.
+   */
+  readonly ordered?: boolean;
+  /**
    * Optional, for storage that several tabs or processes share. Records
    * this backend as the stored queue's only writer and returns the stored
    * queue, in one atomic step. After another backend claims the queue,
@@ -253,6 +262,15 @@ export class MutationQueue {
   /** The running save loop. Saves run one at a time; changes made during
    *  one go in the next. */
   private saving: Promise<void> | null = null;
+  /** Saves started at once on an ordered backend (`saveAtOnce`) that have
+   *  not finished. */
+  private savesAtOnce = new Set<Promise<void>>();
+  /** Per dirty entry, the change count an unfinished save writes. A save
+   *  started at once skips an entry an earlier one writes at the same
+   *  count, so a burst of changes writes each entry once. */
+  private writing = new Map<string, number>();
+  /** A save at once is queued for the end of this task (see `scheduleSave`). */
+  private atOnceQueued = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private saveFailures = 0;
   /** Set by `stop()`: no retries until `resume()`. Saves of changes
@@ -337,7 +355,7 @@ export class MutationQueue {
    * running has finished.
    */
   detachPersistence(): Promise<void> {
-    const saving = this.saving ?? Promise.resolve();
+    const saving = Promise.all([this.saving, ...this.savesAtOnce]).then(() => {});
     if (!this.persistence) return saving;
     this.persistence = undefined;
     this.attachment += 1;
@@ -348,12 +366,13 @@ export class MutationQueue {
     this.lastRead = new Set();
     // The next writer may store any of these.
     this.local.clear();
+    this.writing.clear();
     this.saveFailures = 0;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.finishHydration?.();
     this.finishHydration = null;
-    if (!this.saving) this.releaseWaiters(Infinity);
+    if (!this.saving && this.savesAtOnce.size === 0) this.releaseWaiters(Infinity);
     this.resolveStored(false);
     return saving;
   }
@@ -435,7 +454,18 @@ export class MutationQueue {
       this.storedOutcomes = new WeakMap();
       this.wipePending = false;
     }
-    if (!this.saving) this.releaseWaiters(Infinity);
+    if (!this.saving && this.savesAtOnce.size === 0) this.releaseWaiters(Infinity);
+  }
+
+  /**
+   * Save the changes not on disk now, without waiting for a retry. The
+   * engine calls it when the page hides or the app goes to the background:
+   * the process can end before the retry.
+   */
+  saveNow(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.scheduleSave();
   }
 
   /** The engine stopped: cancel a pending retry and schedule none. */
@@ -473,6 +503,7 @@ export class MutationQueue {
     try {
       // A restart reads what this queue's earlier saves wrote.
       if (this.saving) await this.saving;
+      if (this.savesAtOnce.size > 0) await Promise.all(this.savesAtOnce);
       let loaded: PendingMutation[];
       try {
         // After a failed read, writes went out without the stored ones:
@@ -556,7 +587,7 @@ export class MutationQueue {
         this.finishHydration?.();
         this.finishHydration = null;
         // No save follows the read: release callers waiting for one.
-        if (!this.saving) this.releaseWaiters(Infinity);
+        if (!this.saving && this.savesAtOnce.size === 0) this.releaseWaiters(Infinity);
       }
     }
   }
@@ -1073,7 +1104,7 @@ export class MutationQueue {
   saved(): Promise<void> {
     return this.hydrated.then(() => {
       const count = this.changeCount;
-      if (count <= this.attempted || !this.saving) return;
+      if (count <= this.attempted || (!this.saving && this.savesAtOnce.size === 0 && !this.atOnceQueued)) return;
       return new Promise<void>((resolve) => this.saveWaiters.push({ count, resolve }));
     });
   }
@@ -1105,8 +1136,62 @@ export class MutationQueue {
   }
 
   private scheduleSave(): void {
-    if (this.saving || !this.canSave()) return;
+    if (!this.canSave()) return;
+    if (this.canSaveAtOnce()) {
+      // The changes made in one task (a loop of adds, one event handler)
+      // share a save. The microtask runs before the task ends, also in a
+      // `pagehide` handler, so the write opens before the page can close.
+      if (this.atOnceQueued) return;
+      this.atOnceQueued = true;
+      queueMicrotask(() => {
+        this.atOnceQueued = false;
+        if (!this.canSave()) return;
+        if (this.canSaveAtOnce()) this.saveAtOnce();
+        else this.scheduleSave();
+      });
+      return;
+    }
+    if (this.saving) return;
     this.saving = this.runSaves();
+  }
+
+  /** An ordered backend, a read queue and no wipe: a change needs no
+   *  earlier save to finish (see `MutationQueuePersistence.ordered`). A
+   *  wipe reads the backend first, so it and the changes after it run
+   *  one at a time in `runSaves`. */
+  private canSaveAtOnce(): boolean {
+    const p = this.persistence;
+    return !!p?.ordered && !!p.saveChanges && this.storage === "read" && !this.wipePending && !this.saving;
+  }
+
+  /** Start one save of every dirty entry now. Its write opens before this
+   *  returns, so it is ordered after every earlier save's write. */
+  private saveAtOnce(): void {
+    const persistence = this.persistence!;
+    const attachment = this.attachment;
+    const covered = this.changeCount;
+    const batch = new Map<string, number>();
+    for (const [id, count] of this.dirty) {
+      if (this.writing.get(id) !== count) batch.set(id, count);
+    }
+    // Every dirty entry is in an unfinished save at its current count.
+    if (batch.size === 0) return;
+    for (const [id, count] of batch) this.writing.set(id, count);
+    const save: Promise<void> = this.saveOnce(persistence, attachment, batch).then((ok) => {
+      this.savesAtOnce.delete(save);
+      // Done with these entries. After a failure they stay dirty, and the
+      // next save writes them again.
+      for (const [id, count] of batch) {
+        if (this.writing.get(id) === count) this.writing.delete(id);
+      }
+      this.attempted = Math.max(this.attempted, covered);
+      this.releaseWaiters(covered);
+      // A failed save leaves its entries dirty. A later change saves them
+      // with it; the retry covers the case with no later change.
+      if (!ok) this.scheduleRetry();
+      this.releaseWhenIdle();
+    });
+    this.savesAtOnce.add(save);
   }
 
   /** Save until nothing is left or the backend changes. After a failure,
@@ -1134,10 +1219,16 @@ export class MutationQueue {
       }
     } finally {
       this.saving = null;
-      // A pending read starts the next save; its callers keep waiting.
-      // Otherwise nothing more is attempted until a change or a retry.
-      if (this.storage !== "reading" && !this.finishHydration) this.releaseWaiters(Infinity);
+      this.releaseWhenIdle();
     }
+  }
+
+  /** No save runs or is queued: release every `saved()` caller. A pending
+   *  read starts the next save, so its callers keep waiting. Otherwise
+   *  nothing more is attempted until a change or a retry. */
+  private releaseWhenIdle(): void {
+    if (this.saving || this.savesAtOnce.size > 0 || this.atOnceQueued) return;
+    if (this.storage !== "reading" && !this.finishHydration) this.releaseWaiters(Infinity);
   }
 
   private releaseWaiters(covered: number): void {
@@ -1150,11 +1241,14 @@ export class MutationQueue {
   }
 
   /** One save of the dirty entries (and a pending wipe). */
-  private async saveOnce(persistence: MutationQueuePersistence, attachment: number): Promise<boolean> {
+  private async saveOnce(
+    persistence: MutationQueuePersistence,
+    attachment: number,
+    batch: Map<string, number> = new Map(this.dirty),
+  ): Promise<boolean> {
     const wipe = this.wipePending;
     const wipeCount = this.wipeCount;
     const generation = this.readGeneration;
-    const batch = new Map(this.dirty);
     try {
       // Unread, the read that claims the queue failed: this save claims it.
       const claimed =

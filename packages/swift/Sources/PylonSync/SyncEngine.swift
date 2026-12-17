@@ -526,6 +526,9 @@ public actor SyncEngine {
     /// `followsAppLifecycle` is on.
     public func enterBackground() async {
         guard running, !suspended else { return }
+        // The process can end while the app is away: store the write queue
+        // now, without waiting for a save retry.
+        await mutations.saveNow()
         suspended = true
         closeTransport()
         await push()

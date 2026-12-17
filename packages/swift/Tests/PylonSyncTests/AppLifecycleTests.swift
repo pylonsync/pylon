@@ -203,6 +203,36 @@ final class AppLifecycleTests: XCTestCase {
         }
     }
 
+    /// A write queue backend whose first delta write fails.
+    actor FailOnceQueueStore: IncrementalMutationQueuePersistence {
+        private(set) var calls = 0
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            calls += 1
+            if calls == 1 { throw URLError(.cannotWriteToFile) }
+        }
+    }
+
+    func testBackgroundStoresTheWriteQueueAtOnce() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        let store = FailOnceQueueStore()
+        await engine.mutations.attachPersistence(store)
+        await engine.mutations.hydrate()
+        _ = await engine.mutations.add(ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
+        let failed = await store.calls
+        XCTAssertEqual(failed, 1)
+        // The push fails and changes nothing in the queue: only the
+        // background step saves it.
+        await server.setOffline(true)
+        // The retry waits 1 s. The process can end while the app is away.
+        await engine.enterBackground()
+        try await waitUntil("the queue is stored before the retry", timeout: 0.5) { await store.calls >= 2 }
+    }
+
     func testBackgroundClosesTheSocketAndForegroundReconnectsAtOnce() async throws {
         let server = Server()
         let sockets = Sockets()

@@ -93,6 +93,20 @@ public protocol IncrementalMutationQueuePersistence: MutationQueuePersistence {
     func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws
 }
 
+/// A backend that queues a delta write before the call returns and runs
+/// writes in call order. The queue then saves each change at once, also
+/// while an earlier save runs, so a process that ends during that save
+/// still stores the change. Parity with the TS `ordered` backend.
+public protocol OrderedMutationQueuePersistence: IncrementalMutationQueuePersistence {
+    /// Queue one `saveChanges` write and return. `done` runs once, with
+    /// nil after the write or with its error.
+    func startSaveChanges(
+        upserts: [PendingMutation],
+        removedIds: [String],
+        done: @escaping @Sendable (Error?) -> Void
+    )
+}
+
 /// Offline-safe write queue. Mutations are minted with a stable `op_id`
 /// that doubles as the server-side idempotency key — replays on retry are
 /// short-circuited server-side.
@@ -135,6 +149,14 @@ public actor MutationQueue {
     /// The running save loop. Saves run one at a time; changes made during
     /// one go in the next.
     private var saving: Task<Void, Never>?
+    /// Saves started at once on an ordered backend (`saveAtOnce`) that
+    /// have not finished, by key.
+    private var savesAtOnce: [Int: Task<Void, Never>] = [:]
+    private var nextSaveKey = 0
+    /// Per dirty entry, the change count an unfinished save at once
+    /// writes. A later save skips an entry an earlier one writes at the
+    /// same count.
+    private var writing: [String: Int] = [:]
     private var retryTask: Task<Void, Never>?
     private var saveFailures = 0
     /// Set by `stop()`: no retries until `resume()`. Saves of changes
@@ -202,6 +224,7 @@ public actor MutationQueue {
     public func attachPersistence(_ p: MutationQueuePersistence) {
         self.persistence = p
         attachment += 1
+        writing.removeAll()
         holdSavesForStorage()
     }
 
@@ -243,6 +266,7 @@ public actor MutationQueue {
         defer { finishHydration() }
         // A restart reads what this queue's earlier saves wrote.
         await saving?.value
+        for save in savesAtOnce.values { await save.value }
         let loaded: [PendingMutation]
         do {
             loaded = try await persistence.loadAll()
@@ -356,7 +380,7 @@ public actor MutationQueue {
         hydrationWaiters.removeAll()
         for w in waiters { w.resume() }
         // No save follows the read: release callers waiting for one.
-        if saving == nil { releaseWaiters(Int.max) }
+        if saving == nil, savesAtOnce.isEmpty { releaseWaiters(Int.max) }
     }
 
     /// Append a mutation. Returns the `op_id` for caller bookkeeping.
@@ -560,7 +584,7 @@ public actor MutationQueue {
         let count = changeCount
         scheduleSave()
         await waitForHydration()
-        guard count > attempted, saving != nil else { return }
+        guard count > attempted, saving != nil || !savesAtOnce.isEmpty else { return }
         await withCheckedContinuation { saveWaiters.append((count, $0)) }
     }
 
@@ -590,8 +614,99 @@ public actor MutationQueue {
     }
 
     private func scheduleSave() {
-        guard saving == nil, canSave() else { return }
+        guard canSave() else { return }
+        // An ordered backend, a read queue and no wipe: a change needs no
+        // earlier save to finish. A wipe and the changes after it run one
+        // at a time in `runSaves`.
+        if saving == nil, storage == .read, !wipeWaiting,
+           let ordered = persistence as? OrderedMutationQueuePersistence {
+            saveAtOnce(ordered)
+            return
+        }
+        guard saving == nil else { return }
         saving = Task { await self.runSaves() }
+    }
+
+    /// Save the changes not on disk now, without waiting for a retry. The
+    /// engine calls it when the app goes to the background: the process
+    /// can end before the retry.
+    public func saveNow() {
+        retryTask?.cancel()
+        retryTask = nil
+        scheduleSave()
+    }
+
+    /// Start one save of the dirty entries no unfinished save writes. The
+    /// write is queued before this returns, so it runs after every earlier
+    /// save's write.
+    private func saveAtOnce(_ persistence: OrderedMutationQueuePersistence) {
+        var batch: [String: (count: Int, entry: PendingMutation?)] = [:]
+        for (id, item) in dirty where writing[id] != item.count { batch[id] = item }
+        // Every dirty entry is in an unfinished save at its current count.
+        guard !batch.isEmpty else { return }
+        for (id, item) in batch { writing[id] = item.count }
+        var upserts: [PendingMutation] = []
+        var removed: [String] = []
+        var seen = Set<String>()
+        for id in dirtyOrder where seen.insert(id).inserted {
+            guard let item = batch[id] else { continue }
+            if let entry = item.entry { upserts.append(entry) } else { removed.append(id) }
+        }
+        for m in upserts { local.remove(m.id) }
+        let covered = changeCount
+        let started = attachment
+        let key = nextSaveKey
+        nextSaveKey += 1
+        var finish: AsyncStream<Bool>.Continuation!
+        let result = AsyncStream<Bool> { finish = $0 }
+        persistence.startSaveChanges(upserts: upserts, removedIds: removed) { [finish] error in
+            finish!.yield(error == nil)
+            finish!.finish()
+        }
+        savesAtOnce[key] = Task { [weak self] in
+            var ok = false
+            for await value in result { ok = value }
+            await self?.finishSaveAtOnce(key, batch: batch, covered: covered, attachment: started, ok: ok)
+        }
+    }
+
+    private func finishSaveAtOnce(
+        _ key: Int,
+        batch: [String: (count: Int, entry: PendingMutation?)],
+        covered: Int,
+        attachment started: Int,
+        ok: Bool
+    ) {
+        savesAtOnce[key] = nil
+        if attachment == started {
+            for (id, item) in batch where writing[id] == item.count { writing[id] = nil }
+        }
+        // A save for a backend that was replaced meanwhile says nothing
+        // about the current one.
+        if ok, attachment == started {
+            for (id, item) in batch where dirty[id]?.count == item.count {
+                dirty.removeValue(forKey: id)
+            }
+            var seen = Set<String>()
+            dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
+            saveFailures = 0
+            retryTask?.cancel()
+            retryTask = nil
+        }
+        attempted = max(attempted, covered)
+        releaseWaiters(covered)
+        // A failed save leaves its entries dirty. A later change saves them
+        // with it; the retry covers the case with no later change.
+        if !ok, attachment == started { scheduleRetry() }
+        releaseWhenIdle()
+    }
+
+    /// No save runs: release every `flush` caller. A pending read starts
+    /// the next save, so its callers keep waiting. Otherwise nothing more
+    /// is attempted until a change or a retry.
+    private func releaseWhenIdle() {
+        guard saving == nil, savesAtOnce.isEmpty else { return }
+        if storage != .reading, !hydrationPending { releaseWaiters(Int.max) }
     }
 
     /// Save until nothing is left or the backend changes. After a failure,
@@ -613,9 +728,7 @@ public actor MutationQueue {
             }
         }
         saving = nil
-        // A pending read starts the next save; its callers keep waiting.
-        // Otherwise nothing more is attempted until a change or a retry.
-        if storage != .reading, !hydrationPending { releaseWaiters(Int.max) }
+        releaseWhenIdle()
     }
 
     private func releaseWaiters(_ covered: Int) {

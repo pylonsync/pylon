@@ -2404,6 +2404,12 @@ export class SyncEngine {
     }
     if (this.visibilityHandler) return;
     this.visibilityHandler = () => {
+      // A hidden page can be closed or frozen with no further event: store
+      // the write queue now, without waiting for a save retry.
+      if (document.visibilityState === "hidden") {
+        this.mutations.saveNow();
+        return;
+      }
       if (document.visibilityState !== "visible") return;
       if (!this.running) return;
       // Actively probe the WebSocket on foreground so a half-open
@@ -2421,7 +2427,13 @@ export class SyncEngine {
       if (this.autoReconcileDue()) void this.reconcile();
     };
     document.addEventListener("visibilitychange", this.visibilityHandler);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this.pageHideHandler = () => this.mutations.saveNow();
+      window.addEventListener("pagehide", this.pageHideHandler);
+    }
   }
+
+  private pageHideHandler: (() => void) | null = null;
 
   private onlineHandler: (() => void) | null = null;
   private attachOnlineListener(): void {
@@ -2799,6 +2811,9 @@ export class SyncEngine {
    */
   async enterBackground(): Promise<void> {
     if (!this.running || this.suspended) return;
+    // The process can end while the app is away: store the write queue now,
+    // without waiting for a save retry.
+    this.mutations.saveNow();
     this.suspended = true;
     this.transport?.stop();
     this.closeConnection();
@@ -3138,6 +3153,10 @@ export class SyncEngine {
     ) {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
+    }
+    if (this.pageHideHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pagehide", this.pageHideHandler);
+      this.pageHideHandler = null;
     }
     if (
       this.onlineHandler &&

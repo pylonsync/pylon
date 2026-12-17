@@ -14,7 +14,7 @@ import PylonClient
 ///
 /// All access funnels through a serial dispatch queue so calls from any
 /// async context are safe without holding a sync lock across `await`.
-public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueuePersistence, @unchecked Sendable {
+public final class SQLitePersistence: SyncPersistence, OrderedMutationQueuePersistence, @unchecked Sendable {
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "pylon.sync.sqlite")
     private let path: String
@@ -243,34 +243,55 @@ public final class SQLitePersistence: SyncPersistence, IncrementalMutationQueueP
     }
 
     public func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
-        try await withQueue {
-            try self.exec("BEGIN")
+        try await withQueue { try self.writeChanges(upserts: upserts, removedIds: removedIds) }
+    }
+
+    /// Queues the write on the serial queue before it returns, so writes
+    /// run in call order.
+    public func startSaveChanges(
+        upserts: [PendingMutation],
+        removedIds: [String],
+        done: @escaping @Sendable (Error?) -> Void
+    ) {
+        queue.async {
             do {
-                for m in upserts {
-                    // An entry JSON cannot hold (a NaN, say) stays in
-                    // memory only: it must not fail the other entries.
-                    guard let payload = try? self.encoder.encode(m),
-                          let s = String(data: payload, encoding: .utf8) else { continue }
-                    try self.execStatement(
-                        // Update in place: the row keeps its rowid, which
-                        // is the queue's order.
-                        "INSERT INTO mutations (id, payload) VALUES (?, ?) "
-                            + "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload"
-                    ) { stmt in
-                        sqlite3_bind_text(stmt, 1, m.id, -1, Self.SQLITE_TRANSIENT)
-                        sqlite3_bind_text(stmt, 2, s, -1, Self.SQLITE_TRANSIENT)
-                    }
-                }
-                for id in removedIds {
-                    try self.execStatement("DELETE FROM mutations WHERE id = ?") { stmt in
-                        sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
-                    }
-                }
-                try self.exec("COMMIT")
+                try self.writeChanges(upserts: upserts, removedIds: removedIds)
+                done(nil)
             } catch {
-                try? self.exec("ROLLBACK")
-                throw error
+                done(error)
             }
+        }
+    }
+
+    /// One transaction: store `upserts` and delete `removedIds`. Runs on
+    /// the serial queue.
+    private func writeChanges(upserts: [PendingMutation], removedIds: [String]) throws {
+        try exec("BEGIN")
+        do {
+            for m in upserts {
+                // An entry JSON cannot hold (a NaN, say) stays in
+                // memory only: it must not fail the other entries.
+                guard let payload = try? encoder.encode(m),
+                      let s = String(data: payload, encoding: .utf8) else { continue }
+                try execStatement(
+                    // Update in place: the row keeps its rowid, which
+                    // is the queue's order.
+                    "INSERT INTO mutations (id, payload) VALUES (?, ?) "
+                        + "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload"
+                ) { stmt in
+                    sqlite3_bind_text(stmt, 1, m.id, -1, Self.SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 2, s, -1, Self.SQLITE_TRANSIENT)
+                }
+            }
+            for id in removedIds {
+                try execStatement("DELETE FROM mutations WHERE id = ?") { stmt in
+                    sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
+                }
+            }
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
         }
     }
 

@@ -1,0 +1,119 @@
+import XCTest
+import PylonClient
+@testable import PylonSync
+
+/// A write is stored as early as possible. On an ordered backend (SQLite),
+/// a change starts its save at once, also while an earlier save runs: a
+/// process that ends during that save still stores the change. Parity with
+/// the TS `queue-save-at-once.test.ts`.
+final class MutationQueueSaveAtOnceTests: XCTestCase {
+
+    /// A backend whose writes wait until the test ends them.
+    final class HeldStore: OrderedMutationQueuePersistence, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _calls: [[String]] = []
+        private var finishers: [@Sendable (Error?) -> Void] = []
+        var calls: [[String]] { lock.lock(); defer { lock.unlock() }; return _calls }
+
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                startSaveChanges(upserts: upserts, removedIds: removedIds) { error in
+                    if let error { c.resume(throwing: error) } else { c.resume() }
+                }
+            }
+        }
+        func startSaveChanges(
+            upserts: [PendingMutation],
+            removedIds: [String],
+            done: @escaping @Sendable (Error?) -> Void
+        ) {
+            lock.lock()
+            _calls.append(upserts.map(\.change.row_id))
+            finishers.append(done)
+            lock.unlock()
+        }
+        /// End the write at `index`.
+        func finish(_ index: Int) {
+            lock.lock()
+            let done = finishers[index]
+            lock.unlock()
+            done(nil)
+        }
+    }
+
+    private func change(_ row: String) -> ClientChange {
+        ClientChange(entity: "A", row_id: row, kind: .delete)
+    }
+
+    private func waitUntil(
+        _ what: String,
+        timeout: TimeInterval = 2,
+        _ condition: () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()) {
+            if Date() > deadline { XCTFail("timed out: \(what)"); return }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    func testAChangeIsSavedWhileAnEarlierSaveRuns() async throws {
+        let store = HeldStore()
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        let first = Task { await queue.add(change("a")) }
+        try await waitUntil("the first save starts") { store.calls.count == 1 }
+        // The first save still runs. The process could end now.
+        let second = Task { await queue.add(change("b")) }
+        try await waitUntil("the second save starts before the first ends") { store.calls.count == 2 }
+        XCTAssertEqual(store.calls, [["a"], ["b"]], "the second save writes only the new entry")
+
+        store.finish(0)
+        _ = await first.value
+        store.finish(1)
+        _ = await second.value
+        let waiting = await queue.dirtyCount
+        XCTAssertEqual(waiting, 0)
+    }
+
+    func testSQLiteKeepsTheNewestStateWhenSavesOverlap() async throws {
+        let path = NSTemporaryDirectory() + "save-at-once-\(UUID().uuidString).sqlite"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let disk = try SQLitePersistence(path: path)
+        let queue = MutationQueue(persistence: disk)
+        await queue.hydrate()
+        async let a = queue.add(change("a"))
+        async let b = queue.add(change("b"))
+        let ids = await [a, b]
+        await queue.markApplied(ids[0])
+        let stored = try await disk.loadAll()
+        XCTAssertEqual(Set(stored.map(\.id)), Set(ids))
+        XCTAssertEqual(stored.first { $0.id == ids[0] }?.status, .applied)
+        XCTAssertEqual(stored.first { $0.id == ids[1] }?.status, .pending)
+    }
+
+    /// A backend whose first delta write fails.
+    actor FailOnceStore: IncrementalMutationQueuePersistence {
+        private(set) var calls = 0
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {
+            calls += 1
+            if calls == 1 { throw URLError(.cannotWriteToFile) }
+        }
+    }
+
+    func testSaveNowRetriesAFailedSaveAtOnce() async throws {
+        let store = FailOnceStore()
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        _ = await queue.add(change("a"))
+        let first = await store.calls
+        XCTAssertEqual(first, 1)
+        // The retry waits 1 s. The app goes to the background now.
+        await queue.saveNow()
+        try await waitUntil("the save runs again before the retry", timeout: 0.5) { await store.calls == 2 }
+    }
+}
