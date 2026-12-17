@@ -4401,6 +4401,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "tenantId".into(),
@@ -4416,6 +4417,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 ..Default::default()
@@ -4475,6 +4477,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = pylon_kernel::AppManifest {
             manifest_version: pylon_kernel::MANIFEST_VERSION,

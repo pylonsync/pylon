@@ -143,6 +143,44 @@ describe("discoverFunctions", () => {
     }
   });
 
+  test("a union of one type and null keeps the type and marks it nullable", async () => {
+    fns({
+      "assign.ts": fn(
+        "mutation",
+        `{
+          assigneeId: { type: "union", variants: [{ type: "id", table: "User" }, { type: "null" }] },
+          dueAt: { type: "union", optional: true, variants: [{ type: "null" }, { type: "datetime" }] },
+          note: { type: "string" }
+        }`,
+      ),
+    });
+    const { actions } = await discoverFunctions();
+    const input = actions[0]!.input!;
+    const assignee = input.find((f) => f.name === "assigneeId")!;
+    expect(assignee).toEqual({ name: "assigneeId", type: "id(User)", optional: false, nullable: true });
+    const due = input.find((f) => f.name === "dueAt")!;
+    expect(due).toEqual({ name: "dueAt", type: "datetime", optional: true, nullable: true });
+    expect(input.find((f) => f.name === "note")!.nullable).toBeUndefined();
+  });
+
+  test("other unions stay json and are not marked nullable", async () => {
+    fns({
+      "pick.ts": fn(
+        "action",
+        `{
+          either: { type: "union", variants: [{ type: "string" }, { type: "int" }, { type: "null" }] },
+          noNull: { type: "union", variants: [{ type: "string" }] },
+          onlyNull: { type: "union", variants: [{ type: "null" }] }
+        }`,
+      ),
+    });
+    const { actions } = await discoverFunctions();
+    for (const field of actions[0]!.input!) {
+      expect(field.type).toBe("json");
+      expect(field.nullable).toBeUndefined();
+    }
+  });
+
   test("carries the declared auth gate", async () => {
     fns({
       "publicFeed.ts": fn("query", "{}", `, auth: "public"`),

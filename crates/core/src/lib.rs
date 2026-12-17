@@ -1616,6 +1616,11 @@ pub struct ManifestField {
     /// blobs. The value is still stored, synced, and returned.
     #[serde(default, rename = "unsearchable", skip_serializing_if = "is_false_ref")]
     pub unsearchable: bool,
+    /// `true` when a function argument accepts `null` as well as a value
+    /// of `type`, from `v.union(T, v.null())`. `type` keeps T. Only
+    /// function inputs (`queries[].input`, `actions[].input`) set it.
+    #[serde(default, rename = "nullable", skip_serializing_if = "is_false_ref")]
+    pub nullable: bool,
 }
 
 fn is_false_ref(b: &bool) -> bool {
@@ -1704,6 +1709,7 @@ impl Default for ManifestField {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 }
@@ -2063,6 +2069,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 

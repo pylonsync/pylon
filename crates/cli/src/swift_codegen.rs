@@ -1,4 +1,4 @@
-use pylon_kernel::AppManifest;
+use pylon_kernel::{AppManifest, ManifestField};
 
 /// Map a manifest field type to a Swift type.
 fn swift_type(field_type: &str) -> &str {
@@ -102,34 +102,9 @@ pub fn generate_client_swift(manifest: &AppManifest) -> String {
         out.push_str("// MARK: - Action inputs\n\n");
     }
     for action in &manifest.actions {
-        if action.input.is_empty() {
-            continue;
+        if !action.input.is_empty() {
+            push_input_struct(&mut out, &capitalize(&action.name), &action.input);
         }
-        out.push_str(&format!(
-            "public struct {}Input: Sendable, Encodable {{\n",
-            capitalize(&action.name)
-        ));
-        for field in &action.input {
-            let ty = swift_type(&field.field_type);
-            let opt = if field.optional { "?" } else { "" };
-            out.push_str(&format!("    public var {}: {}{}\n", field.name, ty, opt));
-        }
-        out.push_str("\n    public init(");
-        let inits: Vec<String> = action
-            .input
-            .iter()
-            .map(|f| {
-                let ty = swift_type(&f.field_type);
-                let opt = if f.optional { "? = nil" } else { "" };
-                format!("{}: {}{}", f.name, ty, opt)
-            })
-            .collect();
-        out.push_str(&inits.join(", "));
-        out.push_str(") {\n");
-        for field in &action.input {
-            out.push_str(&format!("        self.{} = {0}\n", field.name));
-        }
-        out.push_str("    }\n}\n\n");
     }
 
     // ---- Query inputs ------------------------------------------------------
@@ -137,34 +112,9 @@ pub fn generate_client_swift(manifest: &AppManifest) -> String {
         out.push_str("// MARK: - Query inputs\n\n");
     }
     for query in &manifest.queries {
-        if query.input.is_empty() {
-            continue;
+        if !query.input.is_empty() {
+            push_input_struct(&mut out, &capitalize(&query.name), &query.input);
         }
-        out.push_str(&format!(
-            "public struct {}Input: Sendable, Encodable {{\n",
-            capitalize(&query.name)
-        ));
-        for field in &query.input {
-            let ty = swift_type(&field.field_type);
-            let opt = if field.optional { "?" } else { "" };
-            out.push_str(&format!("    public var {}: {}{}\n", field.name, ty, opt));
-        }
-        out.push_str("\n    public init(");
-        let inits: Vec<String> = query
-            .input
-            .iter()
-            .map(|f| {
-                let ty = swift_type(&f.field_type);
-                let opt = if f.optional { "? = nil" } else { "" };
-                format!("{}: {}{}", f.name, ty, opt)
-            })
-            .collect();
-        out.push_str(&inits.join(", "));
-        out.push_str(") {\n");
-        for field in &query.input {
-            out.push_str(&format!("        self.{} = {0}\n", field.name));
-        }
-        out.push_str("    }\n}\n\n");
     }
 
     // ---- Typed PylonClient extension --------------------------------------
@@ -242,6 +192,81 @@ pub fn generate_client_swift(manifest: &AppManifest) -> String {
     out
 }
 
+/// The Swift type of a function input field.
+///
+/// - required: `T`
+/// - optional: `T?`, and `nil` leaves the field out
+/// - nullable: `T?`, and `nil` sends `null`
+/// - optional and nullable: `T??`, where `nil` leaves the field out and
+///   `.some(nil)` sends `null`
+fn input_swift_type(field: &ManifestField) -> String {
+    let ty = swift_type(&field.field_type);
+    match (field.optional, field.nullable) {
+        (false, false) => ty.to_string(),
+        (true, false) | (false, true) => format!("{ty}?"),
+        (true, true) => format!("{ty}??"),
+    }
+}
+
+/// Emit `public struct <name>Input`. A struct with a nullable field gets
+/// an explicit `encode(to:)`: the synthesized one leaves out every `nil`,
+/// so it can not send `null`.
+fn push_input_struct(out: &mut String, name: &str, fields: &[ManifestField]) {
+    out.push_str(&format!(
+        "public struct {name}Input: Sendable, Encodable {{\n"
+    ));
+    for field in fields {
+        let ty = input_swift_type(field);
+        match (field.optional, field.nullable) {
+            (false, true) => out.push_str("    /// `nil` sends `null`.\n"),
+            (true, true) => {
+                out.push_str("    /// `nil` leaves the field out. `.some(nil)` sends `null`.\n")
+            }
+            _ => {}
+        }
+        out.push_str(&format!("    public var {}: {ty}\n", field.name));
+    }
+    out.push_str("\n    public init(");
+    let inits: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            let default = if f.optional { " = nil" } else { "" };
+            format!("{}: {}{default}", f.name, input_swift_type(f))
+        })
+        .collect();
+    out.push_str(&inits.join(", "));
+    out.push_str(") {\n");
+    for field in fields {
+        out.push_str(&format!("        self.{} = {0}\n", field.name));
+    }
+    out.push_str("    }\n");
+
+    if fields.iter().any(|f| f.nullable) {
+        out.push_str("\n    private enum CodingKeys: String, CodingKey {\n");
+        for field in fields {
+            out.push_str(&format!("        case {}\n", field.name));
+        }
+        out.push_str("    }\n");
+        out.push_str("\n    public func encode(to encoder: Encoder) throws {\n");
+        out.push_str("        var container = encoder.container(keyedBy: CodingKeys.self)\n");
+        for field in fields {
+            let name = &field.name;
+            let line = if field.optional && field.nullable {
+                format!(
+                    "if let {name} = {name} {{ try container.encode({name}, forKey: .{name}) }}"
+                )
+            } else if field.optional {
+                format!("try container.encodeIfPresent({name}, forKey: .{name})")
+            } else {
+                format!("try container.encode({name}, forKey: .{name})")
+            };
+            out.push_str(&format!("        {line}\n"));
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str("}\n\n");
+}
+
 fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
@@ -281,6 +306,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }
         }
         AppManifest {
@@ -326,11 +352,18 @@ mod tests {
                 input: vec![f("authorId", "id(User)", false)],
                 ..Default::default()
             }],
-            actions: vec![ManifestAction {
-                name: "createTodo".into(),
-                input: vec![f("title", "string", false), f("done", "bool", true)],
-                ..Default::default()
-            }],
+            actions: vec![
+                ManifestAction {
+                    name: "createTodo".into(),
+                    input: vec![f("title", "string", false), f("done", "bool", true)],
+                    ..Default::default()
+                },
+                ManifestAction {
+                    name: "assignTodo".into(),
+                    input: assign_todo_input(),
+                    ..Default::default()
+                },
+            ],
             auth: Default::default(),
             llm: Default::default(),
             connections: vec![],
@@ -358,6 +391,53 @@ mod tests {
     fn emits_new_entity_payload() {
         let s = generate_client_swift(&manifest());
         assert!(s.contains("public struct NewTodo: Sendable, Encodable"));
+    }
+
+    /// One field of each kind: required, nullable, optional and nullable,
+    /// optional.
+    fn assign_todo_input() -> Vec<ManifestField> {
+        let field = |name: &str, ty: &str, optional: bool, nullable: bool| ManifestField {
+            name: name.into(),
+            field_type: ty.into(),
+            optional,
+            nullable,
+            ..Default::default()
+        };
+        vec![
+            field("todoId", "id(Todo)", false, false),
+            field("assigneeId", "id(User)", false, true),
+            field("dueAt", "datetime", true, true),
+            field("note", "string", true, false),
+        ]
+    }
+
+    /// The Swift test target compiles a copy of this struct and checks what
+    /// it encodes (GeneratedInputEncodingTests.swift). The copy must match
+    /// the generator's output.
+    #[test]
+    fn swift_encode_test_holds_the_generated_nullable_struct() {
+        let s = generate_client_swift(&manifest());
+        let start = s.find("public struct AssignTodoInput").unwrap();
+        let generated = &s[start..];
+        let generated = &generated[..generated.find("\n}\n").unwrap() + 3];
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/swift/Tests/PylonClientTests/GeneratedInputEncodingTests.swift");
+        let test_file = std::fs::read_to_string(&path).unwrap();
+        let begin = "// BEGIN generated by swift_codegen.rs\n";
+        let copy = &test_file[test_file.find(begin).unwrap() + begin.len()..];
+        let copy = &copy[..copy.find("// END generated by swift_codegen.rs").unwrap()];
+        assert_eq!(copy, generated);
+    }
+
+    #[test]
+    fn a_struct_without_nullable_fields_keeps_the_synthesized_encoder() {
+        let s = generate_client_swift(&manifest());
+        let start = s.find("public struct CreateTodoInput").unwrap();
+        let create = &s[start..];
+        let create = &create[..create.find("\n}\n").unwrap()];
+        assert!(!create.contains("encode(to:"));
+        assert!(create.contains("public var done: Bool?"));
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn manifest_with_encrypted_ssn() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
                 ManifestField {
                     name: "ssn".into(),
@@ -64,6 +65,7 @@ fn manifest_with_encrypted_ssn() -> AppManifest {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 },
             ],
             indexes: vec![],

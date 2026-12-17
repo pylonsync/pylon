@@ -8236,6 +8236,7 @@ pub(crate) fn cron_lease_entity() -> pylon_kernel::ManifestEntity {
         unsearchable: false,
     };
     pylon_kernel::ManifestEntity {
+        nullable: false,
         name: "_CronLease".into(),
         fields: vec![
             field("leaseKey", "string", true),
@@ -9098,6 +9099,7 @@ mod hook_enforcing_tests {
                         unsearchable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "tenantId".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -9113,6 +9115,7 @@ mod hook_enforcing_tests {
                         unsearchable: false,
                     },
                 ],
+                        nullable: false,
                 ..Default::default()
             }],
             ..Default::default()
@@ -9610,6 +9613,7 @@ mod auto_broadcast_tests {
                     unsearchable: false,
                 }],
                 ..Default::default()
+                    nullable: false,
             }],
             ..Default::default()
         }
@@ -10072,6 +10076,7 @@ mod user_projection_broadcast_tests {
                         unsearchable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "email".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -10087,6 +10092,7 @@ mod user_projection_broadcast_tests {
                         unsearchable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "passwordHash".into(),
                         field_type: "string".into(),
                         optional: true,
@@ -10102,6 +10108,7 @@ mod user_projection_broadcast_tests {
                         unsearchable: false,
                     },
                 ],
+                        nullable: false,
                 ..Default::default()
             }],
             ..Default::default()
@@ -10359,6 +10366,7 @@ mod sqlite_transact_tx_safety_tests {
                         unsearchable: false,
                     },
                     ManifestField {
+                        nullable: false,
                         name: "displayName".into(),
                         field_type: "string".into(),
                         optional: false,
@@ -10374,6 +10382,7 @@ mod sqlite_transact_tx_safety_tests {
                         unsearchable: false,
                     },
                 ],
+                        nullable: false,
                 indexes: vec![ManifestIndex {
                     name: "user_email".into(),
                     fields: vec!["email".into()],
@@ -10639,6 +10648,7 @@ mod ssr_client_read_fence_tests {
             unsearchable: false,
         }
     }
+            nullable: false,
 
     /// `Note { id, owner, secret(serverOnly) }` with a row-dependent read
     /// policy: you can only read your own notes.
@@ -11110,6 +11120,7 @@ mod mutation_read_boundary_tests {
             unsearchable: false,
         };
         AppManifest {
+            nullable: false,
             manifest_version: 1,
             name: "boundary".into(),
             version: "0.1.0".into(),
@@ -11376,6 +11387,7 @@ mod mutation_read_boundary_tests {
             unsearchable: false,
         });
         m.entities[0].fields[3].max_length = Some(12); // ssn max_length=12
+            nullable: false,
 
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("PYLON_ENCRYPTION_KEY", KEY);
@@ -11596,6 +11608,7 @@ mod resolver_exists_tests {
             unsearchable: false,
         };
         let manifest = AppManifest {
+            nullable: false,
             manifest_version: 1,
             name: "resolver-exists".into(),
             version: "0.1.0".into(),

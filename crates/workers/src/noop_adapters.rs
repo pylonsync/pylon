@@ -480,6 +480,7 @@ mod tests {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
+                    nullable: false,
                 }],
                 ..Default::default()
             }],

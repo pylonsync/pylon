@@ -77,8 +77,8 @@ pub(crate) fn handle(
         let value = input_obj.and_then(|o| o.get(&field.name));
         // The same rule as validateArgs in @pylonsync/functions: an
         // optional field may be omitted, and null is a value only for a
-        // field whose validator accepts it. The manifest maps every such
-        // validator (v.null, v.any, v.json, a union) to "json".
+        // field whose validator accepts it: a "json" field (v.null, v.any,
+        // v.json, a wider union) or a `nullable` one (v.union(T, v.null())).
         if let Some(message) = value.and_then(|v| null_input_error(field, v)) {
             return Some((400, json_error("INVALID_ARGS", &message)));
         }
@@ -123,7 +123,7 @@ fn null_input_error(
     field: &pylon_kernel::ManifestField,
     value: &serde_json::Value,
 ) -> Option<String> {
-    if !value.is_null() || field.field_type == "json" {
+    if !value.is_null() || field.nullable || field.field_type == "json" {
         return None;
     }
     let (expected, source) = match field.field_type.as_str() {
@@ -152,6 +152,26 @@ mod tests {
             json!({ "name": name, "type": field_type, "optional": optional, "unique": false }),
         )
         .unwrap()
+    }
+
+    fn nullable(name: &str, field_type: &str, optional: bool) -> pylon_kernel::ManifestField {
+        serde_json::from_value(json!({
+            "name": name, "type": field_type, "optional": optional, "unique": false,
+            "nullable": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn null_is_a_value_for_a_nullable_typed_field() {
+        assert_eq!(
+            null_input_error(&nullable("assigneeId", "id(User)", false), &json!(null)),
+            None
+        );
+        assert_eq!(
+            null_input_error(&nullable("dueAt", "datetime", true), &json!(null)),
+            None
+        );
     }
 
     #[test]

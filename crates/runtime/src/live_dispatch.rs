@@ -966,6 +966,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         pylon_kernel::AppManifest {
             manifest_version: 1,

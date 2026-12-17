@@ -2975,6 +2975,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         AppManifest {
             required_env: Vec::new(),
@@ -3386,6 +3387,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             });
         assert_ne!(base, schema_fingerprint(&added_field), "new column");
 

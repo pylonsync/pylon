@@ -1323,6 +1323,7 @@ pub fn connection_entity() -> pylon_kernel::ManifestEntity {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     };
     pylon_kernel::ManifestEntity {
         name: "_Connection".into(),

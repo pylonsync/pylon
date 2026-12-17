@@ -652,6 +652,8 @@ export interface InputFieldDefinition {
   name: string;
   type: FieldType;
   optional?: boolean;
+  /** The argument also accepts `null`, from `v.union(T, v.null())`. */
+  nullable?: boolean;
 }
 
 export interface QueryDefinition {
@@ -2161,11 +2163,12 @@ interface RuntimeFnDefinition {
   auth?: string;
 }
 
-/** A `v.*` validator: `{type, optional?, table?, items?}`. */
+/** A `v.*` validator: `{type, optional?, table?, items?, variants?}`. */
 interface RuntimeValidator {
   type: string;
   optional?: boolean;
   table?: string;
+  variants?: RuntimeValidator[];
 }
 
 /**
@@ -2175,7 +2178,8 @@ interface RuntimeValidator {
  * `v.union(...)`, and `v.any()` all land on `json`. The element type in
  * `Validator.items` is information this boundary throws away — widening
  * `FieldType` is the fix, and it would materially improve a generated
- * OpenAPI spec.
+ * OpenAPI spec. `argsToInput` maps `v.union(T, v.null())` to T with
+ * `nullable: true` before it calls this.
  */
 function validatorToFieldType(validator: RuntimeValidator): FieldType {
   switch (validator.type) {
@@ -2204,13 +2208,29 @@ function argsToInput(
   args: Record<string, RuntimeValidator> | undefined
 ): InputFieldDefinition[] {
   if (!args) return [];
-  return Object.entries(args).map(([name, validator]) => ({
-    name,
-    type: validatorToFieldType(validator),
-    // `v.optional(inner)` sets `optional: true` on the spread validator
-    // itself, so this reads correctly without unwrapping.
-    optional: validator.optional === true,
-  }));
+  return Object.entries(args).map(([name, validator]) => {
+    const inner = nullableInner(validator);
+    return {
+      name,
+      type: validatorToFieldType(inner ?? validator),
+      // `v.optional(inner)` sets `optional: true` on the spread validator
+      // itself, so this reads correctly without unwrapping.
+      optional: validator.optional === true,
+      ...(inner ? { nullable: true } : {}),
+    };
+  });
+}
+
+/**
+ * The T in `v.union(T, v.null())`: a union with one or more `v.null()`
+ * variants and exactly one other variant. Any other validator returns
+ * `undefined`.
+ */
+function nullableInner(validator: RuntimeValidator): RuntimeValidator | undefined {
+  if (validator.type !== "union" || !validator.variants) return undefined;
+  const values = validator.variants.filter((variant) => variant.type !== "null");
+  if (values.length !== 1 || values.length === validator.variants.length) return undefined;
+  return values[0];
 }
 
 export interface DiscoveredFunctions {

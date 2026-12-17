@@ -235,6 +235,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             }],
             indexes: vec![],
             relations: vec![],
@@ -276,6 +277,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         m.entities[0].fields.push(pylon_kernel::ManifestField {
             name: "createdAt".into(),
@@ -291,6 +293,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         let p = OwnerStampPlugin::from_manifest(&m);
         assert_eq!(

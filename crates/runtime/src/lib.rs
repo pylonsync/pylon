@@ -7540,6 +7540,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "displayName".into(),
@@ -7555,6 +7556,7 @@ mod tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 indexes: vec![ManifestIndex {
@@ -7605,6 +7607,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "groupKey".into(),
@@ -7620,6 +7623,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         post.indexes = vec![];
@@ -7696,6 +7700,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         ent.fields.push(ManifestField {
             name: "status".into(),
@@ -7711,6 +7716,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
 
         let row = serde_json::json!({ "email": "a@b.com", "displayName": "A" });
@@ -8016,6 +8022,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "displayName".into(),
@@ -8031,6 +8038,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "avatarColor".into(),
@@ -8046,6 +8054,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "createdAt".into(),
@@ -8061,6 +8070,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         // Important: turn off CRDT mode for this test — CRDT mode writes
@@ -8173,6 +8183,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         let rt = Runtime::open(db, manifest).unwrap();
 
@@ -8224,6 +8235,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "isWarmup".into(),
@@ -8239,6 +8251,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "isCompleted".into(),
@@ -8254,6 +8267,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
             ManifestField {
                 name: "reps".into(),
@@ -8269,6 +8283,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             },
         ];
         manifest.entities[0].crdt = false;
@@ -8555,6 +8570,7 @@ mod tests {
                 sync_omit: false,
                 max_length: None,
                 unsearchable: false,
+                nullable: false,
             });
         let rt = Runtime::in_memory(manifest).unwrap();
         let insert = |email: &str, seen: &str| {
@@ -10679,6 +10695,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         });
         manifest.entities[0].crdt = false;
         let rt = Runtime::in_memory(manifest).unwrap();
@@ -10767,6 +10784,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = AppManifest {
             required_env: Vec::new(),
@@ -10885,6 +10903,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let ent = |name: &str, fields: Vec<ManifestField>, relations: Vec<ManifestRelation>| {
             ManifestEntity {
@@ -11425,6 +11444,7 @@ mod rotation_crdt_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         AppManifest {
             manifest_version: 1,
@@ -11586,6 +11606,7 @@ mod search_secret_field_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -11755,10 +11776,12 @@ mod search_secret_field_tests {
                 fields: vec![
                     ManifestField {
                         unsearchable: subject_unsearchable,
+                        nullable: false,
                         ..field("subject", false)
                     },
                     ManifestField {
                         unsearchable: body_unsearchable,
+                        nullable: false,
                         ..field("body", false)
                     },
                 ],
@@ -11906,6 +11929,7 @@ mod write_preprocessing_tests {
             sync_omit: false,
             max_length,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -12020,6 +12044,7 @@ mod exists_matching_tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         };
         let manifest = AppManifest {
             manifest_version: 1,
@@ -12133,6 +12158,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "status".into(),
@@ -12148,6 +12174,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                     ManifestField {
                         name: "seq".into(),
@@ -12163,6 +12190,7 @@ mod exists_matching_tests {
                         sync_omit: false,
                         max_length: None,
                         unsearchable: false,
+                        nullable: false,
                     },
                 ],
                 ..Default::default()

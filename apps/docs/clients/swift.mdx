@@ -339,11 +339,20 @@ Produces:
 
 - `struct Todo: Codable, Identifiable, Equatable, Hashable { ... }` per entity
 - `struct NewTodo: Encodable { ... }` for create payloads (id-less variant)
-- `struct CreateTodoInput: Encodable { ... }` per action input
+- `struct CreateTodoInput: Encodable { ... }` per action and query input
 - A `PylonClient` extension with typed `listTodos`, `createTodo`, `deleteTodo`, etc.
 - `enum PylonEntities { static let Todo = "Todo"; static let all: [String] = [...] }`
 
 Run on every manifest change. Add to your build script.
+
+The validator of an input field sets its Swift type:
+
+| Validator | Swift type | `nil` | To send `null` |
+| --- | --- | --- | --- |
+| `v.string()` | `String` | not allowed | not allowed |
+| `v.optional(v.string())` | `String?` | leaves out the field | not allowed |
+| `v.union(v.string(), v.null())` | `String?` | sends `null` | `nil` |
+| `v.optional(v.union(v.string(), v.null()))` | `String??` | leaves out the field | `.some(nil)` |
 
 ## Persistence
 

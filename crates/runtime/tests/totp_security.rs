@@ -22,6 +22,7 @@ fn user_field(name: &str, ty: &str) -> ManifestField {
         sync_omit: false,
         max_length: None,
         unsearchable: false,
+        nullable: false,
     }
 }
 

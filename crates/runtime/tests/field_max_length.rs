@@ -27,6 +27,7 @@ fn field(name: &str, ty: &str, max_length: Option<u32>) -> ManifestField {
         optional: true,
         max_length,
         unsearchable: false,
+        nullable: false,
         ..Default::default()
     }
 }
