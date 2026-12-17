@@ -18,6 +18,7 @@ import { ChannelHeader } from "@/components/chat/channel-header";
 import { ChatSidebar, type SidebarChannel } from "@/components/chat/chat-sidebar";
 import { ChatSkeleton } from "@/components/chat/chat-skeleton";
 import { Composer } from "@/components/chat/composer";
+import { DeleteMessageDialog } from "@/components/chat/delete-message-dialog";
 import { MessageList } from "@/components/chat/message-list";
 import { RenameDialog } from "@/components/chat/rename-dialog";
 import { TypingIndicator } from "@/components/chat/typing-indicator";
@@ -169,8 +170,19 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
     toast("Name changed", { description: `People now see you as ${name}.` });
   }
 
-  async function remove(id: string) {
-    await reportFailure("The message was not deleted", () => db.delete("Message", id));
+  // The message the delete dialog asks about. It lives here, not in the
+  // row, so it stays when the row leaves the list.
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  // The dialog closes when the message is deleted elsewhere.
+  const deleteOpen = deleteTarget !== null && messageRows.some((m) => m.id === deleteTarget);
+
+  async function confirmDelete() {
+    const id = deleteTarget;
+    if (!id) return;
+    // A server call: it resolves only after the server has deleted the row.
+    await reportFailure("The message was not deleted", () => db.fn("deleteMessage", { messageId: id }));
+    // Another message may be selected by now.
+    setDeleteTarget((current) => (current === id ? null : current));
     toast("Message deleted");
   }
 
@@ -204,7 +216,7 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
           messages={channelMessages}
           members={members}
           selfId={selfId}
-          onDelete={remove}
+          onRequestDelete={setDeleteTarget}
         />
 
         <div className="shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-5">
@@ -236,6 +248,13 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
           onSave={rename}
         />
       ) : null}
+      <DeleteMessageDialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        onConfirm={confirmDelete}
+      />
       <Toaster />
     </SidebarProvider>
   );

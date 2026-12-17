@@ -81,7 +81,8 @@ const memberPolicy = policy({
 // so a client cannot pin its message to the bottom with a future date.
 // `auth.userId != null` rather than `== data.authorId`: field.owner() stamps
 // the owner after the policy check, and rejects any other user's id.
-// Messages can't be edited; the author can delete their own.
+// Messages can't be edited. The author deletes their own through
+// `deleteMessage`, so the client knows when the server has deleted it.
 const messagePolicy = policy({
   name: "message_room",
   entity: "Message",
@@ -89,7 +90,7 @@ const messagePolicy = policy({
   allowInsert:
     "auth.userId != null && data.createdAt == null && exists(Channel where id == data.channelId)",
   allowUpdate: "false",
-  allowDelete: "auth.userId == data.authorId",
+  allowDelete: "false",
 });
 
 // buildManifest assembles the entities, policies, auth, and routes into the

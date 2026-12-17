@@ -1,17 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { memo } from "react";
 import { MoreHorizontal, Trash2 } from "lucide-react";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -30,12 +20,25 @@ export interface MessageRowProps {
   name: string;
   isSelf: boolean;
   animate: boolean;
-  /** Resolves when the delete is done; the confirm dialog stays open until then. */
-  onDelete: (id: string) => Promise<void>;
+  /**
+   * Asks to delete the message. The parent shows the confirm dialog, so the
+   * dialog stays when the row leaves the list. Pass a stable function.
+   */
+  onRequestDelete: (id: string) => void;
 }
 
-/** One message. The author's own sent messages have a menu with Delete. */
-export function MessageRow({ message, head, name, isSelf, animate, onDelete }: MessageRowProps) {
+/**
+ * One message. The author's own sent messages have a menu with Delete.
+ * Memoized: a presence or typing update re-renders the list, not each row.
+ */
+export const MessageRow = memo(function MessageRow({
+  message,
+  head,
+  name,
+  isSelf,
+  animate,
+  onRequestDelete,
+}: MessageRowProps) {
   const pending = !message.createdAt;
   return (
     <div
@@ -87,73 +90,34 @@ export function MessageRow({ message, head, name, isSelf, animate, onDelete }: M
           ) : null}
         </p>
       </div>
-      {isSelf && !pending ? <MessageActions onDelete={() => onDelete(message.id)} /> : null}
+      {isSelf && !pending ? <MessageActions onDelete={() => onRequestDelete(message.id)} /> : null}
     </div>
   );
-}
+});
 
-/**
- * The menu on your own message. Delete asks first, because everyone in the
- * channel stops seeing the message.
- */
-function MessageActions({ onDelete }: { onDelete: () => Promise<void> }) {
-  const [confirming, setConfirming] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-
+/** The menu on your own message. */
+function MessageActions({ onDelete }: { onDelete: () => void }) {
   return (
-    <>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          render={
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label="Message actions"
-              className="message-action absolute top-1 right-2 bg-card shadow-xs"
-            />
-          }
-        >
-          <MoreHorizontal />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-44">
-          <DropdownMenuItem variant="destructive" onSelect={() => setConfirming(true)}>
-            <Trash2 />
-            Delete message
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete this message?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Everyone in the channel stops seeing it. You cannot undo this.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={async () => {
-                setDeleting(true);
-                try {
-                  await onDelete();
-                  setConfirming(false);
-                } catch {
-                  // The dialog stays open. The caller shows the error.
-                } finally {
-                  setDeleting(false);
-                }
-              }}
-            >
-              {deleting ? "Deleting…" : "Delete"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            variant="outline"
+            size="icon-sm"
+            aria-label="Message actions"
+            className="message-action absolute top-1 right-2 bg-card shadow-xs"
+          />
+        }
+      >
+        <MoreHorizontal />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-44">
+        <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+          <Trash2 />
+          Delete message
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 

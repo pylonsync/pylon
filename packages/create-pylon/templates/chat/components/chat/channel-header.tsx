@@ -1,15 +1,17 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
-import { SidebarTrigger } from "@/components/ui/sidebar";
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
+import { cn } from "@/lib/utils";
 import type { ChatMember } from "@/lib/chat";
 import { PersonAvatar } from "./person-avatar";
 
 /**
  * The bar above the messages: the channel name and topic, a notice while the
- * connection is down, and who is online. Below the `md` breakpoint it also
- * has the button that opens the channel list, with a dot when another
- * channel has unread messages.
+ * connection is down, and who is online. Below the `md` breakpoint, and at
+ * any width while the sidebar is collapsed (Cmd+B), it also has the button
+ * that opens the channel list, with a dot when another channel has unread
+ * messages.
  */
 export function ChannelHeader({
   name,
@@ -24,9 +26,10 @@ export function ChannelHeader({
   online: ChatMember[];
   hasUnread: boolean;
 }) {
+  const { state } = useSidebar();
   return (
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/70 bg-background/85 px-2 backdrop-blur-md sm:px-4">
-      <span className="relative md:hidden">
+      <span className={cn("relative", state === "expanded" && "md:hidden")}>
         <SidebarTrigger aria-label="Open channels" className="size-9" />
         {hasUnread ? (
           <span

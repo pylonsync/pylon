@@ -91,11 +91,15 @@ export function ChatSidebar({
                     >
                       <Hash className="opacity-60" />
                       <span>{channel.name}</span>
+                      {/* The badge sits outside the button, so the button names the count. */}
+                      {unread ? <span className="sr-only">, {channel.unread} unread</span> : null}
                     </SidebarMenuButton>
                     {unread ? (
-                      <SidebarMenuBadge className="rounded-full bg-signal text-signal-foreground peer-hover/menu-button:text-signal-foreground">
+                      <SidebarMenuBadge
+                        aria-hidden
+                        className="rounded-full bg-signal text-signal-foreground peer-hover/menu-button:text-signal-foreground"
+                      >
                         {channel.unread > 99 ? "99+" : channel.unread}
-                        <span className="sr-only"> unread</span>
                       </SidebarMenuBadge>
                     ) : null}
                   </SidebarMenuItem>

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { DeleteMessageDialog } from "../components/chat/delete-message-dialog";
 import { MessageRow } from "../components/chat/message-row";
 import { RenameDialog } from "../components/chat/rename-dialog";
 import { TypingIndicator } from "../components/chat/typing-indicator";
@@ -19,13 +20,13 @@ const sent = {
 
 describe("MessageRow", () => {
   test("shows the author and the text on the first row of a group", () => {
-    render(<MessageRow message={sent} head name="Maya Chen" isSelf={false} animate={false} onDelete={async () => {}} />);
+    render(<MessageRow message={sent} head name="Maya Chen" isSelf={false} animate={false} onRequestDelete={() => {}} />);
     expect(screen.getByText("Maya Chen")).toBeDefined();
     expect(screen.getByText("Ship it on Friday")).toBeDefined();
   });
 
   test("has no actions on another person's message", () => {
-    render(<MessageRow message={sent} head name="Maya Chen" isSelf={false} animate={false} onDelete={async () => {}} />);
+    render(<MessageRow message={sent} head name="Maya Chen" isSelf={false} animate={false} onRequestDelete={() => {}} />);
     expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
   });
 
@@ -37,22 +38,53 @@ describe("MessageRow", () => {
         name="You"
         isSelf
         animate={false}
-        onDelete={async () => {}}
+        onRequestDelete={() => {}}
       />,
     );
     expect(screen.getByText("Sending")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
   });
 
-  test("Delete asks first, then reports the message id", async () => {
-    const onDelete = mock(async (_id: string) => {});
-    render(<MessageRow message={sent} head name="You" isSelf animate={false} onDelete={onDelete} />);
+  test("Delete message reports the id; the row has no dialog of its own", async () => {
+    const onRequestDelete = mock((_id: string) => {});
+    render(<MessageRow message={sent} head name="You" isSelf animate={false} onRequestDelete={onRequestDelete} />);
     fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Delete message" }));
-    expect(await screen.findByText("Delete this message?")).toBeDefined();
-    expect(onDelete).not.toHaveBeenCalled();
+    await waitFor(() => expect(onRequestDelete).toHaveBeenCalledWith("m1"));
+    // The parent shows the confirm, so it survives the row leaving the list.
+    expect(screen.queryByText("Delete this message?")).toBeNull();
+  });
+
+  test("is memoized, so a presence update does not re-render each row", () => {
+    expect((MessageRow as unknown as { $$typeof: symbol }).$$typeof).toBe(Symbol.for("react.memo"));
+  });
+});
+
+describe("DeleteMessageDialog", () => {
+  test("waits for the server, then lets the caller close it", async () => {
+    let finish = () => {};
+    const onConfirm = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<DeleteMessageDialog open onOpenChange={() => {}} onConfirm={onConfirm} />);
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(onDelete).toHaveBeenCalledWith("m1"));
+    expect(await screen.findByRole("button", { name: "Deleting…" })).toBeDefined();
+    finish();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeDefined());
+  });
+
+  test("stays open when the server refuses the delete", async () => {
+    const onOpenChange = mock((_open: boolean) => {});
+    render(
+      <DeleteMessageDialog
+        open
+        onOpenChange={onOpenChange}
+        onConfirm={async () => {
+          throw new Error("The message no longer exists.");
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeDefined());
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 });
 

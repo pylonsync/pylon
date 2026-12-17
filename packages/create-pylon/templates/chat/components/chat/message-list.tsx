@@ -14,7 +14,8 @@ interface MessageListProps {
   messages: ChatMessage[];
   members: Map<string, ChatMember>;
   selfId: string;
-  onDelete: (id: string) => Promise<void>;
+  /** Stable: the rows are memoized on it. */
+  onRequestDelete: (id: string) => void;
 }
 
 /** Distance from the bottom, in px, that still counts as "at the bottom". */
@@ -33,7 +34,7 @@ export function MessageList({
   messages,
   members,
   selfId,
-  onDelete,
+  onRequestDelete,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -144,7 +145,7 @@ export function MessageList({
                       name={name}
                       isSelf={isSelf}
                       animate={animateNew && !knownIds.has(m.id)}
-                      onDelete={onDelete}
+                      onRequestDelete={onRequestDelete}
                     />
                   ))}
                 </section>
