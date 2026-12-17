@@ -5,7 +5,10 @@ import { BookingForm } from "../components/booking/booking-form";
 import { BookingList } from "../components/dashboard/booking-list";
 import { BookingTabs } from "../components/dashboard/booking-tabs";
 import { CancelBookingDialog } from "../components/dashboard/cancel-booking-dialog";
-import { isChangeable } from "../lib/bookings-view";
+import { BookingSheet } from "../components/dashboard/booking-sheet";
+import { FaqList } from "../components/faq-list";
+import { renderToString } from "react-dom/server";
+import { groupByDay, isChangeable } from "../lib/bookings-view";
 import { siteConfig } from "../lib/site.config";
 import type { BookingRow } from "../lib/booking";
 import type { Slot } from "../lib/slots";
@@ -91,7 +94,7 @@ describe("BookingList", () => {
       <BookingList
         bookings={rows.slice(0, 2)}
         services={siteConfig.services.items}
-        busyId={null}
+        busyIds={new Set()}
         onOpen={() => {}}
         onConfirm={onConfirm}
         onCancel={() => {}}
@@ -103,13 +106,36 @@ describe("BookingList", () => {
     expect(onConfirm.mock.calls[0][0].id).toBe("b");
   });
 
+  test("disables the row menu's Confirm and Cancel while a request for the booking runs", async () => {
+    const onConfirm = mock((_: BookingRow) => {});
+    const onCancel = mock((_: BookingRow) => {});
+    render(
+      <BookingList
+        bookings={rows.slice(1, 2)}
+        services={siteConfig.services.items}
+        busyIds={new Set(["b"])}
+        onOpen={() => {}}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Actions for Customer b" }));
+    for (const name of ["Confirm", "Cancel booking"]) {
+      const item = await screen.findByRole("menuitem", { name });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(item);
+    }
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
   test("opens a booking from the customer's name", () => {
     const onOpen = mock((_: BookingRow) => {});
     render(
       <BookingList
         bookings={rows.slice(0, 1)}
         services={siteConfig.services.items}
-        busyId={null}
+        busyIds={new Set()}
         onOpen={onOpen}
         onConfirm={() => {}}
         onCancel={() => {}}
@@ -117,6 +143,49 @@ describe("BookingList", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Customer a" }));
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("FaqList", () => {
+  test("puts every answer in the server HTML", () => {
+    const html = renderToString(
+      <FaqList
+        items={[
+          { q: "Do you take walk-ins?", a: "Yes, when a chair is free." },
+          { q: "Can I pay by card?", a: "Yes, every card." },
+        ]}
+      />,
+    );
+    expect(html).toContain("Yes, when a chair is free.");
+    expect(html).toContain("Yes, every card.");
+  });
+});
+
+describe("BookingSheet", () => {
+  test("scrolls on a short screen", () => {
+    render(
+      <BookingSheet
+        booking={booking("s", 9, "pending")}
+        service={siteConfig.services.items[0]}
+        busy={false}
+        onOpenChange={() => {}}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    // The kit's sheet is fixed at the full screen height; the content must scroll.
+    expect(screen.getByRole("dialog").className).toContain("overflow-y-auto");
+  });
+});
+
+describe("groupByDay", () => {
+  test("keeps the same date of two years apart and names the year", () => {
+    const old = { ...booking("x", 10, "confirmed"), startsAt: new Date(2020, 11, 16, 10).toISOString() };
+    const now = { ...booking("y", 10, "confirmed"), startsAt: new Date(2026, 11, 16, 10).toISOString() };
+    const groups = groupByDay([now, old], new Date(2026, 11, 1).getTime());
+    expect(groups.map((g) => g.bookings.map((b) => b.id))).toEqual([["y"], ["x"]]);
+    expect(groups[0].day).toBe("Wednesday, Dec 16");
+    expect(groups[1].day).toBe("Wednesday, Dec 16, 2020");
   });
 });
 
@@ -129,7 +198,7 @@ describe("BookingTabs", () => {
     loadingMore: false,
     onShowMore: () => {},
     services: siteConfig.services.items,
-    busyId: null,
+    busyIds: new Set<string>(),
     onOpen: () => {},
     onConfirm: () => {},
     onCancel: () => {},
@@ -173,6 +242,20 @@ describe("CancelBookingDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel booking" }));
     await waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
     expect(stays).not.toHaveBeenCalled();
+  });
+
+  test("Escape does not close the dialog while the cancel runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<CancelBookingDialog booking={booking("p", 9, "pending")} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel booking" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
   test("a cancelled booking can no longer change", () => {

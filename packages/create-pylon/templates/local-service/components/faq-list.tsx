@@ -3,10 +3,13 @@
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import type { Faq } from "@/lib/site.config";
 
-/** The questions from the site config. One answer opens at a time. */
+/**
+ * The questions from the site config. One answer opens at a time. The closed
+ * answers stay in the server HTML, hidden until a find-in-page match opens them.
+ */
 export function FaqList({ items }: { items: Faq[] }) {
   return (
-    <Accordion className="border-y border-ink">
+    <Accordion hiddenUntilFound className="border-y border-ink">
       {items.map((item) => (
         <AccordionItem key={item.q} value={item.q} className="border-ink not-last:border-b">
           <AccordionTrigger className="py-5 text-base hover:no-underline">{item.q}</AccordionTrigger>

@@ -14,11 +14,14 @@ export function SlotGrid({
   slots,
   selected,
   onSelect,
+  disabled = false,
 }: {
   slots: Slot[];
   /** The `startsAt` of the chosen time, or null. */
   selected: string | null;
   onSelect: (slot: Slot) => void;
+  /** Locks the choice, for example while a booking request runs. */
+  disabled?: boolean;
 }) {
   const visible = slots.filter((slot) => slot.state !== "past");
   const open = visible.filter((slot) => slot.available).length;
@@ -38,6 +41,7 @@ export function SlotGrid({
         aria-label="Time"
         variant="outline"
         value={selected ? [selected] : []}
+        disabled={disabled}
         onValueChange={(next) => {
           const slot = visible.find((s) => s.startsAt === next[0]);
           if (slot) onSelect(slot);

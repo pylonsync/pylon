@@ -10,16 +10,21 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-/** The menu on a booking row. Cancel opens a confirmation, so it is safe here. */
+/**
+ * The menu on a booking row. Cancel opens a confirmation, so it is safe here.
+ * Confirm and Cancel are disabled while a request for the booking runs.
+ */
 export function BookingActions({
   customerName,
   status,
+  busy = false,
   onOpen,
   onConfirm,
   onCancel,
 }: {
   customerName: string;
   status: string;
+  busy?: boolean;
   onOpen: () => void;
   onConfirm: () => void;
   onCancel: () => void;
@@ -37,7 +42,7 @@ export function BookingActions({
           Details
         </DropdownMenuItem>
         {status === "pending" ? (
-          <DropdownMenuItem onSelect={onConfirm}>
+          <DropdownMenuItem disabled={busy} onSelect={onConfirm}>
             <Check />
             Confirm
           </DropdownMenuItem>
@@ -45,7 +50,7 @@ export function BookingActions({
         {status !== "cancelled" ? (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={onCancel}>
+            <DropdownMenuItem variant="destructive" disabled={busy} onSelect={onCancel}>
               <X />
               Cancel booking
             </DropdownMenuItem>

@@ -35,7 +35,7 @@ export function BookingSheet({
 }) {
   return (
     <Sheet open={booking !== null} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full sm:max-w-md">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-md">
         {booking ? (
           <>
             <SheetHeader className="gap-2 pr-12">
@@ -46,7 +46,7 @@ export function BookingSheet({
               </div>
             </SheetHeader>
             <Separator />
-            <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-3 px-4 text-sm">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 px-4 text-sm">
               <Detail label="Service" value={service ? service.name : booking.serviceSlug} />
               <Detail label="Length" value={service ? `${service.durationMin} min` : "—"} />
               <Detail label="Price" value={service ? service.price : "—"} />
@@ -60,7 +60,7 @@ export function BookingSheet({
                 render={<a href={`mailto:${booking.customerEmail}`} />}
               >
                 <Mail />
-                {booking.customerEmail}
+                <span className="truncate">{booking.customerEmail}</span>
               </Button>
               {booking.customerPhone ? (
                 <Button

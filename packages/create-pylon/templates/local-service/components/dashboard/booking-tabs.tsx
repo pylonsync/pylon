@@ -30,7 +30,7 @@ export function BookingTabs({
   loadingMore,
   onShowMore,
   services,
-  busyId,
+  busyIds,
   ...handlers
 }: {
   tab: BookingTab;
@@ -42,7 +42,7 @@ export function BookingTabs({
   loadingMore: boolean;
   onShowMore: () => void;
   services: ServiceItem[];
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
 } & BookingListHandlers) {
   return (
     <Tabs
@@ -78,7 +78,7 @@ export function BookingTabs({
               <BookingList
                 bookings={rows}
                 services={services}
-                busyId={busyId}
+                busyIds={busyIds}
                 lastDayComplete={!hasMore}
                 {...handlers}
               />

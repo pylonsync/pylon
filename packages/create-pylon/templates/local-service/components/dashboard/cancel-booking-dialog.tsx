@@ -30,7 +30,7 @@ export function CancelBookingDialog({
 }) {
   const [pending, setPending] = useState(false);
   return (
-    <AlertDialog open={booking !== null} onOpenChange={onOpenChange}>
+    <AlertDialog open={booking !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Cancel this booking?</AlertDialogTitle>

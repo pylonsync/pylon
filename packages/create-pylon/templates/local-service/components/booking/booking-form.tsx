@@ -13,27 +13,50 @@ export interface BookingDraft {
   phone: string;
 }
 
+export interface BookingFormState {
+  name: string;
+  setName: (name: string) => void;
+  email: string;
+  setEmail: (email: string) => void;
+  phone: string;
+  setPhone: (phone: string) => void;
+  pending: boolean;
+  setPending: (pending: boolean) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+}
+
+/** The fields, the request state and the error of a booking form. */
+export function useBookingFormState(): BookingFormState {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return { name, setName, email, setEmail, phone, setPhone, pending, setPending, error, setError };
+}
+
 /**
  * The visitor's contact details for the chosen time. `onSubmit` returns an
- * error message to show, or null when the booking went through.
+ * error message to show, or null when the booking went through. Pass `state`
+ * to keep the details and the request state when the chosen time changes.
  */
 export function BookingForm({
   serviceName,
   startsAt,
   onChange,
   onSubmit,
+  state,
 }: {
   serviceName: string;
   startsAt: string;
   /** Go back to the grid and pick another time. */
   onChange: () => void;
   onSubmit: (draft: BookingDraft) => Promise<string | null>;
+  state?: BookingFormState;
 }) {
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [phone, setPhone] = useState("");
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const own = useBookingFormState();
+  const { name, setName, email, setEmail, phone, setPhone, pending, setPending, error, setError } = state ?? own;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -55,7 +78,14 @@ export function BookingForm({
         <p className="text-sm font-medium">
           {serviceName} · {labelWhen(startsAt)}
         </p>
-        <Button type="button" variant="link" size="sm" className="h-auto p-0 text-ink" onClick={onChange}>
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          disabled={pending}
+          className="h-auto p-0 text-ink"
+          onClick={onChange}
+        >
           Change
         </Button>
       </div>

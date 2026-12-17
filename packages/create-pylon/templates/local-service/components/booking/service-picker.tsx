@@ -8,16 +8,20 @@ export function ServicePicker({
   services,
   value,
   onChange,
+  disabled = false,
 }: {
   services: ServiceItem[];
   value: string;
   onChange: (slug: string) => void;
+  /** Locks the choice, for example while a booking request runs. */
+  disabled?: boolean;
 }) {
   return (
     <ToggleGroup
       aria-label="Service"
       variant="outline"
       deselectable={false}
+      disabled={disabled}
       value={[value]}
       onValueChange={(next) => {
         if (next[0]) onChange(next[0]);

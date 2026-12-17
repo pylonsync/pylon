@@ -8,7 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ServicePicker } from "@/components/booking/service-picker";
 import { DayPicker } from "@/components/booking/day-picker";
 import { SlotGrid, SlotGridSkeleton } from "@/components/booking/slot-grid";
-import { BookingForm, type BookingDraft } from "@/components/booking/booking-form";
+import { BookingForm, useBookingFormState, type BookingDraft } from "@/components/booking/booking-form";
 import { BookingConfirmation } from "@/components/booking/booking-confirmation";
 import { siteConfig } from "@/lib/site.config";
 import { slotsForDay, weekdayOf, localDateKey, type Slot } from "@/lib/slots";
@@ -89,6 +89,10 @@ function Picker() {
   // The booked slot is kept apart from `selected`, so the confirmation stays
   // after the live update marks that slot as taken.
   const [confirmed, setConfirmed] = useState<{ startsAt: string; serviceName: string } | null>(null);
+  // The form's details and request state stay here, so a new time keeps the
+  // details. The service, day and time are locked while a request runs.
+  const form = useBookingFormState();
+  const locked = form.pending;
 
   const service = services.items.find((s) => s.slug === serviceSlug) ?? services.items[0];
 
@@ -112,13 +116,15 @@ function Picker() {
   // Someone else booked the chosen time while this visitor filled in the
   // form: clear the choice. A slot this visitor booked is in `confirmed`.
   const selectedStillFree = selected && slots.find((s) => s.startsAt === selected.startsAt)?.available;
+  // A running request keeps its time: the visitor's own booking also marks it taken.
   useEffect(() => {
-    if (selected && !selectedStillFree) setSelected(null);
-  }, [selected, selectedStillFree]);
+    if (selected && !selectedStillFree && !locked) setSelected(null);
+  }, [selected, selectedStillFree, locked]);
 
   function reset() {
     setSelected(null);
     setConfirmed(null);
+    form.setError(null);
   }
 
   async function book(draft: BookingDraft): Promise<string | null> {
@@ -154,6 +160,7 @@ function Picker() {
       <ServicePicker
         services={services.items}
         value={serviceSlug}
+        disabled={locked}
         onChange={(slug) => {
           setServiceSlug(slug);
           reset();
@@ -162,6 +169,7 @@ function Picker() {
       <DayPicker
         days={openDays}
         value={day}
+        disabled={locked}
         onChange={(next) => {
           setDay(next);
           reset();
@@ -174,8 +182,10 @@ function Picker() {
         <SlotGrid
           slots={slots}
           selected={selected?.startsAt ?? null}
+          disabled={locked}
           onSelect={(slot) => {
             setConfirmed(null);
+            form.setError(null);
             setSelected(slot);
           }}
         />
@@ -190,11 +200,14 @@ function Picker() {
         />
       ) : selected && service ? (
         <BookingForm
-          key={selected.startsAt}
           serviceName={service.name}
           startsAt={selected.startsAt}
-          onChange={() => setSelected(null)}
+          onChange={() => {
+            form.setError(null);
+            setSelected(null);
+          }}
           onSubmit={book}
+          state={form}
         />
       ) : null}
     </div>

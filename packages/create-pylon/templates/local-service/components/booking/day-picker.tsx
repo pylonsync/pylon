@@ -8,11 +8,14 @@ export function DayPicker({
   days,
   value,
   onChange,
+  disabled = false,
 }: {
   /** Local day keys, "YYYY-MM-DD". */
   days: string[];
   value: string;
   onChange: (day: string) => void;
+  /** Locks the choice, for example while a booking request runs. */
+  disabled?: boolean;
 }) {
   return (
     <div className="-mx-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -20,6 +23,7 @@ export function DayPicker({
         aria-label="Day"
         variant="outline"
         deselectable={false}
+        disabled={disabled}
         value={[value]}
         onValueChange={(next) => {
           if (next[0]) onChange(next[0]);

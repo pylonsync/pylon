@@ -40,7 +40,10 @@ export function DashboardView({ email }: { email: string }) {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [summaryDenied, setSummaryDenied] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // The bookings with a confirm or cancel request in flight, until the list
+  // reloads after it. The ref blocks a second request for the same booking.
+  const busyRef = useRef(new Set<string>());
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   // The booking in the sheet and the one in the cancel dialog. A booking can
   // leave the open tab (a confirmed booking leaves To confirm), so each keeps
   // its own copy, which the loaded rows replace while they contain it.
@@ -109,31 +112,48 @@ export function DashboardView({ email }: { email: string }) {
     setCancelling(patch);
   };
 
-  async function confirmOne(booking: BookingRow) {
-    setBusyId(booking.id);
+  // Runs one request for a booking, then loads the list again. The reload
+  // also runs after a failure: another tab may have changed the booking.
+  async function whileBusy(id: string, request: () => Promise<void>) {
+    if (busyRef.current.has(id)) return;
+    busyRef.current.add(id);
+    setBusyIds(new Set(busyRef.current));
     try {
+      await request();
+    } finally {
+      try {
+        await reload();
+      } finally {
+        busyRef.current.delete(id);
+        setBusyIds(new Set(busyRef.current));
+      }
+    }
+  }
+
+  const confirmOne = (booking: BookingRow) =>
+    whileBusy(booking.id, async () => {
       await reportFailure("The booking was not confirmed", () => callFn("confirmBooking", { bookingId: booking.id }));
       setStatus(booking.id, "confirmed");
       toast.success("Booking confirmed", { description: booking.customerName });
-    } finally {
-      setBusyId(null);
-      // Load again after a failure too: another tab may have cancelled it.
-      await reload();
-    }
-  }
+    });
   const confirm = (booking: BookingRow) => void confirmOne(booking).catch(() => {});
 
-  async function cancelOne(booking: BookingRow) {
-    setBusyId(booking.id);
-    try {
+  const cancelOne = (booking: BookingRow) =>
+    whileBusy(booking.id, async () => {
       await reportFailure("The booking was not cancelled", () => callFn("cancelBooking", { bookingId: booking.id }));
       setStatus(booking.id, "cancelled");
       toast.success("Booking cancelled", { description: "The time is open on the booking page again." });
-    } finally {
-      setBusyId(null);
-      await reload();
-    }
-  }
+    });
+
+  // The sheet and the dialogs show only over a loaded, authorized dashboard.
+  // A reload that fails or is refused replaces the list with a message and
+  // closes them.
+  const ready = summary !== null && !summaryDenied && !list.denied && !summaryError && !list.error;
+  useEffect(() => {
+    if (ready) return;
+    setOpened(null);
+    setCancelling(null);
+  }, [ready]);
 
   async function signOutAndLeave() {
     await signOut();
@@ -185,7 +205,7 @@ export function DashboardView({ email }: { email: string }) {
               loadingMore={list.loadingMore}
               onShowMore={list.showMore}
               services={siteConfig.services.items}
-              busyId={busyId}
+              busyIds={busyIds}
               onOpen={setOpened}
               onConfirm={confirm}
               onCancel={setCancelling}
@@ -196,9 +216,9 @@ export function DashboardView({ email }: { email: string }) {
       </main>
 
       <BookingSheet
-        booking={open}
+        booking={ready ? open : null}
         service={siteConfig.services.items.find((s) => s.slug === open?.serviceSlug)}
-        busy={busyId === open?.id}
+        busy={open ? busyIds.has(open.id) : false}
         onOpenChange={(next) => {
           if (!next) setOpened(null);
         }}
@@ -206,7 +226,7 @@ export function DashboardView({ email }: { email: string }) {
         onCancel={setCancelling}
       />
       <CancelBookingDialog
-        booking={cancelTarget && isChangeable(cancelTarget) ? cancelTarget : null}
+        booking={ready && cancelTarget && isChangeable(cancelTarget) ? cancelTarget : null}
         onOpenChange={(next) => {
           if (!next) setCancelling(null);
         }}

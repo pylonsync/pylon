@@ -20,14 +20,14 @@ export interface BookingListHandlers {
 export function BookingList({
   bookings,
   services,
-  busyId,
+  busyIds,
   lastDayComplete = true,
   ...handlers
 }: {
   bookings: BookingRow[];
   services: ServiceItem[];
-  /** The booking with an action in flight. */
-  busyId: string | null;
+  /** The bookings with an action in flight. */
+  busyIds: ReadonlySet<string>;
   /** False when more bookings of the last day are on the next page. Its count is then left out. */
   lastDayComplete?: boolean;
 } & BookingListHandlers) {
@@ -35,7 +35,7 @@ export function BookingList({
   return (
     <div className="flex flex-col gap-8">
       {groups.map((group, index) => (
-        <section key={group.day} aria-label={group.day} className="flex flex-col">
+        <section key={group.key} aria-label={group.day} className="flex flex-col">
           <div className="flex items-baseline justify-between border-b border-ink pb-2">
             <h2 className="font-display text-[2rem] leading-none">{group.day}</h2>
             {lastDayComplete || index < groups.length - 1 ? (
@@ -50,7 +50,7 @@ export function BookingList({
                 key={booking.id}
                 booking={booking}
                 service={services.find((s) => s.slug === booking.serviceSlug)}
-                busy={busyId === booking.id}
+                busy={busyIds.has(booking.id)}
                 {...handlers}
               />
             ))}
@@ -105,6 +105,7 @@ function BookingListRow({
         <BookingActions
           customerName={booking.customerName}
           status={booking.status}
+          busy={busy}
           onOpen={() => onOpen(booking)}
           onConfirm={() => onConfirm(booking)}
           onCancel={() => onCancel(booking)}
