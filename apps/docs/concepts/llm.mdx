@@ -126,13 +126,19 @@ llm({
 | ----------- | ------- |
 | `protocol`  | `openai` (Chat Completions) or `anthropic` (Messages). |
 | `baseUrl`   | URL prefix that includes the API version. Pylon appends `/chat/completions` or `/messages`. HTTPS is required, except for `localhost`. |
-| `apiKeyEnv` | Name of the env var that holds the key. The key stays out of code. |
+| `apiKeyEnv` | Name of the env var that holds the key. The key stays out of code. It cannot start with `PYLON_` or `STACK0_`, or be `DATABASE_URL`. |
 | `models`    | Exact model names this provider serves. A model can be listed by one provider only. |
 
 The runtime checks these declarations at boot and refuses to start with
 `INVALID_LLM_CONFIG` when one is wrong. A provider whose key env var is
 unset does not stop the server: it logs a warning, and calls to its
 models fail with `LLM_NOT_CONFIGURED`, naming the env var.
+
+The host reads the key and sends it to `baseUrl`. So that a manifest cannot
+send Pylon's or Stack0's own credentials to a provider, `apiKeyEnv` cannot
+name a variable that starts with `PYLON_` or `STACK0_`, or `DATABASE_URL`.
+An operator can also set `PYLON_LLM_KEY_ENVS` to a comma-separated list of
+names: then a provider can read only a variable in that list.
 
 ### Env reference
 
@@ -143,7 +149,8 @@ models fail with `LLM_NOT_CONFIGURED`, naming the env var.
 | `OPENAI_API_KEY`             | Used when provider is openai.                             |
 | `PYLON_LLM_BASE_URL`         | Host for the env provider (Together, Groq, local proxy). Pylon appends `/v1/messages` or `/v1/chat/completions`. To set the full path, declare the provider in `llm({ providers })`. |
 | `PYLON_LLM_MAX_TOKENS_CAP`   | Cap applied to `max_tokens` on every request.             |
-| `PYLON_LLM_TIMEOUT_SECS`     | Seconds one model call can take. Default 120.             |
+| `PYLON_LLM_TIMEOUT_SECS`     | Seconds one model call can take. Default 120, at most 86400. |
+| `PYLON_LLM_KEY_ENVS`         | Comma-separated env var names that `llm({ providers })` may read keys from. Unset: any name not reserved. |
 | `PYLON_AI_MODELS_ALLOWED`    | Comma-separated allowlist for caller-supplied `model`. Merged with manifest `llm({ allowedModels })`. |
 | `PYLON_AI_RATE_LIMIT_MAX`    | Per-user requests in window. Default 30.                  |
 | `PYLON_AI_RATE_LIMIT_WINDOW` | Window in seconds. Default 3600 (1h).                     |

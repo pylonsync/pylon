@@ -2606,7 +2606,11 @@ export type LlmProviderConfig = {
    * `/messages` (anthropic). HTTPS is required, except for localhost.
    */
   baseUrl: string;
-  /** Name of the env var that holds the API key. The key stays out of code. */
+  /**
+   * Name of the env var that holds the API key. The key stays out of code.
+   * Names that start with `PYLON_` or `STACK0_`, and `DATABASE_URL`, are
+   * refused. With `PYLON_LLM_KEY_ENVS` set, the name must be in that list.
+   */
   apiKeyEnv: string;
   /** Exact model names this provider serves. */
   models: string[];

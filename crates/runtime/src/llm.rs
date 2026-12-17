@@ -31,19 +31,36 @@ use std::time::Duration;
 /// reading the whole reply.
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
 
+/// The longest time one model call may take: one day. A larger value
+/// cannot form a request deadline (ureq adds it to the current instant),
+/// so every call would fail before it connects.
+const MAX_CALL_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// The time one model call may take. `PYLON_LLM_TIMEOUT_SECS` raises or
 /// lowers it, so a function with a long `timeout` can wait for a long
-/// reply. Unset, zero or unparsable values keep the default.
+/// reply. Unset, zero or unparsable values keep the default. Values above
+/// [`MAX_CALL_TIMEOUT_SECS`] use that maximum.
 fn call_timeout() -> Duration {
-    Duration::from_secs(parse_call_timeout(
-        std::env::var("PYLON_LLM_TIMEOUT_SECS").ok().as_deref(),
-    ))
+    let raw = std::env::var("PYLON_LLM_TIMEOUT_SECS").ok();
+    let secs = parse_call_timeout(raw.as_deref());
+    if secs == MAX_CALL_TIMEOUT_SECS
+        && raw
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > MAX_CALL_TIMEOUT_SECS)
+    {
+        tracing::warn!(
+            "[llm] PYLON_LLM_TIMEOUT_SECS is above {MAX_CALL_TIMEOUT_SECS}; using {MAX_CALL_TIMEOUT_SECS}"
+        );
+    }
+    Duration::from_secs(secs)
 }
 
 fn parse_call_timeout(value: Option<&str>) -> u64 {
     value
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
+        .map(|n| n.min(MAX_CALL_TIMEOUT_SECS))
         .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS)
 }
 
@@ -510,16 +527,17 @@ impl Endpoint {
                 "OPENAI_API_KEY",
             ),
         };
+        let url = match base_url {
+            Some(base) => join_url(base, path),
+            None => canonical.into(),
+        };
         Self {
             name: "default".into(),
             protocol,
-            url: match base_url {
-                Some(base) => format!("{}{path}", base.trim_end_matches('/')),
-                None => canonical.into(),
-            },
+            legacy_token_param: !is_canonical_openai(&url),
+            url,
             api_key: Some(api_key),
             key_env: key_env.into(),
-            legacy_token_param: base_url.is_some(),
         }
     }
 
@@ -534,18 +552,84 @@ impl Endpoint {
             LlmProvider::Anthropic => "/messages",
             LlmProvider::Openai => "/chat/completions",
         };
-        let url = format!("{}{path}", p.base_url.trim_end_matches('/'));
+        let url = join_url(&p.base_url, path);
+        // `check_config` refuses a key env the operator has not approved,
+        // so the server does not start with one. Checking again here keeps
+        // the value unread if a caller skips that check.
+        let approved = check_key_env(
+            &p.api_key_env,
+            std::env::var("PYLON_LLM_KEY_ENVS").ok().as_deref(),
+        )
+        .is_ok();
         Self {
             name: p.name.clone(),
             protocol,
-            legacy_token_param: !url.starts_with("https://api.openai.com/"),
+            legacy_token_param: !is_canonical_openai(&url),
             url,
-            api_key: std::env::var(&p.api_key_env)
-                .ok()
+            api_key: approved
+                .then(|| std::env::var(&p.api_key_env).ok())
+                .flatten()
                 .filter(|k| !k.trim().is_empty()),
             key_env: p.api_key_env.clone(),
         }
     }
+}
+
+/// Appends a protocol path (`/messages`, `/v1/chat/completions`) to a
+/// base URL. It joins the parsed URL, so spaces that the URL parser trims
+/// from the end of a setting do not end up inside the path.
+fn join_url(base: &str, path: &str) -> String {
+    match url::Url::parse(base.trim()) {
+        Ok(mut url) => {
+            let joined = format!("{}{path}", url.path().trim_end_matches('/'));
+            url.set_path(&joined);
+            url.to_string()
+        }
+        Err(_) => format!("{}{path}", base.trim().trim_end_matches('/')),
+    }
+}
+
+/// Whether `url` is OpenAI's own API. Its Chat Completions endpoint takes
+/// `max_completion_tokens` and refuses `max_tokens` for o-series models.
+/// Compared on the parsed origin, so `https://api.openai.com:443/v1` counts.
+fn is_canonical_openai(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("api.openai.com")
+            && u.port_or_known_default() == Some(443)
+    })
+}
+
+/// Env var names a named provider may not read its key from. They hold
+/// Pylon's and Stack0's own credentials and settings (`PYLON_SECRET`,
+/// `PYLON_SERVICES_TOKEN`, `STACK0_API_KEY`, ...) and the database URL,
+/// which are not LLM keys. A manifest that named one could send it to any
+/// provider URL.
+const RESERVED_KEY_ENV_PREFIXES: &[&str] = &["PYLON_", "STACK0_"];
+const RESERVED_KEY_ENVS: &[&str] = &["DATABASE_URL"];
+
+/// Checks the env var that a named provider reads its API key from.
+/// The name must not be reserved (see [`RESERVED_KEY_ENV_PREFIXES`]).
+/// When the operator sets `PYLON_LLM_KEY_ENVS` (comma-separated names),
+/// the name must also be in that list.
+fn check_key_env(name: &str, approved: Option<&str>) -> Result<(), String> {
+    if RESERVED_KEY_ENVS.contains(&name)
+        || RESERVED_KEY_ENV_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        return Err(format!(
+            "apiKeyEnv \"{name}\" is reserved for Pylon and Stack0 settings; use a dedicated key such as GEMINI_API_KEY"
+        ));
+    }
+    if let Some(list) = approved.filter(|l| !l.trim().is_empty()) {
+        if !list.split(',').any(|n| n.trim() == name) {
+            return Err(format!(
+                "apiKeyEnv \"{name}\" is not in PYLON_LLM_KEY_ENVS; the operator lists the env vars that providers may read"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks the LLM settings that must be right for the server to start:
@@ -553,12 +637,17 @@ impl Endpoint {
 /// `llm({ providers })`. A missing API key is not an error here; calls
 /// that need it fail with `LLM_NOT_CONFIGURED`.
 pub fn check_config(cfg: &pylon_kernel::ManifestLlmConfig) -> Result<(), String> {
-    check_config_with(cfg, std::env::var("PYLON_LLM_PROVIDER").ok().as_deref())
+    check_config_with(
+        cfg,
+        std::env::var("PYLON_LLM_PROVIDER").ok().as_deref(),
+        std::env::var("PYLON_LLM_KEY_ENVS").ok().as_deref(),
+    )
 }
 
 fn check_config_with(
     cfg: &pylon_kernel::ManifestLlmConfig,
     env_provider: Option<&str>,
+    approved_key_envs: Option<&str>,
 ) -> Result<(), String> {
     let mut problems: Vec<String> = Vec::new();
     if let Some(v) = env_provider {
@@ -599,6 +688,8 @@ fn check_config_with(
                 "llm provider \"{name}\": apiKeyEnv must be an env var name such as GEMINI_API_KEY (got \"{}\")",
                 p.api_key_env
             ));
+        } else if let Err(why) = check_key_env(&p.api_key_env, approved_key_envs) {
+            problems.push(format!("llm provider \"{name}\": {why}"));
         }
         if p.models.is_empty() {
             problems.push(format!("llm provider \"{name}\": list at least one model"));
@@ -1262,6 +1353,9 @@ impl LlmClient {
                 if let Some(delta) = c.get("delta") {
                     if let Some(t) = delta.get("content").and_then(|v| v.as_str()) {
                         for event in split.push(t) {
+                            if cancel.load(Ordering::SeqCst) {
+                                return Err(cancelled_error());
+                            }
                             on_event(event);
                         }
                     }
@@ -1320,8 +1414,15 @@ impl LlmClient {
             }
         }
 
+        // The callback can cancel while it handles the last delta.
         for event in split.finish() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(cancelled_error());
+            }
             on_event(event);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
         }
         let mut content = split.into_blocks();
         for (id, name, raw_args, extra_content) in tool_calls {
@@ -1784,16 +1885,28 @@ fn parse_openai_completion(
 
 /// Splits Gemini's reply content into its reasoning summary and its text.
 /// With `include_thoughts`, Gemini puts the summary first, inside
-/// `<thought>` and `</thought>`. A stream can cut a tag between two
-/// chunks, so a possible start of a tag waits for the next chunk.
-/// Without `thoughts`, all content is text.
+/// `<thought>` and `</thought>`. Only a summary at the start counts:
+/// after it closes, or when the content starts with anything else, all
+/// content is text, so a literal `<thought>` in the answer stays in the
+/// answer. A stream can cut a tag between two chunks, so while the
+/// summary is being found or read, a possible start of a tag waits for
+/// the next chunk. Without `thoughts`, all content is text.
 struct ThoughtSplitter {
-    thoughts: bool,
-    in_thought: bool,
+    phase: ThoughtPhase,
     /// Content held back because it may be the start of a tag.
     pending: String,
     thinking: String,
     text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThoughtPhase {
+    /// Nothing decided yet: the content may open with a summary.
+    Start,
+    /// Inside the leading summary.
+    Thought,
+    /// Everything from here is answer text.
+    Answer,
 }
 
 const THOUGHT_OPEN: &str = "<thought>";
@@ -1802,8 +1915,11 @@ const THOUGHT_CLOSE: &str = "</thought>";
 impl ThoughtSplitter {
     fn new(thoughts: bool) -> Self {
         Self {
-            thoughts,
-            in_thought: false,
+            phase: if thoughts {
+                ThoughtPhase::Start
+            } else {
+                ThoughtPhase::Answer
+            },
             pending: String::new(),
             thinking: String::new(),
             text: String::new(),
@@ -1814,57 +1930,69 @@ impl ThoughtSplitter {
     /// certain.
     fn push(&mut self, chunk: &str) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        if !self.thoughts {
+        if self.phase == ThoughtPhase::Answer {
             self.emit_text(chunk, &mut events);
             return events;
         }
         self.pending.push_str(chunk);
-        loop {
-            let tag = if self.in_thought {
-                THOUGHT_CLOSE
+        if self.phase == ThoughtPhase::Start {
+            let lead = self.pending.trim_start();
+            if let Some(rest) = lead.strip_prefix(THOUGHT_OPEN) {
+                self.pending = rest.to_string();
+                self.phase = ThoughtPhase::Thought;
+            } else if THOUGHT_OPEN.starts_with(lead) {
+                // Whitespace or the start of the tag: wait for more.
+                return events;
             } else {
-                THOUGHT_OPEN
-            };
-            if let Some(at) = self.pending.find(tag) {
-                let before: String = self.pending[..at].to_string();
-                self.pending.drain(..at + tag.len());
-                self.emit(&before, &mut events);
-                self.in_thought = !self.in_thought;
-                continue;
+                self.phase = ThoughtPhase::Answer;
+                let all = std::mem::take(&mut self.pending);
+                self.emit_text(&all, &mut events);
+                return events;
             }
-            // Keep the longest end of `pending` that starts the tag.
-            let keep = (1..tag.len())
-                .rev()
-                .find(|&n| self.pending.ends_with(&tag[..n]))
-                .unwrap_or(0);
-            let cut = self.pending.len() - keep;
-            let sure: String = self.pending[..cut].to_string();
-            self.pending.drain(..cut);
-            self.emit(&sure, &mut events);
+        }
+        // Inside the summary.
+        if let Some(at) = self.pending.find(THOUGHT_CLOSE) {
+            let summary = self.pending[..at].to_string();
+            let answer = self.pending[at + THOUGHT_CLOSE.len()..].to_string();
+            self.pending.clear();
+            self.emit_thinking(&summary, &mut events);
+            self.phase = ThoughtPhase::Answer;
+            self.emit_text(&answer, &mut events);
             return events;
         }
-    }
-
-    /// Ends the content: what was held back is content, not a tag.
-    fn finish(&mut self) -> Vec<StreamEvent> {
-        let mut events = Vec::new();
-        let rest = std::mem::take(&mut self.pending);
-        self.emit(&rest, &mut events);
+        // Keep the longest end of `pending` that starts the closing tag.
+        let keep = (1..THOUGHT_CLOSE.len())
+            .rev()
+            .find(|&n| self.pending.ends_with(&THOUGHT_CLOSE[..n]))
+            .unwrap_or(0);
+        let cut = self.pending.len() - keep;
+        let sure = self.pending[..cut].to_string();
+        self.pending.drain(..cut);
+        self.emit_thinking(&sure, &mut events);
         events
     }
 
-    fn emit(&mut self, part: &str, events: &mut Vec<StreamEvent>) {
+    /// Ends the content: what was held back is content, not a tag. A
+    /// summary that never closed stays a summary.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        let rest = std::mem::take(&mut self.pending);
+        match self.phase {
+            ThoughtPhase::Thought => self.emit_thinking(&rest, &mut events),
+            _ => self.emit_text(&rest, &mut events),
+        }
+        self.phase = ThoughtPhase::Answer;
+        events
+    }
+
+    fn emit_thinking(&mut self, part: &str, events: &mut Vec<StreamEvent>) {
         if part.is_empty() {
             return;
         }
-        if self.in_thought {
-            self.thinking.push_str(part);
-            events.push(StreamEvent::ThinkingDelta {
-                thinking: part.to_string(),
-            });
-        } else {
-            self.emit_text(part, events);
-        }
+        self.thinking.push_str(part);
+        events.push(StreamEvent::ThinkingDelta {
+            thinking: part.to_string(),
+        });
     }
 
     fn emit_text(&mut self, part: &str, events: &mut Vec<StreamEvent>) {
@@ -2286,6 +2414,11 @@ mod tests {
         assert_eq!(super::parse_call_timeout(Some(" 45 ")), 45);
         assert_eq!(super::parse_call_timeout(Some("0")), 120);
         assert_eq!(super::parse_call_timeout(Some("five")), 120);
+        assert_eq!(
+            super::parse_call_timeout(Some("18446744073709551615")),
+            super::MAX_CALL_TIMEOUT_SECS
+        );
+        assert_eq!(super::parse_call_timeout(Some("86400")), 86_400);
     }
 
     use super::*;
@@ -2409,6 +2542,35 @@ mod tests {
         let (events, blocks) = split_all(true, &["a <th", "ing> b <"]);
         assert_eq!(joined(&events), (String::new(), "a <thing> b <".into()));
         assert!(matches!(&blocks[0], ContentBlock::Text { text, .. } if text == "a <thing> b <"));
+    }
+
+    #[test]
+    fn only_a_leading_summary_is_a_summary() {
+        // A literal tag in the answer stays in the answer.
+        let (events, blocks) = split_all(
+            true,
+            &["<thought>plan</thought>Example: <thought>literal</thought> end"],
+        );
+        assert_eq!(
+            joined(&events),
+            (
+                "plan".into(),
+                "Example: <thought>literal</thought> end".into()
+            )
+        );
+        assert_eq!(blocks.len(), 2);
+        // Content that does not open with the tag is all answer.
+        let (events, _) = split_all(true, &["Use <tho", "ught>x</thought> here"]);
+        assert_eq!(
+            joined(&events),
+            (String::new(), "Use <thought>x</thought> here".into())
+        );
+        // Leading whitespace before the summary is dropped.
+        let (events, _) = split_all(true, &["\n <thou", "ght>p</tho", "ught>a"]);
+        assert_eq!(joined(&events), ("p".into(), "a".into()));
+        // A summary cut off by the end of the stream stays a summary.
+        let (events, _) = split_all(true, &["<thought>half</tho"]);
+        assert_eq!(joined(&events), ("half</tho".into(), String::new()));
     }
 
     #[test]
@@ -3744,7 +3906,7 @@ mod tests {
     #[test]
     fn named_provider_receives_its_models_at_its_own_url_and_key() {
         let (base, seen) = fake_openai_server();
-        let key_env = "PYLON_TEST_LLM_NAMED_ROUTE_KEY";
+        let key_env = "LLMTEST_NAMED_ROUTE_KEY";
         std::env::set_var(key_env, "named-secret");
         let gemini = provider(
             "gemini",
@@ -3768,7 +3930,7 @@ mod tests {
 
     #[test]
     fn unlisted_models_go_to_the_env_provider() {
-        let key_env = "PYLON_TEST_LLM_UNLISTED_KEY";
+        let key_env = "LLMTEST_UNLISTED_KEY";
         std::env::set_var(key_env, "k");
         let named = provider(
             "gemini",
@@ -3790,14 +3952,14 @@ mod tests {
         let named = provider(
             "gemini",
             "https://example.com/v1",
-            "PYLON_TEST_LLM_KEY_THAT_IS_NEVER_SET",
+            "LLMTEST_KEY_THAT_IS_NEVER_SET",
             &["gemini-4-neon"],
         );
         let client = client_with(None, &[named]);
 
         let err = client.complete(hi("gemini-4-neon")).unwrap_err();
         assert_eq!(err.code, "LLM_NOT_CONFIGURED");
-        assert!(err.message.contains("PYLON_TEST_LLM_KEY_THAT_IS_NEVER_SET"));
+        assert!(err.message.contains("LLMTEST_KEY_THAT_IS_NEVER_SET"));
 
         let err = client.complete(hi("claude-opus-5-5")).unwrap_err();
         assert_eq!(err.code, "LLM_NOT_CONFIGURED");
@@ -3844,6 +4006,176 @@ mod tests {
     }
 
     #[test]
+    fn named_providers_read_only_approved_key_envs() {
+        let reserved = [
+            "PYLON_SECRET",
+            "PYLON_SERVICES_TOKEN",
+            "STACK0_API_KEY",
+            "DATABASE_URL",
+        ];
+        for name in reserved {
+            let err = check_config_with(
+                &config(vec![provider("a", "https://x.dev/v1", name, &["m"])]),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+        }
+        let gemini = || {
+            config(vec![provider(
+                "a",
+                "https://x.dev/v1",
+                "GEMINI_API_KEY",
+                &["m"],
+            )])
+        };
+        // No operator list: any name that is not reserved.
+        assert_eq!(check_config_with(&gemini(), None, None), Ok(()));
+        assert_eq!(check_config_with(&gemini(), None, Some(" ")), Ok(()));
+        // An operator list: only the names in it.
+        assert_eq!(
+            check_config_with(&gemini(), None, Some("OPENROUTER_KEY, GEMINI_API_KEY")),
+            Ok(())
+        );
+        let err = check_config_with(&gemini(), None, Some("OPENROUTER_KEY")).unwrap_err();
+        assert!(err.contains("PYLON_LLM_KEY_ENVS"), "{err}");
+        // A reserved name stays refused when the operator lists it.
+        assert!(check_key_env("PYLON_SECRET", Some("PYLON_SECRET")).is_err());
+
+        // The endpoint never reads a reserved env var, even when the
+        // config check is skipped.
+        std::env::set_var("PYLON_TEST_LLM_RESERVED_KEY", "host-secret");
+        let e = Endpoint::from_manifest(&provider(
+            "a",
+            "https://x.dev/v1",
+            "PYLON_TEST_LLM_RESERVED_KEY",
+            &["m"],
+        ));
+        assert!(e.api_key.is_none());
+    }
+
+    #[test]
+    fn endpoints_join_the_parsed_url() {
+        // The URL parser trims the trailing space; the path must not keep it.
+        let e = Endpoint::from_manifest(&provider("a", "https://x.dev/v1 ", "K", &["m"]));
+        assert_eq!(e.url, "https://x.dev/v1/chat/completions");
+        let e = Endpoint::from_env_parts(
+            LlmProvider::Anthropic,
+            "k".into(),
+            Some("https://proxy.dev/ "),
+        );
+        assert_eq!(e.url, "https://proxy.dev/v1/messages");
+    }
+
+    #[test]
+    fn openai_token_parameter_follows_the_origin() {
+        for base in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com:443/v1",
+            "https://API.OPENAI.COM/v1",
+        ] {
+            let e = Endpoint::from_manifest(&provider("a", base, "K", &["m"]));
+            assert!(!e.legacy_token_param, "{base} is OpenAI's own API");
+        }
+        for base in [
+            "https://api.openai.com:8443/v1",
+            "https://api.openai.com.example.dev/v1",
+            "http://localhost:11434/v1",
+        ] {
+            let e = Endpoint::from_manifest(&provider("a", base, "K", &["m"]));
+            assert!(e.legacy_token_param, "{base} is not OpenAI's own API");
+        }
+        let e = Endpoint::from_env_parts(
+            LlmProvider::Openai,
+            "k".into(),
+            Some("https://api.openai.com:443"),
+        );
+        assert!(!e.legacy_token_param);
+    }
+
+    #[test]
+    fn a_cancel_during_the_last_delta_stops_the_stream() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&got[..i]).to_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                if got.len() >= i + 4 + length {
+                    break;
+                }
+            }
+            // One chunk whose summary ends in a cut tag, then the end of
+            // the stream with no blank line and no [DONE]: the held-back
+            // part arrives only from the splitter's finish.
+            let chunk = serde_json::json!({
+                "model": "m",
+                "choices": [{"delta": {"content": "<thought>abc</th"}}]
+            });
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {chunk}\n"
+            );
+            sock.write_all(response.as_bytes()).unwrap();
+        });
+        // Only Gemini sends a summary, and the endpoint is recognised by
+        // its host: send Gemini's host name to the fake server.
+        let addr: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        std::env::set_var("LLMTEST_STREAM_KEY", "k");
+        let gemini = provider(
+            "t",
+            &format!("http://{GEMINI_HOST}:{}/v1beta/openai", addr.port()),
+            "LLMTEST_STREAM_KEY",
+            &["m"],
+        );
+        let client = LlmClient {
+            inner: Arc::new(LlmClientInner {
+                default: None,
+                named: vec![(Endpoint::from_manifest(&gemini), gemini.models.clone())],
+                configured_model: None,
+                agent: ureq::AgentBuilder::new()
+                    .resolver(move |_: &str| Ok(vec![addr]))
+                    .build(),
+                manifest_allowed: vec![],
+                max_tokens_cap: None,
+            }),
+        };
+        let mut req = hi("m");
+        req.thoughts = Some(true);
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let err = client
+            .stream_cancellable(
+                req,
+                &mut |event| {
+                    seen.push(format!("{event:?}"));
+                    cancel.store(true, Ordering::SeqCst);
+                },
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "LLM_CANCELLED");
+        assert_eq!(
+            seen.len(),
+            1,
+            "nothing is delivered after the cancel: {seen:?}"
+        );
+    }
+
+    #[test]
     fn check_config_accepts_a_valid_declaration() {
         let cfg = config(vec![
             provider(
@@ -3865,9 +4197,9 @@ mod tests {
                 &["qwen"],
             ),
         ]);
-        assert_eq!(check_config_with(&cfg, Some("anthropic")), Ok(()));
-        assert_eq!(check_config_with(&cfg, None), Ok(()));
-        assert_eq!(check_config_with(&config(vec![]), Some("")), Ok(()));
+        assert_eq!(check_config_with(&cfg, Some("anthropic"), None), Ok(()));
+        assert_eq!(check_config_with(&cfg, None, None), Ok(()));
+        assert_eq!(check_config_with(&config(vec![]), Some(""), None), Ok(()));
     }
 
     #[test]
@@ -3922,14 +4254,14 @@ mod tests {
             ),
         ];
         for (providers, expected) in cases {
-            let err = check_config_with(&config(providers.clone()), None)
+            let err = check_config_with(&config(providers.clone()), None, None)
                 .expect_err(&format!("{providers:?} should be rejected"));
             assert!(
                 err.contains(expected),
                 "{err:?} should mention {expected:?}"
             );
         }
-        let err = check_config_with(&config(vec![]), Some("google")).unwrap_err();
+        let err = check_config_with(&config(vec![]), Some("google"), None).unwrap_err();
         assert!(err.contains("PYLON_LLM_PROVIDER"));
     }
 
@@ -3953,6 +4285,6 @@ mod tests {
             cfg.providers[0].protocol,
             pylon_kernel::LlmProviderName::Openai
         );
-        assert_eq!(check_config_with(&cfg, None), Ok(()));
+        assert_eq!(check_config_with(&cfg, None, None), Ok(()));
     }
 }
