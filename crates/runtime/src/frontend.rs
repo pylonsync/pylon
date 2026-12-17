@@ -3328,7 +3328,18 @@ fn serve_via_ssr_rpc(
             status,
             (render_ms * 10.0).round() / 10.0,
         ) {
-            tracing::info!("[pylon:dev] SSR {} → {}", path_only, summary);
+            // A page that did not opt into caching gets the same verdict on
+            // every render; `pylon diagnostics` and the dev HUD still have it.
+            if crate::dev_diagnostics::opted_into_caching(dev_header) {
+                tracing::info!("[pylon:dev] SSR {} → {}", path_only, summary);
+            } else {
+                tracing::info!(
+                    target: crate::log_targets::SSR_UNCACHED,
+                    "[pylon:dev] SSR {} → {}",
+                    path_only,
+                    summary
+                );
+            }
         }
     }
 
@@ -5507,7 +5518,7 @@ pub fn warm_ssr(
     let deadline = ssr_warm_deadline();
     let done = |what: String| {
         SSR_WARMING.store(false, std::sync::atomic::Ordering::Release);
-        tracing::info!("  SSR {what} in {:?}", started.elapsed());
+        tracing::info!(target: crate::log_targets::STARTUP, "  SSR {what} in {:?}", started.elapsed());
     };
     let Some(route) = warm_route(routes) else {
         return done("ready (no page without parameters to warm)".into());

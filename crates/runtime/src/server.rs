@@ -8,6 +8,7 @@ use pylon_policy::PolicyEngine;
 
 use crate::datastore::{LocalFileOps, WsSseNotifier};
 use crate::jobs::{JobQueue, JobResult, Worker};
+use crate::log_targets::STARTUP;
 use crate::metrics::Metrics;
 use crate::pubsub::PubSubBroker;
 use crate::rate_limit::RateLimiter;
@@ -1863,11 +1864,12 @@ fn start_server(
             });
     }
 
-    tracing::info!("pylon dev server listening on http://localhost:{port}");
-    tracing::info!("  WebSocket: ws://localhost:{ws_port}");
-    tracing::info!("  Studio: http://localhost:{port}/studio");
-    tracing::info!("  API:    http://localhost:{port}/api/entities/<entity>");
-    tracing::info!("  Auth:   http://localhost:{port}/api/auth/session");
+    // `pylon dev` prints its own URL lines, so these are startup detail.
+    tracing::info!(target: STARTUP, "pylon server listening on http://localhost:{port}");
+    tracing::info!(target: STARTUP, "  WebSocket: ws://localhost:{ws_port}");
+    tracing::info!(target: STARTUP, "  Studio: http://localhost:{port}/studio");
+    tracing::info!(target: STARTUP, "  API:    http://localhost:{port}/api/entities/<entity>");
+    tracing::info!(target: STARTUP, "  Auth:   http://localhost:{port}/api/auth/session");
 
     // Per-request bounded concurrency. Each request now runs on its own
     // worker thread (commit follow-up of refactor 326064ff) so a slow fn
@@ -1877,6 +1879,7 @@ fn start_server(
     let dispatch_limiter = DispatchLimiter::new();
     let stream_limiter = StreamLimiter::new(dispatch_limiter.global_cap);
     tracing::info!(
+        target: STARTUP,
         "  HTTP cap: dispatch={} per_ip={}, stream={} per_ip={}",
         dispatch_limiter.global_cap,
         std::env::var("PYLON_HTTP_PER_IP_MAX")
@@ -1924,10 +1927,10 @@ fn start_server(
     };
     if frontend_config.is_active() {
         if let Some(dir) = frontend_config.dir.as_deref() {
-            tracing::info!("  Frontend: serving from {}", dir.display());
+            tracing::info!(target: STARTUP, "  Frontend: serving from {}", dir.display());
         }
         if let Some(proxy) = frontend_config.dev_proxy.as_deref() {
-            tracing::info!("  Frontend: proxying to {proxy}");
+            tracing::info!(target: STARTUP, "  Frontend: proxying to {proxy}");
         }
     }
 
@@ -1986,6 +1989,7 @@ fn start_server(
                     // first render re-triggers the build (see warm_client_bundle).
                     match crate::frontend::warm_client_bundle(&fn_ops_warm, &warm_app_dir) {
                         Ok(()) => tracing::info!(
+                            target: STARTUP,
                             "  SSR client bundle warmed in {:?}",
                             started.elapsed()
                         ),

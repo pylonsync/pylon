@@ -4301,6 +4301,9 @@ export async function handleRenderRoute(
                 reason: devVerdict.reason,
                 mode: renderMode,
                 component: msg.component,
+                // The page exported `revalidate` or `cache = "auth-bucketed"`.
+                // The dev server logs the verdict line only for such a page.
+                optedIn: bucketOptIn || revalidateSecs != null,
               }),
             }
           : {}),

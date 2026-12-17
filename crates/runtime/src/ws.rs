@@ -2343,6 +2343,7 @@ pub fn start_ws_server(
     };
 
     tracing::info!(
+        target: crate::log_targets::STARTUP,
         "[ws] WebSocket server listening on ws://localhost:{port} (sharded, {NUM_SHARDS} shards)"
     );
 

@@ -6726,6 +6726,7 @@ pub fn try_spawn_functions(
     }
     if runners.len() > 1 {
         tracing::info!(
+            target: crate::log_targets::STARTUP,
             "[functions] Bun runtime pool: {} runners (PYLON_FN_POOL_SIZE)",
             runners.len()
         );
@@ -6753,9 +6754,9 @@ pub fn try_spawn_functions(
     let count = defs.len();
     registry.replace_all(defs);
     if std::env::var("PYLON_SERVER_BUNDLE").is_ok_and(|v| v == "1") {
-        tracing::info!("[functions] Loaded {count} function(s) from the server bundle");
+        tracing::info!(target: crate::log_targets::STARTUP, "[functions] Loaded {count} function(s) from the server bundle");
     } else {
-        tracing::info!("[functions] Loaded {count} function(s) from {fn_dir}");
+        tracing::info!(target: crate::log_targets::STARTUP, "[functions] Loaded {count} function(s) from {fn_dir}");
     }
     // Register schedule + email hooks on EVERY runner in the pool.
     // Logic is identical across runners (calls the same downstream

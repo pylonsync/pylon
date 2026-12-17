@@ -177,6 +177,7 @@ fn build_request_meta(
         || url.starts_with("/admin/logs/tail");
     if !is_noisy {
         tracing::info!(
+            target: crate::log_targets::REQUEST_START,
             "→ {} {} from {}",
             method.as_str(),
             crate::metrics::request_log_path(&url),

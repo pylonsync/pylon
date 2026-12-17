@@ -37,6 +37,7 @@ pub mod live_dispatch;
 pub mod llm;
 pub mod log;
 pub mod log_ring;
+pub mod log_targets;
 pub mod retention;
 pub mod sealing_bus;
 mod search_reconcile;
