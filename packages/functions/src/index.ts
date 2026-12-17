@@ -19,7 +19,7 @@
  */
 
 export { query, mutation, action } from "./define";
-export { v } from "./validators";
+export { v, validateArgs } from "./validators";
 export { isWorkflowSignal, workflow } from "./workflows";
 export type { RawResponse, RawResponseInit } from "./response";
 export {

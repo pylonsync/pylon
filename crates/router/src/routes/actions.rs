@@ -74,11 +74,16 @@ pub(crate) fn handle(
 
     let input_obj = input.as_object();
     for field in &action_def.input {
+        let value = input_obj.and_then(|o| o.get(&field.name));
+        // The same rule as validateArgs in @pylonsync/functions: an
+        // optional field may be omitted, and null is a value only for a
+        // field whose validator accepts it. The manifest maps every such
+        // validator (v.null, v.any, v.json, a union) to "json".
+        if let Some(message) = value.and_then(|v| null_input_error(field, v)) {
+            return Some((400, json_error("INVALID_ARGS", &message)));
+        }
         if !field.optional {
-            let has_field = input_obj
-                .and_then(|o| o.get(&field.name))
-                .map(|v| !v.is_null())
-                .unwrap_or(false);
+            let has_field = value.is_some();
             if !has_field {
                 let required: Vec<String> = action_def
                     .input
@@ -110,4 +115,70 @@ pub(crate) fn handle(
         })
         .to_string(),
     ))
+}
+
+/// The error for a `null` sent to a field whose type does not accept null,
+/// or `None`. The message matches validateArgs in @pylonsync/functions.
+fn null_input_error(
+    field: &pylon_kernel::ManifestField,
+    value: &serde_json::Value,
+) -> Option<String> {
+    if !value.is_null() || field.field_type == "json" {
+        return None;
+    }
+    let (expected, source) = match field.field_type.as_str() {
+        "int" => ("number", "v.int()".to_string()),
+        "float" => ("number", "v.number()".to_string()),
+        "bool" => ("boolean", "v.boolean()".to_string()),
+        t if t.starts_with("id(") => {
+            let table = t.trim_start_matches("id(").trim_end_matches(')');
+            ("id", format!("v.id({table:?})"))
+        }
+        _ => ("string", "v.string()".to_string()),
+    };
+    Some(format!(
+        "{}: expected {expected}, got null (use v.union({source}, v.null()) to allow null)",
+        field.name
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::null_input_error;
+    use serde_json::json;
+
+    fn field(name: &str, field_type: &str, optional: bool) -> pylon_kernel::ManifestField {
+        serde_json::from_value(
+            json!({ "name": name, "type": field_type, "optional": optional, "unique": false }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn null_is_not_a_value_for_an_optional_typed_field() {
+        assert_eq!(
+            null_input_error(&field("title", "string", true), &json!(null)).as_deref(),
+            Some("title: expected string, got null (use v.union(v.string(), v.null()) to allow null)")
+        );
+        assert_eq!(
+            null_input_error(&field("owner", "id(User)", true), &json!(null)).as_deref(),
+            Some("owner: expected id, got null (use v.union(v.id(\"User\"), v.null()) to allow null)")
+        );
+    }
+
+    #[test]
+    fn null_is_a_value_for_a_json_field_and_other_values_pass() {
+        assert_eq!(
+            null_input_error(&field("note", "json", true), &json!(null)),
+            None
+        );
+        assert_eq!(
+            null_input_error(&field("note", "json", false), &json!(null)),
+            None
+        );
+        assert_eq!(
+            null_input_error(&field("title", "string", true), &json!("x")),
+            None
+        );
+    }
 }

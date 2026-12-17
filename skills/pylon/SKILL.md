@@ -475,6 +475,15 @@ v.any()
 
 `v.float()` and `v.number()` are aliases for the same 64-bit float validator. Use whichever matches your `field.*` choice.
 
+`v.optional(x)` means the caller may omit the field. It does not allow `null`. A `null` arg is valid only when the validator accepts null: `v.null()`, `v.any()`, `v.json()`, or a union that contains `v.null()`. The rule is the same at the top level and inside `v.object`. Any other `null` fails with `INVALID_ARGS`, for example `title: expected string, got null (use v.union(v.string(), v.null()) to allow null)`.
+
+```ts
+args: {
+  title: v.optional(v.string()),                       // omit to keep; null is rejected
+  dueAt: v.optional(v.union(v.datetime(), v.null())),  // omit to keep; null clears
+}
+```
+
 ### Mutation pattern
 
 ```ts

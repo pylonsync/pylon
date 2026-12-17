@@ -93,7 +93,10 @@ export const v = {
   ): Validator<InferArgs<TSchema>, false> =>
     validator("object", { fields }),
 
-  /** Optional value (may be omitted). */
+  /**
+   * Optional value: the field may be omitted. It does not allow `null`.
+   * To allow `null`, write `v.optional(v.union(v.string(), v.null()))`.
+   */
   optional: <TValidator extends AnyValidator>(
     inner: TValidator,
   ): Validator<InferValidator<TValidator>, true> =>
@@ -126,6 +129,11 @@ export const v = {
 
 // ---------------------------------------------------------------------------
 // Runtime validation
+//
+// One rule at every level: an omitted field is valid only when its
+// validator is `v.optional(...)`. A `null` value is valid only when the
+// validator accepts null: `v.null()`, `v.any()`, `v.json()`, or a union
+// with one of those. `v.optional` does not make a field nullable.
 // ---------------------------------------------------------------------------
 
 export function validateArgs(
@@ -143,7 +151,7 @@ export function validateArgs(
   for (const [key, validator] of Object.entries(schema)) {
     const value = obj[key];
 
-    if (value === undefined || value === null) {
+    if (value === undefined) {
       if (!validator.optional) {
         errors.push(`Missing required field "${key}" (type: ${validator.type})`);
       }
@@ -157,38 +165,82 @@ export function validateArgs(
   return { valid: errors.length === 0, errors };
 }
 
+/** True when the validator accepts `null`. */
+function acceptsNull(validator: Validator): boolean {
+  switch (validator.type) {
+    case "null":
+    case "any":
+    case "json":
+      return true;
+    case "union":
+      return (validator.variants ?? []).some(acceptsNull);
+    default:
+      return false;
+  }
+}
+
+/** The validator as code, for the hint in a null error. */
+function validatorSource(validator: Validator): string {
+  switch (validator.type) {
+    case "id":
+      return `v.id(${JSON.stringify(validator.table ?? "")})`;
+    case "literal":
+      return `v.literal(${JSON.stringify(validator.value)})`;
+    case "array":
+      return "v.array(...)";
+    case "object":
+      return "v.object({...})";
+    default:
+      return `v.${validator.type}()`;
+  }
+}
+
+/** The kind of a value, for an error message: null and array by name. */
+function kindOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
 function validateValue(
   value: unknown,
   validator: Validator,
   path: string
 ): string | null {
+  if (value === null && !acceptsNull(validator)) {
+    const hint =
+      validator.type === "union"
+        ? "add v.null() to the union to allow null"
+        : `use v.union(${validatorSource(validator)}, v.null()) to allow null`;
+    const expected = validator.type === "union" ? "one of the union's variants" : validator.type;
+    return `${path}: expected ${expected}, got null (${hint})`;
+  }
   switch (validator.type) {
     case "string":
       return typeof value === "string"
         ? null
-        : `${path}: expected string, got ${typeof value}`;
+        : `${path}: expected string, got ${kindOf(value)}`;
     case "number":
     case "int":
       return typeof value === "number"
         ? null
-        : `${path}: expected number, got ${typeof value}`;
+        : `${path}: expected number, got ${kindOf(value)}`;
     case "boolean":
       return typeof value === "boolean"
         ? null
-        : `${path}: expected boolean, got ${typeof value}`;
+        : `${path}: expected boolean, got ${kindOf(value)}`;
     case "id":
       return typeof value === "string"
         ? null
-        : `${path}: expected id string, got ${typeof value}`;
+        : `${path}: expected id string, got ${kindOf(value)}`;
     case "null":
       return value === null
         ? null
-        : `${path}: expected null, got ${typeof value}`;
+        : `${path}: expected null, got ${kindOf(value)}`;
     case "any":
       return null;
     case "json":
-      // Any JSON shape is legal, including null — presence/absence is
-      // handled by the optional pass above.
+      // Any JSON shape is legal, including null.
       return null;
     case "literal":
       return value === validator.value
@@ -196,7 +248,7 @@ function validateValue(
         : `${path}: expected literal ${JSON.stringify(validator.value)}, got ${JSON.stringify(value)}`;
     case "array":
       if (!Array.isArray(value))
-        return `${path}: expected array, got ${typeof value}`;
+        return `${path}: expected array, got ${kindOf(value)}`;
       if (validator.items) {
         for (let i = 0; i < value.length; i++) {
           const err = validateValue(value[i], validator.items, `${path}[${i}]`);
@@ -206,7 +258,7 @@ function validateValue(
       return null;
     case "object":
       if (typeof value !== "object" || value === null || Array.isArray(value))
-        return `${path}: expected object`;
+        return `${path}: expected object, got ${kindOf(value)}`;
       if (validator.fields) {
         for (const [k, v] of Object.entries(validator.fields)) {
           const fieldVal = (value as Record<string, unknown>)[k];
