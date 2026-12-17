@@ -1,5 +1,7 @@
 import { mutation, v } from "@pylonsync/functions";
 import { siteConfig } from "../lib/site.config";
+import { checkSlot } from "../lib/slots";
+import { dayKeyOf } from "../lib/zoned-time";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -25,7 +27,7 @@ export default mutation<
     customerEmail: string;
     customerPhone?: string;
   },
-  { ok: boolean; reason?: "past" | "taken" | "invalid" }
+  { ok: boolean; reason?: "past" | "taken" | "invalid" | "closed" | "off_grid" }
 >({
   auth: "public",
   args: {
@@ -55,13 +57,27 @@ export default mutation<
     const startsAt = new Date(startMs).toISOString();
     const endsAt = new Date(endMs).toISOString();
 
+    // The time must be a start the picker offers: inside opening hours, on
+    // the slot grid, in the shop's time zone. "closed" also covers a service
+    // that would end after closing.
+    const { booking } = siteConfig;
+    const problem = checkSlot({
+      startMs,
+      durationMin: svc.durationMin,
+      hours: booking.hours,
+      timeZone: booking.timeZone,
+      slotMinutes: booking.slotMinutes,
+    });
+    if (problem) return { ok: false, reason: problem };
+
     // Must be far enough in the future.
-    const minStart = Date.now() + siteConfig.booking.leadTimeHours * 3_600_000;
+    const minStart = Date.now() + booking.leadTimeHours * 3_600_000;
     if (startMs < minStart) return { ok: false, reason: "past" };
 
-    // Serialize the check-then-insert for this calendar day so two concurrent
+    // Serialize the check-then-insert for this business day so two concurrent
     // bookings can't both pass the overlap check. Held until this tx commits.
-    await ctx.db.advisoryLock(`booking_day:${startsAt.slice(0, 10)}`);
+    // The day is the shop's, so every booking of one day takes the same lock.
+    await ctx.db.advisoryLock(`booking_day:${dayKeyOf(startMs, booking.timeZone)}`);
 
     // Re-check overlap: a busy slot that starts before this one ends and ends
     // after this one starts. One such row is enough to refuse.

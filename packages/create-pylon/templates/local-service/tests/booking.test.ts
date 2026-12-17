@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { demoBookings, demoDataEnabled } from "../lib/demo";
 import { clock, directionsUrl, hoursRows } from "../lib/hours";
-import { rangesOverlap, slotsForDay, weekdayOf } from "../lib/slots";
+import { checkSlot, rangesOverlap, slotsForDay } from "../lib/slots";
+import { zonedInstant } from "../lib/zoned-time";
 import { siteConfig } from "../lib/site.config";
 
 describe("slotsForDay state", () => {
@@ -9,12 +10,13 @@ describe("slotsForDay state", () => {
     dayISODate: "2026-09-29",
     open: "09:00",
     close: "11:00",
+    timeZone: "America/Chicago",
     slotMinutes: 30,
     durationMin: 30,
     leadTimeHours: 0,
   };
   test("marks booked times taken and early times past", () => {
-    const nine = new Date(2026, 8, 29, 9, 0).getTime();
+    const nine = zonedInstant("2026-09-29", 9 * 60, "America/Chicago")!;
     const slots = slotsForDay({
       ...base,
       nowMs: nine + 31 * 60_000,
@@ -65,17 +67,19 @@ describe("demo data", () => {
   const now = new Date(2026, 8, 26, 10, 15).getTime(); // a Saturday morning
   const rows = demoBookings(now, siteConfig);
 
-  test("every booking sits inside opening hours on an open day", () => {
+  test("every booking is a time the server accepts: open day, on the grid, ends by close", () => {
     expect(rows.length).toBeGreaterThan(40);
+    const { booking, services } = siteConfig;
     for (const b of rows) {
-      const start = new Date(b.startsAt);
-      const key = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, "0")}-${String(start.getDate()).padStart(2, "0")}`;
-      const hours = siteConfig.booking.hours[weekdayOf(key)];
-      expect(hours).not.toBeNull();
-      const [ch, cm] = hours!.close.split(":").map(Number);
-      const close = new Date(start);
-      close.setHours(ch, cm, 0, 0);
-      expect(Date.parse(b.endsAt)).toBeLessThanOrEqual(close.getTime());
+      const svc = services.items.find((s) => s.slug === b.serviceSlug)!;
+      const problem = checkSlot({
+        startMs: Date.parse(b.startsAt),
+        durationMin: svc.durationMin,
+        hours: booking.hours,
+        timeZone: booking.timeZone,
+        slotMinutes: booking.slotMinutes,
+      });
+      expect(problem).toBeNull();
     }
   });
 

@@ -17,7 +17,7 @@ import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { MapHint } from "@/components/dashboard/map-hint";
 import { siteConfig } from "@/lib/site.config";
 import { BOOKING_PAGE } from "@/lib/bookings-query";
-import { isChangeable, localDayEnd, type BookingTab } from "@/lib/bookings-view";
+import { businessDayEnd, isChangeable, type BookingTab } from "@/lib/bookings-view";
 import { usePagedList } from "@/lib/use-paged-list";
 import type { PageCursor } from "@/lib/key-page";
 import type { BookingPageResult, BookingRow, BookingSummaryResult } from "@/lib/booking";
@@ -62,7 +62,7 @@ export function DashboardView({ email }: { email: string }) {
   async function loadSummary() {
     try {
       const result = await callFn<BookingSummaryResult>("bookingSummaryForOwner", {
-        dayEnd: localDayEnd(Date.now()),
+        dayEnd: businessDayEnd(Date.now(), siteConfig.booking.timeZone),
       });
       if (!result.authorized) {
         setSummaryDenied(true);

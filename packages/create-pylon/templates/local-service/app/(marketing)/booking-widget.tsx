@@ -11,7 +11,8 @@ import { SlotGrid, SlotGridSkeleton } from "@/components/booking/slot-grid";
 import { BookingForm, useBookingFormState, type BookingDraft } from "@/components/booking/booking-form";
 import { BookingConfirmation } from "@/components/booking/booking-confirmation";
 import { siteConfig } from "@/lib/site.config";
-import { slotsForDay, weekdayOf, localDateKey, type Slot } from "@/lib/slots";
+import { businessDayKey, slotsForDay, weekdayOf, type Slot } from "@/lib/slots";
+import { ZoneNote } from "@/components/booking/zone-note";
 
 // The live booking picker. It subscribes to the public, PII-free `BookedSlot`
 // projection with `db.useQuery`, so a time booked in any tab greys out in
@@ -61,7 +62,7 @@ function Picker() {
     const days: string[] = [];
     const shortest = Math.min(...services.items.map((s) => s.durationMin));
     for (let i = 0; i < booking.daysAhead; i++) {
-      const key = localDateKey(i, nowMs);
+      const key = businessDayKey(i, nowMs, booking.timeZone);
       const hrs = booking.hours[weekdayOf(key)];
       if (!hrs) continue;
       // Today drops out once no start time is far enough ahead to book.
@@ -70,6 +71,7 @@ function Picker() {
           dayISODate: key,
           open: hrs.open,
           close: hrs.close,
+          timeZone: booking.timeZone,
           slotMinutes: booking.slotMinutes,
           durationMin: shortest,
           leadTimeHours: booking.leadTimeHours,
@@ -81,7 +83,7 @@ function Picker() {
       days.push(key);
     }
     return days;
-  }, [booking.daysAhead, booking.hours, booking.slotMinutes, booking.leadTimeHours, services.items, nowMs]);
+  }, [booking.daysAhead, booking.hours, booking.timeZone, booking.slotMinutes, booking.leadTimeHours, services.items, nowMs]);
 
   const [serviceSlug, setServiceSlug] = useState(services.items[0]?.slug ?? "");
   const [day, setDay] = useState(openDays[0] ?? "");
@@ -104,6 +106,7 @@ function Picker() {
       dayISODate: day,
       open: hrs.open,
       close: hrs.close,
+      timeZone: booking.timeZone,
       slotMinutes: booking.slotMinutes,
       durationMin: service.durationMin,
       leadTimeHours: booking.leadTimeHours,
@@ -147,6 +150,7 @@ function Picker() {
         return "Someone booked that time first. Pick another time.";
       }
       if (res.reason === "past") return "That time is too soon. Pick a later time.";
+      if (res.reason === "closed") return "The shop is closed at that time. Pick another time.";
       return "The shop could not book that time. Pick another time.";
     } catch (err) {
       return /valid email|name/i.test(err instanceof Error ? err.message : "")
@@ -176,6 +180,7 @@ function Picker() {
         }}
       />
       <Separator className="bg-ink/40" />
+      <ZoneNote timeZone={booking.timeZone} className="-mb-2" />
       {loading ? (
         <SlotGridSkeleton />
       ) : (

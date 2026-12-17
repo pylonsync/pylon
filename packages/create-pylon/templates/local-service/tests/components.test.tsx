@@ -179,10 +179,18 @@ describe("BookingSheet", () => {
 });
 
 describe("groupByDay", () => {
+  test("groups by the shop's day, not the UTC day", () => {
+    // 11 PM Tuesday in Chicago is Wednesday in UTC.
+    const late = { ...booking("z", 10, "confirmed"), startsAt: "2026-09-30T04:00:00.000Z" };
+    const groups = groupByDay([late], "America/Chicago", Date.parse("2026-09-01T18:00:00.000Z"));
+    expect(groups.map((g) => [g.key, g.day])).toEqual([["2026-09-29", "Tuesday, Sep 29"]]);
+  });
+
   test("keeps the same date of two years apart and names the year", () => {
-    const old = { ...booking("x", 10, "confirmed"), startsAt: new Date(2020, 11, 16, 10).toISOString() };
-    const now = { ...booking("y", 10, "confirmed"), startsAt: new Date(2026, 11, 16, 10).toISOString() };
-    const groups = groupByDay([now, old], new Date(2026, 11, 1).getTime());
+    // 10 AM in Chicago.
+    const old = { ...booking("x", 10, "confirmed"), startsAt: "2020-12-16T16:00:00.000Z" };
+    const now = { ...booking("y", 10, "confirmed"), startsAt: "2026-12-16T16:00:00.000Z" };
+    const groups = groupByDay([now, old], "America/Chicago", Date.parse("2026-12-01T18:00:00.000Z"));
     expect(groups.map((g) => g.bookings.map((b) => b.id))).toEqual([["y"], ["x"]]);
     expect(groups[0].day).toBe("Wednesday, Dec 16");
     expect(groups[1].day).toBe("Wednesday, Dec 16, 2020");

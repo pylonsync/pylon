@@ -6,7 +6,7 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle }
 import { labelTime } from "@/lib/labels";
 import { groupByDay } from "@/lib/bookings-view";
 import type { BookingRow } from "@/lib/booking";
-import type { ServiceItem } from "@/lib/site.config";
+import { siteConfig, type ServiceItem } from "@/lib/site.config";
 import { BookingActions } from "./booking-actions";
 import { StatusBadge } from "./status-badge";
 
@@ -31,7 +31,7 @@ export function BookingList({
   /** False when more bookings of the last day are on the next page. Its count is then left out. */
   lastDayComplete?: boolean;
 } & BookingListHandlers) {
-  const groups = groupByDay(bookings);
+  const groups = groupByDay(bookings, siteConfig.booking.timeZone);
   return (
     <div className="flex flex-col gap-8">
       {groups.map((group, index) => (

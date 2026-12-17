@@ -2,6 +2,7 @@
 // change, and the day groups. Tests call them directly.
 
 import type { BookingRow } from "./booking";
+import { addDays, dayKeyOf, dayStart, zonedParts } from "./zoned-time";
 
 export type BookingTab = "upcoming" | "pending" | "past" | "cancelled";
 
@@ -26,32 +27,34 @@ export function isChangeable(booking: BookingRow): boolean {
   return booking.status !== "cancelled";
 }
 
-/** The end of the local day that contains `nowMs`, as an ISO string. */
-export function localDayEnd(nowMs: number): string {
-  const d = new Date(nowMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).toISOString();
+/** The end of the business day that contains `nowMs`, as an ISO string. */
+export function businessDayEnd(nowMs: number, timeZone: string): string {
+  return new Date(dayStart(addDays(dayKeyOf(nowMs, timeZone), 1), timeZone)).toISOString();
 }
 
 /**
- * Bookings grouped by local calendar day, in the order given. `key` is the
- * day as "YYYY-MM-DD". The label has the year when it is not the year of `nowMs`.
+ * Bookings grouped by business day in `timeZone`, in the order given. `key`
+ * is the day as "YYYY-MM-DD". The label has the year when it is not the year
+ * of `nowMs`.
  */
 export function groupByDay(
   bookings: BookingRow[],
+  timeZone: string,
   nowMs = Date.now(),
 ): Array<{ key: string; day: string; bookings: BookingRow[] }> {
-  const thisYear = new Date(nowMs).getFullYear();
+  const thisYear = zonedParts(nowMs, timeZone).year;
   const groups = new Map<string, { key: string; day: string; bookings: BookingRow[] }>();
   for (const booking of bookings) {
-    const at = new Date(booking.startsAt);
-    const key = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+    const at = Date.parse(booking.startsAt);
+    const key = dayKeyOf(at, timeZone);
     let group = groups.get(key);
     if (!group) {
-      const day = at.toLocaleDateString("en-US", {
+      const day = new Date(at).toLocaleDateString("en-US", {
+        timeZone,
         weekday: "long",
         month: "short",
         day: "numeric",
-        year: at.getFullYear() === thisYear ? undefined : "numeric",
+        year: zonedParts(at, timeZone).year === thisYear ? undefined : "numeric",
       });
       group = { key, day, bookings: [] };
       groups.set(key, group);

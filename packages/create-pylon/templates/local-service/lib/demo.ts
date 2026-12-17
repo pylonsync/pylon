@@ -12,7 +12,7 @@
 // Pure data + pure shaping, so functions/seedDemo.ts stays a thin wrapper and
 // this file is testable without a server.
 
-import { localDateKey, rangesOverlap, slotsForDay, weekdayOf } from "./slots";
+import { businessDayKey, dayWindow, rangesOverlap, slotsForDay, weekdayOf } from "./slots";
 import type { LocalServiceConfig } from "./site.config";
 
 const ON = new Set(["1", "true", "yes", "on"]);
@@ -79,22 +79,23 @@ export function demoBookings(nowMs: number, cfg: Cfg, seed = 11): DemoBooking[] 
   if (services.length === 0) return out;
 
   for (let offset = -7; offset <= 9; offset++) {
-    const day = localDateKey(offset, nowMs);
+    const day = businessDayKey(offset, nowMs, cfg.booking.timeZone);
     const hours = cfg.booking.hours[weekdayOf(day)];
-    if (!hours) continue;
+    const window = hours ? dayWindow(day, hours.open, hours.close, cfg.booking.timeZone) : null;
+    if (!hours || !window) continue;
     // The full grid for the day, ignoring "now": seeding also fills the past.
     const grid = slotsForDay({
       dayISODate: day,
       open: hours.open,
       close: hours.close,
+      timeZone: cfg.booking.timeZone,
       slotMinutes: cfg.booking.slotMinutes,
       durationMin: 0,
       leadTimeHours: 0,
       busy: [],
       nowMs: 0,
     });
-    // With a zero duration the last grid start is closing time itself.
-    const close = Date.parse(grid[grid.length - 1].startsAt);
+    const close = window.closeMs;
     const busy: [number, number][] = [];
     // Busier near the weekend and in the days just ahead.
     const fill = offset >= 0 && offset <= 3 ? 0.5 : 0.35;

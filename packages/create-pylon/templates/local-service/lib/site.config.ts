@@ -58,6 +58,9 @@ export type LocalServiceConfig = BaseConfig & {
     slotMinutes: number; // granularity of offered start times, e.g. 30
     leadTimeHours: number; // earliest bookable lead time from now
     daysAhead: number; // how many days the picker offers
+    // The IANA time zone of the shop, for example "America/Chicago". The
+    // hours below and every time on the site are in this zone.
+    timeZone: string;
     // Weekly hours keyed by day-of-week (0=Sun … 6=Sat). null = closed.
     hours: Record<number, DayHours>;
     confirmationMessage: string;
@@ -162,6 +165,7 @@ export const siteConfig: LocalServiceConfig = {
     slotMinutes: 30,
     leadTimeHours: 2,
     daysAhead: 14,
+    timeZone: "America/Chicago",
     hours: {
       0: null, // Sun — closed
       1: null, // Mon — closed

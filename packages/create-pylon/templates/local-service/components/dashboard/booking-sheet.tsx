@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/sheet";
 import { labelWhen } from "@/lib/labels";
 import type { BookingRow } from "@/lib/booking";
-import type { ServiceItem } from "@/lib/site.config";
+import { siteConfig, type ServiceItem } from "@/lib/site.config";
 import { StatusBadge } from "./status-badge";
 
 /** One booking with the customer's contact details, beside the list. */
@@ -50,7 +50,10 @@ export function BookingSheet({
               <Detail label="Service" value={service ? service.name : booking.serviceSlug} />
               <Detail label="Length" value={service ? `${service.durationMin} min` : "—"} />
               <Detail label="Price" value={service ? service.price : "—"} />
-              <Detail label="Booked" value={new Date(booking.createdAt).toLocaleString()} />
+              <Detail
+                label="Booked"
+                value={new Date(booking.createdAt).toLocaleString(undefined, { timeZone: siteConfig.booking.timeZone })}
+              />
             </dl>
             <Separator />
             <div className="flex flex-col gap-2 px-4">
