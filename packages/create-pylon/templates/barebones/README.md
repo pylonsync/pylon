@@ -16,8 +16,10 @@ other tab shows the change. Editing a file under `app/` reloads the page.
 
 Keys:
 
-- `Alt+N` makes a note.
+- `Alt+N` (`Option+N` on a Mac) makes a note.
 - `/` moves to the search field.
+
+Neither key works in a text field. There, `Option+N` types a character.
 
 The `test` script runs the tests. The `check` script runs the type check.
 
@@ -53,11 +55,19 @@ data.
   waits in a queue on the device. The footer shows the count of changes that
   are not sent.
 - **Autosave.** The editor saves 400 ms after the last keystroke, when a field
-  loses focus, and when you go to another note. It sends only the fields that
-  changed. A change from another tab replaces a field only when you are not
+  loses focus, when you go to another note, and when the tab hides or closes.
+  It sends only the fields that changed, and it does not wait for an earlier
+  save. A change from another tab replaces a field only when you are not
   typing in it.
-- **Server function.** Duplicate calls `functions/duplicateNote.ts`. It reads
-  the note with the caller's access and refuses a note that is not theirs.
+- **Offline.** Both pages declare `navigation = "client"`, so moving between
+  notes needs no page request. A note made offline opens at once. A queued
+  save that the server refuses later shows "Not saved" in the editor.
+- **Refused changes.** The footer lists each change the server refused, with
+  its note. A later save of the same fields removes the older entry, so Retry
+  cannot put old text over new text.
+- **Server function.** Duplicate calls `functions/duplicateNote.ts` with the
+  text on the screen. It reads the note with the caller's access and refuses a
+  note that is not theirs.
 
 ## Grow it
 

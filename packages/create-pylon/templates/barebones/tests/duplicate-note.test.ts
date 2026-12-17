@@ -91,3 +91,17 @@ test("names a copy of an untitled note", async () => {
   const result = await run(duplicateNote, ctx, { id: "n1" });
   expect(notes.find((r) => r.id === result.id)?.title).toBe("Untitled copy");
 });
+
+test("the copy gets the text the editor sends, not the stored text", async () => {
+  const { ctx, notes } = fakeCtx("u1", [mine]);
+  const result = await run(duplicateNote, ctx, { id: "n1", title: "Plan v2", body: "Unsaved text" });
+  const copy = notes.find((n) => n.id === result.id)!;
+  expect(copy.title).toBe("Plan v2 copy");
+  expect(copy.body).toBe("Unsaved text");
+});
+
+test("the text in the request does not open another user's note", async () => {
+  const { ctx, notes } = fakeCtx("u1", [mine, theirs]);
+  await expect(run(duplicateNote, ctx, { id: "n2", title: "x", body: "y" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  expect(notes).toHaveLength(2);
+});

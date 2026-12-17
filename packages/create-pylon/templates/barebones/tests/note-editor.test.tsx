@@ -4,7 +4,9 @@ import { NoteEditor } from "../components/note-editor";
 import type { NoteRow, NoteText } from "../lib/notes";
 import type { SaveResult } from "../lib/use-autosave";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+});
 
 const DELAY = 30;
 const wait = (ms: number) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -17,12 +19,15 @@ const base: NoteRow = {
   updatedAt: new Date().toISOString(),
 };
 
-function setup(onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResult> => "saved")) {
+function setup(
+  onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResult> => "saved"),
+  onDuplicate = mock(async (_text: NoteText) => {}),
+) {
   const props = {
     now: new Date(),
     onSave,
     onPinnedChange: () => {},
-    onDuplicate: async () => {},
+    onDuplicate,
     onDelete: () => {},
     saveDelay: DELAY,
   };
@@ -30,7 +35,7 @@ function setup(onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResu
   const title = screen.getByRole("textbox", { name: "Title" }) as HTMLTextAreaElement;
   const body = screen.getByRole("textbox", { name: "Note" }) as HTMLTextAreaElement;
   const update = (note: Partial<NoteRow>) => view.rerender(<NoteEditor note={{ ...base, ...note }} {...props} />);
-  return { onSave, title, body, update, view };
+  return { onSave, onDuplicate, title, body, update, view };
 }
 
 test("sends only the changed field, once, after the typing stops", async () => {
@@ -136,4 +141,128 @@ test("the title stays on one line: a pasted line break becomes a space", async (
   expect(title.value).toBe("Two lines");
   await wait(DELAY * 3);
   expect(onSave.mock.calls[0][0]).toEqual({ title: "Two lines" });
+});
+
+/** A save that waits until the test answers it. */
+function slowSaves() {
+  const calls: Array<{ patch: Partial<NoteText>; resolve: (r: SaveResult) => void; reject: (e: Error) => void }> = [];
+  const onSave = mock(
+    (patch: Partial<NoteText>) =>
+      new Promise<SaveResult>((resolve, reject) => {
+        calls.push({ patch, resolve, reject });
+      }),
+  );
+  return { calls, onSave };
+}
+
+const status = () => screen.getByRole("status").textContent;
+
+test("an edit during a slow save is sent at once, not after the earlier save", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two three" } });
+  // The tab closes while the first save still waits for the server.
+  window.dispatchEvent(new Event("pagehide"));
+  await wait(0);
+  expect(calls.map((c) => c.patch)).toEqual([{ body: "One" }, { body: "One two" }, { body: "One two three" }]);
+  expect(status()).toContain("Saving");
+  await act(async () => {
+    for (const c of calls) c.resolve("saved");
+  });
+  expect(status()).toContain("Saved");
+});
+
+test("a slow save that fails after a later save worked does not mark the note as not saved", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two" } });
+  await wait(DELAY * 3);
+  await act(async () => calls[1].resolve("saved"));
+  await act(async () => calls[0].reject(new Error("refused")));
+  expect(status()).toContain("Saved");
+  fireEvent.blur(body);
+  await wait(DELAY * 3);
+  // Nothing is dirty: the later save has the newer text.
+  expect(calls).toHaveLength(2);
+});
+
+test("the last of several quick saves fails: Not saved, and the next blur sends the text again", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two" } });
+  await wait(DELAY * 3);
+  await act(async () => calls[0].resolve("saved"));
+  await act(async () => calls[1].reject(new Error("refused")));
+  expect(status()).toContain("Not saved");
+  expect(body.value).toBe("One two");
+  fireEvent.blur(body);
+  await wait(0);
+  expect(calls.map((c) => c.patch)).toEqual([{ body: "One" }, { body: "One two" }, { body: "One two" }]);
+});
+
+test("a queued save that the server refuses later shows Not saved and keeps the text", async () => {
+  let refuse: (err: Error) => void = () => {};
+  const queued = new Promise<void>((_resolve, reject) => (refuse = reject));
+  const onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResult> => ({ queued }));
+  const { body, update } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "Offline words" } });
+  fireEvent.blur(body);
+  await wait(0);
+  expect(status()).toContain("Saved on this device");
+  // The optimistic write, then the rollback when the server refuses it.
+  update({ body: "Offline words" });
+  update({ body: "First line" });
+  expect(body.value).toBe("Offline words");
+  await act(async () => refuse(new Error("refused")));
+  expect(status()).toContain("Not saved");
+  expect(body.value).toBe("Offline words");
+  // The text is dirty again, so the next blur sends it.
+  fireEvent.focus(body);
+  fireEvent.blur(body);
+  await wait(0);
+  expect(onSave.mock.calls.map((c) => c[0])).toEqual([{ body: "Offline words" }, { body: "Offline words" }]);
+});
+
+test("a queued save shows Saved once the server applies it", async () => {
+  let apply: () => void = () => {};
+  const queued = new Promise<void>((resolve) => (apply = resolve));
+  const onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResult> => ({ queued }));
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "Offline words" } });
+  fireEvent.blur(body);
+  await wait(0);
+  expect(status()).toContain("Saved on this device");
+  await act(async () => apply());
+  expect(status()).not.toContain("on this device");
+  expect(status()).toContain("Saved");
+});
+
+test("Duplicate copies the text on screen, also when its save failed", async () => {
+  const onSave = mock(async (_patch: Partial<NoteText>): Promise<SaveResult> => {
+    throw new Error("refused");
+  });
+  const { body, onDuplicate } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "Words the server does not have" } });
+  fireEvent.blur(body);
+  await wait(DELAY);
+  expect(status()).toContain("Not saved");
+  fireEvent.click(screen.getByRole("button", { name: "Note actions" }));
+  await act(async () => {
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+  });
+  expect(onDuplicate.mock.calls.map((c) => c[0])).toEqual([{ title: "Plan", body: "Words the server does not have" }]);
 });

@@ -13,7 +13,8 @@ interface NoteEditorProps {
   /** Saves the changed fields. Rejects when the save fails. */
   onSave: (patch: Partial<NoteText>) => Promise<SaveResult>;
   onPinnedChange: (pinned: boolean) => void;
-  onDuplicate: () => Promise<void>;
+  /** Copies the note. Gets the text on screen, unsaved changes included. */
+  onDuplicate: (text: NoteText) => Promise<void>;
   /** Deletes the note. Gets the text on screen, unsaved changes included, for Undo. */
   onDelete: (text: NoteText) => void;
   /** Milliseconds after the last keystroke before a save. */
@@ -48,9 +49,11 @@ export function NoteEditor({ note, now, onSave, onPinnedChange, onDuplicate, onD
         saveState={state}
         onPinnedChange={onPinnedChange}
         onDuplicate={async () => {
-          // The copy gets the text on screen.
-          await flush();
-          await onDuplicate();
+          // The copy gets the text on screen, also when a save of it is
+          // still on its way or failed.
+          const text = draft;
+          void flush();
+          await onDuplicate(text);
         }}
         onDelete={() => {
           discard();

@@ -15,13 +15,20 @@ const FIELDS: TextField[] = ["title", "body"];
  */
 export type SaveState = "idle" | "saving" | "saved" | "queued" | "failed";
 
-/** The result of one save: on the server, or queued on this device. */
-export type SaveResult = "saved" | "queued";
+/**
+ * The result of one save. `"saved"`: the server has it. `{ queued }`: the
+ * write waits on this device; `queued` resolves when the server applies it
+ * and rejects when the server refuses it.
+ */
+export type SaveResult = "saved" | { queued: Promise<void> };
 
 interface Options {
   /** The note's text as the live query has it now. */
   remote: NoteText;
-  /** Saves the changed fields. Rejects when the save fails. */
+  /**
+   * Saves the changed fields. It must queue the write before its first
+   * `await`, so the writes keep their order. Rejects when the save fails.
+   */
   onSave: (patch: Partial<NoteText>) => Promise<SaveResult>;
   /** Milliseconds after the last keystroke before a save. */
   delay?: number;
@@ -32,18 +39,27 @@ interface Options {
  *
  * `synced` holds, per field, the last value this editor sent or took from
  * the server. A field is dirty when the draft differs from it. A save sends
- * only the dirty fields.
+ * only the dirty fields, at once: it does not wait for an earlier save, so
+ * a tab that closes during a save still queues the latest text. The sync
+ * engine stores a queued write on the device in the same task and sends the
+ * writes in the order they were made. The editor saves when the page hides,
+ * so the text typed last is queued before the tab closes.
+ *
+ * A save that fails, also a queued one that the server refuses later, makes
+ * its fields dirty again, unless a later save sent them.
  *
  * A remote change (another tab) is a new value in `remote` that this editor
- * did not send. It replaces a field only when the user is not in that field
- * and has no unsaved change in it. Otherwise it waits, and applies when the
- * user leaves the field. If the user saves the field first, the user's text
- * wins and the waiting change is dropped.
+ * did not send. It replaces a field only when the user is not in that field,
+ * has no unsaved change in it, and no save of it is open. Otherwise it waits,
+ * and applies when the user leaves the field. If the user saves the field
+ * first, the user's text wins and the waiting change is dropped.
  */
 export function useAutosave({ remote, onSave, delay = 400 }: Options) {
   const [draft, setDraft] = useState<NoteText>(remote);
   const [state, setState] = useState<SaveState>("idle");
   const [focused, setFocused] = useState<TextField | null>(null);
+  // Counts the saves that ended, so the merge effect runs after each one.
+  const [closed, setClosed] = useState(0);
 
   const draftRef = useRef<NoteText>(remote);
   const syncedRef = useRef<NoteText>({ ...remote });
@@ -51,12 +67,18 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
   // is not applied yet.
   const remoteRef = useRef<NoteText>({ ...remote });
   const waiting = useRef<Set<TextField>>(new Set());
-  // The fields of the save in progress. A rollback of a failed save can
-  // reach `remote` before the save rejects; it must not replace the text.
-  const sending = useRef<Set<TextField>>(new Set());
+  // Per field, the saves of it that are open (not applied by the server and
+  // not refused). A rollback of a refused save can reach `remote` before the
+  // save rejects; it must not replace the text.
+  const open = useRef<Record<TextField, number>>({ title: 0, body: 0 });
+  // Saves waiting for a first answer, and queued saves waiting for the server.
+  const counts = useRef({ sending: 0, queued: 0 });
+  // A save failed, and its text is not sent again yet.
+  const failed = useRef(false);
+  // The last answer of a save that worked.
+  const last = useRef<"saved" | "queued" | null>(null);
   const focusedRef = useRef<TextField | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inflight = useRef<Promise<void> | null>(null);
   const discarded = useRef(false);
   const mounted = useRef(true);
   const onSaveRef = useRef(onSave);
@@ -70,52 +92,90 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     return patch;
   }, []);
 
+  const report = useCallback(() => {
+    if (!mounted.current) return;
+    const { sending, queued } = counts.current;
+    if (sending > 0) setState("saving");
+    else if (failed.current) setState("failed");
+    else if (queued > 0) setState("queued");
+    else if (last.current) setState("saved");
+  }, []);
+
   const flush = useCallback(async (): Promise<void> => {
     if (timer.current) {
       clearTimeout(timer.current);
       timer.current = null;
     }
-    // One save at a time, so the saves reach the server in typing order.
-    while (inflight.current) await inflight.current;
     if (discarded.current) return;
     const patch = dirtyPatch();
-    if (Object.keys(patch).length === 0) return;
+    const fields = FIELDS.filter((field) => field in patch);
+    if (fields.length === 0) return;
 
     const before = { ...syncedRef.current };
     // Mark the values as sent now: the optimistic write shows them in
     // `remote` before the server answers, and they must not count as a
     // remote change.
     syncedRef.current = { ...syncedRef.current, ...patch };
-    // The user's text replaces a remote change that waited.
-    for (const field of FIELDS) {
-      if (!(field in patch)) continue;
+    for (const field of fields) {
+      // The user's text replaces a remote change that waited.
       waiting.current.delete(field);
-      sending.current.add(field);
+      open.current[field] += 1;
     }
-    if (mounted.current) setState("saving");
+    failed.current = false;
+    counts.current.sending += 1;
+    report();
 
-    const run = onSaveRef
-      .current(patch)
-      .then((result) => {
-        if (!mounted.current) return;
-        setState(Object.keys(dirtyPatch()).length > 0 ? "saving" : result);
-      })
-      .catch(() => {
-        // Make the fields dirty again, so the next flush sends them.
-        for (const field of FIELDS) {
-          if (field in patch && syncedRef.current[field] === patch[field]) {
-            syncedRef.current = { ...syncedRef.current, [field]: before[field] };
-          }
+    const close = () => {
+      for (const field of fields) open.current[field] -= 1;
+      // The fields are free: apply a remote change that waited for them.
+      if (mounted.current) setClosed((n) => n + 1);
+    };
+    const refused = () => {
+      // Make the fields dirty again, so the next flush sends them. A field
+      // that a later save sent keeps that save's value.
+      for (const field of fields) {
+        if (syncedRef.current[field] === patch[field]) {
+          syncedRef.current = { ...syncedRef.current, [field]: before[field] };
+          failed.current = true;
         }
-        if (mounted.current) setState("failed");
-      })
-      .finally(() => {
-        sending.current.clear();
-        if (inflight.current === run) inflight.current = null;
-      });
-    inflight.current = run;
-    await run;
-  }, [dirtyPatch]);
+      }
+    };
+
+    let result: SaveResult;
+    try {
+      result = await onSaveRef.current(patch);
+    } catch {
+      counts.current.sending -= 1;
+      close();
+      refused();
+      report();
+      return;
+    }
+    counts.current.sending -= 1;
+    if (result === "saved") {
+      close();
+      last.current = "saved";
+      report();
+      return;
+    }
+    counts.current.queued += 1;
+    last.current = "queued";
+    report();
+    result.queued.then(
+      () => {
+        counts.current.queued -= 1;
+        close();
+        last.current = "saved";
+        report();
+      },
+      () => {
+        counts.current.queued -= 1;
+        close();
+        refused();
+        report();
+      },
+    );
+  }, [dirtyPatch, report]);
 
   const change = useCallback(
     (field: TextField, value: string) => {
@@ -165,7 +225,7 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
       }
       if (!waiting.current.has(field)) continue;
       const dirty = draftRef.current[field] !== syncedRef.current[field];
-      if (dirty || focusedRef.current === field || sending.current.has(field)) continue;
+      if (dirty || focusedRef.current === field || open.current[field] > 0) continue;
       waiting.current.delete(field);
       syncedRef.current = { ...syncedRef.current, [field]: value };
       next = { ...(next ?? draftRef.current), [field]: value };
@@ -174,8 +234,8 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
       draftRef.current = next;
       setDraft(next);
     }
-    // `state` changes when a save ends, which frees its fields.
-  }, [remote.title, remote.body, focused, state]);
+    // `closed` changes when a save ends, which frees its fields.
+  }, [remote.title, remote.body, focused, closed]);
 
   // Save when the editor closes (route change) and when the page hides
   // (tab switch, app switch on a phone, tab close).

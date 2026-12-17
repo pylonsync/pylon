@@ -13,6 +13,9 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { APP_NAME } from "@/lib/app";
 import { useNow, useOnline } from "@/lib/browser";
 import type { NoteRow, NoteText } from "@/lib/notes";
+import { useOpenWhenLoaded } from "@/lib/open-when-loaded";
+import { findQueuedUpdate, supersededWrites } from "@/lib/outbox";
+import { isEditable, shortcutFor } from "@/lib/shortcuts";
 import { reportFailure } from "@/lib/report-failure";
 import { useTheme } from "@/lib/theme";
 import type { SaveResult } from "@/lib/use-autosave";
@@ -38,7 +41,7 @@ interface NotesApi {
   create: () => void;
   save: (id: string, patch: Partial<NoteText>) => Promise<SaveResult>;
   setPinned: (id: string, pinned: boolean) => void;
-  duplicate: (id: string) => Promise<void>;
+  duplicate: (id: string, text: NoteText) => Promise<void>;
   remove: (note: NoteRow, text: NoteText) => void;
 }
 
@@ -91,7 +94,6 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
   const [theme, setTheme] = useTheme();
   const [query, setQuery] = useState("");
   const [leavingId, setLeavingId] = useState<string | null>(null);
-  const [openWhenLoaded, setOpenWhenLoaded] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const creating = useRef(false);
 
@@ -113,32 +115,100 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
     }
   }, [router]);
 
-  const save = useCallback(async (id: string, patch: Partial<NoteText>): Promise<SaveResult> => {
-    return reportFailure("The note was not saved", async () => {
-      if (!notesRef.current.some((note) => note.id === id)) throw new Error("The note was deleted.");
-      // Only the changed fields go to the server, so a save from this tab
-      // does not overwrite a field that another tab changed.
-      await db.update("Note", id, { ...patch, updatedAt: new Date().toISOString() });
-      // Offline, db.update resolves once the write is queued on this device.
-      return isQueued(id, "update") ? "queued" : "saved";
-    });
+  // Queued writes that a save waits for: each settles when the write
+  // leaves the outbox, applied or refused (see the effect below).
+  const watched = useRef(new Map<string, { resolve: () => void; reject: (err: Error) => void }>());
+  const settleWatched = useCallback(() => {
+    const { pending, failed } = db.sync.outbox();
+    for (const [opId, watcher] of watched.current) {
+      const refused = failed.find((write) => write.id === opId);
+      if (refused) watcher.reject(new Error(refused.error ?? "The server refused the change."));
+      else if (!pending.some((write) => write.id === opId)) watcher.resolve();
+      else continue;
+      watched.current.delete(opId);
+    }
+  }, []);
+  useEffect(settleWatched, [outbox, settleWatched]);
+
+  // A later write of the same fields replaces the refused writes, so their
+  // Retry cannot put older text back. When the later write is refused too,
+  // only it stays in the list (`keepLatest`).
+  const retire = useCallback((id: string, fields: string[], keepLatest = false) => {
+    const ids = supersededWrites(db.sync.outbox().failed, id, fields);
+    for (const opId of keepLatest ? ids.slice(0, -1) : ids) db.sync.dismissWrite(opId);
   }, []);
 
-  const setPinned = useCallback((id: string, pinned: boolean) => {
-    void reportFailure(pinned ? "The note was not pinned" : "The note was not unpinned", () =>
-      db.update("Note", id, { pinned }),
-    ).catch(() => {});
-  }, []);
+  const save = useCallback(
+    async (id: string, patch: Partial<NoteText>): Promise<SaveResult> => {
+      return reportFailure("The note was not saved", async () => {
+        if (!notesRef.current.some((note) => note.id === id)) throw new Error("The note was deleted.");
+        // Only the changed fields go to the server, so a save from this tab
+        // does not overwrite a field that another tab changed. db.update
+        // queues the write before its first await, so saves keep their order.
+        const stamp = new Date().toISOString();
+        const fields = Object.keys(patch);
+        try {
+          await db.update("Note", id, { ...patch, updatedAt: stamp });
+        } catch (err) {
+          retire(id, fields, true);
+          throw err;
+        }
+        // Offline, db.update resolves once the write is queued on this
+        // device. The save then waits for the server's answer.
+        const queued = findQueuedUpdate(db.sync.outbox().pending, id, stamp);
+        if (!queued) {
+          retire(id, fields);
+          return "saved";
+        }
+        const settled = new Promise<void>((resolve, reject) => {
+          watched.current.set(queued.id, { resolve, reject });
+        }).then(
+          () => retire(id, fields),
+          (err: unknown) => {
+            retire(id, fields, true);
+            throw err;
+          },
+        );
+        settleWatched();
+        // A queued write that the server refuses shows in the sync status.
+        settled.catch(() => {});
+        return { queued: settled };
+      });
+    },
+    [retire, settleWatched],
+  );
 
-  const duplicate = useCallback(async (id: string) => {
-    // A server function: it reads the note with the caller's access and
-    // inserts the copy. See functions/duplicateNote.ts.
-    const copy = await reportFailure("The note was not duplicated", () =>
-      callFn<{ id: string }>("duplicateNote", { id }),
-    );
-    setQuery("");
-    setOpenWhenLoaded(copy.id);
-  }, []);
+  const setPinned = useCallback(
+    (id: string, pinned: boolean) => {
+      void reportFailure(pinned ? "The note was not pinned" : "The note was not unpinned", () =>
+        db.update("Note", id, { pinned }),
+      ).then(
+        () => retire(id, ["pinned"]),
+        () => retire(id, ["pinned"], true),
+      );
+    },
+    [retire],
+  );
+
+  const openNote = useCallback((id: string) => router.push(`/notes/${id}`), [router]);
+  const openWhenLoaded = useOpenWhenLoaded({
+    ids: notes.map((note) => note.id),
+    currentId: selectedId,
+    navigate: openNote,
+  });
+
+  const duplicate = useCallback(
+    async (id: string, text: NoteText) => {
+      // A server function: it reads the note with the caller's access and
+      // inserts the copy with the text on screen. See functions/duplicateNote.ts.
+      const copy = await reportFailure("The note was not duplicated", () =>
+        callFn<{ id: string }>("duplicateNote", { id, title: text.title, body: text.body }),
+      );
+      setQuery("");
+      openWhenLoaded(copy.id, id);
+    },
+    [openWhenLoaded],
+  );
 
   const restore = useCallback(
     async (note: NoteRow, text: NoteText) => {
@@ -185,21 +255,12 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
     if (leavingId && selectedId !== leavingId) setLeavingId(null);
   }, [leavingId, selectedId]);
 
-  // Open a duplicated note once the live query has it, so the pane does not
-  // show "Note not found" for the moment before it arrives.
+  // Both pages render in the browser (`navigation = "client"`). Load their
+  // code now, so a note opens also after the connection is gone.
   useEffect(() => {
-    if (!openWhenLoaded) return;
-    const open = () => {
-      setOpenWhenLoaded(null);
-      router.push(`/notes/${openWhenLoaded}`);
-    };
-    if (notes.some((note) => note.id === openWhenLoaded)) {
-      open();
-      return;
-    }
-    const timer = window.setTimeout(open, 5000);
-    return () => window.clearTimeout(timer);
-  }, [notes, openWhenLoaded, router]);
+    router.prefetch("/");
+    router.prefetch("/notes/new");
+  }, [router]);
 
   // The welcome note, once per browser, when a new user has no notes.
   const empty = synced && !loading && notes.length === 0;
@@ -216,16 +277,23 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
   createRef.current = create;
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey) return;
-      // `code`, not `key`: on a Mac, Option+N types a character.
-      if (e.altKey && !e.shiftKey && e.code === "KeyN") {
+      const shortcut = shortcutFor({
+        key: e.key,
+        code: e.code,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        isComposing: e.isComposing,
+        defaultPrevented: e.defaultPrevented,
+        editable: isEditable(e.target),
+      });
+      if (shortcut === "new-note") {
         e.preventDefault();
         void createRef.current();
         return;
       }
-      if (e.key !== "/" || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (shortcut !== "search") return;
       const search = searchRef.current;
       // On a phone with a note open, the list is hidden.
       if (!search || search.offsetParent === null) return;
@@ -278,6 +346,7 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
               online={online}
               pending={outbox.pending}
               failed={outbox.failed}
+              notes={notes}
               // A retry the server refuses again goes back to the failed list.
               onRetry={(id) => void outbox.retry(id).catch(() => {})}
               onDismiss={outbox.dismiss}
@@ -326,7 +395,7 @@ export function NotePane({ id }: { id: string }) {
       now={api.now}
       onSave={(patch) => api.save(note.id, patch)}
       onPinnedChange={(pinned) => api.setPinned(note.id, pinned)}
-      onDuplicate={() => api.duplicate(note.id)}
+      onDuplicate={(text) => api.duplicate(note.id, text)}
       onDelete={(text) => api.remove(note, text)}
     />
   );

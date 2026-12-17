@@ -2,14 +2,10 @@ import { CircleAlert } from "lucide-react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import type { NoteRow } from "@/lib/notes";
+import { describeWrite, type OutboxWrite } from "@/lib/outbox";
 import { syncLabel, unsentLabel, type ConnectionStatus } from "@/lib/sync-label";
 
-/** A write from `useOutbox()`. */
-export interface OutboxWrite {
-  id: string;
-  kind: string;
-  error?: string;
-}
 
 interface SyncStatusProps {
   status: ConnectionStatus;
@@ -19,22 +15,19 @@ interface SyncStatusProps {
   pending: OutboxWrite[];
   /** Writes the server refused. */
   failed: OutboxWrite[];
+  /** The notes, to name the note of each refused write. */
+  notes: NoteRow[];
   onRetry: (id: string) => void;
   onDismiss: (id: string) => void;
 }
 
-const KIND: Record<string, string> = {
-  insert: "A new note",
-  update: "A change to a note",
-  delete: "A deleted note",
-};
-
 /**
  * The connection state ("Live", "Reconnecting…", "Offline") with a dot, and
  * the count of changes that are not on the server. A change the server
- * refused shows a button that lists it with Retry and Dismiss.
+ * refused shows a button that lists it, with its note, and Retry and
+ * Dismiss. A later save of the same fields removes a refused change.
  */
-export function SyncStatus({ status, online, pending, failed, onRetry, onDismiss }: SyncStatusProps) {
+export function SyncStatus({ status, online, pending, failed, notes, onRetry, onDismiss }: SyncStatusProps) {
   const { label, state } = syncLabel(status, online);
   const unsent = unsentLabel(pending.length);
   return (
@@ -69,7 +62,7 @@ export function SyncStatus({ status, online, pending, failed, onRetry, onDismiss
             <ul className="flex flex-col gap-3">
               {failed.map((write) => (
                 <li key={write.id} className="flex flex-col gap-1.5 border-t pt-3 text-sm">
-                  <span className="font-medium">{KIND[write.kind] ?? "A change"}</span>
+                  <span className="line-clamp-2 font-medium [overflow-wrap:anywhere]">{describeWrite(write, notes)}</span>
                   <span className="text-muted-foreground [overflow-wrap:anywhere]">
                     {write.error ?? "No reason was given."}
                   </span>
