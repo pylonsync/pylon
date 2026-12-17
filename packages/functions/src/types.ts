@@ -472,8 +472,9 @@ export interface Stream {
    * the caller connected over SSE (`streamFn`). Persist it — e.g. on a
    * run row — and any device can attach to the live stream (or fetch
    * the buffered replay + final result) via `resumeStream(id)` /
-   * `GET /api/fn-streams/<id>`. Absent for non-streaming invocations
-   * (plain JSON calls, scheduled jobs).
+   * `GET /api/fn-streams/<id>`. The id resumes to the outcome even when
+   * the handler returns or throws before its first `write`. Absent for
+   * non-streaming invocations (plain JSON calls, scheduled jobs).
    */
   readonly id?: string;
 

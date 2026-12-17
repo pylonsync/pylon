@@ -52,7 +52,8 @@ fn def(name: &str) -> FnDef {
 impl pylon_router::FnOps for StubFnOps {
     fn get_fn(&self, name: &str) -> Option<FnDef> {
         match name {
-            "slowFn" | "eventFn" => Some(def(name)),
+            "slowFn" | "eventFn" | "quietFn" | "quietErrFn" | "quietTimeoutFn" | "quietSlowFn"
+            | "quietPanicFn" => Some(def(name)),
             _ => None,
         }
     }
@@ -68,7 +69,7 @@ impl pylon_router::FnOps for StubFnOps {
         _auth: pylon_functions::protocol::AuthInfo,
         mut on_stream: Option<pylon_functions::runner::StreamCallback>,
         _request: Option<pylon_functions::protocol::RequestInfo>,
-        _stream_id: Option<String>,
+        stream_id: Option<String>,
     ) -> Result<
         (serde_json::Value, pylon_functions::trace::FnTrace),
         pylon_functions::runner::FnCallError,
@@ -107,6 +108,37 @@ impl pylon_router::FnOps for StubFnOps {
                 });
                 Ok((serde_json::json!(null), stub_trace(fn_name)))
             }
+            // The quiet fns end without a single write. Each records the
+            // `ctx.stream.id` it was given, as a handler that stores it
+            // on a row would.
+            "quietFn" => {
+                record_stream_id(fn_name, stream_id);
+                Ok((serde_json::json!({"quiet": true}), stub_trace(fn_name)))
+            }
+            "quietErrFn" => {
+                record_stream_id(fn_name, stream_id);
+                Err(pylon_functions::runner::FnCallError {
+                    code: "NO_PROVIDER".into(),
+                    message: "no model provider is configured".into(),
+                })
+            }
+            "quietTimeoutFn" => {
+                record_stream_id(fn_name, stream_id);
+                Err(pylon_functions::runner::FnCallError {
+                    code: "FN_TIMEOUT".into(),
+                    message: "function timed out".into(),
+                })
+            }
+            // Ends after the client has already hung up.
+            "quietSlowFn" => {
+                record_stream_id(fn_name, stream_id);
+                std::thread::sleep(Duration::from_millis(400));
+                Ok((serde_json::json!({"late": true}), stub_trace(fn_name)))
+            }
+            "quietPanicFn" => {
+                record_stream_id(fn_name, stream_id);
+                panic!("handler crashed before its first write");
+            }
             other => panic!("unexpected fn {other}"),
         }
     }
@@ -136,6 +168,35 @@ impl pylon_router::FnOps for StubFnOps {
 
     fn recent_traces(&self, _limit: usize) -> Vec<pylon_functions::trace::FnTrace> {
         vec![]
+    }
+}
+
+/// The stream id each quiet fn was handed, keyed by fn name (each test
+/// calls its own fn, so parallel tests do not share an entry).
+static STREAM_IDS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+fn record_stream_id(fn_name: &str, stream_id: Option<String>) {
+    let id = stream_id.expect("an SSE call hands the handler its stream id");
+    STREAM_IDS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(fn_name.to_string(), id);
+}
+
+fn recorded_stream_id(fn_name: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(id) = STREAM_IDS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(fn_name).cloned())
+        {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "{fn_name} never ran");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -370,23 +431,116 @@ fn unknown_stream_id_is_404() {
     assert!(resp.contains("STREAM_NOT_FOUND"), "{resp}");
 }
 
+/// POST an SSE call and read the whole response.
+fn sse_post_to_end(port: u16, fn_name: &str) -> String {
+    let host_port = format!("127.0.0.1:{port}");
+    let body = "{}";
+    let mut stream = TcpStream::connect(&host_port).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream
+        .write_all(
+            format!(
+                "POST /api/fn/{fn_name} HTTP/1.1\r\nHost: {host_port}\r\n\
+                 Accept: text/event-stream\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    decode_response(&response)
+}
+
+/// A call that returns before its first write is answered as plain JSON,
+/// but the handler already had `ctx.stream.id` and may have stored it.
+/// A resume on that id must replay the outcome, not 404.
 #[test]
-fn plain_json_call_leaves_no_resumable_stream() {
-    // A non-streaming call must not leak a buffered stream entry that
-    // a scanner could probe. eventFn streams; use the negotiation
-    // sibling test's semantics here by checking that after a STREAMED
-    // call the id resolves, and a bogus one doesn't — the plain-JSON
-    // no-leak case is covered by remove() in the negotiation arm and
-    // asserted via 404 above with an unknown id.
+fn a_call_that_returns_without_writing_stays_resumable() {
     let port = start_stub_server();
-    let (head, mut conn) = sse_post_until(port, "eventFn", "event: result");
-    let stream_id = stream_id_of(&head);
-    let mut rest = Vec::new();
-    let _ = conn.read_to_end(&mut rest);
-    drop(conn);
-    // The completed stream stays resumable within retention.
+    let response = sse_post_to_end(port, "quietFn");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains("Content-Type: application/json"),
+        "plain JSON answer: {response}"
+    );
+    assert!(response.contains("\"quiet\":true"), "{response}");
+
+    let resumed = resume_get(port, &recorded_stream_id("quietFn"), None);
+    assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    assert!(resumed.contains("event: result"), "{resumed}");
+    assert!(resumed.contains("\"quiet\":true"), "{resumed}");
+}
+
+#[test]
+fn a_call_that_fails_before_writing_stays_resumable() {
+    let port = start_stub_server();
+    let response = sse_post_to_end(port, "quietErrFn");
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("NO_PROVIDER"), "{response}");
+
+    let resumed = resume_get(port, &recorded_stream_id("quietErrFn"), None);
+    assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    assert!(resumed.contains("event: error"), "{resumed}");
+    assert!(resumed.contains("NO_PROVIDER"), "{resumed}");
+}
+
+#[test]
+fn a_call_that_times_out_before_writing_stays_resumable() {
+    let port = start_stub_server();
+    let response = sse_post_to_end(port, "quietTimeoutFn");
+    assert!(response.contains("FN_TIMEOUT"), "{response}");
+
+    let resumed = resume_get(port, &recorded_stream_id("quietTimeoutFn"), None);
+    assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    assert!(resumed.contains("event: error"), "{resumed}");
+    assert!(resumed.contains("FN_TIMEOUT"), "{resumed}");
+}
+
+/// The client hangs up before the handler writes anything (a closed tab,
+/// a cancelled request). The handler still finishes, and its stored id
+/// must resume to the result.
+#[test]
+fn a_call_whose_client_left_before_the_first_write_stays_resumable() {
+    let port = start_stub_server();
+    let host_port = format!("127.0.0.1:{port}");
+    let body = "{}";
+    let mut stream = TcpStream::connect(&host_port).expect("connect");
+    stream
+        .write_all(
+            format!(
+                "POST /api/fn/quietSlowFn HTTP/1.1\r\nHost: {host_port}\r\n\
+                 Accept: text/event-stream\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+    let stream_id = recorded_stream_id("quietSlowFn");
+    drop(stream);
+    // Let the handler finish after the disconnect.
+    std::thread::sleep(Duration::from_millis(800));
+
     let resumed = resume_get(port, &stream_id, None);
     assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    assert!(resumed.contains("event: result"), "{resumed}");
+    assert!(resumed.contains("\"late\":true"), "{resumed}");
+}
+
+#[test]
+fn a_call_that_crashes_before_writing_resumes_to_the_crash() {
+    let port = start_stub_server();
+    let response = sse_post_to_end(port, "quietPanicFn");
+    assert!(response.contains("FN_CRASHED"), "{response}");
+
+    let resumed = resume_get(port, &recorded_stream_id("quietPanicFn"), None);
+    assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
+    assert!(resumed.contains("event: error"), "{resumed}");
+    assert!(resumed.contains("FN_CRASHED"), "{resumed}");
 }
 
 /// Send `request` and read until the response body is complete, failing

@@ -823,9 +823,15 @@ pub(super) fn try_handle(
                 Ok(FnEvent::Done(result)) => {
                     // Never streamed — answer as plain JSON with the
                     // router path's exact shapes (raw value on 200,
-                    // json_error on 400). Nothing to resume; drop
-                    // the buffer.
-                    stream_hub.remove(&stream_id);
+                    // json_error on 400). The hub entry stays: the
+                    // call thread already buffered the terminal
+                    // result/error frame, and the handler saw the id
+                    // as `ctx.stream.id` and may have stored it (an
+                    // agent run, a message row). A resume on it replays
+                    // the outcome within retention like any completed
+                    // stream. This covers every way a call ends before
+                    // its first write: a returned value, a thrown error,
+                    // a timeout, and a client that disconnected first.
                     let (status, resp_body) = match result {
                         Ok(value) => (
                             200u16,

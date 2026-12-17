@@ -258,16 +258,6 @@ impl StreamHub {
         self.streams.lock().unwrap().get(stream_id).cloned()
     }
 
-    /// Drop a stream immediately. Used when a call turns out not to
-    /// stream at all (plain-JSON answer) — nothing to resume.
-    pub fn remove(&self, stream_id: &str) {
-        use std::sync::atomic::Ordering;
-        if let Some(e) = self.streams.lock().unwrap().remove(stream_id) {
-            let bytes = e.state.lock().unwrap().bytes;
-            self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        }
-    }
-
     /// Evict whole terminal streams (oldest-completed first, outside
     /// the grace window) until the global byte budget is met. Called
     /// after appends when the fleet total crosses the budget; never
@@ -594,7 +584,7 @@ mod tests {
     #[test]
     fn byte_accounting_tracks_total_and_frees_on_removal() {
         use std::sync::atomic::Ordering;
-        let h = StreamHub::with_caps(1024 * 1024, 3600, 10);
+        let h = StreamHub::with_caps(1024 * 1024, 0, 10); // 0s retention
         let e = h.create("s1".into(), "f", None, None).unwrap();
         h.append(&e, None, "0123456789");
         h.append(&e, Some("tick"), "x");
@@ -607,12 +597,51 @@ mod tests {
         h.complete(&e, "null");
         let with_terminal = h.total_bytes.load(Ordering::Relaxed);
         assert!(with_terminal > total);
-        h.remove("s1");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(h.cleanup_expired(), 1);
         assert_eq!(
             h.total_bytes.load(Ordering::Relaxed),
             0,
             "removal frees the budget"
         );
+    }
+
+    /// A call that ends before its first write keeps a stream holding
+    /// only the terminal frame. It counts that frame against the budget,
+    /// is protected for the eviction grace like any completed stream,
+    /// then is evictable and frees exactly what it held.
+    #[test]
+    fn a_completed_empty_stream_counts_its_terminal_frame() {
+        use std::sync::atomic::Ordering;
+        let mut h = StreamHub::with_caps(1024 * 1024, 3600, 1);
+        let quiet = h.create("quiet".into(), "f", None, None).unwrap();
+        h.complete(&quiet, "{\"ok\":true}");
+        assert_eq!(
+            h.total_bytes.load(Ordering::Relaxed),
+            frame_cost(Some("result"), "{\"ok\":true}")
+        );
+        let (f, ended) = frames(h.wait_frames(&quiet, 0, Duration::from_millis(10)));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].event.as_deref(), Some("result"));
+        assert!(ended);
+
+        let failed = StreamHub::with_caps(1024 * 1024, 3600, 10);
+        let e = failed.create("err".into(), "f", None, None).unwrap();
+        failed.fail(&e, "{\"code\":\"FN_TIMEOUT\"}");
+        assert_eq!(
+            failed.total_bytes.load(Ordering::Relaxed),
+            frame_cost(Some("error"), "{\"code\":\"FN_TIMEOUT\"}")
+        );
+
+        // At the stream cap, inside the grace window: the new stream is
+        // refused and the stored outcome survives.
+        assert!(h.create("next".into(), "f", None, None).is_none());
+        assert!(h.get("quiet").is_some());
+        // Past the grace window it is evicted and frees its bytes.
+        h.set_eviction_grace_for_test(0);
+        assert!(h.create("next".into(), "f", None, None).is_some());
+        assert!(h.get("quiet").is_none());
+        assert_eq!(h.total_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
