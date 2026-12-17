@@ -4,6 +4,7 @@ import {
   policy,
   auth,
   buildManifest,
+  cron,
   discoverAppRoutes,
   discoverFunctions,
   font,
@@ -102,6 +103,40 @@ const OrgInvite = entity(
       { name: "by_email_org", fields: ["email", "orgId"], unique: false },
     ],
   },
+);
+
+// Workspace deletion and Stripe. Both entities have no policy and do not
+// sync, so only server functions read them.
+//
+// OrgStripeCustomer: each Stripe customer created for a workspace.
+// _pylonStripeSetCustomerId adds a row. Two first Checkouts at the same time
+// can create two customers, and Org.stripeCustomerId keeps only the last.
+// The rows stay after the workspace is deleted, until the cleanup job ends.
+const OrgStripeCustomer = entity(
+  "OrgStripeCustomer",
+  {
+    orgId: field.string(),
+    customerId: field.string(),
+    createdAt: field.datetime(),
+  },
+  { sync: false, indexes: [{ name: "by_org", fields: ["orgId"], unique: false }] },
+);
+
+// WorkspaceCleanup: one row for each deleted workspace that had a Stripe
+// customer. _deleteWorkspaceData adds it in the delete transaction. The
+// cleanupDeletedWorkspaces cron cancels the customers' subscriptions and
+// expires their Checkout pages. When the job ends, it deletes the row and the
+// workspace's OrgStripeCustomer rows (lib/workspace-billing.ts).
+const WorkspaceCleanup = entity(
+  "WorkspaceCleanup",
+  {
+    orgId: field.string(),
+    deletedAt: field.datetime(),
+    nextAttemptAt: field.datetime(),
+    attempts: field.int(),
+    lastError: field.string().optional(),
+  },
+  { sync: false, indexes: [{ name: "by_next_attempt", fields: ["nextAttemptAt"], unique: false }] },
 );
 
 // ---------------------------------------------------------------------------
@@ -234,7 +269,17 @@ const fns = await discoverFunctions();
 const manifest = buildManifest({
   name: "__APP_NAME__",
   version: "0.1.0",
-  entities: [User, Org, OrgMember, OrgInvite, Project, Task, ...billing.manifest.entities],
+  entities: [
+    User,
+    Org,
+    OrgMember,
+    OrgInvite,
+    OrgStripeCustomer,
+    WorkspaceCleanup,
+    Project,
+    Task,
+    ...billing.manifest.entities,
+  ],
   queries: fns.queries,
   // The billing actions (createCheckoutSession / createBillingPortalSession /
   // cancelSubscription / restoreSubscription / stripeWebhook) are re-exported
@@ -245,6 +290,11 @@ const manifest = buildManifest({
   // StripeSubscription entity directly (client-readable via the plugin's
   // policy), so those aren't wired.
   actions: fns.actions,
+  crons: [
+    cron("* * * * *", "cleanupDeletedWorkspaces", {
+      description: "Cancel the Stripe billing of deleted workspaces",
+    }),
+  ],
   policies: [
     userPolicy,
     orgPolicy,

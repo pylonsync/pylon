@@ -1,9 +1,8 @@
 import { action, v } from "@pylonsync/functions";
 import {
-  endSubscriptions,
-  expireOpenCheckouts,
   listSubscriptions,
   renews,
+  runCleanup,
   stripeCaller,
   type StripeCall,
 } from "../lib/workspace-billing";
@@ -17,50 +16,49 @@ type Result = { ok: true; projects: number; tasks: number };
 // Billing: the subscription rows in the database follow Stripe webhooks, so
 // they can be out of date (for example, a restore that the webhook has not
 // reported yet). With Stripe configured, this action reads the
-// subscriptions from Stripe:
+// subscriptions of every Stripe customer of the workspace from Stripe:
 // 1. A subscription that renews blocks the delete. The owner cancels it on
-//    the Billing page first.
-// 2. Open Checkout pages expire, and each subscription that has not ended
-//    is canceled now, so nothing can renew or be restored.
-// 3. _deleteWorkspaceData deletes the rows in one transaction.
-// 4. Stripe is read again, and a subscription that a Checkout started
-//    during the delete is canceled. A failure here is logged, because the
-//    workspace is already deleted.
+//    the Billing page first. Nothing in Stripe changes before step 2
+//    commits, so a failed delete leaves the paid period as it was.
+// 2. _deleteWorkspaceData deletes the rows in one transaction. It fails with
+//    BILLING_CHANGED if the workspace got a customer that step 1 did not
+//    read. It also adds a WorkspaceCleanup job.
+// 3. This action runs the first check of the job: it cancels each
+//    subscription that has not ended and expires the open Checkout pages.
+//    The cleanupDeletedWorkspaces cron runs the next checks, also after a
+//    restart. A Checkout request that started before the delete can create
+//    a page after step 3, so the job checks again for an hour.
 export default action<{ orgId: string }, Result>({
   args: { orgId: v.string() },
   async handler(ctx, args) {
     await ctx.requireMember(args.orgId, { role: ["owner"] });
-    const { stripeCustomerId } = await ctx.runQuery<{ stripeCustomerId: string | null }>(
+    const { stripeCustomerIds } = await ctx.runQuery<{ stripeCustomerIds: string[] }>(
       "_workspaceBilling",
       { orgId: args.orgId },
     );
     const secretKey = ctx.env.STRIPE_SECRET_KEY;
-    const call: StripeCall | null = secretKey && stripeCustomerId ? stripeCaller(secretKey) : null;
+    const call: StripeCall | null = secretKey ? stripeCaller(secretKey) : null;
 
-    if (call && stripeCustomerId) {
-      const subs = await listSubscriptions(call, stripeCustomerId);
-      if (subs.some(renews)) {
-        throw ctx.error("SUBSCRIPTION_ACTIVE", "Cancel the subscription on the Billing page first.");
+    if (call) {
+      for (const customerId of stripeCustomerIds) {
+        if ((await listSubscriptions(call, customerId)).some(renews)) {
+          throw ctx.error("SUBSCRIPTION_ACTIVE", "Cancel the subscription on the Billing page first.");
+        }
       }
-      await expireOpenCheckouts(call, stripeCustomerId);
-      await endSubscriptions(call, subs);
     }
 
-    const result = await ctx.runMutation<Result>("_deleteWorkspaceData", {
-      orgId: args.orgId,
-      stripeChecked: call !== null,
-    });
+    const { cleanupId, ...result } = await ctx.runMutation<Result & { cleanupId: string | null }>(
+      "_deleteWorkspaceData",
+      call ? { orgId: args.orgId, checkedCustomerIds: stripeCustomerIds } : { orgId: args.orgId },
+    );
 
-    if (call && stripeCustomerId) {
+    if (call && cleanupId) {
+      // The workspace is deleted, so the caller gets a success. A failed
+      // check is logged, and the cron tries again.
       try {
-        await endSubscriptions(call, await listSubscriptions(call, stripeCustomerId));
+        await runCleanup(ctx, call, { id: cleanupId, customerIds: stripeCustomerIds });
       } catch (err) {
-        // The workspace is already deleted, so the caller gets a success.
-        // The operator checks the customer in the Stripe dashboard.
-        console.error(
-          `deleteWorkspace: workspace ${args.orgId} is deleted, but the Stripe check of customer ${stripeCustomerId} failed`,
-          err,
-        );
+        console.error(`deleteWorkspace: workspace ${args.orgId} is deleted; the cleanup job checks Stripe later`, err);
       }
     }
     return result;

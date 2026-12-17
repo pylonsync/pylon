@@ -108,6 +108,11 @@ another workspace or skip the free plan's project cap.
   `STRIPE_PRICE_PRO_ANNUAL` (see `.env.example`); the Billing page then runs
   Stripe Checkout (with the trial) and the Customer Portal, kept in sync by the
   `/api/fn/stripeWebhook` handler.
+- **Workspace deletion and billing:** `functions/deleteWorkspace.ts` refuses
+  while a subscription renews. After the delete, a `WorkspaceCleanup` job
+  cancels the workspace's Stripe subscriptions and expires its Checkout pages.
+  The `cleanupDeletedWorkspaces` cron runs the job every minute for an hour,
+  and retries a failed Stripe call until it succeeds.
 
 ## Deploy
 

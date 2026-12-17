@@ -1,0 +1,41 @@
+import { mutation, v } from "@pylonsync/functions";
+import { BATCH } from "../lib/project-lock";
+import { nextCleanupStep } from "../lib/workspace-billing";
+
+// Internal: saves the result of one check of a deleted workspace's Stripe
+// customers (lib/workspace-billing.ts, runCleanup). When the job ends, it
+// deletes the job, the workspace's OrgStripeCustomer rows, and the
+// subscription rows that webhooks added after the delete.
+export default mutation<{ id: string; error?: string }, { done: boolean }>({
+  internal: true,
+  args: { id: v.string(), error: v.optional(v.string()) },
+  async handler(ctx, args) {
+    const job = await ctx.db.unsafe.get("WorkspaceCleanup", args.id);
+    if (!job) return { done: true };
+    const step = nextCleanupStep(
+      { deletedAt: String(job.deletedAt), attempts: Number(job.attempts ?? 0) },
+      args.error === undefined ? { ok: true } : { ok: false },
+      Date.now(),
+    );
+    if (!step.done) {
+      await ctx.db.unsafe.update("WorkspaceCleanup", args.id, {
+        attempts: step.attempts,
+        nextAttemptAt: step.nextAttemptAt,
+        lastError: args.error ?? null,
+      });
+      return { done: false };
+    }
+    const orgId = String(job.orgId);
+    for (const entity of ["OrgStripeCustomer", "StripeSubscription"]) {
+      const filter = entity === "OrgStripeCustomer" ? { orgId } : { referenceId: orgId };
+      // Deleted rows stop matching, so only an empty read ends the loop.
+      for (;;) {
+        const rows = await ctx.db.unsafe.query(entity, { ...filter, $limit: BATCH });
+        if (rows.length === 0) break;
+        for (const row of rows) await ctx.db.unsafe.delete(entity, String(row.id));
+      }
+    }
+    await ctx.db.unsafe.delete("WorkspaceCleanup", args.id);
+    return { done: true };
+  },
+});

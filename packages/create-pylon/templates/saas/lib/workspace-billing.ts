@@ -1,5 +1,7 @@
+import type { ActionCtx, MutationCtx, QueryCtx } from "@pylonsync/functions";
 import { stripeRequest } from "@pylonsync/stripe";
 import { ACTIVE_STATUSES } from "./plans";
+import { BATCH } from "./project-lock";
 
 /** One Stripe API call. Tests pass a fake. */
 export type StripeCall = <T>(method: "GET" | "POST" | "DELETE", path: string) => Promise<T>;
@@ -66,4 +68,175 @@ export async function endSubscriptions(call: StripeCall, subs: StripeSub[]): Pro
     ended++;
   }
   return ended;
+}
+
+/**
+ * Cancels the customer's subscriptions that have not ended and expires the
+ * customer's open Checkout pages. deleteWorkspace and the cleanup job run it
+ * for each customer of a deleted workspace.
+ */
+export async function endCustomerBilling(call: StripeCall, customerId: string): Promise<void> {
+  await expireOpenCheckouts(call, customerId);
+  await endSubscriptions(call, await listSubscriptions(call, customerId));
+}
+
+/**
+ * Lock the Stripe customers of a workspace for the rest of the transaction.
+ * _pylonStripeSetCustomerId and _deleteWorkspaceData take it, so a customer
+ * that a first Checkout creates is recorded before the delete, or the
+ * Checkout fails.
+ */
+export async function lockBilling(ctx: Pick<MutationCtx, "db">, orgId: string): Promise<void> {
+  await ctx.db.advisoryLock(`org-billing:${orgId}`);
+}
+
+type Reader = Pick<QueryCtx, "db">;
+
+/** Every row of `entity` that matches `filter`, read in pages by id. */
+async function readAll(ctx: Reader, entity: string, filter: Record<string, unknown>) {
+  const rows: Array<Record<string, unknown>> = [];
+  for (let after = ""; ; ) {
+    // The server can return fewer rows than $limit, so only an empty page ends the loop.
+    const page = await ctx.db.unsafe.query(entity, {
+      ...filter,
+      ...(after ? { id: { $gt: after } } : {}),
+      $order: { id: "asc" },
+      $limit: BATCH,
+    });
+    if (page.length === 0) return rows;
+    rows.push(...page);
+    after = String(page[page.length - 1].id);
+  }
+}
+
+/** The customers recorded in OrgStripeCustomer for the workspace. They stay after the delete. */
+export async function recordedCustomerIds(ctx: Reader, orgId: string): Promise<string[]> {
+  const rows = await readAll(ctx, "OrgStripeCustomer", { orgId });
+  return [...new Set(rows.map((row) => String(row.customerId)))].sort();
+}
+
+/**
+ * Every Stripe customer of the workspace: the one on the Org row, each one
+ * recorded in OrgStripeCustomer, and each one on a subscription row. Two
+ * first Checkouts at the same time can create two customers, and the Org row
+ * keeps only the last one.
+ */
+export async function workspaceCustomerIds(ctx: Reader, orgId: string): Promise<string[]> {
+  const ids = new Set<string>();
+  const org = (await ctx.db.unsafe.get("Org", orgId)) as { stripeCustomerId?: string | null } | null;
+  if (org?.stripeCustomerId) ids.add(org.stripeCustomerId);
+  for (const id of await recordedCustomerIds(ctx, orgId)) ids.add(id);
+  for (const row of await readAll(ctx, "StripeSubscription", { referenceId: orgId })) {
+    if (row.stripeCustomerId) ids.add(String(row.stripeCustomerId));
+  }
+  return [...ids].sort();
+}
+
+/** The cleanup job checks Stripe for this long after a workspace is deleted. */
+export const CLEANUP_WINDOW_MS = 60 * 60 * 1000;
+/** Time between two checks in the cleanup window. */
+export const CLEANUP_EVERY_MS = 5 * 60 * 1000;
+/** The longest wait before the job tries again after a failed check. */
+const CLEANUP_MAX_BACKOFF_MS = 60 * 60 * 1000;
+
+/**
+ * What the cleanup job does after one check of a deleted workspace's Stripe
+ * customers.
+ *
+ * A Checkout request that started before the delete can create a Checkout
+ * page after it. So the job checks again every CLEANUP_EVERY_MS until
+ * CLEANUP_WINDOW_MS after the delete, and ends after the first check that
+ * succeeds after that. A failed check is tried again with a longer wait each
+ * time, without a limit.
+ */
+export function nextCleanupStep(
+  job: { deletedAt: string; attempts: number },
+  outcome: { ok: true } | { ok: false },
+  now: number,
+): { done: true } | { done: false; attempts: number; nextAttemptAt: string } {
+  const windowEnd = Date.parse(job.deletedAt) + CLEANUP_WINDOW_MS;
+  if (outcome.ok) {
+    if (now >= windowEnd) return { done: true };
+    return {
+      done: false,
+      attempts: 0,
+      nextAttemptAt: new Date(Math.min(now + CLEANUP_EVERY_MS, windowEnd)).toISOString(),
+    };
+  }
+  const attempts = job.attempts + 1;
+  const wait = Math.min(60_000 * 2 ** (attempts - 1), CLEANUP_MAX_BACKOFF_MS);
+  return { done: false, attempts, nextAttemptAt: new Date(now + wait).toISOString() };
+}
+
+/** A WorkspaceCleanup row with the customers to check. */
+export interface CleanupJob {
+  id: string;
+  orgId: string;
+  deletedAt: string;
+  attempts: number;
+  customerIds: string[];
+}
+
+/**
+ * One check of a deleted workspace's Stripe customers, and its result saved
+ * on the job. Returns false when a Stripe call failed; the job then tries
+ * again later.
+ */
+export async function runCleanup(
+  ctx: Pick<ActionCtx, "runMutation">,
+  call: StripeCall,
+  job: Pick<CleanupJob, "id" | "customerIds">,
+): Promise<boolean> {
+  let error: string | null = null;
+  for (const customerId of job.customerIds) {
+    try {
+      await endCustomerBilling(call, customerId);
+    } catch (err) {
+      error = `${customerId}: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`workspace cleanup: the Stripe check of customer ${customerId} failed`, err);
+    }
+  }
+  await ctx.runMutation("_recordWorkspaceCleanup", error === null ? { id: job.id } : { id: job.id, error });
+  return error === null;
+}
+
+type CheckoutArgs = { referenceId?: string } & Record<string, unknown>;
+type CheckoutSession = { url: string; id: string };
+type CheckoutAction = { handler: (ctx: ActionCtx, args: CheckoutArgs) => Promise<CheckoutSession> };
+
+/**
+ * Wraps the billing plugin's Checkout action. After Stripe creates the
+ * Checkout page, the wrapper checks that the workspace still exists. If
+ * deleteWorkspace deleted it during the request, the wrapper expires the
+ * page and the request fails with NOT_FOUND, so nobody pays for a deleted
+ * workspace.
+ *
+ * A request that finds the workspace created its page before the delete
+ * committed, and the cleanup job expires that page. If the expire here
+ * fails, the cleanup job expires the page too: its customer is in
+ * OrgStripeCustomer.
+ */
+export function expireIfWorkspaceDeleted<T>(pluginAction: T): T {
+  const plugin = pluginAction as unknown as CheckoutAction;
+  const wrapped: CheckoutAction = {
+    ...plugin,
+    async handler(ctx, args) {
+      const session = await plugin.handler(ctx, args);
+      const orgId = args.referenceId ?? ctx.auth.tenantId;
+      const org = orgId
+        ? await ctx.runQuery("_pylonStripeGetCustomerHolder", { entity: "Org", id: orgId })
+        : null;
+      if (org) return session;
+      try {
+        const secretKey = ctx.env.STRIPE_SECRET_KEY;
+        if (secretKey) {
+          await stripeCaller(secretKey)("POST", `/checkout/sessions/${encodeURIComponent(session.id)}/expire`);
+        }
+      } catch (err) {
+        console.error(`createCheckoutSession: workspace ${orgId} is deleted; expiring Checkout page ${session.id} failed`, err);
+      }
+      throw ctx.error("NOT_FOUND", "The workspace does not exist.");
+    },
+  };
+  return wrapped as unknown as T;
 }

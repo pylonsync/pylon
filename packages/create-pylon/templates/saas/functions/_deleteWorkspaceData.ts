@@ -1,21 +1,28 @@
 import { mutation, v } from "@pylonsync/functions";
 import { ACTIVE_STATUSES } from "../lib/plans";
 import { BATCH, lockProject, lockProjectCount } from "../lib/project-lock";
+import { lockBilling, recordedCustomerIds, workspaceCustomerIds } from "../lib/workspace-billing";
 
 // Internal: the database half of deleteWorkspace. In one transaction it
 // deletes the workspace's tasks, projects, invites, memberships,
 // subscription rows and the Org row.
 //
-// `stripeChecked` is true when deleteWorkspace read the subscriptions from
-// Stripe and canceled them. When Stripe is not configured, the local
+// `checkedCustomerIds` holds the Stripe customers whose subscriptions
+// deleteWorkspace read from Stripe. If the workspace has a customer that is
+// not in the list, the delete fails with BILLING_CHANGED. With Stripe
+// configured, the same transaction adds a WorkspaceCleanup row: the cleanup
+// job then cancels the customers' subscriptions and expires their Checkout
+// pages, also after a restart.
+//
+// Without `checkedCustomerIds` (Stripe is not configured), the local
 // subscription rows are the only record, and a renewing one blocks the
 // delete.
 export default mutation<
-  { orgId: string; stripeChecked: boolean },
-  { ok: true; projects: number; tasks: number }
+  { orgId: string; checkedCustomerIds?: string[] },
+  { ok: true; projects: number; tasks: number; cleanupId: string | null }
 >({
   internal: true,
-  args: { orgId: v.string(), stripeChecked: v.boolean() },
+  args: { orgId: v.string(), checkedCustomerIds: v.optional(v.array(v.string())) },
   async handler(ctx, args) {
     await ctx.requireMember(args.orgId, { role: ["owner"] });
 
@@ -23,8 +30,17 @@ export default mutation<
     // this lock and then check that the Org exists, so none of them adds a
     // project to a deleted workspace.
     await lockProjectCount(ctx, args.orgId);
+    // _pylonStripeSetCustomerId takes this lock, so no customer is added
+    // after the read below.
+    await lockBilling(ctx, args.orgId);
+    const customerIds = await workspaceCustomerIds(ctx, args.orgId);
 
-    if (!args.stripeChecked) {
+    if (args.checkedCustomerIds) {
+      const checked = new Set(args.checkedCustomerIds);
+      if (customerIds.some((id) => !checked.has(id))) {
+        throw ctx.error("BILLING_CHANGED", "The billing of the workspace changed. Try again.");
+      }
+    } else {
       // Page by id: the server can return fewer rows than $limit, and a
       // renewing row can be after many canceled ones.
       for (let after = ""; ; ) {
@@ -76,7 +92,28 @@ export default mutation<
     await deleteAll("OrgInvite", { orgId: args.orgId });
     await deleteAll("OrgMember", { orgId: args.orgId });
     await deleteAll("StripeSubscription", { referenceId: args.orgId });
+
+    // The cleanup job reads the customers from OrgStripeCustomer, so record
+    // the ones that are only on the Org row or a subscription row.
+    let cleanupId: string | null = null;
+    if (args.checkedCustomerIds && customerIds.length > 0) {
+      const recorded = new Set(await recordedCustomerIds(ctx, args.orgId));
+      const now = new Date().toISOString();
+      for (const customerId of customerIds) {
+        if (recorded.has(customerId)) continue;
+        await ctx.db.unsafe.insert("OrgStripeCustomer", { orgId: args.orgId, customerId, createdAt: now });
+      }
+      cleanupId = String(
+        await ctx.db.unsafe.insert("WorkspaceCleanup", {
+          orgId: args.orgId,
+          deletedAt: now,
+          nextAttemptAt: now,
+          attempts: 0,
+        }),
+      );
+    }
+
     await ctx.db.unsafe.delete("Org", args.orgId);
-    return { ok: true, projects, tasks };
+    return { ok: true, projects, tasks, cleanupId };
   },
 });
