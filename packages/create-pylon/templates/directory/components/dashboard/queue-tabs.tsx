@@ -18,7 +18,7 @@ const EMPTY: Record<SubmissionStatus, string> = {
 export function QueueTabs({
   submissions,
   value,
-  busyId,
+  busyIds,
   onValueChange,
   onOpen,
   onApprove,
@@ -26,7 +26,7 @@ export function QueueTabs({
 }: {
   submissions: SubmissionRow[];
   value: SubmissionStatus;
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
   onValueChange: (value: SubmissionStatus) => void;
   onOpen: (submission: SubmissionRow) => void;
   onApprove: (submission: SubmissionRow) => void;
@@ -65,7 +65,7 @@ export function QueueTabs({
             ) : (
               <SubmissionList
                 submissions={rows}
-                busyId={busyId}
+                busyIds={busyIds}
                 onOpen={onOpen}
                 onApprove={onApprove}
                 onReject={onReject}

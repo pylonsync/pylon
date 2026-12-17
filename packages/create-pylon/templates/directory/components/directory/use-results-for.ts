@@ -9,6 +9,10 @@ import { useState } from "react";
  * with `loading` false, until its effect starts the new request. So the
  * results count as current only after `loading` goes true and then false
  * again for this key.
+ *
+ * While a later request for the same key runs (a live refresh, or a retry
+ * after an error), the hook can still hold another key's results, so they
+ * do not count as current until that request ends.
  */
 export function useResultsFor(key: string, loading: boolean): boolean {
   const [state, setState] = useState({ key, started: loading, settled: false });
@@ -17,5 +21,5 @@ export function useResultsFor(key: string, loading: boolean): boolean {
   if (!next.settled && loading && !next.started) next = { ...next, started: true };
   if (!next.settled && next.started && !loading) next = { ...next, settled: true };
   if (next !== state) setState(next);
-  return next.settled;
+  return next.settled && !loading;
 }

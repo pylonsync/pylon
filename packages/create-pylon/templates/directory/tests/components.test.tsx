@@ -129,7 +129,7 @@ describe("QueueTabs", () => {
       <QueueTabs
         submissions={rows}
         value="new"
-        busyId={null}
+        busyIds={new Set()}
         onValueChange={() => {}}
         onOpen={() => {}}
         onApprove={() => {}}
@@ -147,7 +147,7 @@ describe("QueueTabs", () => {
       <QueueTabs
         submissions={rows}
         value="new"
-        busyId={null}
+        busyIds={new Set()}
         onValueChange={() => {}}
         onOpen={() => {}}
         onApprove={onApprove}

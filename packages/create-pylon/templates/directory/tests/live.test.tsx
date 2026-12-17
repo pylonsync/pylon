@@ -13,11 +13,16 @@ const searches: Record<string, unknown>[] = [];
 let answer: (call: Call) => Promise<unknown> = async () => null;
 // The search server: the facet counts for a spec. The test can hold its answers.
 type SearchAnswer = { facetCounts: Record<string, Record<string, number>>; total: number };
-let searchAnswer = (spec: Record<string, unknown>): SearchAnswer =>
+const defaultSearchAnswer = (spec: Record<string, unknown>): SearchAnswer =>
   JSON.stringify(spec.filters) === JSON.stringify({ category: "Design" })
     ? { facetCounts: { category: { Design: 2 } }, total: 2 }
     : { facetCounts: { category: { Design: 2, Code: 3 } }, total: 5 };
+// Throw to fail the search.
+let searchAnswer = defaultSearchAnswer;
 let searchGate: Promise<void> = Promise.resolve();
+// Each mounted search runs again when the test calls these, as a live
+// refresh does.
+const searchRefreshers = new Set<() => void>();
 const EMPTY_SEARCH = { hits: [], facetCounts: {}, total: 0, tookMs: 0, error: null, refresh: async () => {} };
 
 mock.module("@pylonsync/react", () => {
@@ -35,21 +40,34 @@ mock.module("@pylonsync/react", () => {
       },
       // As the real hook: results live in state, so they are stable between
       // renders. After the spec changes, the previous results show, with
-      // `loading` false, until the effect starts the new request.
+      // `loading` false, until the effect starts the new request. A request
+      // clears the last error and keeps the last results. A failed request
+      // keeps them too.
       useSearch: (_entity: string, spec: Record<string, unknown>) => {
         searches.push(spec);
         const key = JSON.stringify(spec);
-        const [result, setResult] = React.useState({ ...EMPTY_SEARCH, loading: true });
+        const [result, setResult] = React.useState<Record<string, unknown>>({ ...EMPTY_SEARCH, loading: true });
+        const [refreshes, setRefreshes] = React.useState(0);
+        React.useEffect(() => {
+          const refresh = () => setRefreshes((n) => n + 1);
+          searchRefreshers.add(refresh);
+          return () => void searchRefreshers.delete(refresh);
+        }, []);
         React.useEffect(() => {
           let live = true;
-          setResult((last) => (last.loading ? last : { ...last, loading: true }));
+          setResult((last) => (last.loading && !last.error ? last : { ...last, loading: true, error: null }));
           void searchGate.then(() => {
-            if (live) setResult({ ...EMPTY_SEARCH, ...searchAnswer(JSON.parse(key)), loading: false });
+            if (!live) return;
+            try {
+              setResult({ ...EMPTY_SEARCH, ...searchAnswer(JSON.parse(key)), loading: false });
+            } catch (error) {
+              setResult((last) => ({ ...last, loading: false, error }));
+            }
           });
           return () => {
             live = false;
           };
-        }, [key]);
+        }, [key, refreshes]);
         return result;
       },
     },
@@ -93,6 +111,7 @@ const named = (name: string) => calls.filter((c) => c.name === name);
 
 beforeEach(() => {
   searchGate = Promise.resolve();
+  searchAnswer = defaultSearchAnswer;
   live.Listing = [];
   live.QueueSignal = [];
   calls.length = 0;
@@ -191,6 +210,70 @@ describe("the review queue", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Approve" })).toBeNull());
   });
 
+  test("a decided row stays disabled until its own refresh ends, while other rows are decided", async () => {
+    const queue = [sub("a", "Alpha"), sub("b", "Beta")];
+    let holdRefresh = false;
+    answer = (call) => {
+      if (call.name === "submissionsForOwner") {
+        return holdRefresh ? new Promise(() => {}) : Promise.resolve({ authorized: true, submissions: queue });
+      }
+      if (call.name === "approveSubmission") {
+        holdRefresh = true;
+        return call.args.submissionId === "a" ? Promise.reject(new Error("offline")) : Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    };
+    render(<DirectoryDashboard userEmail="owner@example.com" />);
+    await screen.findByRole("button", { name: "Alpha" });
+    const approveFor = (name: string) =>
+      within(screen.getByRole("button", { name }).closest("li")!).getByRole("button", { name: "Approve" });
+    // Alpha's approval fails. Its refresh does not finish.
+    fireEvent.click(approveFor("Alpha"));
+    await waitFor(() => expect(named("approveSubmission")).toHaveLength(1));
+    // The curator approves Beta meanwhile.
+    fireEvent.click(approveFor("Beta"));
+    await waitFor(() => expect(named("approveSubmission")).toHaveLength(2));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // Alpha is still waiting for its refresh, so it cannot be decided again.
+    expect(approveFor("Alpha").hasAttribute("disabled")).toBe(true);
+    expect(approveFor("Beta").hasAttribute("disabled")).toBe(true);
+  });
+
+  test("a rejection is done when the newest load ends, even if an older load stalls", async () => {
+    let queue = [sub("a", "Alpha")];
+    let stallNext = false;
+    answer = (call) => {
+      if (call.name === "submissionsForOwner") {
+        if (stallNext) {
+          stallNext = false;
+          return new Promise(() => {});
+        }
+        return Promise.resolve({ authorized: true, submissions: queue });
+      }
+      if (call.name === "rejectSubmission") {
+        stallNext = true;
+        return Promise.reject(new Error("offline"));
+      }
+      return Promise.resolve(null);
+    };
+    render(<DirectoryDashboard userEmail="owner@example.com" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Alpha" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Reject" }));
+    const confirm = await screen.findByRole("alertdialog");
+    const before = named("submissionsForOwner").length;
+    fireEvent.click(within(confirm).getByRole("button", { name: "Reject" }));
+    // The refresh after the failed rejection stalls.
+    await waitFor(() => expect(named("submissionsForOwner").length).toBe(before + 1));
+    expect(within(confirm).getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
+    // Another tab changes the queue. That load finishes.
+    queue = [sub("a", "Alpha")];
+    setLive("QueueSignal", [{ id: "q", version: 3 }]);
+    await waitFor(() => expect(named("submissionsForOwner").length).toBe(before + 2));
+    await waitFor(() =>
+      expect(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false),
+    );
+  });
+
   test("a finished approval closes only the sheet it started from", async () => {
     let finishApprove = () => {};
     answer = (call) => {
@@ -238,6 +321,32 @@ describe("the browse list", () => {
     expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
     expect(screen.getByRole("tab", { name: /All/ }).textContent).toContain("5");
     await act(async () => release());
+    expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
+  });
+
+  test("a failed search and its live retry do not take the counts from another category", async () => {
+    answer = async () => null;
+    render(<BrowseInner />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Design/ }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy());
+    // The All search fails once.
+    let failAll = true;
+    searchAnswer = (spec) => {
+      if (failAll && spec.pageSize === 100 && JSON.stringify(spec.filters) === "{}") throw new Error("offline");
+      return defaultSearchAnswer(spec);
+    };
+    fireEvent.click(screen.getByRole("tab", { name: /All/ }));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
+    // A live refresh retries. Hold its answer: the hook still holds Design's results.
+    failAll = false;
+    let release = () => {};
+    searchGate = new Promise<void>((resolve) => (release = resolve));
+    act(() => searchRefreshers.forEach((refresh) => refresh()));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
+    await act(async () => release());
+    await waitFor(() => expect(screen.getByRole("tab", { name: /All/ }).textContent).toContain("5"));
     expect(screen.getByRole("tab", { name: /Code/ })).toBeTruthy();
   });
 

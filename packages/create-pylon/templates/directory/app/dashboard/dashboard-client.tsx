@@ -30,7 +30,10 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   const [submissions, setSubmissions] = useState<SubmissionRow[] | null>(null);
   const [denied, setDenied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // The submissions with a decision running. A decision ends when the queue
+  // loads again after it, so a row cannot be decided twice.
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
+  const busyRef = useRef(new Set<string>());
   const [tab, setTab] = useState<SubmissionStatus>("new");
   const [openId, setOpenId] = useState<string | null>(null);
   const [rejectingId, setRejectingId] = useState<string | null>(null);
@@ -38,25 +41,31 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   // The id of the newest load. An older load, including one that resumes
   // after seeding, does not replace what a newer one shows.
   const latestLoad = useRef(0);
-  const latestRun = useRef<Promise<void>>(Promise.resolve());
+  // True when the newest load is done. `loaded()` waits for this, and an
+  // older load that is still running does not hold it.
+  const latestDone = useRef(true);
+  const loadWaiters = useRef<(() => void)[]>([]);
 
-  function load(): Promise<void> {
-    const run = loadOnce();
-    latestRun.current = run;
-    return run;
+  /** Resolves when the newest load, and any load it started, is done. */
+  function loaded(): Promise<void> {
+    if (latestDone.current) return Promise.resolve();
+    return new Promise((resolve) => loadWaiters.current.push(resolve));
   }
 
-  /** Resolves when no load is running: the newest one, and any it started, are done. */
-  async function loaded(): Promise<void> {
-    let run: Promise<void>;
-    do {
-      run = latestRun.current;
-      await run;
-    } while (run !== latestRun.current);
-  }
-
-  async function loadOnce(): Promise<void> {
+  async function load(): Promise<void> {
     const mine = ++latestLoad.current;
+    latestDone.current = false;
+    try {
+      await loadOnce(mine);
+    } finally {
+      if (mine === latestLoad.current) {
+        latestDone.current = true;
+        for (const resolve of loadWaiters.current.splice(0)) resolve();
+      }
+    }
+  }
+
+  async function loadOnce(mine: number): Promise<void> {
     try {
       const result = await callFn<OwnerSubmissionsResult>("submissionsForOwner", {});
       if (mine !== latestLoad.current) return;
@@ -96,14 +105,18 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
   // another tab decided it first. The row stays busy until the queue shows
   // its new status, so it cannot be decided twice.
   async function decide(submission: SubmissionRow, run: () => Promise<void>) {
-    setBusyId(submission.id);
+    const id = submission.id;
+    if (busyRef.current.has(id)) return;
+    busyRef.current.add(id);
+    setBusyIds(new Set(busyRef.current));
     try {
       await run();
-      setOpenId((current) => (current === submission.id ? null : current));
+      setOpenId((current) => (current === id ? null : current));
     } finally {
       void load();
       await loaded();
-      setBusyId((current) => (current === submission.id ? null : current));
+      busyRef.current.delete(id);
+      setBusyIds(new Set(busyRef.current));
     }
   }
 
@@ -150,7 +163,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
         <QueueTabs
           submissions={submissions}
           value={tab}
-          busyId={busyId}
+          busyIds={busyIds}
           onValueChange={setTab}
           onOpen={(s) => setOpenId(s.id)}
           onApprove={(s) => void approve(s).catch(() => {})}
@@ -158,7 +171,7 @@ export function DirectoryDashboard({ userEmail }: { userEmail: string }) {
         />
         <SubmissionSheet
           submission={open}
-          busy={open !== null && busyId === open.id}
+          busy={open !== null && busyIds.has(open.id)}
           onOpenChange={(next) => {
             if (!next) setOpenId(null);
           }}

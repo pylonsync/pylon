@@ -11,13 +11,13 @@ import { ago, type SubmissionRow } from "@/lib/directory";
  */
 export function SubmissionList({
   submissions,
-  busyId,
+  busyIds,
   onOpen,
   onApprove,
   onReject,
 }: {
   submissions: SubmissionRow[];
-  busyId: string | null;
+  busyIds: ReadonlySet<string>;
   onOpen: (submission: SubmissionRow) => void;
   onApprove: (submission: SubmissionRow) => void;
   onReject: (submission: SubmissionRow) => void;
@@ -52,7 +52,7 @@ export function SubmissionList({
                 size="sm"
                 variant="outline"
                 className="max-sm:hidden"
-                disabled={busyId === submission.id}
+                disabled={busyIds.has(submission.id)}
                 onClick={() => onApprove(submission)}
               >
                 Approve
@@ -62,7 +62,7 @@ export function SubmissionList({
               name={submission.name}
               url={submission.url}
               pending={submission.status === "new"}
-              disabled={busyId === submission.id}
+              disabled={busyIds.has(submission.id)}
               onOpen={() => onOpen(submission)}
               onApprove={() => onApprove(submission)}
               onReject={() => onReject(submission)}
