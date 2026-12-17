@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countTodos, filterTodos, isQueued, preview, sortTodos, supersededWrites, type Todo } from "../lib/todos";
+import { countTodos, filterTodos, isQueued, sortTodos, supersededWrites, type Todo } from "../lib/todos";
 
 const todos: Todo[] = [
   { id: "b", title: "Call Sam", done: true, createdAt: "2026-01-02T00:00:00Z" },
@@ -28,13 +28,6 @@ test("a write still queued on this device is not reported as synced", () => {
   expect(isQueued(pending, "delete", ["a", "b"])).toBe(true);
   expect(isQueued(pending, "update", ["a"])).toBe(false);
   expect(isQueued([], "delete", ["a"])).toBe(false);
-});
-
-test("a toast preview cuts a long title and keeps a short one", () => {
-  expect(preview("Buy milk")).toBe("Buy milk");
-  const cut = preview("Paragraph ".repeat(400));
-  expect(Array.from(cut).length).toBeLessThanOrEqual(80);
-  expect(cut.endsWith("…")).toBe(true);
 });
 
 test("a successful write retires the failed writes it overrides", () => {

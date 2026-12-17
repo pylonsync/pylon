@@ -56,12 +56,6 @@ export function isQueued(pending: { kind: string; rowId: string }[], kind: strin
   return pending.some((w) => w.kind === kind && ids.includes(w.rowId));
 }
 
-/** `text` cut to `max` characters, for a toast. A title can be a pasted paragraph. */
-export function preview(text: string, max = 80): string {
-  const chars = Array.from(text);
-  return chars.length <= max ? text : `${chars.slice(0, max - 1).join("").trimEnd()}…`;
-}
-
 /** A write in the sync outbox, as `useOutbox` returns it. */
 export interface OutboxWrite {
   id: string;

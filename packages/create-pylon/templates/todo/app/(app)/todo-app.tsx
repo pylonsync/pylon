@@ -7,7 +7,7 @@ import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
 import { OutboxNotice } from "@/components/outbox-notice";
-import { isQueued, preview, sortTodos, supersededWrites, type Todo } from "@/lib/todos";
+import { isQueued, sortTodos, supersededWrites, type Todo } from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -67,7 +67,7 @@ function LiveTodos() {
       await db.update("Todo", todo.id, { title });
       retire(todo.id, ["title"]);
       if (queued("update", [todo.id])) toast("Todo saved on this device", { description: LATER });
-      else toast("Todo saved", { description: preview(title) });
+      else toast("Todo saved", { description: title });
     } catch (err) {
       toast.error("The todo was not saved", { description: message(err) });
       throw err;
@@ -79,7 +79,7 @@ function LiveTodos() {
       await db.delete("Todo", todo.id);
       retire(todo.id, null);
       if (queued("delete", [todo.id])) toast("Todo deleted on this device", { description: LATER });
-      else toast("Todo deleted", { description: preview(todo.title) });
+      else toast("Todo deleted", { description: todo.title });
     } catch (err) {
       toast.error("The todo was not deleted", { description: message(err) });
       throw err;
