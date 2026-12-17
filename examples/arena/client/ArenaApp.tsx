@@ -250,7 +250,6 @@ export function ArenaApp({ userId }: { userId: string }) {
         tasks.push(
           callFn("spawnDot", {
             userId: `bot_${uid()}_${i}`,
-            label: null,
             isBot: true,
           }),
         );
