@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { useRouter, useSearchParams } from "@pylonsync/react";
+import { useRouter, useSearchParams, type PylonRouter } from "@pylonsync/react";
 
 /**
  * The open task of a project page, kept in the URL as `?task=<id>`, so a
@@ -12,36 +11,73 @@ import { useRouter, useSearchParams } from "@pylonsync/react";
  *   the page.
  * - Opening a task while another is open replaces the entry.
  * - Closing a task that a link opened replaces the entry with the board.
+ *
+ * The board and ⌘K both open tasks with `openTaskHref`. A task entry that
+ * sits on top of its board entry carries a mark in its history state, so
+ * the mark survives Back, Forward and a reload.
  */
 export function useOpenTask(projectId: string) {
   const router = useRouter();
   const openTaskId = useSearchParams().get("task");
-  // True while the task entry is one that `open` pushed on top of the board.
-  const pushed = useRef(false);
-  useEffect(() => {
-    if (!openTaskId) pushed.current = false;
-  }, [openTaskId]);
-
   const board = `/projects/${projectId}`;
   return {
     openTaskId,
     open(taskId: string) {
-      const href = `${board}?task=${encodeURIComponent(taskId)}`;
-      if (openTaskId) {
-        router.replace(href);
-      } else {
-        pushed.current = true;
-        router.push(href);
-      }
+      openTaskHref(router, `${board}?task=${encodeURIComponent(taskId)}`);
     },
     close() {
       if (!openTaskId) return;
-      if (pushed.current) {
-        pushed.current = false;
-        router.back();
-      } else {
-        router.replace(board);
-      }
+      if (isOverBoard()) router.back();
+      else router.replace(board);
     },
   };
+}
+
+/** The history state key of the mark. */
+const OVER_BOARD = "projectsTaskOverBoard";
+
+/** The URL whose history entry gets the mark when the navigation lands. */
+let markOnArrival: string | null = null;
+
+function isOverBoard(): boolean {
+  const state = window.history.state as Record<string, unknown> | null;
+  return state?.[OVER_BOARD] === true;
+}
+
+function here(): string {
+  return window.location.pathname + window.location.search;
+}
+
+/**
+ * Put the mark on the current entry when it is the one a navigation was
+ * waiting for. The runtime writes the entry's state when it pushes or
+ * replaces, so the mark goes on after that.
+ */
+function markArrivedEntry() {
+  if (markOnArrival === null || here() !== markOnArrival) return;
+  markOnArrival = null;
+  window.history.replaceState({ ...(window.history.state ?? {}), [OVER_BOARD]: true }, "");
+}
+
+if (typeof window !== "undefined") window.addEventListener("pylon:navigation", markArrivedEntry);
+
+/**
+ * Open the task sheet at `href` (`/projects/<id>?task=<taskId>`).
+ *
+ * - From the same project's board: push, and mark the entry.
+ * - While a task of the same project is open: replace, and keep the mark.
+ * - From any other page: push, with no mark, so closing shows the board.
+ */
+export function openTaskHref(router: PylonRouter, href: string) {
+  const target = new URL(href, window.location.href);
+  const current = new URL(window.location.href);
+  const targetPath = target.pathname + target.search;
+  const samePage = target.pathname === current.pathname;
+  if (samePage && current.searchParams.has("task")) {
+    markOnArrival = isOverBoard() ? targetPath : null;
+    router.replace(href);
+  } else {
+    markOnArrival = samePage ? targetPath : null;
+    router.push(href);
+  }
 }

@@ -7,6 +7,7 @@ import { FolderKanban, SquareCheck } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
+import { openTaskHref } from "@/lib/use-open-task";
 import {
   DEFAULT_PROJECT_TAB,
   minutesByTask,
@@ -231,7 +232,7 @@ export function Workspace({
         placeholder="Search projects and tasks…"
         icons={{ project: <FolderKanban />, task: <SquareCheck /> }}
         onClose={() => setPaletteOpen(false)}
-        onSelect={(item) => router.push(item.href)}
+        onSelect={(item) => (item.type === "task" ? openTaskHref(router, item.href) : router.push(item.href))}
       />
     </AppShell>
   );
