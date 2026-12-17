@@ -65,6 +65,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(900);
 /// A heartbeat is sent when a call has produced nothing for this long.
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How often a waiting `handle_op` checks whether its call was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(250);
 const CHUNK_BYTES: usize = 48 * 1024;
 
 pub type OpError = (String, String);
@@ -299,6 +301,11 @@ impl Services {
 
         let (tx, rx) = mpsc::sync_channel::<Event>(8);
         let (done_tx, done_rx) = mpsc::channel::<Result<serde_json::Value, OpError>>();
+        // True once this call returns for any reason. A `store` worker sends
+        // no events, so a closed channel cannot stop it: it checks this flag
+        // while it downloads and before it stores.
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _abandon_on_return = SetOnDrop(Arc::clone(&abandoned));
         let me = Arc::clone(self);
         let work: Box<dyn FnOnce() -> Result<serde_json::Value, OpError> + Send> = match op.as_str()
         {
@@ -340,6 +347,7 @@ impl Services {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let auth = auth.clone();
+                let abandoned = Arc::clone(&abandoned);
                 Box::new(move || {
                     let _events = tx;
                     me.store(
@@ -350,6 +358,7 @@ impl Services {
                         content_type.as_deref(),
                         public,
                         &auth,
+                        &abandoned,
                     )
                 })
             }
@@ -373,33 +382,36 @@ impl Services {
             })?;
 
         let engine = base64::engine::general_purpose::STANDARD;
+        // A heartbeat goes out once per HEARTBEAT of silence; the cancel
+        // flag is checked every CANCEL_POLL.
+        let mut last_event = Instant::now();
         loop {
             if cancel.load(Ordering::SeqCst) {
-                // Dropping `rx` makes the worker's next send fail, and it stops.
-                return Err(err(
-                    "SERVICE_REQUEST_CANCELLED",
-                    "the request was cancelled",
-                ));
+                // Dropping `rx` makes the worker's next send fail, and it
+                // stops; a `store` worker sees `abandoned` instead.
+                return Err(cancelled());
             }
-            match rx.recv_timeout(HEARTBEAT) {
-                Ok(Event::Head(status, headers)) => on_event(serde_json::json!({
-                    "kind": "head",
-                    "status": status,
-                    "headers": headers.iter().map(|(n, v)| [n, v]).collect::<Vec<_>>(),
-                })),
-                Ok(Event::Chunk(bytes)) => on_event(serde_json::json!({
-                    "kind": "chunk",
-                    "data": engine.encode(&bytes),
-                })),
-                Err(RecvTimeoutError::Timeout) => {
-                    on_event(serde_json::json!({ "kind": "waiting" }))
+            match rx.recv_timeout(CANCEL_POLL) {
+                Ok(Event::Head(status, headers)) => {
+                    last_event = Instant::now();
+                    on_event(serde_json::json!({
+                        "kind": "head",
+                        "status": status,
+                        "headers": headers.iter().map(|(n, v)| [n, v]).collect::<Vec<_>>(),
+                    }))
                 }
+                Ok(Event::Chunk(bytes)) => {
+                    last_event = Instant::now();
+                    on_event(serde_json::json!({
+                        "kind": "chunk",
+                        "data": engine.encode(&bytes),
+                    }))
+                }
+                Err(RecvTimeoutError::Timeout) => heartbeat(&mut last_event, on_event),
                 // The worker is done (it dropped its sender, or never had one).
-                Err(RecvTimeoutError::Disconnected) => match done_rx.recv_timeout(HEARTBEAT) {
+                Err(RecvTimeoutError::Disconnected) => match done_rx.recv_timeout(CANCEL_POLL) {
                     Ok(result) => return result,
-                    Err(RecvTimeoutError::Timeout) => {
-                        on_event(serde_json::json!({ "kind": "waiting" }))
-                    }
+                    Err(RecvTimeoutError::Timeout) => heartbeat(&mut last_event, on_event),
                     Err(RecvTimeoutError::Disconnected) => {
                         return Err(err(
                             "SERVICES_OP_FAILED",
@@ -511,7 +523,9 @@ impl Services {
 
 impl Services {
     /// GET `req.path` from the instance into a temporary file, then store
-    /// the file. Retried once on a stale instance, as `fetch` is.
+    /// the file. Retried once on a stale instance, as `fetch` is. Once
+    /// `abandoned` is true nobody waits for the file's id, so the download
+    /// stops and nothing is stored.
     #[allow(clippy::too_many_arguments)]
     fn store(
         &self,
@@ -522,6 +536,7 @@ impl Services {
         content_type: Option<&str>,
         public: bool,
         auth: &pylon_functions::protocol::AuthInfo,
+        abandoned: &AtomicBool,
     ) -> Result<serde_json::Value, OpError> {
         let files = self.files.get().ok_or_else(|| {
             err(
@@ -533,8 +548,11 @@ impl Services {
         let mut retried = false;
         let (mut file, size, sent_type) = loop {
             let instance = self.ensure(name, key)?;
+            if abandoned.load(Ordering::SeqCst) {
+                return Err(cancelled());
+            }
             backend.in_use(name, key, true);
-            let outcome = self.download(&instance, req, files.max_bytes);
+            let outcome = self.download(&instance, req, files.max_bytes, abandoned);
             backend.in_use(name, key, false);
             match outcome {
                 Ok(downloaded) => break downloaded,
@@ -552,6 +570,10 @@ impl Services {
             .map(str::to_string)
             .or(sent_type)
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        // The last point where nothing is stored yet.
+        if abandoned.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
         (files.store)(&mut file, size, file_name, &content_type, public, auth)
     }
 
@@ -563,6 +585,7 @@ impl Services {
         instance: &Instance,
         req: &FetchRequest,
         max_bytes: u64,
+        abandoned: &AtomicBool,
     ) -> Result<(std::fs::File, u64, Option<String>), DownloadError> {
         let failed = |code: &str, why: String| DownloadError::Failed(err(code, why));
         let too_large = || {
@@ -626,13 +649,23 @@ impl Services {
                 format!("could not create a temporary file: {e}"),
             )
         })?;
-        let size = std::io::copy(&mut response.into_reader().take(max_bytes + 1), &mut file)
-            .map_err(|e| {
+        // One byte past the limit tells a body over it from one at it.
+        // Saturating: the limit comes from the environment.
+        let mut body = UntilAbandoned {
+            inner: response.into_reader(),
+            abandoned,
+        }
+        .take(max_bytes.saturating_add(1));
+        let size = std::io::copy(&mut body, &mut file).map_err(|e| {
+            if abandoned.load(Ordering::SeqCst) {
+                DownloadError::Failed(cancelled())
+            } else {
                 failed(
                     "SERVICE_REQUEST_FAILED",
                     format!("the response ended early: {e}"),
                 )
-            })?;
+            }
+        })?;
         if size > max_bytes {
             return Err(too_large());
         }
@@ -643,6 +676,43 @@ impl Services {
             )
         })?;
         Ok((file, size, content_type))
+    }
+}
+
+/// Send a `waiting` event when nothing went out for HEARTBEAT.
+fn heartbeat(last_event: &mut Instant, on_event: &mut dyn FnMut(serde_json::Value)) {
+    if last_event.elapsed() >= HEARTBEAT {
+        on_event(serde_json::json!({ "kind": "waiting" }));
+        *last_event = Instant::now();
+    }
+}
+
+fn cancelled() -> OpError {
+    err("SERVICE_REQUEST_CANCELLED", "the request was cancelled")
+}
+
+/// Sets its flag when dropped, on every way out of a scope.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A reader that fails once `abandoned` is true.
+struct UntilAbandoned<'a, R> {
+    inner: R,
+    abandoned: &'a AtomicBool,
+}
+
+impl<R: Read> Read for UntilAbandoned<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.abandoned.load(Ordering::SeqCst) {
+            // Not `Interrupted`: `io::copy` retries that one.
+            return Err(std::io::Error::other("the request was cancelled"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -1353,6 +1423,72 @@ mod tests {
         let request = seen.lock().unwrap()[0].to_ascii_lowercase();
         assert!(request.starts_with("get /exports/1.mp4 "), "{request}");
         assert!(request.contains("authorization: bearer tok"), "{request}");
+    }
+
+    #[test]
+    fn store_takes_the_largest_limit_without_wrapping() {
+        let (url, _) = server(|_| ok("movie"));
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        let stored = with_store(&services, u64::MAX);
+        assert_eq!(run(&services, store_op("/x")).0.unwrap()["size"], 5);
+        assert_eq!(stored.lock().unwrap()[0].4, b"movie".to_vec());
+    }
+
+    #[test]
+    fn a_store_cancelled_while_downloading_stores_nothing() {
+        // An instance that sends its head, then one byte every 50 ms.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let sending = Arc::new(AtomicBool::new(true));
+        let still_sending = Arc::clone(&sending);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 200\r\n\r\n",
+            );
+            for _ in 0..200 {
+                if stream.write_all(b"x").and_then(|_| stream.flush()).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            still_sending.store(false, Ordering::SeqCst);
+        });
+        let services = Services::new(&manifest(), Some(Fake::at(&url, "t"))).unwrap();
+        let stored = with_store(&services, 1024);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let caller = std::thread::spawn(move || {
+            services
+                .handle_op(
+                    &store_op("/slow"),
+                    &pylon_functions::protocol::AuthInfo::default(),
+                    &mut |_| {},
+                    &flag,
+                )
+                .unwrap_err()
+                .0
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(caller.join().unwrap(), "SERVICE_REQUEST_CANCELLED");
+        // The worker stops reading at its next chunk and closes the
+        // connection, so the instance's writes fail long before its 10 s.
+        let started = Instant::now();
+        while sending.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!sending.load(Ordering::SeqCst), "the download kept going");
+        assert!(stored.lock().unwrap().is_empty());
     }
 
     #[test]
