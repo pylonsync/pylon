@@ -35,8 +35,12 @@ async function runFixture(mode?: string): Promise<Record<string, any>> {
 }
 
 beforeAll(async () => {
-  const [main, stale] = await Promise.all([runFixture(), runFixture("stale-manifest")]);
-  report = { ...main, staleManifest: stale.staleManifest };
+  const [main, stale, restore] = await Promise.all([
+    runFixture(),
+    runFixture("stale-manifest"),
+    runFixture("scroll-restore"),
+  ]);
+  report = { ...main, staleManifest: stale.staleManifest, scrollRestore: restore.scrollRestore };
 }, 60_000);
 
 describe("instant client navigation", () => {
@@ -93,6 +97,35 @@ describe("instant client navigation", () => {
     expect(report.backScrolled.scrolls.at(-1)).toBe(500);
     expect(report.forwardTop.pathname).toBe("/slow");
     expect(report.forwardTop.scrolls.at(-1)).toBe(0);
+  });
+
+  test("a slow page with a loading placeholder does not erase the position Back returns to", () => {
+    const c = report.scrollCases;
+    expect(c.slowLoaded).toBe("/slow");
+    expect(c.afterSlowBack.pathname).toBe("/fast");
+    expect(c.afterSlowBack.scrolls.at(-1)).toBe(500);
+  });
+
+  test("Forward to an entry that kept the position finds that position", () => {
+    expect(report.scrollCases.keptForward.scrolls.at(-1)).toBe(400);
+  });
+
+  test("Back between hash entries restores the earlier entry's position", () => {
+    expect(report.scrollCases.hashBack.scrolls.at(-1)).toBe(300);
+    // A hash entry is the same page: no fetch, no render.
+    expect(report.scrollCases.hashBack.pageFetches).toEqual([]);
+    expect(report.scrollCases.hashForwardFetches).toEqual([]);
+  });
+
+  test("a slow change of only the query keeps the page and paints no loading placeholder", () => {
+    expect(report.scrollCases.queryOnlyPlaceholders).toBe(0);
+    expect(report.scrollCases.newPathPlaceholders).toBeGreaterThan(0);
+  });
+
+  test("positions survive a full page load", () => {
+    expect(report.scrollCases.savedHas300).toBe(true);
+    // A back_forward load with a saved position for its entry.
+    expect(report.scrollRestore.scrolls).toContain(700);
   });
 
   test("back and forward re-render without new history entries, fetching only /slow", () => {

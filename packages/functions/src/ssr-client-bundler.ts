@@ -977,15 +977,55 @@ function renderPendingPlaceholder(pathname, manifest, myEpoch) {
 // entry's key, and Back and Forward restore it.
 let entryKey = "";
 const scrollByKey = new Map();
+// The positions survive a full page load in sessionStorage (one tab), so
+// Back to a page of another document, or a reload, can restore them.
+const SCROLL_STORE_KEY = "pylon:scroll";
+const SCROLL_STORE_MAX = 100;
+// The page's position when the running navigation started. While it is
+// set, scroll events do not record: a loading placeholder or a shorter new
+// page would otherwise record its own position for the page being left.
+let scrollHold = null;
+let scrollHoldSeq = 0;
 
 function newEntryKey() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+function recordScroll(key, y) {
+  if (!key) return;
+  // Re-insert so the Map keeps the most recent entries last.
+  scrollByKey.delete(key);
+  scrollByKey.set(key, y);
+  while (scrollByKey.size > SCROLL_STORE_MAX) scrollByKey.delete(scrollByKey.keys().next().value);
+}
+
 function pushEntry(component, target) {
-  if (entryKey) scrollByKey.set(entryKey, window.scrollY);
+  const held = scrollHold && scrollHold.key === entryKey;
+  recordScroll(entryKey, held ? scrollHold.y : window.scrollY);
   entryKey = newEntryKey();
   history.pushState({ component, key: entryKey }, "", target);
+}
+
+function saveScrollStore() {
+  try {
+    sessionStorage.setItem(SCROLL_STORE_KEY, JSON.stringify(Array.from(scrollByKey.entries())));
+  } catch (_e) {
+    // Storage blocked or full: positions stay in memory for this document.
+  }
+}
+
+function loadScrollStore() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SCROLL_STORE_KEY) || "[]");
+    if (!Array.isArray(saved)) return;
+    for (const pair of saved) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "number") {
+        recordScroll(pair[0], pair[1]);
+      }
+    }
+  } catch (_e) {
+    // A damaged or blocked entry counts as no saved positions.
+  }
 }
 
 function replaceEntry(component, target) {
@@ -1009,16 +1049,23 @@ function planScroll(url, opts) {
 // Applies the plan after the new page is rendered. React commits a render
 // a moment after render() returns, so a position below the old page's
 // height is set again on the next frames until it holds, or a newer
-// navigation starts.
-function applyScroll(opts, myEpoch) {
+// navigation starts. When the navigation commits (not for a loading
+// placeholder), the new entry's position is recorded at once: a kept
+// position fires no scroll event.
+function applyScroll(opts, myEpoch, commit) {
   const plan = opts && opts.scrollPlan;
+  if (commit !== false) recordScroll(entryKey, plan ? plan.y : window.scrollY);
   if (!plan) return;
-  window.scrollTo(0, plan.y);
-  if (plan.y <= 0 || typeof requestAnimationFrame !== "function") return;
+  scrollToHeld(plan.y, () => myEpoch === navEpoch);
+}
+
+function scrollToHeld(y, current) {
+  window.scrollTo(0, y);
+  if (y <= 0 || typeof requestAnimationFrame !== "function") return;
   let frames = 0;
   const again = () => {
-    if (myEpoch !== navEpoch || window.scrollY === plan.y || frames++ > 10) return;
-    window.scrollTo(0, plan.y);
+    if (!current() || window.scrollY === y || frames++ > 10) return;
+    window.scrollTo(0, y);
     requestAnimationFrame(again);
   };
   requestAnimationFrame(again);
@@ -1030,7 +1077,19 @@ function applyScroll(opts, myEpoch) {
 // scroll to the top.
 let renderedPath = "";
 
+// Holds the outgoing scroll position for the whole navigation (see
+// scrollHold), then lets scroll events record again.
 async function navigate(href, opts) {
+  const seq = ++scrollHoldSeq;
+  scrollHold = { seq, key: entryKey, y: window.scrollY };
+  try {
+    return await navigateNow(href, opts);
+  } finally {
+    if (scrollHold && scrollHold.seq === seq) scrollHold = null;
+  }
+}
+
+async function navigateNow(href, opts) {
   const push = !opts || opts.push !== false;
   const url = new URL(href, location.href);
   if (url.origin !== location.origin) {
@@ -1039,6 +1098,7 @@ async function navigate(href, opts) {
   }
   // Decided before the URL changes: the plan compares the new path with
   // the current one.
+  const samePath = url.pathname === location.pathname;
   opts = Object.assign({}, opts, { scrollPlan: planScroll(url, opts) });
   const target = url.pathname + url.search;
 
@@ -1147,8 +1207,10 @@ async function navigate(href, opts) {
   // ignored. Hand the page area to the destination's loading.tsx once the nav
   // outlives the flicker threshold. Skipped when a seed already painted the
   // real destination — that's strictly better than a skeleton.
+  // A change of only the query (a ?task= sheet) keeps the page on screen:
+  // a placeholder would replace the page the sheet opens over.
   let placeholderTimer = null;
-  if (!didOptimistic && activeRoot) {
+  if (!didOptimistic && activeRoot && !samePath) {
     placeholderTimer = setTimeout(() => {
       placeholderTimer = null;
       // loadManifest resolves instantly once warm (Link prefetch primes it on
@@ -1158,7 +1220,7 @@ async function navigate(href, opts) {
         if (navState.settled || myEpoch !== navEpoch) return;
         if (renderPendingPlaceholder(url.pathname, manifest, myEpoch)) {
           renderedPath = location.pathname + location.search;
-          applyScroll(opts, myEpoch);
+          applyScroll(opts, myEpoch, false);
         }
       });
     }, PENDING_PLACEHOLDER_MS);
@@ -1381,14 +1443,31 @@ function installNavHandlers() {
   // The runtime restores positions itself; the browser's own restore would
   // run before the new page renders.
   if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  loadScrollStore();
   entryKey = keyOfCurrentEntry();
+  // Back to this document from another one, or a reload: put the page
+  // where it was. A new visit has no saved position and stays at the top.
+  const navEntry =
+    typeof performance !== "undefined" && performance.getEntriesByType
+      ? performance.getEntriesByType("navigation")[0]
+      : null;
+  const loadType = navEntry ? navEntry.type : "";
+  const savedY = scrollByKey.get(entryKey);
+  if ((loadType === "back_forward" || loadType === "reload") && typeof savedY === "number") {
+    const epoch = navEpoch;
+    scrollToHeld(savedY, () => epoch === navEpoch);
+  }
   window.addEventListener(
     "scroll",
     () => {
-      if (entryKey) scrollByKey.set(entryKey, window.scrollY);
+      if (!scrollHold) recordScroll(entryKey, window.scrollY);
     },
     { passive: true },
   );
+  window.addEventListener("pagehide", saveScrollStore);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") saveScrollStore();
+  });
   document.addEventListener("click", (e) => {
     if (e.defaultPrevented) return;
     if (e.button !== 0) return;
@@ -1422,8 +1501,18 @@ function installNavHandlers() {
   renderedPath = location.pathname + location.search;
   window.addEventListener("popstate", () => {
     const next = location.pathname + location.search;
-    if (next === renderedPath) return;
     entryKey = keyOfCurrentEntry();
+    if (next === renderedPath) {
+      // Same page, another entry (a hash, or a repeated URL): no render,
+      // only the entry's position, or its anchor when none is saved.
+      const y = scrollByKey.get(entryKey);
+      if (typeof y === "number") window.scrollTo(0, y);
+      else if (location.hash) {
+        const el = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        if (el) el.scrollIntoView();
+      }
+      return;
+    }
     navigate(next, { push: false, restoreScroll: true });
   });
   // Progressive-enhancement form submit (#276): intercept <form data-pylon-form>

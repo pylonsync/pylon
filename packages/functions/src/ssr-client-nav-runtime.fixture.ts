@@ -103,6 +103,8 @@ const fetches: string[] = [];
 /** The X-Pylon-Nav and X-Pylon-Prefetch headers of each fetch, by URL. */
 const fetchHeaders: Record<string, { nav: string | null; prefetch: string | null }> = {};
 const scrolls: number[] = [];
+/** How long the server takes to answer /slow. */
+let slowDelayMs = 0;
 /** Full page loads (\`location.href = ...\`) the runtime started. */
 const fullLoads: string[] = [];
 /** Calls to @pylonsync/react's moveToLatestBuild, and its answer. */
@@ -178,7 +180,11 @@ async function setUp() {
     if (knownBuild === PAGE_BUILD) return "current";
     return moveResult;
   };
-  fs.writeFileSync(path.join(dir, "loading-registry.ts"), "export const LOADING_MODULES = {};\n");
+  // /slow has a loading.tsx: a slow fetch of it paints a placeholder.
+  fs.writeFileSync(
+    path.join(dir, "loading-registry.ts"),
+    'export const LOADING_MODULES = { "app/slow/loading": function Loading() { globalThis.__loadingRendered = (globalThis.__loadingRendered ?? 0) + 1; return null; } };\n',
+  );
 
   win = new Window({ url: "http://localhost/" });
   const g = globalThis as any;
@@ -193,6 +199,7 @@ async function setUp() {
   g.MouseEvent = win.MouseEvent;
   g.DOMParser = win.DOMParser;
   g.MutationObserver = win.MutationObserver;
+  g.sessionStorage = win.sessionStorage;
   g.requestAnimationFrame = (cb: any) => setTimeout(() => cb(Date.now()), 0);
   g.cancelAnimationFrame = (id: any) => clearTimeout(id);
   // Record each scroll, and keep scrollY where the last one left it.
@@ -223,6 +230,7 @@ async function setUp() {
     }
     const pathname = new URL(url, "http://localhost").pathname;
     if (pathname === "/slow") {
+      if (slowDelayMs) await new Promise((r) => setTimeout(r, slowDelayMs));
       return new Response(
         `<!DOCTYPE html><html><head><title>Slow</title></head><body>${pylonData("app/slow/page", pathname)}</body></html>`,
         { status: 200 },
@@ -252,6 +260,15 @@ async function setUp() {
   win.document.documentElement.remove();
   win.document.appendChild(root);
 
+  if (MODE === "scroll-restore") {
+    // Back to this page from another document: the entry has a key and a
+    // saved position, and the load is a back_forward one.
+    win.history.replaceState({ key: "k0" }, "");
+    win.sessionStorage.setItem("pylon:scroll", JSON.stringify([["k0", 700]]));
+    const orig = performance.getEntriesByType.bind(performance);
+    (performance as any).getEntriesByType = (type: string) =>
+      type === "navigation" ? [{ type: "back_forward" }] : orig(type);
+  }
   rt = await import(path.join(dir, "client-runtime.ts"));
   rt.hydrate("app/home/page", Home, [Layout]);
   await settle();
@@ -483,13 +500,94 @@ async function defaultFlow() {
   report.backScrolled = observe();
   await traverse("forward");
   report.forwardTop = observe();
+  report.scrollCases = await scrollCases();
   // The deploy steps below start on /slow (forwardTop left it there).
   report.prefetch = await prefetchTiming();
   report.deploy = await afterDeploy();
 }
 
+/** Positions the runtime must keep across slow loads, kept positions and
+ *  hash entries. Starts and ends on /slow. */
+async function scrollCases(): Promise<Record<string, any>> {
+  const out: Record<string, any> = {};
+  const scrollTo = (y: number) => {
+    win.scrollTo(0, y);
+    win.dispatchEvent(new win.Event("scroll"));
+  };
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // 1. A slow page with a loading placeholder: Back finds the old position.
+  click("tofast");
+  await settle();
+  scrollTo(500);
+  slowDelayMs = 300;
+  click("toslow");
+  await wait(500);
+  await settle();
+  slowDelayMs = 0;
+  out.slowLoaded = win.location.pathname;
+  observe();
+  await traverse("back");
+  out.afterSlowBack = observe();
+  // 2. A kept position (query only): Back, then Forward with no scroll.
+  scrollTo(400);
+  await win.__pylon.navigate("/fast?task=9", { push: true });
+  await settle();
+  observe();
+  await traverse("back");
+  await traverse("forward");
+  out.keptForward = observe();
+  // 3. Hash entries: the anchor entry and the entry before it keep their
+  //    own positions.
+  scrollTo(300);
+  win.history.pushState(null, "", "/fast?task=9#tab");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  scrollTo(550);
+  observe();
+  await traverse("back");
+  out.hashBack = observe();
+  out.hashForwardFetches = (await traverse("forward"), observe()).pageFetches;
+  await traverse("back");
+  observe();
+  // 4. A slow change of only the query keeps the page: no placeholder.
+  click("toslow");
+  await settle();
+  (globalThis as any).__loadingRendered = 0;
+  slowDelayMs = 300;
+  await win.__pylon.navigate("/slow?task=3", { push: true, scroll: false });
+  await wait(100);
+  await settle();
+  slowDelayMs = 0;
+  out.queryOnlyPlaceholders = (globalThis as any).__loadingRendered;
+  // The same delay on a new path does paint one.
+  click("tofast");
+  await settle();
+  slowDelayMs = 300;
+  click("toslow");
+  await wait(500);
+  await settle();
+  slowDelayMs = 0;
+  out.newPathPlaceholders = (globalThis as any).__loadingRendered;
+  await win.__pylon.navigate("/fast?task=9", { push: true });
+  await settle();
+  // 5. pagehide saves the positions for a later document.
+  win.dispatchEvent(new win.Event("pagehide"));
+  const saved = JSON.parse(win.sessionStorage.getItem("pylon:scroll") ?? "[]");
+  out.savedHas300 = saved.some((pair: [string, number]) => pair[1] === 300);
+  click("toslow");
+  await settle();
+  observe();
+  return out;
+}
+
+async function scrollRestore() {
+  await setUp();
+  await settle();
+  return { scrolls: [...scrolls] };
+}
+
 try {
-  if (MODE === "stale-manifest") report.staleManifest = await staleManifest();
+  if (MODE === "scroll-restore") report.scrollRestore = await scrollRestore();
+  else if (MODE === "stale-manifest") report.staleManifest = await staleManifest();
   else await defaultFlow();
 } finally {
   if (dir) fs.rmSync(dir, { recursive: true, force: true });

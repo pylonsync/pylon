@@ -900,12 +900,11 @@ describe("nearestBoundaryComponent across route groups", () => {
 });
 
 describe("client router popstate", () => {
-  test("a hash-only popstate does not re-render the route", () => {
-    // Clicking a same-page anchor fires popstate. Treating it as a navigation
-    // re-rendered the page and scrolled back to the top.
+  test("the router records the rendered path after every render", () => {
+    // The popstate handler compares the new URL with renderedPath to tell a
+    // hash-only entry (no render) from a route change. The behaviour is
+    // checked in ssr-client-nav-runtime.test.ts.
     const src = fs.readFileSync(path.join(import.meta.dir, "ssr-client-bundler.ts"), "utf8");
-    const popstate = src.slice(src.indexOf('window.addEventListener("popstate"'));
-    expect(popstate).toContain("if (next === renderedPath) return;");
     expect(src.match(/renderedPath = location\.pathname \+ location\.search;/g)?.length).toBeGreaterThanOrEqual(3);
   });
 });
