@@ -58,9 +58,13 @@ export function ReminderList({
         ))}
       </ul>
       <ConfirmDialog
+        // One instance per reminder, so a pending cancel never shows on another one.
+        key={cancelling?.id ?? "none"}
         open={cancellable}
         onOpenChange={(open) => {
-          if (!open) setCancelling(null);
+          // A cancel that finishes late clears only its own reminder.
+          const id = cancelling?.id;
+          if (!open) setCancelling((current) => (current?.id === id ? null : current));
         }}
         title="Cancel this reminder?"
         description={

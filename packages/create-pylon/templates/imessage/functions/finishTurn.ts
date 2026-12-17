@@ -29,7 +29,8 @@ export default mutation({
     if (conversation.turnId !== args.turnId) return { ok: false };
 
     // Each update moves the row out of "processing", so the next batch
-    // starts after it. A query without $limit stops at the default limit.
+    // starts after it. The server can return fewer rows than $limit (it caps
+    // it at PYLON_QUERY_MAX_LIMIT), so only an empty batch ends the loop.
     for (;;) {
       const turnMessages = await ctx.db.query("Message", {
         conversationId: conversation.id,
@@ -45,7 +46,7 @@ export default mutation({
           agentRunId: args.runId ?? null,
         });
       }
-      if (turnMessages.length < BATCH) break;
+      if (turnMessages.length === 0) break;
     }
     const now = new Date().toISOString();
 

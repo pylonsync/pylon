@@ -11,8 +11,9 @@ export default mutation({
   args: {},
   async handler(ctx) {
     let removed = 0;
-    // A query without $limit stops at the default limit, so read in batches.
-    // Each pass deletes the contacts it read, so the next pass starts after them.
+    // Read in batches. Each pass deletes the rows it read, so the next pass
+    // starts after them. The server can return fewer rows than $limit (it
+    // caps it at PYLON_QUERY_MAX_LIMIT), so only an empty batch ends a loop.
     for (;;) {
       const contacts = await ctx.db.query("Contact", { demo: true, $limit: BATCH });
       for (const found of contacts) {
@@ -25,13 +26,13 @@ export default mutation({
             const rows = await ctx.db.query(entity, { contactId, $limit: BATCH });
             for (const row of rows) await ctx.db.delete(entity, String(row.id));
             removed += rows.length;
-            if (rows.length < BATCH) break;
+            if (rows.length === 0) break;
           }
         }
         await ctx.db.delete("Contact", contactId);
         removed += 1;
       }
-      if (contacts.length < BATCH) break;
+      if (contacts.length === 0) break;
     }
     return { removed };
   },

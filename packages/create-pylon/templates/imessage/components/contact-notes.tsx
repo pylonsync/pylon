@@ -52,14 +52,19 @@ export function NoteList({ notes, onDelete }: { notes: PanelNote[]; onDelete: (i
         ))}
       </ul>
       <ConfirmDialog
+        // One instance per note, so a pending delete never shows on another one.
+        key={deleting?.id ?? "none"}
         open={deletable}
         onOpenChange={(open) => {
-          if (!open) setDeleting(null);
+          // A delete that finishes late clears only its own note.
+          const id = deleting?.id;
+          if (!open) setDeleting((current) => (current?.id === id ? null : current));
         }}
         title="Delete this note?"
         description={
           <>
-            The assistant forgets “{deleting?.text}”. You cannot undo this.
+            This deletes the saved note “{deleting?.text}”. Earlier messages in the conversation stay. You cannot
+            undo this.
           </>
         }
         confirmLabel="Delete"

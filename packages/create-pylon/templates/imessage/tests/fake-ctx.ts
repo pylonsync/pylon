@@ -1,7 +1,8 @@
 // An in-memory stand-in for a mutation ctx (db + scheduler + env), enough to
 // run lib/store.ts against. Supports the filter shapes the app uses:
 // equality, { $gte }, { $gt }, { $lt }, { $in }, $order, $limit. Pass
-// `defaultLimit` to cap a query without $limit, as the server does. `log`
+// `defaultLimit` to cap a query without $limit and `maxLimit` to clamp an
+// explicit $limit, as the server does (PYLON_QUERY_MAX_LIMIT). `log`
 // records each advisory lock and each get, in order.
 
 type Row = Record<string, unknown> & { id: string };
@@ -23,7 +24,10 @@ function matches(row: Row, filter: Record<string, unknown>): boolean {
   return true;
 }
 
-export function fakeCtx(env: Record<string, string> = {}, options: { defaultLimit?: number } = {}) {
+export function fakeCtx(
+  env: Record<string, string> = {},
+  options: { defaultLimit?: number; maxLimit?: number } = {},
+) {
   const tables = new Map<string, Row[]>();
   let seq = 0;
   const scheduled: { delayMs: number; fn: string; args: Record<string, unknown> }[] = [];
@@ -57,7 +61,8 @@ export function fakeCtx(env: Record<string, string> = {}, options: { defaultLimi
           return (x < y ? -1 : x > y ? 1 : 0) * (dir === "desc" ? -1 : 1);
         });
       }
-      if (typeof filter.$limit === "number") rows = rows.slice(0, filter.$limit);
+      // Like the server: a $limit above PYLON_QUERY_MAX_LIMIT is clamped to it.
+      if (typeof filter.$limit === "number") rows = rows.slice(0, Math.min(filter.$limit, options.maxLimit ?? Infinity));
       else if (options.defaultLimit !== undefined) rows = rows.slice(0, options.defaultLimit);
       return rows;
     },

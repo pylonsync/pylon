@@ -34,6 +34,19 @@ export interface SettingsView {
   paused: boolean;
 }
 
+/**
+ * The fields of `next` that differ from `initial`, the values the form opened
+ * with. A save sends only these, so it cannot undo a change made elsewhere
+ * (another tab pausing the assistant) while the form was open.
+ */
+export function changedSettings(initial: SettingsView, next: SettingsView): Partial<SettingsView> {
+  const patch: Partial<SettingsView> = {};
+  for (const key of Object.keys(next) as (keyof SettingsView)[]) {
+    if (next[key] !== initial[key]) (patch as Record<string, unknown>)[key] = next[key];
+  }
+  return patch;
+}
+
 /** The range for "Replies per contact per hour". */
 export const MIN_RATE_LIMIT = 1;
 export const MAX_RATE_LIMIT = 500;

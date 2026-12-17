@@ -24,11 +24,12 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { OptionSelect } from "@/components/option-select";
-import { MAX_RATE_LIMIT, MIN_RATE_LIMIT, parseRateLimit, TIMEZONES, type SettingsView } from "@/lib/setup";
+import { changedSettings, MAX_RATE_LIMIT, MIN_RATE_LIMIT, parseRateLimit, TIMEZONES, type SettingsView } from "@/lib/setup";
 
 /**
- * Edits the assistant settings in a sheet from the right. `onSave` throws to
- * show its message; the sheet closes when it resolves.
+ * Edits the assistant settings in a sheet from the right. Open it only after
+ * the settings have loaded. `onSave` gets only the changed fields and throws
+ * to show its message; the sheet closes when it resolves.
  */
 export function SettingsSheet({
   open,
@@ -39,7 +40,7 @@ export function SettingsSheet({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   settings: SettingsView;
-  onSave: (patch: SettingsView) => Promise<void>;
+  onSave: (patch: Partial<SettingsView>) => Promise<void>;
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -52,8 +53,8 @@ export function SettingsSheet({
           <SettingsForm
             settings={settings}
             onCancel={() => onOpenChange(false)}
-            onSave={async (next) => {
-              await onSave(next);
+            onSave={async (patch) => {
+              if (Object.keys(patch).length > 0) await onSave(patch);
               onOpenChange(false);
             }}
           />
@@ -70,8 +71,11 @@ function SettingsForm({
 }: {
   settings: SettingsView;
   onCancel: () => void;
-  onSave: (next: SettingsView) => Promise<void>;
+  onSave: (patch: Partial<SettingsView>) => Promise<void>;
 }) {
+  // `settings` can change while the form is open; the save compares the
+  // draft with the values the form opened with.
+  const [initial] = useState(settings);
   const [draft, setDraft] = useState(settings);
   // The field's text. It becomes a number only when the form is saved.
   const [rateLimit, setRateLimit] = useState(String(settings.rateLimitPerHour));
@@ -91,7 +95,7 @@ function SettingsForm({
     setPending(true);
     setError(null);
     try {
-      await onSave({ ...draft, rateLimitPerHour });
+      await onSave(changedSettings(initial, { ...draft, rateLimitPerHour }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The settings did not save.");
     } finally {

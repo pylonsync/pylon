@@ -3,6 +3,7 @@
 // default limit, so a missing batch loop leaves rows behind.
 import { expect, test } from "bun:test";
 import clearDemo from "../functions/clearDemo";
+import finishTurn from "../functions/finishTurn";
 import sweep from "../functions/sweep";
 import { fakeCtx } from "./fake-ctx";
 
@@ -11,7 +12,7 @@ const run = (def: unknown, ctx: unknown, args: Record<string, unknown> = {}) =>
   (def as { handler: Handler }).handler(ctx, args);
 
 test("clearDemo removes every sample row past the default limit", async () => {
-  const { ctx, table } = fakeCtx({}, { defaultLimit: 50 });
+  const { ctx, table } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
   const db = (ctx as any).db;
   for (let c = 0; c < 260; c++) await db.insert("Contact", { demo: true, handle: `+1512555${String(c).padStart(4, "0")}` });
   const contactId = table("Contact")[0].id;
@@ -25,7 +26,7 @@ test("clearDemo removes every sample row past the default limit", async () => {
 });
 
 test("sweep fails every stuck text in an abandoned turn", async () => {
-  const { ctx, table } = fakeCtx({}, { defaultLimit: 50 });
+  const { ctx, table } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
   const db = (ctx as any).db;
   const conversationId = await db.insert("Conversation", {
     turnState: "running",
@@ -35,4 +36,16 @@ test("sweep fails every stuck text in an abandoned turn", async () => {
   await run(sweep, ctx);
   expect(table("Message").filter((m) => m.status === "processing")).toHaveLength(0);
   expect(table("Conversation")[0].turnState).toBe("idle");
+});
+
+test("finishTurn settles every text in the turn when the server clamps $limit", async () => {
+  const { ctx, table } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
+  const db = (ctx as any).db;
+  const contactId = await db.insert("Contact", { handle: "+15125550120", status: "allowed", optedOut: false });
+  const conversationId = await db.insert("Conversation", { contactId, handle: "+15125550120", turnState: "running", turnId: "t1" });
+  for (let i = 0; i < 95; i++) {
+    await db.insert("Message", { conversationId, contactId, turnId: "t1", direction: "in", status: "processing" });
+  }
+  await run(finishTurn, ctx, { conversationId, turnId: "t1", outcome: "failed", detail: "x" });
+  expect(table("Message").filter((m) => m.status === "processing")).toHaveLength(0);
 });

@@ -54,7 +54,7 @@ export function Console({ view, initialConversationId }: { view: View; initialCo
   const { signOut } = useAuth();
   const { data: contacts } = db.useQuery<ContactRow>("Contact");
   const { data: conversations, loading } = db.useQuery<ConversationRow>("Conversation");
-  const { data: settingsRows } = db.useQuery<SettingsRow>("Settings");
+  const { data: settingsRows, synced: settingsLoaded } = db.useQuery<SettingsRow>("Settings");
   const { data: transportRows } = db.useQuery<TransportStateView & { id: string }>("TransportState");
 
   const [status, setStatus] = useState<SetupStatus | null>(null);
@@ -135,6 +135,7 @@ export function Console({ view, initialConversationId }: { view: View; initialCo
           status={status}
           transport={transport}
           settings={settings}
+          settingsLoaded={settingsLoaded}
           hasDemo={(conversations ?? []).some((c) => c.demo)}
           onSaveSettings={async (patch) => {
             // The sheet shows the error under the form.

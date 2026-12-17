@@ -21,6 +21,7 @@ export function SetupView({
   status,
   transport,
   settings,
+  settingsLoaded,
   hasDemo,
   onSaveSettings,
   onClearDemo,
@@ -28,8 +29,10 @@ export function SetupView({
   status: SetupStatus | null;
   transport: TransportStateView | null;
   settings: SettingsView;
+  /** False until the Settings row has synced. Until then `settings` holds defaults. */
+  settingsLoaded: boolean;
   hasDemo: boolean;
-  onSaveSettings: (patch: SettingsView) => Promise<void>;
+  onSaveSettings: (patch: Partial<SettingsView>) => Promise<void>;
   onClearDemo: () => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
@@ -55,14 +58,18 @@ export function SetupView({
               <CardTitle>Assistant settings</CardTitle>
               <CardDescription>How the assistant answers, and when it stays quiet.</CardDescription>
               <CardAction>
-                <Button variant="outline" onClick={() => setEditing(true)}>
+                <Button variant="outline" disabled={!settingsLoaded} onClick={() => setEditing(true)}>
                   <Pencil />
                   Edit
                 </Button>
               </CardAction>
             </CardHeader>
             <CardContent>
-              <SettingsSummary settings={settings} />
+              {settingsLoaded ? (
+                <SettingsSummary settings={settings} />
+              ) : (
+                <Skeleton className="h-36 rounded-lg" aria-busy="true" />
+              )}
             </CardContent>
           </Card>
 
@@ -87,12 +94,12 @@ export function SetupView({
         </div>
       </div>
 
-      <SettingsSheet open={editing} onOpenChange={setEditing} settings={settings} onSave={onSaveSettings} />
+      <SettingsSheet open={editing && settingsLoaded} onOpenChange={setEditing} settings={settings} onSave={onSaveSettings} />
       <ConfirmDialog
         open={clearing}
         onOpenChange={setClearing}
         title="Remove the sample data?"
-        description="This deletes the sample contacts, conversations, messages, notes, and reminders. Real texts stay. You cannot undo this."
+        description="This deletes the sample contacts and everything in their threads: messages, notes, and reminders, including ones added after setup. Other contacts stay. You cannot undo this."
         confirmLabel="Remove"
         pendingLabel="Removing…"
         onConfirm={onClearDemo}

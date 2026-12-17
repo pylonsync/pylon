@@ -33,7 +33,7 @@ export default mutation({
             detail: "The reply took too long and was abandoned",
           });
         }
-        if (stuck.length < BATCH) break;
+        if (stuck.length === 0) break;
       }
       await ctx.db.update("Conversation", String(conversation.id), {
         turnState: "idle",

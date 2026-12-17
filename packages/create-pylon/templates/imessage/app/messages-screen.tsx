@@ -3,8 +3,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { db } from "@pylonsync/react";
 import { MessageCircle } from "lucide-react";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { toast } from "@/components/ui/toast";
+import { ContactDetailsSheet } from "@/components/contact-details-sheet";
 import { ContactPanel, type ContactStatus, type PanelRun } from "@/components/contact-panel";
 import { ConversationList, conversationHref, type ConversationSummary } from "@/components/conversation-list";
 import { EmptyState } from "@/components/empty-state";
@@ -194,8 +194,10 @@ export function MessagesScreen({
           toast("Name saved");
         }}
         onAnswerNow={() =>
-          void reportFailure("The assistant did not start", () => call("answerNow", { conversationId: conversation.id }))
-            .then(() => toast("The assistant is answering"))
+          void reportFailure("The assistant did not start", () =>
+            call<{ requeued: number }>("answerNow", { conversationId: conversation.id }),
+          )
+            .then((r) => toast(r.requeued > 0 ? "The assistant is answering" : "No texts are waiting for a reply"))
             .catch(() => {})
         }
         onDeleteNote={async (id) => {
@@ -253,17 +255,13 @@ export function MessagesScreen({
           <aside className="hidden h-full w-[300px] shrink-0 overflow-y-auto border-l bg-rail/60 xl:block" aria-label="Contact details">
             {panel}
           </aside>
-          <Sheet open={detailsOpen} onOpenChange={setDetailsOpen}>
-            <SheetContent side="right" className="w-[min(360px,92vw)] gap-0 overflow-y-auto bg-rail p-0 xl:hidden">
-              <SheetHeader className="sr-only">
-                <SheetTitle>Contact details</SheetTitle>
-                <SheetDescription>
-                  {contact.displayName ?? formatHandle(contact.handle)}: allowlist status, notes, and reminders.
-                </SheetDescription>
-              </SheetHeader>
-              {panel}
-            </SheetContent>
-          </Sheet>
+          <ContactDetailsSheet
+            open={detailsOpen}
+            onOpenChange={setDetailsOpen}
+            description={`${contact.displayName ?? formatHandle(contact.handle)}: allowlist status, notes, and reminders.`}
+          >
+            {panel}
+          </ContactDetailsSheet>
         </>
       ) : (
         <div className="hidden flex-1 items-center justify-center bg-background md:flex">
