@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { SquarePen } from "lucide-react";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import {
@@ -21,7 +21,7 @@ import { siteConfig } from "@/lib/site.config";
 import { groupConversations, type ConversationRow } from "@/lib/chat";
 import { AccountFooter, type Account } from "./account-footer";
 import { BrandMark } from "./brand-mark";
-import { ConversationMenu } from "./conversation-menu";
+import { ConversationMenu, type ConversationAction } from "./conversation-menu";
 
 export type { Account } from "./account-footer";
 
@@ -32,9 +32,8 @@ export interface ChatSidebarProps {
   account: Account;
   onSelect: (id: string) => void;
   onNew: () => void;
-  // Both throw to keep their dialog open and show the error.
-  onRename: (id: string, title: string) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  // Asks the parent to open the rename or delete dialog for a chat.
+  onAction: (action: ConversationAction, id: string) => void;
   onSignIn: () => void;
   onSignOut: () => void;
 }
@@ -43,16 +42,18 @@ export interface ChatSidebarProps {
  * The chat list: new chat, search, conversations grouped by date, and the
  * account. Below the md breakpoint the kit shows it in a sheet; choosing a
  * chat closes the sheet.
+ *
+ * Memoized: pass stable props, so a streamed token or a keystroke in the
+ * composer does not re-render the whole list.
  */
-export function ChatSidebar({
+export const ChatSidebar = memo(function ChatSidebar({
   conversations,
   currentId,
   now,
   account,
   onSelect,
   onNew,
-  onRename,
-  onDelete,
+  onAction,
   onSignIn,
   onSignOut,
 }: ChatSidebarProps) {
@@ -128,11 +129,7 @@ export function ChatSidebar({
                       {c.example ? (
                         <SidebarMenuBadge className="right-8 font-normal text-muted-foreground">Example</SidebarMenuBadge>
                       ) : null}
-                      <ConversationMenu
-                        title={c.title}
-                        onRename={(title) => onRename(c.id, title)}
-                        onDelete={() => onDelete(c.id)}
-                      />
+                      <ConversationMenu title={c.title} onAction={(action) => onAction(action, c.id)} />
                     </SidebarMenuItem>
                   ))}
                 </SidebarMenu>
@@ -145,4 +142,4 @@ export function ChatSidebar({
       <AccountFooter account={account} onSignIn={onSignIn} onSignOut={onSignOut} />
     </Sidebar>
   );
-}
+});

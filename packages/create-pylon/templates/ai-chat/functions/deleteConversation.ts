@@ -16,8 +16,9 @@ export default mutation({
       | null;
     if (!convo || convo.userId !== ctx.auth.userId) return { ok: true, deleted: 0 };
 
-    // Reads by conversation id and owner, in batches: a query without $limit
-    // stops at the default limit.
+    // Reads by conversation id and owner, in batches. Each pass deletes what
+    // it read; the server can return fewer rows than $limit (it caps it at
+    // PYLON_QUERY_MAX_LIMIT), so only an empty batch ends the loop.
     let deleted = 0;
     for (;;) {
       const messages = (await ctx.db.unsafe.query("Message", {
@@ -27,7 +28,7 @@ export default mutation({
       })) as { id: string }[];
       for (const m of messages) await ctx.db.unsafe.delete("Message", m.id);
       deleted += messages.length;
-      if (messages.length < BATCH) break;
+      if (messages.length === 0) break;
     }
     await ctx.db.unsafe.delete("Conversation", args.conversationId);
     return { ok: true, deleted };

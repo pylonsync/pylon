@@ -50,9 +50,10 @@ export function ConfirmDialog({
   return (
     <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
       <AlertDialogContent>
-        <AlertDialogHeader>
+        {/* min-w-0 and overflow-wrap keep a long unbroken title inside the dialog. */}
+        <AlertDialogHeader className="min-w-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
+          <AlertDialogDescription className="[overflow-wrap:anywhere]">{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>

@@ -26,7 +26,8 @@ export default mutation({
     // Reassigns rows owned by the guest id the claim proved. Owner fields are
     // readonly to clients; this server-side update is the one path that
     // changes them. Each update moves the row off the guest id, so the next
-    // batch starts after it. A query without $limit stops at the default limit.
+    // batch starts after it. The server can return fewer rows than $limit (it
+    // caps it at PYLON_QUERY_MAX_LIMIT), so only an empty batch ends a loop.
     let moved = 0;
     for (;;) {
       const convos = (await ctx.db.unsafe.query("Conversation", {
@@ -49,10 +50,10 @@ export default mutation({
             $limit: BATCH,
           })) as { id: string }[];
           for (const row of rows) await ctx.db.unsafe.update("Message", row.id, { userId });
-          if (rows.length < BATCH) break;
+          if (rows.length === 0) break;
         }
       }
-      if (convos.length < BATCH) break;
+      if (convos.length === 0) break;
     }
     return { moved };
   },

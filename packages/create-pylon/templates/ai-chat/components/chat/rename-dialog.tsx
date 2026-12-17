@@ -18,7 +18,8 @@ const MAX_TITLE = 80;
 
 /**
  * Renames a chat. `onSave` gets the trimmed title and throws to show an
- * error; the dialog closes when it resolves.
+ * error; the dialog closes when it resolves. It cannot be dismissed while a
+ * save runs, so a late save never closes a later edit.
  */
 export function RenameDialog({
   open,
@@ -31,14 +32,23 @@ export function RenameDialog({
   title: string;
   onSave: (title: string) => Promise<void>;
 }) {
+  const [pending, setPending] = useState(false);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Rename chat</DialogTitle>
           <DialogDescription>The title shows in the chat list.</DialogDescription>
         </DialogHeader>
-        {open ? <RenameForm title={title} onSave={onSave} onDone={() => onOpenChange(false)} /> : null}
+        {open ? (
+          <RenameForm
+            title={title}
+            onSave={onSave}
+            pending={pending}
+            onPendingChange={setPending}
+            onDone={() => onOpenChange(false)}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );
@@ -47,14 +57,17 @@ export function RenameDialog({
 function RenameForm({
   title,
   onSave,
+  pending,
+  onPendingChange: setPending,
   onDone,
 }: {
   title: string;
   onSave: (title: string) => Promise<void>;
+  pending: boolean;
+  onPendingChange: (pending: boolean) => void;
   onDone: () => void;
 }) {
   const [draft, setDraft] = useState(title);
-  const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const next = draft.trim();
 
@@ -65,6 +78,7 @@ function RenameForm({
     setError(null);
     try {
       await onSave(next);
+      setPending(false);
       onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : "The title did not save.");
@@ -87,7 +101,7 @@ function RenameForm({
         {error ? <FieldError>{error}</FieldError> : null}
       </Field>
       <DialogFooter>
-        <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>
+        <DialogClose render={<Button type="button" variant="outline" disabled={pending} />}>Cancel</DialogClose>
         <Button type="submit" disabled={pending || !next || next === title}>
           {pending ? "Saving…" : "Save"}
         </Button>

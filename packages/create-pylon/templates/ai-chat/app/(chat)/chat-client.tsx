@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { callFn, db, getSync, storageKey, useSyncStatus } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { ArrowDown } from "lucide-react";
@@ -14,12 +14,15 @@ import type { ProviderStatus } from "@/lib/provider";
 import { cn } from "@/lib/utils";
 import { ChatHeader } from "@/components/chat/chat-header";
 import { ChatSidebar, type Account } from "@/components/chat/chat-sidebar";
+import { ConversationDialogs, type ConversationTarget } from "@/components/chat/conversation-dialogs";
+import type { ConversationAction } from "@/components/chat/conversation-menu";
 import { Composer } from "@/components/chat/composer";
 import { EmptyState } from "@/components/chat/empty-state";
 import { SetupDialog } from "@/components/chat/setup-dialog";
 import { Thread } from "@/components/chat/thread";
 import { ExampleBar, Notice } from "@/components/chat/thread-notices";
 import { RemoteReply } from "./remote-reply";
+import { useStableCallback } from "./use-stable-callback";
 import { useChatTurns } from "./use-chat-turns";
 import { useThreadScroll } from "./use-thread-scroll";
 
@@ -90,6 +93,8 @@ function ChatShell({ initialConversationId, signedInUserId }: ChatAppProps) {
   const [model, setModel] = useState(chat.defaultModel);
   const [setupOpen, setSetupOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  // The chat a rename or delete dialog is open for.
+  const [target, setTarget] = useState<ConversationTarget | null>(null);
   // The new-chat screen shows the composer mid-page on wide screens and docked
   // at the bottom on narrow ones; each placement has its own textarea.
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -225,7 +230,21 @@ function ChatShell({ initialConversationId, signedInUserId }: ChatAppProps) {
   const examples = conversations.filter((c) => c.example);
 
   const { data: me } = db.useQueryOne<{ email?: string }>("User", signedInUserId ?? "__none__");
-  const account: Account = signedInUserId ? { kind: "user", email: me?.email ?? null } : { kind: "guest" };
+  const email = me?.email ?? null;
+  const account = useMemo<Account>(
+    () => (signedInUserId ? { kind: "user", email } : { kind: "guest" }),
+    [signedInUserId, email],
+  );
+
+  // Stable props for the memoized sidebar.
+  const selectConversation = useStableCallback((id: string) => openConversation(id));
+  const startNewChat = useStableCallback(newChat);
+  const requestAction = useCallback((action: ConversationAction, id: string) => setTarget({ action, id }), []);
+  const goToSignIn = useCallback(
+    () => window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname)}`),
+    [],
+  );
+  const startSignOut = useCallback(() => void signOut(), []);
 
   const contentKey = `${messages.length}:${messages[messages.length - 1]?.content.length ?? 0}:${localHere?.text.length ?? 0}`;
   const { scrollRef, onScroll, showJump, jumpToBottom } = useThreadScroll(currentId, empty, contentKey);
@@ -260,12 +279,11 @@ function ChatShell({ initialConversationId, signedInUserId }: ChatAppProps) {
         currentId={currentId}
         now={now}
         account={account}
-        onSelect={(id) => openConversation(id)}
-        onNew={newChat}
-        onRename={renameConversation}
-        onDelete={deleteConversation}
-        onSignIn={() => window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname)}`)}
-        onSignOut={() => void signOut()}
+        onSelect={selectConversation}
+        onNew={startNewChat}
+        onAction={requestAction}
+        onSignIn={goToSignIn}
+        onSignOut={startSignOut}
       />
 
       <SidebarInset className="relative min-h-0 min-w-0">
@@ -337,6 +355,13 @@ function ChatShell({ initialConversationId, signedInUserId }: ChatAppProps) {
         ) : null}
       </SidebarInset>
 
+      <ConversationDialogs
+        conversations={conversations}
+        target={target}
+        onTargetChange={setTarget}
+        onRename={renameConversation}
+        onDelete={deleteConversation}
+      />
       <SetupDialog open={setupOpen} onOpenChange={setSetupOpen} />
       <Toaster />
     </SidebarProvider>

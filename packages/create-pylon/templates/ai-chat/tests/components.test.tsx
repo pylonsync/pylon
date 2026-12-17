@@ -1,10 +1,13 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SidebarProvider } from "../components/ui/sidebar";
 import { ChatSidebar, type ChatSidebarProps } from "../components/chat/chat-sidebar";
 import { Composer } from "../components/chat/composer";
+import { ConversationDialogs, type ConversationTarget } from "../components/chat/conversation-dialogs";
 import { Markdown } from "../components/chat/markdown";
 import { AssistantMessage } from "../components/chat/message";
+import { RenameDialog } from "../components/chat/rename-dialog";
 import type { ConversationRow } from "../lib/chat";
 
 afterEach(cleanup);
@@ -47,8 +50,7 @@ function renderSidebar(overrides: Partial<ChatSidebarProps> = {}) {
     account: { kind: "guest" },
     onSelect: () => {},
     onNew: () => {},
-    onRename: async () => {},
-    onDelete: async () => {},
+    onAction: () => {},
     onSignIn: () => {},
     onSignOut: () => {},
     ...overrides,
@@ -68,41 +70,129 @@ test("the sidebar groups conversations and marks examples", () => {
   expect(screen.getByText("Sign in or create account")).toBeDefined();
 });
 
-test("renaming a chat opens a dialog and saves the trimmed title", async () => {
-  const onRename = mock(async (_id: string, _title: string) => {});
-  renderSidebar({ onRename });
+test("the row menu asks the parent for the rename or delete dialog", async () => {
+  const onAction = mock((_action: string, _id: string) => {});
+  renderSidebar({ onAction });
   fireEvent.click(screen.getByRole("button", { name: "Actions for Today chat" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  expect(onAction).toHaveBeenCalledWith("rename", "a");
+  fireEvent.click(screen.getByRole("button", { name: "Actions for Today chat" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(onAction).toHaveBeenCalledWith("delete", "a");
+  // The list renders no dialog per row.
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+test("the sidebar is memoized, so a streamed token does not re-render the list", () => {
+  expect((ChatSidebar as unknown as { $$typeof: symbol }).$$typeof).toBe(Symbol.for("react.memo"));
+});
+
+// Holds the dialog target the way chat-client does.
+function Dialogs({
+  initial,
+  conversations = rows,
+  onRename = async () => {},
+  onDelete = async () => {},
+  onTarget,
+}: {
+  initial: ConversationTarget | null;
+  conversations?: ConversationRow[];
+  onRename?: (id: string, title: string) => Promise<void>;
+  onDelete?: (id: string) => Promise<void>;
+  onTarget?: (set: (t: ConversationTarget | null) => void) => void;
+}) {
+  const [target, setTarget] = useState<ConversationTarget | null>(initial);
+  onTarget?.(setTarget);
+  return (
+    <ConversationDialogs
+      conversations={conversations}
+      target={target}
+      onTargetChange={setTarget}
+      onRename={onRename}
+      onDelete={onDelete}
+    />
+  );
+}
+
+test("renaming a chat saves the trimmed title", async () => {
+  const onRename = mock(async (_id: string, _title: string) => {});
+  render(<Dialogs initial={{ action: "rename", id: "a" }} onRename={onRename} />);
   const field = (await screen.findByLabelText("Title")) as HTMLInputElement;
   expect(field.value).toBe("Today chat");
   fireEvent.change(field, { target: { value: "  Trip plan  " } });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(onRename).toHaveBeenCalledWith("a", "Trip plan"));
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
 });
 
 test("a failed rename keeps the dialog open with the error", async () => {
-  renderSidebar({
-    onRename: async () => {
-      throw new Error("The title is empty.");
-    },
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Actions for Today chat" }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  render(
+    <Dialogs
+      initial={{ action: "rename", id: "a" }}
+      onRename={async () => {
+        throw new Error("The title is empty.");
+      }}
+    />,
+  );
   fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "x" } });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByText("The title is empty.")).toBeDefined();
 });
 
+test("a rename that is saving cannot be dismissed", async () => {
+  const onOpenChange = mock((_open: boolean) => {});
+  render(<RenameDialog open onOpenChange={onOpenChange} title="Today chat" onSave={() => new Promise(() => {})} />);
+  fireEvent.change(await screen.findByLabelText("Title"), { target: { value: "New" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByRole("button", { name: "Saving…" });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.keyDown(screen.getByLabelText("Title"), { key: "Escape" });
+  expect(onOpenChange).not.toHaveBeenCalled();
+});
+
 test("deleting a chat asks first", async () => {
   const onDelete = mock(async (_id: string) => {});
-  renderSidebar({ onDelete });
-  fireEvent.click(screen.getByRole("button", { name: "Actions for Today chat" }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  render(<Dialogs initial={{ action: "delete", id: "a" }} onDelete={onDelete} />);
   const dialog = await screen.findByRole("alertdialog");
   expect(within(dialog).getByText("Delete this chat?")).toBeDefined();
   expect(onDelete).not.toHaveBeenCalled();
   fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
   await waitFor(() => expect(onDelete).toHaveBeenCalledWith("a"));
+});
+
+test("a long title wraps inside the delete dialog", async () => {
+  const long = "W".repeat(120);
+  render(<Dialogs initial={{ action: "delete", id: "a" }} conversations={[{ ...rows[0], title: long }]} />);
+  const text = await screen.findByText((content) => content.includes(long));
+  expect(text.className).toContain("[overflow-wrap:anywhere]");
+  expect(text.parentElement?.className).toContain("min-w-0");
+});
+
+test("the delete dialog closes when the chat is deleted elsewhere", async () => {
+  const view = render(<Dialogs initial={{ action: "delete", id: "a" }} />);
+  await screen.findByRole("alertdialog");
+  view.rerender(<Dialogs initial={{ action: "delete", id: "a" }} conversations={[rows[1]]} />);
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+});
+
+test("a delete that finishes late does not close a dialog for another chat", async () => {
+  let finish = () => {};
+  let setTarget: (t: ConversationTarget | null) => void = () => {};
+  render(
+    <Dialogs
+      initial={{ action: "delete", id: "a" }}
+      onDelete={() => new Promise<void>((resolve) => (finish = resolve))}
+      onTarget={(set) => (setTarget = set)}
+    />,
+  );
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+  await screen.findByRole("button", { name: "Deleting…" });
+  // The user opens the rename dialog for "b" before the delete of "a" returns.
+  await act(async () => setTarget({ action: "rename", id: "b" }));
+  await screen.findByLabelText("Title");
+  await act(async () => finish());
+  expect(screen.getByLabelText("Title")).toBeDefined();
 });
 
 test("a signed-in account gets a Sign out menu", async () => {

@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 import claimGuestHistory from "../functions/claimGuestHistory";
 import deleteConversation from "../functions/deleteConversation";
+import prepareGuestClaim from "../functions/prepareGuestClaim";
 import beginTurn from "../functions/_beginTurn";
 import finishTurn from "../functions/_finishTurn";
 import renameConversation from "../functions/renameConversation";
@@ -18,6 +19,8 @@ const run = (def: unknown, ctx: unknown, args: Record<string, unknown>) =>
   (def as { handler: Handler }).handler(ctx, args);
 
 const DEFAULT_LIMIT = 50;
+// The server's PYLON_QUERY_MAX_LIMIT in these tests, below every BATCH.
+const MAX_LIMIT = 30;
 
 function fakeCtx(userId: string) {
   const tables = new Map<string, Row[]>();
@@ -36,7 +39,8 @@ function fakeCtx(userId: string) {
       const rows = table(entity).filter((r) =>
         Object.entries(filter).every(([k, v]) => k.startsWith("$") || r[k] === v),
       );
-      return rows.slice(0, typeof filter.$limit === "number" ? filter.$limit : DEFAULT_LIMIT);
+      // Like the server: a $limit above PYLON_QUERY_MAX_LIMIT is clamped to it.
+      return rows.slice(0, typeof filter.$limit === "number" ? Math.min(filter.$limit, MAX_LIMIT) : DEFAULT_LIMIT);
     },
     async insert(entity: string, data: Record<string, unknown>) {
       const id = `${entity}_${++seq}`;
@@ -155,4 +159,13 @@ test("_beginTurn locks the conversation before it checks the owner", async () =>
   const conversationId = await unsafe.insert("Conversation", { userId: "someone_else" });
   await expect(run(beginTurn, ctx, { conversationId, content: "Hi", model: "m" })).rejects.toThrow();
   lockedBeforeRead(log, conversationId, `get Conversation ${conversationId}`);
+});
+
+test("prepareGuestClaim replaces every earlier claim of the guest", async () => {
+  const { ctx, unsafe, table } = fakeCtx("guest_h");
+  const future = new Date(Date.now() + 60_000).toISOString();
+  for (let i = 0; i < 120; i++) await unsafe.insert("GuestClaim", { guestId: "guest_h", codeHash: `h${i}`, expiresAt: future });
+  const result = await run(prepareGuestClaim, ctx, {});
+  expect(result.code).toBeString();
+  expect(table("GuestClaim")).toHaveLength(1);
 });
