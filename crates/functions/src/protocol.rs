@@ -1004,6 +1004,10 @@ pub struct SignFileUrlMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilesOpMessage {
     pub call_id: String,
+    /// Echoed on the reply, so each op's reply settles only that op. Absent
+    /// from older TS runtimes, whose replies match by `call_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     #[serde(flatten)]
     pub op: FilesOp,
 }

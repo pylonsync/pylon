@@ -10,14 +10,17 @@
 //!   - redirects are followed by hand, at most [`MAX_REDIRECTS`], and each
 //!     target is parsed and checked again;
 //!   - only `http` and `https`, and no credentials in the URL;
-//!   - the body is cut off past the size limit.
+//!   - the body is cut off past the size limit;
+//!   - the whole fetch, redirects and body included, ends by a deadline:
+//!     the calling function's own, so a source that sends one byte a
+//!     second cannot keep the host busy after the function gave up.
 //!
 //! The body goes to a temporary file, so its size is known before the
 //! upload starts (Stack0 and S3 need it) and a large file is never held in
 //! memory.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Redirects followed before the fetch fails.
 pub(crate) const MAX_REDIRECTS: u32 = 5;
@@ -44,21 +47,32 @@ fn err(code: &str, message: impl Into<String>) -> FetchError {
 pub(crate) type Resolve = fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>;
 
 /// Fetch `url` into a temporary file, refusing a body over `max_bytes`.
-pub(crate) fn fetch_to_temp(url: &str, max_bytes: u64) -> Result<Fetched, FetchError> {
-    fetch_with(url, max_bytes, pylon_kernel::net_guard::resolve_guarded)
+/// The fetch fails with `FETCH_TIMEOUT` once `deadline` passes.
+pub(crate) fn fetch_to_temp(
+    url: &str,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<Fetched, FetchError> {
+    fetch_with(
+        url,
+        max_bytes,
+        deadline,
+        pylon_kernel::net_guard::resolve_guarded,
+    )
 }
 
 pub(crate) fn fetch_with(
     url: &str,
     max_bytes: u64,
+    deadline: Instant,
     resolve: Resolve,
 ) -> Result<Fetched, FetchError> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .resolver(resolve)
         .timeout_connect(Duration::from_secs(10))
-        // A stalled source fails; a slow but moving one may take as long as
-        // the calling function's own deadline allows.
+        // A stalled source fails; a slow but moving one may run until the
+        // deadline.
         .timeout_read(Duration::from_secs(60))
         .user_agent(concat!("pylon-files/", env!("CARGO_PKG_VERSION")))
         .build();
@@ -66,7 +80,10 @@ pub(crate) fn fetch_with(
     let mut current = checked_url(url)?;
     let mut redirects = 0u32;
     let response = loop {
-        let response = match agent.get(current.as_str()).call() {
+        // ureq applies a request timeout to the connection and to every
+        // read of the body, so it bounds the whole hop.
+        let remaining = remaining_until(deadline)?;
+        let response = match agent.get(current.as_str()).timeout(remaining).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) => {
                 return Err(err(
@@ -75,10 +92,13 @@ pub(crate) fn fetch_with(
                 ))
             }
             Err(ureq::Error::Transport(t)) => {
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
                 return Err(err(
                     "FETCH_FAILED",
                     format!("could not fetch the source: {t}"),
-                ))
+                ));
             }
         };
         if !(300..400).contains(&response.status()) {
@@ -118,8 +138,20 @@ pub(crate) fn fetch_with(
             format!("could not create a temporary file: {e}"),
         )
     })?;
-    let size = std::io::copy(&mut response.into_reader().take(max_bytes + 1), &mut file)
-        .map_err(|e| err("FETCH_FAILED", format!("could not read the source: {e}")))?;
+    // One byte past the limit tells a body over it from one at it. Saturating:
+    // the limit comes from the environment and may be u64::MAX.
+    let mut body = UntilDeadline {
+        inner: response.into_reader(),
+        deadline,
+    }
+    .take(max_bytes.saturating_add(1));
+    let size = std::io::copy(&mut body, &mut file).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
+            timed_out()
+        } else {
+            err("FETCH_FAILED", format!("could not read the source: {e}"))
+        }
+    })?;
     if size > max_bytes {
         return Err(too_large(max_bytes));
     }
@@ -134,6 +166,41 @@ pub(crate) fn fetch_with(
         size,
         content_type,
     })
+}
+
+/// Time left before `deadline`, or `FETCH_TIMEOUT` when none is.
+fn remaining_until(deadline: Instant) -> Result<Duration, FetchError> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left),
+        _ => Err(timed_out()),
+    }
+}
+
+fn timed_out() -> FetchError {
+    err(
+        "FETCH_TIMEOUT",
+        "the source did not finish sending before the function's deadline",
+    )
+}
+
+/// A reader that fails with `TimedOut` once `deadline` passes. ureq bounds
+/// each read by the request timeout too; this check also covers a source
+/// that keeps every single read short.
+struct UntilDeadline<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for UntilDeadline<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the deadline passed",
+            ));
+        }
+        self.inner.read(buf)
+    }
 }
 
 fn too_large(max_bytes: u64) -> FetchError {
@@ -164,7 +231,7 @@ fn checked_url(raw: &str) -> Result<url::Url, FetchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::OnceLock;
 
@@ -184,12 +251,50 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]);
-                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let reply: Vec<u8> = match path.as_str() {
+                    let Ok(stream) = stream else { continue };
+                    std::thread::spawn(move || answer(stream));
+                }
+            });
+            addr
+        })
+    }
+
+    /// Read one request's line and headers, then answer it from the table.
+    fn answer(stream: std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => return,
+                Ok(_) if header == "\r\n" || header == "\n" => break,
+                Ok(_) => {}
+            }
+        }
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_string();
+        let mut stream = reader.into_inner();
+        if path == "/trickle" {
+            // One byte at a time, slower than the tests' deadline.
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+            for _ in 0..100 {
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return;
+        }
+        let reply: Vec<u8> = match path.as_str() {
                         "/clip.mp4" => [
                             b"HTTP/1.1 200 OK\r\nContent-Type: video/MP4; codecs=avc1\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".as_slice(),
                             b"0123456789",
@@ -201,20 +306,21 @@ mod tests {
                         "/to-file" => b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                         _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                     };
-                    let _ = stream.write_all(&reply);
-                }
-            });
-            addr
-        })
+        let _ = stream.write_all(&reply);
     }
 
-    fn fetch(path: &str, max: u64) -> Result<Fetched, FetchError> {
+    fn fetch_within(path: &str, max: u64, within: Duration) -> Result<Fetched, FetchError> {
         let addr = server();
         fetch_with(
             &format!("http://media.test:{}{path}", addr.port()),
             max,
+            Instant::now() + within,
             test_resolve,
         )
+    }
+
+    fn fetch(path: &str, max: u64) -> Result<Fetched, FetchError> {
+        fetch_within(path, max, Duration::from_secs(30))
     }
 
     fn body(mut fetched: Fetched) -> Vec<u8> {
@@ -243,6 +349,24 @@ mod tests {
         // No declared length: refused once the body passes the limit.
         assert_eq!(fetch("/no-length", 8).unwrap_err().0, "FILE_TOO_LARGE");
         assert_eq!(fetch("/no-length", 16).unwrap().size, 16);
+        // The largest limit the environment can give does not wrap.
+        assert_eq!(fetch("/no-length", u64::MAX).unwrap().size, 16);
+    }
+
+    #[test]
+    fn stops_a_slow_source_at_the_deadline() {
+        let started = Instant::now();
+        let e = fetch_within("/trickle", 1024, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(e.0, "FETCH_TIMEOUT", "{}", e.1);
+        // The source needs 10 s; the fetch ends near its 0.5 s deadline.
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        // A deadline already past fails before connecting.
+        let past = fetch_within("/clip.mp4", 1024, Duration::ZERO).unwrap_err();
+        assert_eq!(past.0, "FETCH_TIMEOUT");
     }
 
     #[test]
@@ -273,7 +397,9 @@ mod tests {
             "http://user:pass@example.com/a",
         ] {
             assert_eq!(
-                fetch_to_temp(url, 1024).unwrap_err().0,
+                fetch_to_temp(url, 1024, Instant::now() + Duration::from_secs(5))
+                    .unwrap_err()
+                    .0,
                 "INVALID_URL",
                 "{url}"
             );
@@ -292,7 +418,9 @@ mod tests {
             "http://[::1]/",
         ] {
             assert_eq!(
-                fetch_to_temp(url, 1024).unwrap_err().0,
+                fetch_to_temp(url, 1024, Instant::now() + Duration::from_secs(5))
+                    .unwrap_err()
+                    .0,
                 "FETCH_FAILED",
                 "{url}"
             );

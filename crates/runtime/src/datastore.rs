@@ -3225,11 +3225,14 @@ fn own_stored_file(
     }))
 }
 
+/// `deadline` is when the calling function stops waiting for this op. Only
+/// `storeFromUrl` can run long enough to reach it.
 pub(crate) fn run_files_op(
     storage: &dyn pylon_storage::files::FileStorage,
     op: &pylon_functions::protocol::FilesOp,
     auth: &pylon_functions::protocol::AuthInfo,
     limits: FilesLimits,
+    deadline: std::time::Instant,
 ) -> Result<serde_json::Value, (String, String)> {
     use base64::Engine as _;
     use pylon_functions::protocol::FilesOp;
@@ -3282,7 +3285,14 @@ pub(crate) fn run_files_op(
             public,
         } => {
             let name = check_file_name(name)?;
-            let mut fetched = crate::url_fetch::fetch_to_temp(url, limits.fetch)?;
+            let mut fetched = crate::url_fetch::fetch_to_temp(url, limits.fetch, deadline)?;
+            // The function may have stopped waiting while the body arrived.
+            if std::time::Instant::now() >= deadline {
+                return Err(bad(
+                    "FETCH_TIMEOUT",
+                    "the source did not finish sending before the function's deadline".into(),
+                ));
+            }
             let content_type = content_type
                 .as_deref()
                 .map(str::trim)
@@ -3656,6 +3666,22 @@ mod file_ownership_tests {
         }
     }
 
+    /// `run_files_op` with a deadline no test reaches.
+    fn run_files_op_now(
+        storage: &dyn FileStorage,
+        op: &pylon_functions::protocol::FilesOp,
+        auth: &pylon_functions::protocol::AuthInfo,
+        limits: FilesLimits,
+    ) -> Result<serde_json::Value, (String, String)> {
+        run_files_op(
+            storage,
+            op,
+            auth,
+            limits,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+    }
+
     fn limits(n: usize) -> FilesLimits {
         FilesLimits {
             inline: n,
@@ -3665,7 +3691,7 @@ mod file_ownership_tests {
 
     /// A local file id for a test of `ctx.files.externalUrl`.
     fn stored_id(storage: &dyn pylon_storage::files::FileStorage) -> String {
-        run_files_op(
+        run_files_op_now(
             storage,
             &store_op("a.jpg", b"x", false),
             &auth(Some("u1")),
@@ -3685,14 +3711,15 @@ mod file_ownership_tests {
             file_id: id,
             ttl_secs: None,
         };
-        let err = run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(1024)).unwrap_err();
+        let err =
+            run_files_op_now(storage.as_ref(), &op, &auth(Some("u1")), limits(1024)).unwrap_err();
         assert_eq!(err.0, "NO_EXTERNAL_URL");
         let bad = pylon_functions::protocol::FilesOp::ExternalUrl {
             file_id: "".into(),
             ttl_secs: None,
         };
         assert_eq!(
-            run_files_op(storage.as_ref(), &bad, &auth(Some("u1")), limits(1024))
+            run_files_op_now(storage.as_ref(), &bad, &auth(Some("u1")), limits(1024))
                 .unwrap_err()
                 .0,
             "INVALID_FILE_ID"
@@ -3710,7 +3737,7 @@ mod file_ownership_tests {
             public: false,
         };
         let err = |op: pylon_functions::protocol::FilesOp| {
-            run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(1024))
+            run_files_op_now(storage.as_ref(), &op, &auth(Some("u1")), limits(1024))
                 .unwrap_err()
                 .0
         };
@@ -3740,7 +3767,7 @@ mod file_ownership_tests {
     #[test]
     fn a_function_store_is_owned_by_the_caller_and_deletable() {
         let (storage, dir) = temp_storage("fn_store");
-        let out = run_files_op(
+        let out = run_files_op_now(
             storage.as_ref(),
             &store_op("race.jpg", b"jpegbytes", false),
             &auth(Some("u1")),
@@ -3759,11 +3786,11 @@ mod file_ownership_tests {
             file_id: id.clone(),
         };
         assert_eq!(
-            run_files_op(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
+            run_files_op_now(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
             true
         );
         assert_eq!(
-            run_files_op(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
+            run_files_op_now(storage.as_ref(), &del, &auth(None), limits(1024)).unwrap()["deleted"],
             false
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -3773,7 +3800,7 @@ mod file_ownership_tests {
     fn info_and_read_report_a_stored_file() {
         use base64::Engine as _;
         let (storage, dir) = temp_storage("fn_info_read");
-        let id = run_files_op(
+        let id = run_files_op_now(
             storage.as_ref(),
             &store_op("race.jpg", b"jpegbytes", false),
             &auth(Some("u1")),
@@ -3786,7 +3813,7 @@ mod file_ownership_tests {
         let info = pylon_functions::protocol::FilesOp::Info {
             file_id: id.clone(),
         };
-        let out = run_files_op(storage.as_ref(), &info, &auth(None), limits(1024)).unwrap();
+        let out = run_files_op_now(storage.as_ref(), &info, &auth(None), limits(1024)).unwrap();
         assert_eq!(out["ownerId"], "u1");
         assert_eq!(out["ownerTracked"], true);
         assert_eq!(out["public"], false);
@@ -3795,7 +3822,7 @@ mod file_ownership_tests {
         let read = pylon_functions::protocol::FilesOp::Read {
             file_id: id.clone(),
         };
-        let out = run_files_op(storage.as_ref(), &read, &auth(None), limits(1024)).unwrap();
+        let out = run_files_op_now(storage.as_ref(), &read, &auth(None), limits(1024)).unwrap();
         assert_eq!(out["size"], 9);
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(out["data_base64"].as_str().unwrap())
@@ -3803,7 +3830,7 @@ mod file_ownership_tests {
         assert_eq!(bytes, b"jpegbytes");
         // Larger than the limit: refused.
         assert_eq!(
-            run_files_op(storage.as_ref(), &read, &auth(None), limits(4))
+            run_files_op_now(storage.as_ref(), &read, &auth(None), limits(4))
                 .unwrap_err()
                 .0,
             "FILE_TOO_LARGE"
@@ -3814,7 +3841,7 @@ mod file_ownership_tests {
             file_id: format!("{}x", &id[..id.len() - 1]),
         };
         assert!(
-            run_files_op(storage.as_ref(), &missing, &auth(None), limits(1024))
+            run_files_op_now(storage.as_ref(), &missing, &auth(None), limits(1024))
                 .unwrap()
                 .is_null()
         );
@@ -3841,7 +3868,7 @@ mod file_ownership_tests {
     #[test]
     fn a_system_store_has_no_user_owner() {
         let (storage, dir) = temp_storage("fn_store_system");
-        let out = run_files_op(
+        let out = run_files_op_now(
             storage.as_ref(),
             &store_op("a.bin", b"x", true),
             &auth(None),
@@ -3861,7 +3888,7 @@ mod file_ownership_tests {
     fn function_store_rejects_bad_input() {
         let (storage, dir) = temp_storage("fn_store_bad");
         let err = |op: pylon_functions::protocol::FilesOp| {
-            run_files_op(storage.as_ref(), &op, &auth(Some("u1")), limits(4))
+            run_files_op_now(storage.as_ref(), &op, &auth(Some("u1")), limits(4))
                 .unwrap_err()
                 .0
         };
@@ -7088,8 +7115,14 @@ pub fn try_spawn_functions(
         // `ctx.files.store` / `ctx.files.delete` — through the configured
         // storage backend, the same one `/api/files` uses.
         let files_storage = Arc::clone(&files_storage);
-        runner.set_files_op_hook(Box::new(move |op, auth| {
-            run_files_op(files_storage.as_ref(), op, auth, FilesLimits::from_env())
+        runner.set_files_op_hook(Box::new(move |op, auth, deadline| {
+            run_files_op(
+                files_storage.as_ref(),
+                op,
+                auth,
+                FilesLimits::from_env(),
+                deadline,
+            )
         }));
         // `ctx.crdt` — reads and merges into a row's live document, through
         // the same path as `POST /api/crdt` (see `run_crdt_op`).
