@@ -1850,15 +1850,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(socket);
             let mut seen = Vec::new();
             // Owner, URL, then after the delete: the delete's check, the
-            // delete, and the owner again.
+            // delete, and the owner again. Each answer closes its connection,
+            // so the count does not depend on the client reusing connections.
             for _ in 0..5 {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
                 let mut request = String::new();
                 assert!(reader.read_line(&mut request).unwrap() > 0);
                 let mut length = 0;
@@ -1887,7 +1888,7 @@ mod tests {
                     .to_string()
                 };
                 seen.push(line);
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}", body.len()).unwrap();
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 reader.get_mut().flush().unwrap();
             }
             seen
