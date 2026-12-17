@@ -16,6 +16,7 @@
  */
 
 import { RPC_TIMEOUT_MS, rpcTimeoutForFunction } from "./rpc-timeout";
+import { EXTERNAL_URL_MAX_TTL_SECS, SIGNED_URL_MAX_TTL_SECS, fileUrlTtl } from "./file-url-ttl";
 import { createLineSplitter } from "./ndjson-lines";
 import type {
   DbReader,
@@ -805,6 +806,15 @@ function buildShards(callId: string): Shards {
   };
 }
 
+/**
+ * One `files_op`. Each op has its own `op_id`, which the host echoes: a
+ * reply that arrives after the op timed out cannot settle a later op of
+ * the same call.
+ */
+function filesOp(callId: string, msg: Record<string, unknown>): Promise<unknown> {
+  return rpcDb(callId, { type: "files_op", ...msg });
+}
+
 /** `ctx.files` — signed download URLs, minted host-side, and what the host knows of a file. */
 export function buildFiles(callId: string): Files {
   return {
@@ -812,11 +822,11 @@ export function buildFiles(callId: string): Files {
       return rpc(callId, {
         type: "sign_file_url",
         file_id: fileId,
-        ttl_secs: opts?.ttlSecs,
+        ttl_secs: fileUrlTtl("ctx.files.signedUrl", opts?.ttlSecs, SIGNED_URL_MAX_TTL_SECS),
       }) as Promise<string>;
     },
     async info(fileId) {
-      return rpc(callId, { type: "files_op", op: "info", file_id: fileId }) as Promise<FileInfo | null>;
+      return filesOp(callId, { op: "info", file_id: fileId }) as Promise<FileInfo | null>;
     },
   };
 }
@@ -837,8 +847,7 @@ export function buildActionFiles(callId: string): ActionFiles {
         (err as { code?: string }).code = "FILE_TOO_LARGE";
         throw err;
       }
-      return rpc(callId, {
-        type: "files_op",
+      return filesOp(callId, {
         op: "store",
         name: opts.name,
         content_type: opts.contentType ?? null,
@@ -847,8 +856,7 @@ export function buildActionFiles(callId: string): ActionFiles {
       }) as Promise<StoredFile>;
     },
     async storeFromUrl(url, opts) {
-      return rpc(callId, {
-        type: "files_op",
+      return filesOp(callId, {
         op: "store_from_url",
         url,
         name: opts.name,
@@ -857,23 +865,22 @@ export function buildActionFiles(callId: string): ActionFiles {
       }) as Promise<StoredFile>;
     },
     async externalUrl(fileId, opts) {
-      const out = (await rpc(callId, {
-        type: "files_op",
+      const out = (await filesOp(callId, {
         op: "external_url",
         file_id: fileId,
-        ttl_secs: opts?.ttlSecs ?? null,
+        ttl_secs:
+          fileUrlTtl("ctx.files.externalUrl", opts?.ttlSecs, EXTERNAL_URL_MAX_TTL_SECS) ?? null,
       })) as { url: string };
       return out.url;
     },
     async delete(fileId) {
-      return rpc(callId, {
-        type: "files_op",
+      return filesOp(callId, {
         op: "delete",
         file_id: fileId,
       }) as Promise<{ deleted: boolean }>;
     },
     async read(fileId) {
-      const out = (await rpc(callId, { type: "files_op", op: "read", file_id: fileId })) as {
+      const out = (await filesOp(callId, { op: "read", file_id: fileId })) as {
         id: string;
         contentType: string | null;
         size: number;

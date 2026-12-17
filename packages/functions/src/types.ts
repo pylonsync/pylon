@@ -1273,9 +1273,9 @@ export interface Crdt {
 
 export interface Files {
   /**
-   * Mint a signed download path for a file id. `ttlSecs` defaults to 300
-   * and is capped by the host (24h) — a signed URL is a bearer capability,
-   * so keep lifetimes short.
+   * Mint a signed download path for a file id. `ttlSecs` is a whole number
+   * of seconds: it defaults to 300 and is capped at 24h. A signed URL is a
+   * bearer capability, so keep lifetimes short.
    */
   signedUrl(fileId: string, opts?: { ttlSecs?: number }): Promise<string>;
   /**
@@ -1334,9 +1334,11 @@ export interface StoredFile {
  * mutation.
  *
  * A stored file is owned by the calling user and tenant, as if that user
- * had uploaded it. With no user (a scheduled job, a public webhook) the
- * file is system-owned: readable through {@link Files.signedUrl}, by an
- * unscoped admin, or by anyone when `public` is set.
+ * had uploaded it. With no user (a cron, a public webhook) the file is
+ * system-owned: readable through {@link Files.signedUrl} or
+ * {@link ActionFiles.externalUrl}, by an unscoped admin, or by anyone when
+ * `public` is set. The `url` of a private system-owned file opens for
+ * nobody else, so hand out a signed URL instead.
  */
 export interface ActionFiles extends Files {
   /**
@@ -1355,8 +1357,9 @@ export interface ActionFiles extends Files {
    *
    * Only `http` and `https`. The host refuses addresses on its own network
    * (loopback, private, link-local), also after a redirect. `contentType`
-   * defaults to the response's. The call lasts as long as the download and
-   * the upload: give the action a `timeout` that covers a large file.
+   * defaults to the response's. The download must end within the action's
+   * `timeout`, or the call throws `FETCH_TIMEOUT`: give the action a
+   * `timeout` that covers a large file.
    */
   storeFromUrl(url: string, opts: StoreFileOptions): Promise<StoredFile>;
   /** Delete a stored file. `deleted` is false when it did not exist. */
@@ -1367,9 +1370,13 @@ export interface ActionFiles extends Files {
    * one. Use it to hand a file to a provider (an image-to-video model). It
    * is a bearer capability: give it only to the service that needs it.
    *
-   * `ttlSecs` defaults to 3600 and is capped at 7 days. Stack0 issues
-   * private URLs for at least an hour. Local disk has no such URL and
-   * throws `NO_EXTERNAL_URL`. A file that does not exist throws `NOT_FOUND`.
+   * `ttlSecs` is a whole number of seconds: it defaults to 3600 and is
+   * capped at 7 days. Stack0 issues private URLs for at least an hour. Local
+   * disk has no such URL and throws `NO_EXTERNAL_URL`.
+   *
+   * On local disk and Stack0 a file that does not exist throws `NOT_FOUND`.
+   * S3 makes the URL without asking the bucket, so for a missing object it
+   * returns a URL, and the service that fetches it gets the error.
    */
   externalUrl(fileId: string, opts?: { ttlSecs?: number }): Promise<string>;
   /**
@@ -1407,9 +1414,11 @@ export interface ServiceInstance {
    * file storage, as {@link ActionFiles.store} does. The host downloads
    * the body, so it never passes through the function: the limit is the
    * server's upload limit (`PYLON_MAX_UPLOAD_BYTES`), not 16 MB. The file
-   * is owned by the calling user. `contentType` defaults to the response's
+   * is owned by the calling user; with no user it is system-owned, as
+   * {@link ActionFiles} describes. `contentType` defaults to the response's
    * type. Throws with `code` `SERVICE_REQUEST_FAILED` (a status that is
-   * not 2xx, or no answer), `FILE_TOO_LARGE` or `INVALID_FILE_NAME`.
+   * not 2xx, or no answer), `FILE_TOO_LARGE` or `INVALID_FILE_NAME`. When
+   * the call is cancelled, the download stops and nothing is stored.
    */
   store(path: string, opts: StoreFileOptions): Promise<StoredFile>;
 }
