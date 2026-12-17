@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CircleAlert, CloudOff } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,8 @@ import { describeWrite, pendingNotice, SLOW_MS, type OutboxWrite, type Todo } fr
  *
  * Every write waits in a queue (`pending`) until the server answers. The
  * queue gets a notice when the app is offline, or when a write waits longer
- * than SLOW_MS. A write that the server refuses moves to `failed`. Each
+ * than SLOW_MS, counted from when its id first shows in `pending` (a Retry
+ * is a new id). A write that the server refuses moves to `failed`. Each
  * failed write shows what it tried to do, the todo, and Retry and Dismiss.
  */
 export function OutboxNotice({
@@ -29,21 +30,20 @@ export function OutboxNotice({
   onRetry: (id: string) => void;
   onDismiss: (id: string) => void;
 }) {
-  const [now, setNow] = useState(() => Date.now());
+  const queuedAt = useQueuedAt(pending);
+  const [, setTick] = useState(0);
+  const now = Date.now();
   // Render again when the oldest queued write reaches SLOW_MS.
-  const oldest = pending.reduce((min, w) => Math.min(min, w.createdAt ?? Infinity), Infinity);
+  const oldest = pending.reduce((min, w) => Math.min(min, queuedAt(w)), Infinity);
   useEffect(() => {
     if (offline || !Number.isFinite(oldest)) return;
     const wait = oldest + SLOW_MS - Date.now();
-    if (wait <= 0) {
-      setNow(Date.now());
-      return;
-    }
-    const id = window.setTimeout(() => setNow(Date.now()), wait);
+    if (wait <= 0) return;
+    const id = window.setTimeout(() => setTick((n) => n + 1), wait);
     return () => window.clearTimeout(id);
   }, [oldest, offline]);
 
-  const notice = pendingNotice(pending, now, offline);
+  const notice = pendingNotice(pending, now, offline, queuedAt);
   if (notice === null && failed.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
@@ -85,4 +85,14 @@ export function OutboxNotice({
       })}
     </div>
   );
+}
+
+/** The time each queued write's id first showed in `pending`. */
+function useQueuedAt(pending: OutboxWrite[]): (write: OutboxWrite) => number {
+  const seen = useRef(new Map<string, number>());
+  const now = Date.now();
+  const next = new Map<string, number>();
+  for (const w of pending) next.set(w.id, seen.current.get(w.id) ?? now);
+  seen.current = next;
+  return (w) => next.get(w.id) ?? now;
 }

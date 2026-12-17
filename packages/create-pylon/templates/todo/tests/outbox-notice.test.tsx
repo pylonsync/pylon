@@ -1,9 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { cleanup, render, screen } from "@testing-library/react";
 import { OutboxNotice } from "../components/outbox-notice";
 import { SLOW_MS, type OutboxWrite, type Todo } from "../lib/todos";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  setSystemTime();
+});
 
 const todos: Todo[] = [
   { id: "a", title: "Buy milk", done: false },
@@ -26,14 +29,25 @@ test("each failed write names what it tried to do and the todo", () => {
 });
 
 test("a write online gets no notice until it waits SLOW_MS", () => {
-  const pending: OutboxWrite[] = [{ id: "op1", kind: "update", rowId: "a", createdAt: Date.now() }];
+  const start = Date.now();
+  setSystemTime(start);
+  const pending: OutboxWrite[] = [{ id: "op1", kind: "update", rowId: "a", createdAt: start }];
   const { rerender } = render(<OutboxNotice {...props} pending={pending} failed={[]} offline={false} />);
   expect(screen.queryByText(/not synced/)).toBeNull();
 
-  const old: OutboxWrite[] = [{ ...pending[0], createdAt: Date.now() - SLOW_MS - 1 }];
-  rerender(<OutboxNotice {...props} pending={old} failed={[]} offline={false} />);
+  setSystemTime(start + SLOW_MS + 1);
+  rerender(<OutboxNotice {...props} pending={[...pending]} failed={[]} offline={false} />);
   expect(screen.getByText("1 change is not synced")).toBeDefined();
   expect(screen.getByText("The server has not confirmed the changes.")).toBeDefined();
+});
+
+test("a retried write gets no slow notice at once, though its createdAt is old", () => {
+  // A Retry queues a new id and keeps the first write's createdAt.
+  const pending: OutboxWrite[] = [
+    { id: "retry", kind: "update", rowId: "a", createdAt: Date.now() - 60_000 },
+  ];
+  render(<OutboxNotice {...props} pending={pending} failed={[]} offline={false} />);
+  expect(screen.queryByText(/not synced/)).toBeNull();
 });
 
 test("a write offline gets the notice at once", () => {

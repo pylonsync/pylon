@@ -90,10 +90,19 @@ export function describeWrite(write: OutboxWrite, todos: Todo[]): { action: stri
  * The failed writes that a later write to the same todo replaces: updates
  * that set only `fields`, or, after a delete (`fields` null), every write to
  * the todo. A Retry of one of them would undo the later write.
+ *
+ * `before` holds the ids of the writes that were queued or failed when the
+ * later write was made. Only those can be replaced: a write made after it
+ * can fail after it is applied, and that failure stays.
  */
-export function supersededWrites(failed: OutboxWrite[], rowId: string, fields: string[] | null): string[] {
+export function supersededWrites(
+  failed: OutboxWrite[],
+  rowId: string,
+  fields: string[] | null,
+  before: ReadonlySet<string>,
+): string[] {
   return failed
-    .filter((w) => w.rowId === rowId)
+    .filter((w) => w.rowId === rowId && before.has(w.id))
     .filter((w) => {
       if (fields === null) return w.kind === "update" || w.kind === "delete";
       if (w.kind !== "update") return false;
@@ -103,6 +112,30 @@ export function supersededWrites(failed: OutboxWrite[], rowId: string, fields: s
     .map((w) => w.id);
 }
 
+/**
+ * What the server did with the writes in `ids`: "failed" when one of them is
+ * in the failed list, "pending" while one is still queued, otherwise
+ * "applied".
+ */
+export function writeOutcome(
+  ids: string[],
+  outbox: { pending: OutboxWrite[]; failed: OutboxWrite[] },
+): "applied" | "failed" | "pending" {
+  if (outbox.failed.some((w) => ids.includes(w.id))) return "failed";
+  if (outbox.pending.some((w) => ids.includes(w.id))) return "pending";
+  return "applied";
+}
+
+/**
+ * True when the app cannot reach the server: the browser is offline, or the
+ * connection dropped. "connecting" does not count. A tab that is not the
+ * multi-tab leader opens no connection and stays "connecting" while the
+ * leader sends its writes, so the slow-write notice covers that case.
+ */
+export function isOffline(browserOnline: boolean, status: string): boolean {
+  return !browserOnline || status === "reconnecting" || status === "offline";
+}
+
 /** A write the server has not confirmed after this long gets a notice, also online. */
 export const SLOW_MS = 3000;
 
@@ -110,9 +143,18 @@ export const SLOW_MS = 3000;
  * Which notice the queued writes get: "offline" when the app has no
  * connection, "slow" when one write waits longer than SLOW_MS, otherwise
  * none. Online, every write waits in the queue until the server answers.
+ *
+ * `queuedAt` gives the time each write entered the queue. A Retry queues a
+ * new write that keeps the first write's `createdAt`, so `createdAt` cannot
+ * measure the wait.
  */
-export function pendingNotice(pending: OutboxWrite[], now: number, offline: boolean): "offline" | "slow" | null {
+export function pendingNotice(
+  pending: OutboxWrite[],
+  now: number,
+  offline: boolean,
+  queuedAt: (write: OutboxWrite) => number,
+): "offline" | "slow" | null {
   if (pending.length === 0) return null;
   if (offline) return "offline";
-  return pending.some((w) => now - (w.createdAt ?? now) >= SLOW_MS) ? "slow" : null;
+  return pending.some((w) => now - queuedAt(w) >= SLOW_MS) ? "slow" : null;
 }

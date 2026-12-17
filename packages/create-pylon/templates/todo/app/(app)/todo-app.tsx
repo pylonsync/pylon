@@ -1,13 +1,13 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { db, useOutbox, useSyncStatus } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
 import { OutboxNotice } from "@/components/outbox-notice";
-import { isQueued, sortTodos, supersededWrites, type Todo } from "@/lib/todos";
+import { isOffline, isQueued, sortTodos, supersededWrites, writeOutcome, type Todo } from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -31,8 +31,7 @@ function LiveTodos() {
   // With no network the engine can still report "reconnecting", so the
   // browser's own flag counts too.
   const status = useSyncStatus();
-  const online = useOnline();
-  const offline = !online || status !== "connected";
+  const offline = isOffline(useOnline(), status);
   const queued = (kind: string, ids: string[]) => isQueued(db.sync.outbox().pending, kind, ids);
   const LATER = "The change syncs when the connection comes back.";
 
@@ -47,15 +46,45 @@ function LiveTodos() {
     }
   }
 
-  // A write that succeeds replaces the failed writes it overrides, so
-  // their Retry cannot undo it.
-  function retire(rowId: string, fields: string[] | null) {
-    for (const id of supersededWrites(db.sync.outbox().failed, rowId, fields)) outbox.dismiss(id);
+  // Writes that wait for the server, each with what to do once it applies them.
+  const watched = useRef<Array<{ ids: string[]; applied: () => void }>>([]);
+  useEffect(() => {
+    watched.current = watched.current.filter((w) => {
+      const outcome = writeOutcome(w.ids, { pending: outbox.pending, failed: outbox.failed });
+      if (outcome === "applied") w.applied();
+      return outcome === "pending";
+    });
+  }, [outbox.pending, outbox.failed]);
+
+  /**
+   * Runs a write. Once the server applies it, the failed writes it replaces
+   * are dismissed, so their Retry cannot undo it. `db.update` and
+   * `db.delete` also resolve when the write is only queued on this device,
+   * so the dismiss waits for the server. Only failed writes made before this
+   * one are dismissed: a later write can fail after this one is applied.
+   */
+  function write(rowId: string, fields: string[] | null, start: () => Promise<void>): Promise<void> {
+    const box = db.sync.outbox();
+    const before = new Set([...box.pending, ...box.failed].map((w) => w.id));
+    const done = start();
+    // The write is in the queue now: `db.update` and `db.delete` queue it
+    // before they return.
+    const ids = db.sync
+      .outbox()
+      .pending.filter((w) => w.rowId === rowId && !before.has(w.id))
+      .map((w) => w.id);
+    return done.then(() => {
+      const retire = () => {
+        for (const id of supersededWrites(db.sync.outbox().failed, rowId, fields, before)) outbox.dismiss(id);
+      };
+      const outcome = writeOutcome(ids, db.sync.outbox());
+      if (outcome === "applied") retire();
+      else if (outcome === "pending") watched.current.push({ ids, applied: retire });
+    });
   }
 
   function toggle(todo: Todo, done: boolean) {
-    db.update("Todo", todo.id, { done }).then(
-      () => retire(todo.id, ["done"]),
+    write(todo.id, ["done"], () => db.update("Todo", todo.id, { done })).catch(
       (err: unknown) => {
         toast.error("The todo was not changed", { description: message(err) });
       },
@@ -64,8 +93,7 @@ function LiveTodos() {
 
   async function rename(todo: Todo, title: string) {
     try {
-      await db.update("Todo", todo.id, { title });
-      retire(todo.id, ["title"]);
+      await write(todo.id, ["title"], () => db.update("Todo", todo.id, { title }));
       if (queued("update", [todo.id])) toast("Todo saved on this device", { description: LATER });
       else toast("Todo saved", { description: title });
     } catch (err) {
@@ -76,8 +104,7 @@ function LiveTodos() {
 
   async function remove(todo: Todo) {
     try {
-      await db.delete("Todo", todo.id);
-      retire(todo.id, null);
+      await write(todo.id, null, () => db.delete("Todo", todo.id));
       if (queued("delete", [todo.id])) toast("Todo deleted on this device", { description: LATER });
       else toast("Todo deleted", { description: todo.title });
     } catch (err) {
@@ -88,7 +115,7 @@ function LiveTodos() {
 
   async function clearDone(done: Todo[]) {
     try {
-      await Promise.all(done.map((todo) => db.delete("Todo", todo.id).then(() => retire(todo.id, null))));
+      await Promise.all(done.map((todo) => write(todo.id, null, () => db.delete("Todo", todo.id))));
       const label = `${done.length} ${done.length === 1 ? "todo" : "todos"} deleted`;
       if (queued("delete", done.map((t) => t.id))) toast(`${label} on this device`, { description: LATER });
       else toast(label);
