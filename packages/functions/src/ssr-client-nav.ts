@@ -109,3 +109,45 @@ export function clientRouteFor(
   if (isOfflinePath(manifest, pathname, matchRoute)) return matched;
   return null;
 }
+
+/** The props a page keeps across a navigation rendered in the browser. */
+export interface CarriedPageProps {
+  pathname: string;
+  url: string;
+  host: string;
+  params: Record<string, string | string[]>;
+  searchParams: Record<string, string>;
+  auth: unknown;
+  session: unknown;
+  headers: Record<string, string>;
+  cookies: Record<string, string>;
+}
+
+/**
+ * The props for a page that the browser renders before, or instead of,
+ * its SSR payload: the destination's path, params and query, and the
+ * identity-free props of the page before it (`host`, `auth`, `session`).
+ * A page may read `session.exists` as a required prop, so a navigation
+ * must not render it with `session` missing.
+ */
+export function carriedPageProps(
+  prev: { host?: string; auth?: unknown; session?: unknown } | null | undefined,
+  url: { pathname: string; searchParams: { forEach(cb: (value: string, key: string) => void): void } },
+  params: Record<string, string | string[]>,
+): CarriedPageProps {
+  const searchParams: Record<string, string> = {};
+  url.searchParams.forEach((value, key) => {
+    searchParams[key] = value;
+  });
+  return {
+    pathname: url.pathname,
+    url: url.pathname,
+    host: (prev && prev.host) || "",
+    params,
+    searchParams,
+    auth: prev ? prev.auth : undefined,
+    session: prev ? prev.session : undefined,
+    headers: {},
+    cookies: {},
+  };
+}
