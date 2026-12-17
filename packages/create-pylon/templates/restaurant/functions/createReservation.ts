@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { siteConfig } from "../lib/site.config";
+import { checkSeating } from "../lib/slots";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -23,7 +24,7 @@ export default mutation<
     customerPhone?: string;
     notes?: string;
   },
-  { ok: boolean; reason?: "past" | "full" | "party" | "invalid" }
+  { ok: boolean; reason?: "past" | "full" | "party" | "invalid" | "closed" | "off_grid" }
 >({
   auth: "public",
   args: {
@@ -57,6 +58,10 @@ export default mutation<
     const startMs = Date.parse(args.startsAt);
     if (Number.isNaN(startMs)) return { ok: false, reason: "invalid" };
     const startsAt = new Date(startMs).toISOString();
+    // The time must be a seating the picker offers: inside the hours and on
+    // the seating grid, in the restaurant's time zone.
+    const problem = checkSeating({ startMs, hours: cfg.hours, timeZone: cfg.timeZone, slotMinutes: cfg.slotMinutes });
+    if (problem) return { ok: false, reason: problem };
     if (startMs < Date.now() + cfg.leadTimeHours * 3_600_000) {
       return { ok: false, reason: "past" };
     }

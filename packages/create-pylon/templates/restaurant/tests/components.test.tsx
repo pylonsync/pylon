@@ -7,6 +7,7 @@ import { SeatingList } from "../components/dashboard/seating-list";
 import { CancelReservationDialog } from "../components/dashboard/cancel-reservation-dialog";
 import { ReservationSheet } from "../components/dashboard/reservation-sheet";
 import { bySeating, dayRange, openDayKeys } from "../lib/reservations-view";
+import { weekdayOf } from "../lib/slots";
 import { siteConfig } from "../lib/site.config";
 import type { BookRow, ReservationRow } from "../lib/reservation";
 
@@ -101,18 +102,18 @@ describe("reservations view", () => {
   });
 
   test("open days skip closed days", () => {
-    const days = openDayKeys(siteConfig.reservations.hours, now, 3);
+    const days = openDayKeys(siteConfig.reservations.hours, "America/Chicago", now, 3);
     expect(days).toHaveLength(3);
-    for (const key of days) {
-      const [y, m, dd] = key.split("-").map(Number);
-      expect(siteConfig.reservations.hours[new Date(y, m - 1, dd).getDay()]).not.toBeNull();
-    }
+    for (const key of days) expect(siteConfig.reservations.hours[weekdayOf(key)]).not.toBeNull();
   });
 
-  test("a day runs from local midnight to the next local midnight", () => {
-    const range = dayRange("2026-09-29");
-    expect(range.from).toBe(new Date(2026, 8, 29).toISOString());
-    expect(range.to).toBe(new Date(2026, 8, 30).toISOString());
+  test("a day runs from the restaurant's midnight to the next one", () => {
+    const range = dayRange("2026-09-29", "America/Chicago");
+    expect(range.from).toBe("2026-09-29T05:00:00.000Z");
+    expect(range.to).toBe("2026-09-30T05:00:00.000Z");
+    // The day daylight saving time starts has 23 hours.
+    const short = dayRange("2027-03-14", "America/Chicago");
+    expect(Date.parse(short.to) - Date.parse(short.from)).toBe(23 * 3_600_000);
   });
 });
 

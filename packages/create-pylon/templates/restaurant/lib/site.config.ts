@@ -50,6 +50,9 @@ export type RestaurantConfig = BaseConfig & {
     daysAhead: number;
     tablesPerSlot: number; // capacity per seating time
     maxPartySize: number;
+    // The IANA time zone of the restaurant, for example "America/Chicago".
+    // The hours below and every time on the site are in this zone.
+    timeZone: string;
     hours: Record<number, DayHours>; // 0=Sun … 6=Sat; null = closed
     confirmationMessage: string;
   };
@@ -154,6 +157,7 @@ export const siteConfig: RestaurantConfig = {
     daysAhead: 21,
     tablesPerSlot: 6,
     maxPartySize: 8,
+    timeZone: "America/Chicago",
     hours: {
       0: { open: "17:00", close: "21:00" }, // Sun
       1: null, // Mon — closed

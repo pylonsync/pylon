@@ -5,7 +5,8 @@ import type { BookRow, ReservationRow } from "./reservation";
 import type { DayHours } from "./site.config";
 import type { DayRange } from "./book-query";
 import { GRACE_MS } from "./book-query";
-import { localDateKey } from "./slots";
+import { businessDayKey, weekdayOf } from "./slots";
+import { addDays, dayStart } from "./zoned-time";
 
 export function isActive(row: ReservationRow): boolean {
   return row.status !== "cancelled";
@@ -16,19 +17,21 @@ export function isPast(row: ReservationRow, nowMs: number): boolean {
   return Date.parse(row.startsAt) < nowMs - GRACE_MS;
 }
 
-/** The local day of a "YYYY-MM-DD" key, as the instants that start and end it. */
-export function dayRange(key: string): DayRange {
-  const [y, m, d] = key.split("-").map(Number);
-  return { key, from: new Date(y, m - 1, d).toISOString(), to: new Date(y, m - 1, d + 1).toISOString() };
+/** A day of the restaurant ("YYYY-MM-DD" in `timeZone`), as the instants that start and end it. */
+export function dayRange(key: string, timeZone: string): DayRange {
+  return {
+    key,
+    from: new Date(dayStart(key, timeZone)).toISOString(),
+    to: new Date(dayStart(addDays(key, 1), timeZone)).toISOString(),
+  };
 }
 
-/** The next `count` open days from today. */
-export function openDayKeys(hours: Record<number, DayHours>, nowMs: number, count = 14): string[] {
+/** The next `count` open days of the restaurant from today. */
+export function openDayKeys(hours: Record<number, DayHours>, timeZone: string, nowMs: number, count = 14): string[] {
   const out: string[] = [];
   for (let i = 0; i < 21 && out.length < count; i++) {
-    const key = localDateKey(i, nowMs);
-    const [y, m, d] = key.split("-").map(Number);
-    if (hours[new Date(y, m - 1, d).getDay()]) out.push(key);
+    const key = businessDayKey(i, nowMs, timeZone);
+    if (hours[weekdayOf(key)]) out.push(key);
   }
   return out;
 }

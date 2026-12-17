@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/sheet";
 import { labelWhen } from "@/lib/labels";
 import type { ReservationRow } from "@/lib/reservation";
+import { siteConfig } from "@/lib/site.config";
 import { StatusBadge } from "./status-badge";
 
 /** One reservation with the guest's contact details, beside the book. */
@@ -53,7 +54,9 @@ export function ReservationSheet({
               <dt className="text-muted-foreground">Notes</dt>
               <dd className="font-medium wrap-break-word whitespace-pre-wrap">{r.notes || "None"}</dd>
               <dt className="text-muted-foreground">Reserved</dt>
-              <dd className="font-medium">{new Date(r.createdAt).toLocaleString()}</dd>
+              <dd className="font-medium">
+                {new Date(r.createdAt).toLocaleString(undefined, { timeZone: siteConfig.reservations.timeZone })}
+              </dd>
             </dl>
             <Separator />
             <div className="flex flex-col gap-2 px-4">

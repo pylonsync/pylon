@@ -10,8 +10,11 @@ import cancelReservation from "../functions/cancelReservation";
 import { coversOf, parseDay } from "../lib/book-query";
 import type { PageCursor } from "../lib/key-page";
 import { dayRange } from "../lib/reservations-view";
-import { localDateKey } from "../lib/slots";
+import { businessDayKey } from "../lib/slots";
+import { zonedInstant } from "../lib/zoned-time";
 import { siteConfig } from "../lib/site.config";
+
+const TZ = siteConfig.reservations.timeZone;
 import { fakeCtx, fakeDb, run } from "./fake-db";
 
 const OWNER = "owner@example.com";
@@ -36,11 +39,10 @@ function addReservation(db: ReturnType<typeof fakeDb>["db"], startMs: number, st
   });
 }
 
-/** A local day a few days ahead, at 6 PM. */
+/** A day of the restaurant a few days ahead, at 6 PM there. */
 function evening(daysAhead: number) {
-  const key = localDateKey(daysAhead, Date.now());
-  const [y, m, d] = key.split("-").map(Number);
-  return { key, at: new Date(y, m - 1, d, 18).getTime() };
+  const key = businessDayKey(daysAhead, Date.now(), TZ);
+  return { key, at: zonedInstant(key, 18 * 60, TZ)! };
 }
 
 describe("reservationsForOwner", () => {
@@ -48,7 +50,7 @@ describe("reservationsForOwner", () => {
     const { db } = fakeDb(5);
     const userId = await db.insert("User", { email: "someone@example.com" });
     const ctx = fakeCtx(db, userId, { PYLON_OWNER_EMAIL: OWNER });
-    const day = dayRange(localDateKey(0, Date.now()));
+    const day = dayRange(businessDayKey(0, Date.now(), TZ), TZ);
     expect(await run(reservationsForOwner, ctx, { day })).toEqual({ authorized: false });
     expect(await run(reservationSummaryForOwner, ctx, { days: [day], today: day })).toEqual({ authorized: false });
   });
@@ -68,7 +70,7 @@ describe("reservationsForOwner", () => {
     let after: PageCursor | null = null;
     for (let pages = 0; ; pages++) {
       if (pages > 100) throw new Error("the pages did not end");
-      const answer = await run(reservationsForOwner, ctx, after ? { day: dayRange(key), after, size: 5 } : { day: dayRange(key), size: 5 });
+      const answer = await run(reservationsForOwner, ctx, after ? { day: dayRange(key, TZ), after, size: 5 } : { day: dayRange(key, TZ), size: 5 });
       seen.push(...answer.rows);
       if (!answer.next) break;
       after = answer.next;
@@ -79,7 +81,7 @@ describe("reservationsForOwner", () => {
   });
 
   test("refuses a day range that is not a day", () => {
-    const day = dayRange("2026-09-29");
+    const day = dayRange("2026-09-29", TZ);
     expect(parseDay(day)).toEqual(day);
     expect(parseDay({ ...day, to: iso(Date.parse(day.from) + 40 * 24 * HOUR) })).toBeNull();
     expect(parseDay({ ...day, key: "today" })).toBeNull();
@@ -90,7 +92,7 @@ describe("reservationsForOwner", () => {
 describe("reservationSummaryForOwner", () => {
   test("counts tables and covers past the server's limit", async () => {
     const { db, ctx } = await ownerSetup(2);
-    const today = localDateKey(0, Date.now());
+    const today = businessDayKey(0, Date.now(), TZ);
     const later = evening(2);
     for (let i = 0; i < 9; i++) await addReservation(db, later.at, "confirmed", 4);
     for (let i = 0; i < 5; i++) await addReservation(db, later.at + HOUR, "pending", 3);
@@ -98,8 +100,8 @@ describe("reservationSummaryForOwner", () => {
     // Ten days ahead: upcoming, but past the 7-day covers window.
     for (let i = 0; i < 3; i++) await addReservation(db, evening(10).at, "pending", 2);
 
-    const days = [today, later.key].map(dayRange);
-    const summary = await run(reservationSummaryForOwner, ctx, { days, today: dayRange(today) });
+    const days = [today, later.key].map((key) => dayRange(key, TZ));
+    const summary = await run(reservationSummaryForOwner, ctx, { days, today: dayRange(today, TZ) });
     expect(summary).toEqual({
       authorized: true,
       tablesByDay: { [today]: 0, [later.key]: 14 },

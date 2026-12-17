@@ -13,7 +13,8 @@
 // Pure data + pure shaping, so functions/seedDemo.ts stays a thin wrapper and
 // this file is testable without a server.
 
-import { localDateKey, seatingsForDay, weekdayOf } from "./slots";
+import { businessDayKey, seatingsForDay, weekdayOf } from "./slots";
+import { zonedParts } from "./zoned-time";
 import type { RestaurantConfig } from "./site.config";
 
 const ON = new Set(["1", "true", "yes", "on"]);
@@ -86,7 +87,7 @@ export function demoReservations(nowMs: number, cfg: Cfg, seed = 5): DemoReserva
   const out: DemoReservation[] = [];
 
   for (let offset = -7; offset <= 13; offset++) {
-    const day = localDateKey(offset, nowMs);
+    const day = businessDayKey(offset, nowMs, r.timeZone);
     const dow = weekdayOf(day);
     const hours = r.hours[dow];
     if (!hours) continue;
@@ -94,6 +95,7 @@ export function demoReservations(nowMs: number, cfg: Cfg, seed = 5): DemoReserva
       dayISODate: day,
       open: hours.open,
       close: hours.close,
+      timeZone: r.timeZone,
       slotMinutes: r.slotMinutes,
       leadTimeHours: 0,
       nowMs: 0,
@@ -102,7 +104,7 @@ export function demoReservations(nowMs: number, cfg: Cfg, seed = 5): DemoReserva
     // Nearer dates are more booked than dates two weeks out.
     const horizon = offset <= 3 ? 1 : offset <= 8 ? 0.7 : 0.4;
     for (const seat of seatings) {
-      const hour = new Date(seat.startsAt).getHours();
+      const hour = zonedParts(Date.parse(seat.startsAt), r.timeZone).hour;
       const peak = hour >= 19 && hour < 21 ? 1 : hour >= 18 && hour < 22 ? 0.6 : 0.3;
       const expected = r.tablesPerSlot * peak * horizon * (weekend ? 0.95 : 0.5);
       let tables = Math.min(r.tablesPerSlot, Math.round(expected + (rand() - 0.4) * 2));

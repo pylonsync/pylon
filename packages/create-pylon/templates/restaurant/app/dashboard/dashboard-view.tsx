@@ -17,7 +17,7 @@ import { CancelReservationDialog } from "@/components/dashboard/cancel-reservati
 import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { MapHint } from "@/components/dashboard/map-hint";
 import { siteConfig } from "@/lib/site.config";
-import { localDateKey } from "@/lib/slots";
+import { businessDayKey } from "@/lib/slots";
 import { BOOK_PAGE } from "@/lib/book-query";
 import { dayRange, isPast, openDayKeys } from "@/lib/reservations-view";
 import { usePagedList } from "@/lib/use-paged-list";
@@ -39,8 +39,9 @@ export function DashboardView({ email }: { email: string }) {
   const liveKey = useMemo(() => markers.map((m) => m.id).join(","), [markers]);
 
   const nowMs = Date.now();
-  const todayKey = localDateKey(0, nowMs);
-  const dayKeys = openDayKeys(siteConfig.reservations.hours, nowMs);
+  const { hours, timeZone } = siteConfig.reservations;
+  const todayKey = businessDayKey(0, nowMs, timeZone);
+  const dayKeys = openDayKeys(hours, timeZone, nowMs);
   const [day, setDay] = useState<string | null>(null);
   const selectedKey = day && dayKeys.includes(day) ? day : (dayKeys[0] ?? todayKey);
 
@@ -59,7 +60,7 @@ export function DashboardView({ email }: { email: string }) {
   const list = usePagedList<BookRow>(
     selectedKey,
     (after: PageCursor | null) => {
-      const range = dayRange(selectedKey);
+      const range = dayRange(selectedKey, timeZone);
       return callFn<BookPageResult>("reservationsForOwner", after ? { day: range, after } : { day: range });
     },
     BOOK_PAGE,
@@ -69,8 +70,8 @@ export function DashboardView({ email }: { email: string }) {
     try {
       const now = Date.now();
       const result = await callFn<BookSummaryResult>("reservationSummaryForOwner", {
-        days: openDayKeys(siteConfig.reservations.hours, now).map(dayRange),
-        today: dayRange(localDateKey(0, now)),
+        days: openDayKeys(hours, timeZone, now).map((key) => dayRange(key, timeZone)),
+        today: dayRange(businessDayKey(0, now, timeZone), timeZone),
       });
       if (!result.authorized) {
         setSummaryDenied(true);

@@ -1,55 +1,90 @@
-// Pure seating-time math — shared by the client picker (which times to show,
-// how many tables are left) and the server createReservation re-check (is this
-// seating still under capacity). Dependency-free + one source of truth so the
-// two sides agree exactly.
+// Pure seating-time math, shared by the client picker (which times to show,
+// how many tables are left) and the server checks in createReservation (is
+// the time a seating, and is a table left). Both sides use the same code, so
+// they agree.
 //
-// Reservations sit at fixed seating times (every `slotMinutes` within hours).
-// Capacity is per-seating: each seating has `tablesPerSlot` tables, and a
-// reservation takes one. So availability is a COUNT (how many markers share a
-// startsAt), not an overlap — simpler than duration-based booking.
+// Reservations sit at fixed seating times: every `slotMinutes` from `open`
+// up to and including `close`, the last seating. Each seating has
+// `tablesPerSlot` tables, and a reservation takes one, so availability is a
+// count of markers at one `startsAt`.
 //
-// Times are absolute instants (ISO-8601 UTC); seating GENERATION uses local
-// wall-clock hours. Comparing seating instants is timezone-agnostic.
+// Hours are wall-clock times in the restaurant's time zone
+// (`reservations.timeZone` in site.config), so a seating is the same instant
+// on the server and in every browser.
 
-/** ISO start instants for every seating on a local calendar day. */
+import type { DayHours } from "./site.config";
+import { addDays, dayKeyOf, minutesOf, weekdayOfKey, zonedInstant } from "./zoned-time";
+
+/**
+ * The seatings of one day. `dayISODate` is a day key and `open`/`close` are
+ * "HH:MM", in `timeZone`. A wall time that does not exist on that day
+ * (skipped when daylight saving time starts) is left out.
+ */
 export function seatingsForDay(opts: {
-  dayISODate: string; // local "YYYY-MM-DD"
-  open: string; // local "HH:MM"
-  close: string; // last seating must be <= close
+  dayISODate: string;
+  open: string;
+  /** The last seating. */
+  close: string;
+  timeZone: string;
   slotMinutes: number;
   leadTimeHours: number;
   nowMs: number;
 }): { startsAt: string; past: boolean }[] {
-  const { dayISODate, open, close, slotMinutes, leadTimeHours, nowMs } = opts;
-  const [y, m, d] = dayISODate.split("-").map(Number);
-  const [oh, om] = open.split(":").map(Number);
-  const [ch, cm] = close.split(":").map(Number);
-  if ([y, m, d, oh, om, ch, cm].some((n) => Number.isNaN(n))) return [];
-
-  const start = new Date(y, m - 1, d, oh, om, 0, 0).getTime();
-  const end = new Date(y, m - 1, d, ch, cm, 0, 0).getTime();
+  const { dayISODate, timeZone, slotMinutes, leadTimeHours, nowMs } = opts;
+  const openMin = minutesOf(opts.open);
+  const closeMin = minutesOf(opts.close);
+  if (openMin === null || closeMin === null || closeMin < openMin || slotMinutes <= 0) return [];
   const minStart = nowMs + leadTimeHours * 3_600_000;
-  const step = slotMinutes * 60_000;
 
   const out: { startsAt: string; past: boolean }[] = [];
-  for (let s = start; s <= end; s += step) {
+  for (let wall = openMin; wall <= closeMin && wall < 24 * 60; wall += slotMinutes) {
+    const s = zonedInstant(dayISODate, wall, timeZone);
+    if (s === null) continue;
     out.push({ startsAt: new Date(s).toISOString(), past: s < minStart });
   }
   return out;
 }
 
-/** The weekday (0=Sun..6=Sat) for a local "YYYY-MM-DD". */
-export function weekdayOf(dayISODate: string): number {
-  const [y, m, d] = dayISODate.split("-").map(Number);
-  return new Date(y, m - 1, d).getDay();
+/** Why a requested time is not a seating. */
+export type SeatingProblem = "closed" | "off_grid";
+
+/**
+ * Checks a requested time against the hours and the seating grid.
+ * "closed": the day is closed, or the time is before the first seating or
+ * after the last one. "off_grid": inside the hours, but not a seating time.
+ * Null: the time is a seating.
+ */
+export function checkSeating(opts: {
+  startMs: number;
+  hours: Record<number, DayHours>;
+  timeZone: string;
+  slotMinutes: number;
+}): SeatingProblem | null {
+  const { startMs, hours, timeZone, slotMinutes } = opts;
+  const day = dayKeyOf(startMs, timeZone);
+  const today = hours[weekdayOfKey(day)];
+  if (!today) return "closed";
+  const grid = seatingsForDay({
+    dayISODate: day,
+    open: today.open,
+    close: today.close,
+    timeZone,
+    slotMinutes,
+    leadTimeHours: 0,
+    nowMs: 0,
+  });
+  if (grid.length === 0) return "closed";
+  const iso = new Date(startMs).toISOString();
+  if (grid.some((seat) => seat.startsAt === iso)) return null;
+  const first = Date.parse(grid[0].startsAt);
+  const last = Date.parse(grid[grid.length - 1].startsAt);
+  return startMs < first || startMs > last ? "closed" : "off_grid";
 }
 
-/** Local "YYYY-MM-DD" for an instant `daysFromToday` away (0 = today). */
-export function localDateKey(daysFromToday: number, nowMs: number): string {
-  const d = new Date(nowMs);
-  d.setDate(d.getDate() + daysFromToday);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+/** The weekday (0=Sun..6=Sat) of a day key. */
+export const weekdayOf = weekdayOfKey;
+
+/** The business day key `daysFromToday` days from the day of `nowMs` in `timeZone`. */
+export function businessDayKey(daysFromToday: number, nowMs: number, timeZone: string): string {
+  return addDays(dayKeyOf(nowMs, timeZone), daysFromToday);
 }

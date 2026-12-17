@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { demoDataEnabled, demoReservations } from "../lib/demo";
 import { clock, directionsUrl, hoursRows } from "../lib/hours";
 import { siteConfig } from "../lib/site.config";
-import { weekdayOf } from "../lib/slots";
+import { checkSeating } from "../lib/slots";
 
 describe("hoursRows", () => {
   test("groups days with the same service hours", () => {
@@ -46,12 +46,10 @@ describe("demo reservations", () => {
 
   test("only on open days, within the seating window, with valid parties", () => {
     for (const r of rows) {
-      const d = new Date(r.startsAt);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      const hours = cfg.hours[weekdayOf(key)];
-      expect(hours).not.toBeNull();
-      const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-      expect(hhmm >= hours!.open && hhmm <= hours!.close).toBe(true);
+      // The seating is a time the server accepts.
+      expect(
+        checkSeating({ startMs: Date.parse(r.startsAt), hours: cfg.hours, timeZone: cfg.timeZone, slotMinutes: cfg.slotMinutes }),
+      ).toBeNull();
       expect(r.partySize).toBeGreaterThanOrEqual(1);
       expect(r.partySize).toBeLessThanOrEqual(cfg.maxPartySize);
       expect(Date.parse(r.createdAt)).toBeLessThan(now);

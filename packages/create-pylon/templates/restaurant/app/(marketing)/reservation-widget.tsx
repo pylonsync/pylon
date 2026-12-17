@@ -15,7 +15,8 @@ import {
 } from "@/components/reservation/reservation-form";
 import { ReservationConfirmation } from "@/components/reservation/reservation-confirmation";
 import { siteConfig } from "@/lib/site.config";
-import { seatingsForDay, weekdayOf, localDateKey } from "@/lib/slots";
+import { businessDayKey, seatingsForDay, weekdayOf } from "@/lib/slots";
+import { ZoneNote } from "@/components/reservation/zone-note";
 
 // The live reservation picker. It subscribes to the public, PII-free
 // `ReservationSlot` markers with `db.useQuery` and counts them per seating,
@@ -63,7 +64,7 @@ function Picker() {
   const openDays = useMemo(() => {
     const days: string[] = [];
     for (let i = 0; i < cfg.daysAhead; i++) {
-      const key = localDateKey(i, nowMs);
+      const key = businessDayKey(i, nowMs, cfg.timeZone);
       const hrs = cfg.hours[weekdayOf(key)];
       if (!hrs) continue;
       // Today drops out once no seating is far enough ahead to reserve.
@@ -72,6 +73,7 @@ function Picker() {
           dayISODate: key,
           open: hrs.open,
           close: hrs.close,
+          timeZone: cfg.timeZone,
           slotMinutes: cfg.slotMinutes,
           leadTimeHours: cfg.leadTimeHours,
           nowMs,
@@ -81,7 +83,7 @@ function Picker() {
       days.push(key);
     }
     return days;
-  }, [cfg.daysAhead, cfg.hours, cfg.slotMinutes, cfg.leadTimeHours, nowMs]);
+  }, [cfg.daysAhead, cfg.hours, cfg.timeZone, cfg.slotMinutes, cfg.leadTimeHours, nowMs]);
 
   const [day, setDay] = useState(openDays[0] ?? "");
   const [party, setParty] = useState(2);
@@ -108,6 +110,7 @@ function Picker() {
       dayISODate: day,
       open: hrs.open,
       close: hrs.close,
+      timeZone: cfg.timeZone,
       slotMinutes: cfg.slotMinutes,
       leadTimeHours: cfg.leadTimeHours,
       nowMs,
@@ -154,6 +157,7 @@ function Picker() {
       }
       if (res.reason === "past") return "That seating is too soon. Pick a later time.";
       if (res.reason === "party") return "For a party that size, call the restaurant.";
+      if (res.reason === "closed") return "The restaurant is closed at that time. Pick another time.";
       return "The restaurant could not reserve that seating. Pick another time.";
     } catch (err) {
       return /valid email|name/i.test(err instanceof Error ? err.message : "")
@@ -175,6 +179,7 @@ function Picker() {
       />
       <PartyPicker max={cfg.maxPartySize} value={party} disabled={locked} onChange={setParty} />
       <Separator />
+      <ZoneNote timeZone={cfg.timeZone} className="-mb-2" />
       {loading ? (
         <SeatingGridSkeleton />
       ) : (
