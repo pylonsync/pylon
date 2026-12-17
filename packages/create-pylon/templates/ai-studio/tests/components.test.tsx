@@ -65,19 +65,17 @@ const row: GenerationRow = {
 
 test("the dialog shows the prompt and reuses it", async () => {
   const onReuse = mock((_g: GenerationRow) => {});
-  render(<GenerationDialog g={row} onClose={() => {}} onReuse={onReuse} onDelete={async () => {}} />);
+  render(<GenerationDialog g={row} onClose={() => {}} onReuse={onReuse} onRequestDelete={() => {}} />);
   expect(await screen.findByText("A neon koi", { selector: "p" })).toBeDefined();
   fireEvent.click(screen.getByRole("button", { name: "Reuse prompt" }));
   expect(onReuse).toHaveBeenCalledWith(row);
 });
 
-test("Delete asks first, then deletes", async () => {
-  const onDelete = mock(async (_g: GenerationRow) => {});
-  render(<GenerationDialog g={row} onClose={() => {}} onReuse={() => {}} onDelete={onDelete} />);
+test("Delete asks the parent to confirm, with the generation id", async () => {
+  const onRequestDelete = mock((_id: string) => {});
+  render(<GenerationDialog g={row} onClose={() => {}} onReuse={() => {}} onRequestDelete={onRequestDelete} />);
   fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
-  const confirm = await screen.findByRole("alertdialog");
-  expect(within(confirm).getByText("Delete this generation?")).toBeDefined();
-  expect(onDelete).not.toHaveBeenCalled();
-  fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
-  await waitFor(() => expect(onDelete).toHaveBeenCalledWith(row));
+  expect(onRequestDelete).toHaveBeenCalledWith("g1");
+  // The confirm is not inside this dialog, so it cannot outlive the generation it names.
+  expect(screen.queryByRole("alertdialog")).toBeNull();
 });

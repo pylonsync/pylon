@@ -23,7 +23,7 @@ export function Media({ g, full }: { g: GenerationRow; full?: boolean }) {
       <img
         src={g.resultUrl}
         alt={g.prompt}
-        className={full ? "max-h-[55vh] w-auto object-contain" : "size-full object-cover"}
+        className={full ? "max-h-[50dvh] max-w-full w-auto object-contain" : "size-full object-cover"}
       />
     );
   }
@@ -39,7 +39,7 @@ export function Media({ g, full }: { g: GenerationRow; full?: boolean }) {
   }
   if (g.kind === "video") {
     return g.resultUrl ? (
-      <video controls src={g.resultUrl} className={full ? "max-h-[55vh] w-auto" : "size-full object-cover"} />
+      <video controls src={g.resultUrl} className={full ? "max-h-[50dvh] max-w-full w-auto" : "size-full object-cover"} />
     ) : (
       <DemoNote text="Add REPLICATE_API_TOKEN to generate real video." />
     );

@@ -14,7 +14,9 @@ import {
 
 /**
  * Asks before a destructive action. The dialog stays open while `onConfirm`
- * runs and closes when it resolves; if it throws, the dialog stays open.
+ * runs. When it resolves, the caller closes the dialog: it clears its target
+ * only if the target is still the one this dialog confirmed. If `onConfirm`
+ * throws, the dialog stays open.
  */
 export function ConfirmDialog({
   open,
@@ -39,7 +41,6 @@ export function ConfirmDialog({
     setPending(true);
     try {
       await onConfirm();
-      onOpenChange(false);
     } catch {
       /* the caller shows the error */
     } finally {
@@ -50,9 +51,10 @@ export function ConfirmDialog({
   return (
     <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
       <AlertDialogContent>
-        <AlertDialogHeader>
+        {/* min-w-0 and overflow-wrap keep long text inside the dialog. */}
+        <AlertDialogHeader className="min-w-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
+          <AlertDialogDescription className="[overflow-wrap:anywhere]">{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>

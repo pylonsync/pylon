@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Toaster, toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { ConfirmDialog } from "@/components/studio/confirm-dialog";
 import { GenerationCard } from "@/components/studio/generation-card";
 import { GenerationDialog } from "@/components/studio/generation-dialog";
 import { PromptBar } from "@/components/studio/prompt-bar";
@@ -23,7 +24,7 @@ import { knownKind, type GenerationKind, type GenerationRow } from "@/lib/studio
 
 export function Studio() {
   const { studio } = siteConfig;
-  const { data: generations } = db.useQuery<GenerationRow>("Generation", {
+  const { data: generations, synced } = db.useQuery<GenerationRow>("Generation", {
     orderBy: { createdAt: "desc" },
   });
   const [prompt, setPrompt] = useState("");
@@ -31,9 +32,15 @@ export function Studio() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  // The generation the delete confirm asks about. The confirm closes when the
+  // generation leaves the gallery.
+  const [deleteId, setDeleteId] = useState<string | null>(null);
 
   // The dialog reads the live row, so it shows status changes as they sync.
   const open = generations.find((g) => g.id === openId) ?? null;
+  const deleteOpen = deleteId !== null && generations.some((g) => g.id === deleteId);
+  // Before the first sync an empty list does not mean an empty gallery.
+  const empty = synced && generations.length === 0;
 
   async function generate() {
     const text = prompt.trim();
@@ -59,9 +66,12 @@ export function Studio() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  async function remove(g: GenerationRow) {
-    await reportFailure("The generation was not deleted", () => db.delete("Generation", g.id));
-    setOpenId(null);
+  async function remove(id: string) {
+    // A server call: it resolves only after the server has deleted the row.
+    await reportFailure("The generation was not deleted", () => callFn("deleteGeneration", { id }));
+    // Another generation may be open or selected by now.
+    setDeleteId((current) => (current === id ? null : current));
+    setOpenId((current) => (current === id ? null : current));
     toast("Generation deleted");
   }
 
@@ -79,7 +89,11 @@ export function Studio() {
         onGenerate={() => void generate()}
       />
 
-      {generations.length === 0 ? (
+      {!synced && generations.length === 0 ? (
+        <p role="status" className="mt-8 text-center text-[13px] text-muted-foreground">
+          Loading your gallery…
+        </p>
+      ) : empty ? (
         <>
           <div className="mt-5 flex flex-wrap gap-2">
             {studio.examples.map((ex) => (
@@ -112,7 +126,22 @@ export function Studio() {
         </div>
       )}
 
-      <GenerationDialog g={open} onClose={() => setOpenId(null)} onReuse={reuse} onDelete={remove} />
+      <GenerationDialog g={open} onClose={() => setOpenId(null)} onReuse={reuse} onRequestDelete={setDeleteId} />
+      <ConfirmDialog
+        // A new instance per generation, so a pending delete never shows on another one.
+        key={deleteId ?? "none"}
+        open={deleteOpen}
+        onOpenChange={(next) => {
+          if (!next) setDeleteId(null);
+        }}
+        title="Delete this generation?"
+        description="The result and its prompt are removed from your gallery. You cannot undo this."
+        confirmLabel="Delete"
+        pendingLabel="Deleting…"
+        onConfirm={async () => {
+          if (deleteId) await remove(deleteId);
+        }}
+      />
       <Toaster />
     </div>
   );
