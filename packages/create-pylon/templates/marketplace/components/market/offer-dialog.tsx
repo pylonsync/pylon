@@ -69,7 +69,7 @@ export function OfferDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={onOpenChange} dismissible={!sending}>
       <DialogContent className="sm:max-w-md">
         <form onSubmit={submit} noValidate className="flex flex-col gap-5">
           <DialogHeader>

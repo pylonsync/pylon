@@ -27,7 +27,7 @@ export function AcceptOfferDialog({
 }) {
   const [pending, setPending] = useState(false);
   return (
-    <AlertDialog open={offer !== null} onOpenChange={onOpenChange}>
+    <AlertDialog open={offer !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{offer ? `Sell for ${money(offer.amount)}?` : "Accept this offer?"}</AlertDialogTitle>

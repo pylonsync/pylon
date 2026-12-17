@@ -38,8 +38,11 @@ function Catalog({
   query: string;
   sort: string;
 }) {
-  const active = use(serverData.query<Listing>("Listing", { status: "active" }));
-  const pending = use(serverData.query<Offer>("Offer", { status: "pending" }));
+  // Both reads start before the first `use` suspends, so they run at once.
+  const activeQuery = serverData.query<Listing>("Listing", { status: "active" });
+  const pendingQuery = serverData.query<Offer>("Offer", { status: "pending" });
+  const active = use(activeQuery);
+  const pending = use(pendingQuery);
 
   const matches = browseListings(active, { category, query, sort });
   const inQuery = query ? browseListings(active, { query }) : active;

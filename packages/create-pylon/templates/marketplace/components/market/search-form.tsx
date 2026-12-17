@@ -2,7 +2,10 @@ import { Search } from "lucide-react";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
 
-/** The listing search. A plain GET form to /, so it works before hydration. */
+/**
+ * The listing search. A plain GET form to /, so it works before hydration.
+ * The input starts again from `defaultValue` when the URL query changes.
+ */
 export function SearchForm({
   id,
   defaultValue,
@@ -24,6 +27,7 @@ export function SearchForm({
           <Search aria-hidden="true" strokeWidth={1.75} />
         </InputGroupAddon>
         <InputGroupInput
+          key={defaultValue}
           id={id}
           name="q"
           type="search"

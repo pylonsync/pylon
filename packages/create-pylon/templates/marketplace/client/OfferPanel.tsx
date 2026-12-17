@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { callFn, db } from "@pylonsync/react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/toast";
@@ -175,6 +175,13 @@ function BuyerPanel({
 
   // A declined offer lets the buyer try again, so the box goes back to idle.
   const shown = myOffer && myOffer.status === "declined" && open === "offer" ? undefined : myOffer;
+  // An offer sent from another tab is pending here too: the offer dialog
+  // closes, so the buyer does not send a second one. This tab's own offer is
+  // pending (optimistic) while it sends; the dialog closes when it resolves.
+  const offerPending = myOffer?.status === "pending" && !makeOffer.loading;
+  useEffect(() => {
+    if (offerPending) setOpen((current) => (current === "offer" ? null : current));
+  }, [offerPending]);
   const close = (next: boolean) => {
     if (!next) setOpen(null);
   };
@@ -191,7 +198,7 @@ function BuyerPanel({
       {/* A sold listing takes no purchase or offer, so both dialogs close when it sells. */}
       <BuyDialog open={open === "buy" && !isSold} onOpenChange={close} title={title} price={price} onBuy={buy} />
       <OfferDialog
-        open={open === "offer" && !isSold}
+        open={open === "offer" && !isSold && !offerPending}
         onOpenChange={close}
         title={title}
         price={price}

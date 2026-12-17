@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
@@ -46,6 +46,10 @@ export function LoginCard({
   const [code, setCode] = useState("");
   const [codeLength, setCodeLength] = useState(6);
   const Heading = headingLevel === 1 ? "h1" : "h2";
+  // One page can show two cards (the /me gate and the Sell sheet), so each
+  // card's field ids are its own.
+  const uid = useId();
+  const fieldId = (field: string) => `${uid}-${field}`;
 
   function restartCodeStep() {
     setCodeSentTo(null);
@@ -123,9 +127,9 @@ export function LoginCard({
           <FieldGroup className="gap-4">
             {mode === "register" ? (
               <Field>
-                <FieldLabel htmlFor="lc-name">Name</FieldLabel>
+                <FieldLabel htmlFor={fieldId("name")}>Name</FieldLabel>
                 <Input
-                  id="lc-name"
+                  id={fieldId("name")}
                   autoComplete="name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -135,9 +139,9 @@ export function LoginCard({
               </Field>
             ) : null}
             <Field>
-              <FieldLabel htmlFor="lc-email">Email</FieldLabel>
+              <FieldLabel htmlFor={fieldId("email")}>Email</FieldLabel>
               <Input
-                id="lc-email"
+                id={fieldId("email")}
                 type="email"
                 required
                 autoComplete="email"
@@ -154,9 +158,9 @@ export function LoginCard({
               />
             </Field>
             <Field>
-              <FieldLabel htmlFor="lc-password">Password</FieldLabel>
+              <FieldLabel htmlFor={fieldId("password")}>Password</FieldLabel>
               <Input
-                id="lc-password"
+                id={fieldId("password")}
                 type="password"
                 required
                 minLength={8}
@@ -169,9 +173,9 @@ export function LoginCard({
             </Field>
             {mode === "register" && codeSentTo ? (
               <Field>
-                <FieldLabel htmlFor="lc-code">Code</FieldLabel>
+                <FieldLabel htmlFor={fieldId("code")}>Code</FieldLabel>
                 <InputOTP
-                  id="lc-code"
+                  id={fieldId("code")}
                   maxLength={codeLength}
                   pattern="digits"
                   autoComplete="one-time-code"

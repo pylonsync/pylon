@@ -36,7 +36,8 @@ async function uploadListingPhoto(file: File): Promise<string> {
   return ((await confirmResponse.json()) as { url: string }).url;
 }
 
-function Form() {
+/** `onPosted` runs after the insert, before the browser moves to the listing. */
+function Form({ onPosted }: { onPosted: () => void }) {
   // Rendered inside <AuthGate>, so identity is non-null here.
   const identity = useIdentity();
   const userId = identity?.userId ?? "";
@@ -68,6 +69,7 @@ function Form() {
         seed,
         createdAt: new Date().toISOString(),
       });
+      onPosted();
       router.push(`/listing/${slug}`);
       return null;
     } catch (e) {
@@ -120,7 +122,8 @@ export function SellButton({
                 title="Sign in to list an item"
                 blurb="A listing belongs to an account, so offers reach you. The demo account is filled in."
               >
-                <Form />
+                {/* The header's sheet stays mounted across the move to the listing, so it closes here. */}
+                <Form onPosted={() => setOpen(false)} />
               </AuthGate>
             </MarketProvider>
           </div>

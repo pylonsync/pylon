@@ -26,6 +26,14 @@ const { activityEvents } = await import("../lib/activity");
 const { browseHref, draftProblem, parsePrice } = await import("../lib/catalog");
 const { OfferDialog } = await import("../components/market/offer-dialog");
 const { AcceptOfferDialog } = await import("../components/market/accept-offer-dialog");
+const { BuyDialog } = await import("../components/market/buy-dialog");
+const { SearchForm } = await import("../components/market/search-form");
+
+// Presses Escape on the open dialog and on the document.
+function pressEscape(role: "dialog" | "alertdialog") {
+  fireEvent.keyDown(screen.getByRole(role), { key: "Escape" });
+  fireEvent.keyDown(document, { key: "Escape" });
+}
 
 afterEach(cleanup);
 
@@ -176,6 +184,63 @@ describe("OfferDialog", () => {
     await waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
     expect(failing.mock.calls[0][0]).toEqual({ amount: 150, message: "" });
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("Escape while a request runs", () => {
+  test("does not close the offer dialog while the offer sends", () => {
+    const onOpenChange = mock((_: boolean) => {});
+    render(
+      <OfferDialog
+        open
+        onOpenChange={onOpenChange}
+        onSubmit={async () => {}}
+        title="Teak chair"
+        price={200}
+        sellerName="Nora"
+        buyerName="Ana"
+        sending
+      />,
+    );
+    pressEscape("dialog");
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  test("does not close the buy dialog while the purchase runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onBuy = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<BuyDialog open onOpenChange={onOpenChange} title="Teak chair" price={200} onBuy={onBuy} />);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm purchase" }));
+    await waitFor(() => expect(onBuy).toHaveBeenCalledTimes(1));
+    pressEscape("alertdialog");
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+
+  test("does not close the accept dialog while the sale runs", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onAccept = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<AcceptOfferDialog offer={offer("a", "pending")} onOpenChange={onOpenChange} onAccept={onAccept} />);
+    fireEvent.click(screen.getByRole("button", { name: "Sell for $180" }));
+    await waitFor(() => expect(onAccept).toHaveBeenCalledTimes(1));
+    pressEscape("alertdialog");
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+});
+
+describe("SearchForm", () => {
+  test("starts again from the URL query when it changes", () => {
+    const view = render(<SearchForm id="s" defaultValue="chair" placeholder="Search listings" />);
+    const input = () => screen.getByLabelText("Search listings") as HTMLInputElement;
+    fireEvent.change(input(), { target: { value: "chairs" } });
+    // Clear filters moves to / with client navigation: the query is now empty.
+    view.rerender(<SearchForm id="s" defaultValue="" placeholder="Search listings" />);
+    expect(input().value).toBe("");
   });
 });
 

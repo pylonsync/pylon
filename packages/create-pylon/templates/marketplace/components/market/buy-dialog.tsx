@@ -31,7 +31,7 @@ export function BuyDialog({
 }) {
   const [pending, setPending] = useState(false);
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
+    <AlertDialog open={open} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
