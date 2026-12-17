@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { callFn, db } from "@pylonsync/react";
 import { ImagePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -32,13 +32,18 @@ export function Studio() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  // The generation the delete confirm asks about. The confirm closes when the
-  // generation leaves the gallery.
+  // The generation the delete confirm asks about.
   const [deleteId, setDeleteId] = useState<string | null>(null);
 
   // The dialog reads the live row, so it shows status changes as they sync.
   const open = generations.find((g) => g.id === openId) ?? null;
   const deleteOpen = deleteId !== null && generations.some((g) => g.id === deleteId);
+  // A generation that leaves the gallery ends its confirm. A resync empties
+  // the list and loads it again; without this the confirm would come back
+  // when the row does, over whatever generation is open by then.
+  useEffect(() => {
+    if (deleteId !== null && !generations.some((g) => g.id === deleteId)) setDeleteId(null);
+  }, [deleteId, generations]);
   // Before the first sync an empty list does not mean an empty gallery.
   const empty = synced && generations.length === 0;
 

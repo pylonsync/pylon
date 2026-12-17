@@ -73,3 +73,26 @@ test("a delete that finishes late does not close another generation", async () =
   await act(async () => calls[0].resolve());
   expect(within(screen.getByRole("dialog")).getByText("Second koi")).toBeDefined();
 });
+
+test("a replica reset that drops the generation clears the confirm, so it cannot reopen over another one", async () => {
+  const view = render(<Studio />);
+  openCard("First koi");
+  fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  expect(await screen.findByRole("alertdialog")).toBeDefined();
+  // A resync empties the replica, then pages the rows back in.
+  state.rows = [];
+  state.synced = false;
+  view.rerender(<Studio />);
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  state.rows = [gen("b", "Second koi")];
+  view.rerender(<Studio />);
+  openCard("Second koi");
+  expect(within(await screen.findByRole("dialog")).getByText("Second koi")).toBeDefined();
+  // "a" comes back in a later page.
+  state.rows = [gen("a", "First koi"), gen("b", "Second koi")];
+  state.synced = true;
+  view.rerender(<Studio />);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(calls).toHaveLength(0);
+});

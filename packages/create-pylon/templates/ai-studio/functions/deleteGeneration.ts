@@ -12,7 +12,10 @@ export default mutation<{ id: string }, { ok: true }>({
     if (!g || g.userId !== ctx.auth.userId) throw ctx.error("NOT_FOUND", "The generation no longer exists.");
     // The Generation policy denies client deletes, so this uses the
     // server-trust surface. The owner check above is the gate.
-    await ctx.db.unsafe.delete("Generation", args.id);
+    // A concurrent delete can remove the row after the read above. Then this
+    // delete changes nothing, and the caller must not report success.
+    const deleted = await ctx.db.unsafe.delete("Generation", args.id);
+    if (!deleted) throw ctx.error("NOT_FOUND", "The generation no longer exists.");
     return { ok: true } as const;
   },
 });
