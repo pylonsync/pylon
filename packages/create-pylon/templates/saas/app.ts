@@ -105,8 +105,8 @@ const OrgInvite = entity(
   },
 );
 
-// Workspace deletion and Stripe. Both entities have no policy and do not
-// sync, so only server functions read them.
+// Workspace deletion and Stripe. Both entities deny every client read and
+// write and do not sync, so only server functions use them.
 //
 // OrgStripeCustomer: each Stripe customer created for a workspace.
 // _pylonStripeSetCustomerId adds a row. Two first Checkouts at the same time
@@ -261,6 +261,25 @@ const taskPolicy = policy({
   allowDelete: "false",
 });
 
+// Only server functions read and write these two tables (see above).
+const orgStripeCustomerPolicy = policy({
+  name: "org_stripe_customer_server_only",
+  entity: "OrgStripeCustomer",
+  allowRead: "false",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
+const workspaceCleanupPolicy = policy({
+  name: "workspace_cleanup_server_only",
+  entity: "WorkspaceCleanup",
+  allowRead: "false",
+  allowInsert: "false",
+  allowUpdate: "false",
+  allowDelete: "false",
+});
+
 // Every non-internal function in functions/ becomes a manifest entry —
 // this is what makes them show up in /api/manifest, the OpenAPI spec,
 // and `pylon codegen`.
@@ -302,6 +321,8 @@ const manifest = buildManifest({
     orgInvitePolicy,
     projectPolicy,
     taskPolicy,
+    orgStripeCustomerPolicy,
+    workspaceCleanupPolicy,
     ...billing.manifest.policies,
   ],
   // Email/password is on by default against the User entity. The org entities
