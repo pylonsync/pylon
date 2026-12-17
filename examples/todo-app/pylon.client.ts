@@ -26,6 +26,10 @@ export interface Todo {
   sortKey?: number;
 }
 
+export type ActionName = never;
+
+export const ACTIONS: ActionName[] = [];
+
 // ---------------------------------------------------------------------------
 // Runtime client
 // ---------------------------------------------------------------------------
@@ -73,13 +77,40 @@ export interface RoomClient {
   listRooms(): Promise<Array<{ name: string; members: number }>>;
 }
 
+export interface InsertInputs {
+  User: {
+    id?: string;
+    email: string;
+    displayName: string;
+    avatarColor?: string;
+    passwordHash?: string;
+    createdAt: string;
+  };
+  Todo: {
+    id?: string;
+    userId: string;
+    title: string;
+    notes?: string;
+    done: boolean;
+    priority: string;
+    dueAt?: string;
+    completedAt?: string;
+    createdAt: string;
+    sortKey?: number;
+  };
+}
+
+export type InsertInput<K extends EntityName> = InsertInputs[K];
+export type UpdateInput<K extends EntityName> = Partial<Omit<Entities[K], "id">>;
+
 export interface AgentDBClient {
-  list(entity: EntityName): Promise<Record<string, unknown>[]>;
-  get(entity: EntityName, id: string): Promise<Record<string, unknown> | null>;
-  insert(entity: EntityName, data: Record<string, unknown>): Promise<{ id: string }>;
-  update(entity: EntityName, id: string, data: Record<string, unknown>): Promise<{ updated: boolean }>;
+  list<K extends EntityName>(entity: K): Promise<Entities[K][]>;
+  get<K extends EntityName>(entity: K, id: string): Promise<Entities[K] | null>;
+  insert<K extends EntityName>(entity: K, data: InsertInput<K>): Promise<{ id: string }>;
+  update<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>): Promise<{ updated: boolean }>;
   remove(entity: EntityName, id: string): Promise<{ deleted: boolean }>;
   action(name: ActionName, input: Record<string, unknown>): Promise<ActionResult>;
+  fn<K extends keyof Functions>(name: K, args: Functions[K]["input"]): Promise<Functions[K]["output"]>;
   actions: Actions;
   rooms: RoomClient;
 }
@@ -127,12 +158,13 @@ export function createClient(baseUrl: string = DEFAULT_BASE_URL, token?: string)
   };
 
   return {
-    list: (entity) => req("GET", `/api/entities/${entity}`) as Promise<Record<string, unknown>[]>,
-    get: (entity, id) => req("GET", `/api/entities/${entity}/${id}`).then(r => r as Record<string, unknown>).catch(() => null),
-    insert: (entity, data) => req("POST", `/api/entities/${entity}`, data) as Promise<{ id: string }>,
-    update: (entity, id, data) => req("PATCH", `/api/entities/${entity}/${id}`, data) as Promise<{ updated: boolean }>,
-    remove: (entity, id) => req("DELETE", `/api/entities/${entity}/${id}`) as Promise<{ deleted: boolean }>,
-    action: (name, input) => req("POST", `/api/actions/${name}`, input) as Promise<ActionResult>,
+    list: (<K extends EntityName>(entity: K) => req("GET", `/api/entities/${entity}`) as Promise<Entities[K][]>),
+    get: (<K extends EntityName>(entity: K, id: string) => req("GET", `/api/entities/${entity}/${encodeURIComponent(id)}`).then(r => r as Entities[K]).catch(() => null)),
+    insert: (<K extends EntityName>(entity: K, data: InsertInput<K>) => req("POST", `/api/entities/${entity}`, data) as Promise<{ id: string }>),
+    update: (<K extends EntityName>(entity: K, id: string, data: UpdateInput<K>) => req("PATCH", `/api/entities/${entity}/${encodeURIComponent(id)}`, data) as Promise<{ updated: boolean }>),
+    remove: (entity, id) => req("DELETE", `/api/entities/${entity}/${encodeURIComponent(id)}`) as Promise<{ deleted: boolean }>,
+    action: (name, input) => req("POST", `/api/actions/${encodeURIComponent(name)}`, input) as Promise<ActionResult>,
+    fn: (<K extends keyof Functions>(name: K, args: Functions[K]["input"]) => req("POST", `/api/fn/${encodeURIComponent(String(name))}`, args) as Promise<Functions[K]["output"]>),
     actions,
     rooms: _createRoomClient(baseUrl, token),
   };
@@ -155,12 +187,12 @@ export function createServerClient(
 // ---------------------------------------------------------------------------
 
 /** Pre-fetch data as a promise for React 19 use() hook. */
-export function prefetch(client: AgentDBClient, entity: EntityName): Promise<Record<string, unknown>[]> {
+export function prefetch<K extends EntityName>(client: AgentDBClient, entity: K): Promise<Entities[K][]> {
   return client.list(entity);
 }
 
 /** Pre-fetch a single row for React 19 use() hook. */
-export function prefetchOne(client: AgentDBClient, entity: EntityName, id: string): Promise<Record<string, unknown> | null> {
+export function prefetchOne<K extends EntityName>(client: AgentDBClient, entity: K, id: string): Promise<Entities[K] | null> {
   return client.get(entity, id);
 }
 
@@ -205,6 +237,7 @@ export type AgentDBErrorCode =
   | "INVALID_JSON"
   | "INVALID_ARGS"
   | "INVALID_COLUMN"
+  | "INVALID_ORDER"
   | "INVALID_QUERY"
   | "INVALID_DATA"
   | "INVALID_FILE_ID"

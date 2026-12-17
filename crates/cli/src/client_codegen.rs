@@ -572,6 +572,23 @@ mod tests {
         }
     }
 
+    /// The error-code union is `ALL_CODES`, in order, and nothing else, so a
+    /// new code in pylon_kernel::errors reaches every generated client.
+    #[test]
+    fn the_error_code_union_is_all_codes() {
+        let ts = generate_client_ts(&todo_manifest());
+        let start = ts.find("export type AgentDBErrorCode =\n").unwrap();
+        let union = &ts[start..];
+        let union = &union[..union.find(";\n").unwrap()];
+        let codes: Vec<&str> = union
+            .lines()
+            .skip(1)
+            .map(|line| line.trim().trim_start_matches("| ").trim_matches('"'))
+            .collect();
+        assert_eq!(codes, pylon_kernel::errors::ALL_CODES);
+        assert!(codes.contains(&"INVALID_ORDER"));
+    }
+
     #[test]
     fn generates_entity_names() {
         let ts = generate_client_ts(&todo_manifest());
