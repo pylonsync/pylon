@@ -15,14 +15,16 @@ import { spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	existsSync,
 	readFileSync,
 	readdirSync,
+	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -861,13 +863,14 @@ const FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR).filter(
 		existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
 );
 
-/** Every file under `dir`, as paths relative to it. */
+/** Every file under `dir`, as `/`-separated paths relative to it (also on
+ *  Windows, so they compare with paths written in docs and code). */
 function filesUnder(dir, base = dir) {
 	if (!existsSync(dir)) return [];
 	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
 		const path = join(dir, entry.name);
 		if (entry.isDirectory()) return entry.name === "node_modules" ? [] : filesUnder(path, base);
-		return [path.slice(base.length + 1)];
+		return [relative(base, path).split(sep).join("/")];
 	});
 }
 
@@ -1024,16 +1027,98 @@ test("generated iOS consumer sends upload credentials only to the API origin", {
 	assert.equal(run.status, 0, run.stderr);
 });
 
-test("waitlist: the README's demo cleanup names every file with demo code", () => {
-	const root = join(TEMPLATES_DIR, "waitlist");
-	const readme = readFileSync(join(root, "README.md"), "utf8");
-	const section = readme.slice(readme.indexOf("## Demo data"), readme.indexOf("\n## ", readme.indexOf("## Demo data") + 1));
-	const named = new Set([...section.matchAll(/`([^`\s]+\.tsx?)`/g)].map((m) => m[1]));
-	const demoCode = /seedDemo|requestDemoSignups|lib\/demo"|lib\/seed-demo"/;
-	const files = filesUnder(root).filter(
-		(file) => /\.tsx?$/.test(file) && file !== "app.ts" && demoCode.test(readFileSync(join(root, file), "utf8")),
+/**
+ * The waitlist files that hold demo code: the demo modules (a file in `lib/`
+ * or `functions/` with "demo" in its name), every file that imports one, and
+ * every file that calls the `seedDemo` function by name. Read with the
+ * TypeScript parser, so comments do not count and any quote style does.
+ */
+function waitlistDemoFiles(root) {
+	const sources = filesUnder(root).filter((file) => /\.tsx?$/.test(file));
+	const strip = (file) => file.replace(/\.tsx?$/, "").replace(/\/index$/, "");
+	const demoModules = new Set(
+		sources.filter((file) => /^(lib|functions)\/[^/]*demo[^/]*$/i.test(file)).map(strip),
 	);
+	const resolveImport = (from, spec) => {
+		if (spec.startsWith("@/")) return spec.slice(2);
+		if (!spec.startsWith(".")) return null;
+		return join(dirname(from), spec).split(sep).join("/");
+	};
+	return sources.filter((file) => {
+		if (demoModules.has(strip(file))) return true;
+		const src = readFileSync(join(root, file), "utf8");
+		const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+		const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, kind);
+		let uses = false;
+		const visit = (node) => {
+			if (uses) return;
+			const spec =
+				(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+				node.moduleSpecifier &&
+				ts.isStringLiteral(node.moduleSpecifier)
+					? node.moduleSpecifier.text
+					: ts.isCallExpression(node) &&
+						  node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+						  node.arguments[0] &&
+						  ts.isStringLiteralLike(node.arguments[0])
+						? node.arguments[0].text
+						: null;
+			if (spec !== null) {
+				const target = resolveImport(file, spec);
+				if (target !== null && demoModules.has(target.replace(/\.tsx?$/, ""))) uses = true;
+			}
+			// callFn("seedDemo", ...) and the like.
+			if (ts.isCallExpression(node) && node.arguments.some((a) => ts.isStringLiteralLike(a) && a.text === "seedDemo")) {
+				uses = true;
+			}
+			ts.forEachChild(node, visit);
+		};
+		visit(sf);
+		return uses;
+	});
+}
+
+/** The backticked file paths in the numbered steps of the README's
+ *  "Demo data" section. Text outside the steps does not count. */
+function waitlistCleanupSteps(readme) {
+	const start = readme.indexOf("## Demo data");
+	const end = readme.indexOf("\n## ", start + 1);
+	const section = readme.slice(start, end === -1 ? undefined : end);
+	const steps = section.split("\n").filter((line) => /^\d+\.\s/.test(line)).join("\n");
+	return new Set([...steps.matchAll(/`([^`\s]+\.tsx?)`/g)].map((m) => m[1]));
+}
+
+test("waitlist: the README's demo cleanup steps name every file with demo code", () => {
+	const root = join(TEMPLATES_DIR, "waitlist");
+	const named = waitlistCleanupSteps(readFileSync(join(root, "README.md"), "utf8"));
+	const files = waitlistDemoFiles(root);
 	assert.ok(files.length >= 4, `found ${files.join(", ")}`);
 	const missing = files.filter((file) => !named.has(file));
 	assert.deepEqual(missing, [], "the README cleanup leaves these files sending or testing the seed request");
+});
+
+test("waitlist demo checks: only the numbered steps count, and any import style is found", () => {
+	const readme = [
+		"## Demo data",
+		"Demo rows come from `functions/seedDemo.ts` and `lib/demo.ts`.",
+		"",
+		"1. Delete `lib/seed-demo.ts`.",
+		"2. In `app/page.tsx`, delete the call.",
+		"",
+		"## Next",
+		"`lib/other.ts`",
+	].join("\n");
+	assert.deepEqual([...waitlistCleanupSteps(readme)].sort(), ["app/page.tsx", "lib/seed-demo.ts"]);
+
+	const root = mkdtempSync(join(tmpdir(), "waitlist-demo-"));
+	const write = (file, text) => {
+		mkdirSync(dirname(join(root, file)), { recursive: true });
+		writeFileSync(join(root, file), text);
+	};
+	write("lib/demo.ts", "export const demoSignups = [];\n");
+	write("app/single.tsx", "import { demoSignups } from '../lib/demo';\nexport const n = demoSignups.length;\n");
+	write("app/alias.tsx", 'import { demoSignups } from "@/lib/demo";\nexport const n = demoSignups;\n');
+	write("app/call.ts", 'declare const callFn: (n: string) => void;\ncallFn("seedDemo");\n');
+	write("app/comment.ts", "// seedDemo lib/demo\nexport const x = 1;\n");
+	assert.deepEqual(waitlistDemoFiles(root).sort(), ["app/alias.tsx", "app/call.ts", "app/single.tsx", "lib/demo.ts"]);
 });
