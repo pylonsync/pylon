@@ -70,6 +70,8 @@ const { data: slots } = db.useQuery<Slot>("Slot", {
 
 An `orderBy` object with more than one field throws an error. The server does not keep the key order of an object, so the client rejects it too.
 
+`where.$order` takes the same values as `orderBy`. Use one of them. A query that gives both throws an error.
+
 `where` takes a value (equality) or operators: `$gt`, `$gte`, `$lt`, `$lte`, `$not`, `$in`, `$like`. The query runs on the local replica and gives the same rows as the server:
 
 - Numbers compare as numbers.
