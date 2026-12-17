@@ -21,7 +21,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import React, { Suspense, use } from "react";
 import { renderToReadableStream } from "react-dom/server.browser";
-import { withMetaSlot } from "./ssr-page-tree";
+import { withMetaSlot, withServerSession } from "./ssr-page-tree";
 
 // Mirrors `fulfilledThenable` in ssr-client-bundler.ts's CLIENT_RUNTIME_SOURCE:
 // a React-recognized fulfilled thenable so use() reads `.value` synchronously
@@ -327,5 +327,88 @@ describe("metadata slot keeps useId values stable", () => {
       e(Layout, null, e(MenuPage)),
     );
     expect(errors.length).toBeGreaterThan(0);
+  });
+});
+
+// A signed-in page: the server wraps the tree in the server session context
+// (ssr-runtime.ts) and the client runtime wraps its tree the same way, inside
+// its root error boundary, with `serverSession` from __PYLON_DATA__. An auth
+// gate then renders the app on both sides, with matching useId values, before
+// the sync engine has answered.
+describe("server session hydration", () => {
+  const session = { userId: "u1", tenantId: null, isAdmin: false, roles: [] };
+  // The engine before it has asked the server who the token belongs to.
+  const engine: any = {
+    store: { subscribe: () => () => {} },
+    resolvedSession: () => ({ userId: null, tenantId: null, isAdmin: false, roles: [] }),
+    sessionResolved: () => false,
+    refreshSessionIfStale: async () => {},
+  };
+
+  async function gateTree() {
+    const { useSession } = await import("../../react/src/useSession");
+    function Gate() {
+      const s = useSession(engine);
+      const id = React.useId();
+      return React.createElement(
+        "p",
+        { id: "gate", "data-id": id },
+        !s.resolved ? "loading" : s.userId ? `app:${s.userId}` : "sign-in",
+      );
+    }
+    function Layout({ children }: { children?: any }) {
+      return React.createElement("main", null, children);
+    }
+    return (value: unknown) =>
+      withServerSession(
+        React.createElement,
+        React.createContext,
+        value,
+        React.createElement(Layout, null, withMetaSlot(React.createElement, React.Fragment, null, React.createElement(Gate))),
+      );
+  }
+
+  class RootBoundary extends React.Component<{ children?: any }> {
+    render() {
+      return this.props.children;
+    }
+  }
+
+  test("the app renders on the server and hydrates without a mismatch", async () => {
+    const tree = await gateTree();
+    const stream = await renderToReadableStream(tree(session));
+    await (stream as any).allReady;
+    const reader = stream.getReader();
+    let serverHtml = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      serverHtml += dec.decode(value);
+    }
+    expect(serverHtml).toContain("app:u1");
+
+    const win = new Window({ url: "http://localhost/" });
+    const root = win.document.createElement("div");
+    root.insertAdjacentHTML("afterbegin", serverHtml);
+    win.document.body.appendChild(root);
+    registerDom(win);
+    const errors: string[] = [];
+    const origErr = console.error;
+    console.error = (...a: any[]) => {
+      errors.push(a.map(String).join(" "));
+    };
+    try {
+      const { hydrateRoot } = await import("react-dom/client");
+      // The session arrives as JSON, so it is a different object.
+      hydrateRoot(root as any, React.createElement(RootBoundary, null, tree(JSON.parse(JSON.stringify(session)))));
+      await new Promise((r) => setTimeout(r, 50));
+      expect((root as any).innerHTML).toContain("app:u1");
+      const mismatch = errors.filter((e) =>
+        /hydrat|did not match|mismatch|Text content does not match/i.test(e),
+      );
+      expect(mismatch).toEqual([]);
+    } finally {
+      console.error = origErr;
+    }
   });
 });

@@ -795,9 +795,14 @@ describe("loading.tsx is wired into the client build", () => {
     expect(runtime).toContain("buildTree(Page, Layouts, currentPageProps, data.component)");
     expect(runtime).toContain("createElement(Suspense, { fallback: createElement(Loading, props) }, tree)");
     // The metadata slot the server renders beside every page, empty in the
-    // browser, from the same module the server uses (ssr-page-tree.ts).
-    expect(runtime).toContain('import { withMetaSlot } from "./page-tree";');
+    // browser, and the server session context, from the same module the
+    // server uses (ssr-page-tree.ts).
+    expect(runtime).toContain('import { withMetaSlot, withServerSession } from "./page-tree";');
     expect(runtime).toContain("tree = withMetaSlot(createElement, Fragment, null, tree);");
+    expect(runtime).toContain(
+      "return withServerSession(createElement, createContext, serverSession, tree);",
+    );
+    expect(runtime).toContain("serverSession = data.serverSession || null;");
     expect(fs.readFileSync(path.join(tempDir, ".pylon", "page-tree.ts"), "utf8")).toBe(
       fs.readFileSync(path.join(import.meta.dir, "ssr-page-tree.ts"), "utf8"),
     );

@@ -7,7 +7,7 @@
 // the dispatch arm) so projects without SSR routes pay nothing — no
 // react-dom dependency requirement, no startup cost.
 
-import { withMetaSlot } from "./ssr-page-tree";
+import { withMetaSlot, withServerSession, type ServerSession } from "./ssr-page-tree";
 import { moduleKey, serverBundle } from "./server-bundle";
 import {
   modulepreloadFiles,
@@ -941,6 +941,23 @@ function routeGroupDirsIn(fs: any, path: any, cwd: string, dir: string): string[
     .filter((e: any) => e.isDirectory() && isGroup(e.name))
     .map((e: any) => e.name as string)
     .sort();
+}
+
+/**
+ * The signed-in session a render gives `useSession` (see `withServerSession`),
+ * from the request's auth: a signed-in user, or null. A guest session and an
+ * anonymous request give null, so those renders keep the loading state an
+ * auth gate shows until the browser asks the server.
+ */
+export function serverSessionFromAuth(auth: any): ServerSession | null {
+  if (!auth || typeof auth.user_id !== "string" || auth.user_id === "") return null;
+  if (auth.is_guest === true) return null;
+  return {
+    userId: auth.user_id,
+    tenantId: typeof auth.tenant_id === "string" ? auth.tenant_id : null,
+    isAdmin: auth.is_admin === true,
+    roles: Array.isArray(auth.roles) ? auth.roles.filter((r: unknown) => typeof r === "string") : [],
+  };
 }
 
 /**
@@ -2543,6 +2560,9 @@ export function buildHydrationTail(args: {
   // user's identity to another (the #277 leak class, at the body level). The
   // raw `auth` is replaced AFTER the live-handle strip below.
   bucketAuth?: { signedIn: boolean };
+  /** The session the server render gave `useSession`. The browser hydrates
+   *  with the same value. Never written to a bucketed tail. */
+  serverSession?: ServerSession | null;
   /** The app opted into `buildManifest({ offline })`: the client registers
    *  the service worker (production only), and `useAppUpdate` compares this
    *  build's version with `/_pylon/version`. */
@@ -2603,6 +2623,17 @@ export function buildHydrationTail(args: {
     props: serializableProps,
     ssrData: args.ssrData,
   };
+  // A signed-in render's tail already carries `props.auth`, so this adds no
+  // identity the page does not have.
+  if (args.serverSession && !args.bucketAuth) {
+    const session = args.serverSession;
+    hydrationPayload.serverSession = {
+      userId: session.userId,
+      tenantId: session.tenantId,
+      isAdmin: session.isAdmin,
+      roles: [...session.roles],
+    };
+  }
   // App name (from the manifest, surfaced by the runtime as PYLON_APP_NAME) so
   // the client namespaces its localStorage/IndexedDB per-app at hydrate. Without
   // it every app on a shared origin (all localhost:4321 in dev) collides on the
@@ -2754,6 +2785,7 @@ async function renderBoundaryToClient(
     ssrData: Record<string, any>;
     kind: "error" | "not-found";
     errorForClient?: { message: string; digest?: string };
+    serverSession?: ServerSession | null;
   },
   // Design render: no hydration tail, inlined CSS, `<base href>`.
   design?: { headers: Record<string, string | undefined> },
@@ -2836,6 +2868,7 @@ async function renderBoundaryToClient(
       polyfills,
       kind: tail.kind,
       errorForClient: tail.errorForClient,
+      serverSession: tail.serverSession,
     });
     sendChunk(tailHtml);
   }
@@ -2935,6 +2968,9 @@ async function tryRenderBoundary(
       React.createElement(Comp, compProps),
     );
     tree = await buildLayoutTree(cwd, tree, boundaryLayouts, compProps, React);
+    // A boundary is never cached, so reading the auth here vetoes nothing.
+    const serverSession = serverSessionFromAuth(compProps?.auth);
+    tree = withServerSession(React.createElement, React.createContext, serverSession, tree);
     await renderBoundaryToClient(
       React,
       renderToReadableStream,
@@ -2952,6 +2988,7 @@ async function tryRenderBoundary(
         ssrData: {},
         kind: fileName === "error" ? "error" : "not-found",
         errorForClient,
+        serverSession,
       },
       opts.design,
       boundaryMetaHtml,
@@ -4006,6 +4043,21 @@ export async function handleRenderRoute(
     // (ssr-page-tree.ts), empty on both sides, so useId values match.
     let tree: any = withMetaSlot(React.createElement, React.Fragment, null, pageLeaf);
     tree = await buildLayoutTree(cwd, tree, msg.layouts, props, React);
+    // A signed-in request renders signed in: `useSession` reads this session
+    // until the browser's sync engine has asked the server itself. Reading it
+    // is reading the identity, so it is tracked like `props.auth`, and a
+    // render that reads it is never stored in a shared cache.
+    const serverSession = serverSessionFromAuth(msg.auth);
+    tree = withServerSession(
+      React.createElement,
+      React.createContext,
+      serverSession
+        ? track(serverSession as unknown as Record<string, unknown>, () => {
+            authTouched = true;
+          })
+        : null,
+      tree,
+    );
     const element = tree;
     // Tracks whether the HTTP head (response_start) has actually gone out. A
     // redirect()/notFound() from a suspended subtree is only genuinely IGNORED
@@ -4481,6 +4533,7 @@ export async function handleRenderRoute(
         bucketAuth: bucketable || shellOk
           ? { signedIn: msg.session_present === true }
           : undefined,
+        serverSession,
         offline: offlineApp,
         dataOnly: navRender,
       });
