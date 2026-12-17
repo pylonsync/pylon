@@ -1,5 +1,4 @@
 import { mutation, v } from "@pylonsync/functions";
-import { withoutNulls } from "../lib/args";
 import { emailMatchesOwner } from "../lib/owner";
 import { slugify, type ProjectRow } from "../lib/agency";
 
@@ -47,8 +46,7 @@ export default mutation<Args, { ok: boolean; id: string; slug: string }>({
     outcome: v.optional(v.string()),
     liveUrl: v.optional(v.string()),
   },
-  async handler(ctx, sent) {
-    const args = withoutNulls(sent);
+  async handler(ctx, args) {
     const me = await ctx.db.get("User", ctx.auth.userId);
     if (!emailMatchesOwner(me?.email as string | undefined, ctx.env.PYLON_OWNER_EMAIL)) {
       throw ctx.error("POLICY_DENIED", "Only the owner can manage projects.");

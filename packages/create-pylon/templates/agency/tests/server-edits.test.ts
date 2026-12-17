@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { validateArgs } from "@pylonsync/functions";
 import setCapacity from "../functions/setCapacity";
 import upsertClient from "../functions/upsertClient";
 import upsertInvoice from "../functions/upsertInvoice";
@@ -59,33 +60,33 @@ describe("upsertInvoice", () => {
     await upsertInvoice.handler(ctx, { id: "i1", amountCents: 5_000 });
     expect(tables.Invoice[0]).toMatchObject({ amountCents: 5_000, lineItems: null });
   });
-
-  test("a null field is no change", async () => {
-    const { ctx, tables } = fakeCtx({ Invoice: [invoice()] });
-    await upsertInvoice.handler(ctx, { id: "i1", status: null, lineItems: null, notes: "Net 30" } as never);
-    expect(tables.Invoice[0]).toMatchObject({ status: "sent", amountCents: 10_000, notes: "Net 30" });
-    expect(tables.Invoice[0]!.lineItems).toBe(invoice().lineItems);
-  });
 });
 
-describe("a null field is no change", () => {
-  test("setCapacity", async () => {
-    const { ctx, tables } = fakeCtx({ Capacity: [{ id: "cap", label: "Q1", openSlots: 3 }] });
-    await setCapacity.handler(ctx, { label: null, openSlots: null } as never);
-    expect(tables.Capacity[0]).toMatchObject({ label: "Q1", openSlots: 3 });
-  });
+// A missing field means "no change". The edit functions do not accept null,
+// so a null never reaches a handler as a value its type says is impossible.
+describe("a null field is rejected before the handler runs", () => {
+  const cases = [
+    ["setCapacity", setCapacity, { label: null }, "label"],
+    ["setCapacity", setCapacity, { openSlots: null }, "openSlots"],
+    ["upsertClient", upsertClient, { id: "c1", status: null }, "status"],
+    ["upsertProject", upsertProject, { id: "p1", order: null }, "order"],
+    ["upsertProject", upsertProject, { id: "p1", published: null }, "published"],
+    ["upsertInvoice", upsertInvoice, { id: "i1", lineItems: null }, "lineItems"],
+    ["upsertInvoice", upsertInvoice, { id: "i1", status: null }, "status"],
+  ] as const;
 
-  test("upsertClient", async () => {
-    const { ctx, tables } = fakeCtx({ Client: [{ id: "c1", name: "Ada", status: "active" }] });
-    await upsertClient.handler(ctx, { id: "c1", status: null, phone: "555" } as never);
-    expect(tables.Client[0]).toMatchObject({ status: "active", phone: "555" });
-  });
-
-  test("upsertProject", async () => {
-    const { ctx, tables } = fakeCtx({
-      Project: [{ id: "p1", title: "Site", slug: "site", selected: true, published: true, order: 4 }],
+  for (const [name, fn, sent, field] of cases) {
+    test(`${name} ${field}`, () => {
+      const result = validateArgs(sent, fn.args!);
+      expect(result.valid).toBe(false);
+      expect(result.errors[0]).toStartWith(`${field}: expected `);
+      expect(result.errors[0]).toContain("got null");
     });
-    await upsertProject.handler(ctx, { id: "p1", selected: null, published: null, order: null, summary: "New" } as never);
-    expect(tables.Project[0]).toMatchObject({ selected: true, published: true, order: 4, summary: "New" });
+  }
+
+  test("the same edits with the field left out are valid", () => {
+    expect(validateArgs({ id: "c1" }, upsertClient.args!).valid).toBe(true);
+    expect(validateArgs({ id: "i1", notes: "Net 30" }, upsertInvoice.args!).valid).toBe(true);
+    expect(validateArgs({}, setCapacity.args!).valid).toBe(true);
   });
 });
