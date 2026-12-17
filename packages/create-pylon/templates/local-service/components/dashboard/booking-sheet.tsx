@@ -35,7 +35,7 @@ export function BookingSheet({
 }) {
   return (
     <Sheet open={booking !== null} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-md">
+      <SheetContent className="w-full sm:max-w-md">
         {booking ? (
           <>
             <SheetHeader className="gap-2 pr-12">

@@ -101,7 +101,7 @@ function TicketPage({ data, ticketId }: { data: WorkspaceData; ticketId: string 
             <PanelRight />
             <span className="max-sm:sr-only">Details</span>
           </SheetTrigger>
-          <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-sm">
+          <SheetContent side="right" className="w-full sm:max-w-sm">
             <SheetHeader>
               <SheetTitle>Details</SheetTitle>
               <SheetDescription>{ticketNumber(ticket.id, ticket.createdAt)}</SheetDescription>

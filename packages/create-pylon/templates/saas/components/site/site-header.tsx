@@ -115,7 +115,7 @@ function MobileMenu({ signedIn }: { signedIn: boolean }) {
       <SheetTrigger render={<Button variant="ghost" size="icon" className="md:hidden" aria-label="Open menu" />}>
         <Menu />
       </SheetTrigger>
-      <SheetContent side="right" className="w-[85vw] max-w-sm gap-0 overflow-y-auto">
+      <SheetContent side="right" className="w-[85vw] max-w-sm gap-0">
         <SheetHeader>
           <SheetTitle>
             <BrandMark />

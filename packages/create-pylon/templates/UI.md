@@ -42,6 +42,9 @@ these hand edits again:
   classes, so a caller's `className="w-full sm:max-w-md"` replaces them.
   The generated classes carry a `data-[side=…]:` prefix that outranks a plain
   class.
+  The sheet scrolls (`overflow-y-auto`) when its content is taller than the
+  screen, and a top or bottom sheet stops at `90dvh`. Do not add a scroll
+  class to a `SheetContent`.
 - `sidebar.tsx`: the desktop sidebar container is `inert` while it is
   collapsed off screen, so its controls leave the tab order.
 - `toast.tsx`: `ToastDescription` has `select-text`, so a user can copy a

@@ -109,7 +109,7 @@ export function SellButton({
         )}
       </Button>
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent className="w-full overflow-y-auto sm:max-w-xl lg:max-w-4xl">
+        <SheetContent className="w-full sm:max-w-xl lg:max-w-4xl">
           <SheetHeader className="pr-12">
             <SheetTitle className="font-display text-3xl font-normal">Sell an item</SheetTitle>
             <SheetDescription>
