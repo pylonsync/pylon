@@ -33,7 +33,7 @@ describe("createMarkQueue", () => {
     await settle();
     // The save waits for the unsave.
     expect(server.calls.map((c) => c.on)).toEqual([false]);
-    expect(marks.wanted("Save", "p1")).toBe(true);
+    expect(marks.pending().get("Save:p1")).toBe(true);
     server.calls[0]!.answer(true);
     await first;
     await settle();
@@ -41,7 +41,46 @@ describe("createMarkQueue", () => {
     server.calls[1]!.answer(true);
     await second;
     expect(server.state.get("Save:p1")).toBe(true);
-    expect(marks.wanted("Save", "p1")).toBeUndefined();
+    // Done, but the rows may not show it yet.
+    expect(marks.pending().get("Save:p1")).toBe(true);
+    marks.release(() => false);
+    expect(marks.pending().get("Save:p1")).toBe(true);
+    marks.release(() => true);
+    expect(marks.pending().has("Save:p1")).toBe(false);
+  });
+
+  test("a request that runs is not released by rows that match", async () => {
+    const server = slowServer();
+    const marks = createMarkQueue(server.send);
+    void marks.set("Like", "p1", true);
+    marks.release(() => true);
+    expect(marks.pending().get("Like:p1")).toBe(true);
+    server.calls[0]?.answer(true);
+  });
+
+  test("a failed last request shows the rows again", async () => {
+    const server = slowServer();
+    const marks = createMarkQueue(server.send);
+    const run = marks.set("Like", "p1", true);
+    await settle();
+    server.calls[0]!.answer(false);
+    await expect(run).rejects.toThrow("offline");
+    expect(marks.pending().has("Like:p1")).toBe(false);
+  });
+
+  test("a done request stops holding its state after the hold time", async () => {
+    const server = slowServer();
+    const marks = createMarkQueue(server.send, { holdMs: 5 });
+    const seen: number[] = [];
+    marks.subscribe(() => seen.push(marks.version()));
+    const run = marks.set("Save", "p1", true);
+    await settle();
+    server.calls[0]!.answer(true);
+    await run;
+    expect(marks.pending().get("Save:p1")).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(marks.pending().has("Save:p1")).toBe(false);
+    expect(seen.length).toBeGreaterThanOrEqual(3);
   });
 
   test("a failed request does not stop the next one", async () => {
