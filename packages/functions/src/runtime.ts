@@ -340,9 +340,29 @@ function dispatch(line: string): void {
   } else if (msg.type === "result") {
     const res = msg as unknown as ResultMessage & { op_id?: string };
     // Prefer op_id when the host sent it. Fall back to call_id for replies
-    // that don't have one (scheduler / runFn) and for legacy hosts.
-    const key = res.op_id ?? res.call_id;
-    const pending = pendingRpcs.get(key);
+    // that don't have one (scheduler / runFn) and for legacy hosts (e.g.
+    // pre-0.22.96 hosts replying to files_op without op_id). When an op_id-less
+    // reply arrives with no direct call_id entry, settle the call's single
+    // pending non-streaming op_id RPC if unambiguous; if multiple ops are in
+    // flight concurrently, ignore it so we never settle the wrong op.
+    let key = res.op_id ?? res.call_id;
+    let pending = pendingRpcs.get(key);
+    if (!pending && res.op_id == null) {
+      const prefix = `${res.call_id}#`;
+      let matchedKey: string | undefined;
+      let count = 0;
+      for (const k of pendingRpcs.keys()) {
+        if (k.startsWith(prefix) && !streamSinks.has(k)) {
+          matchedKey = k;
+          count += 1;
+          if (count > 1) break;
+        }
+      }
+      if (count === 1 && matchedKey !== undefined) {
+        key = matchedKey;
+        pending = pendingRpcs.get(key);
+      }
+    }
     if (!pending) return;
     pendingRpcs.delete(key);
     clearTimeout(pending.timeout);

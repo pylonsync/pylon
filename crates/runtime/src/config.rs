@@ -76,7 +76,7 @@ impl ServerConfig {
             admin_token: std::env::var("PYLON_ADMIN_TOKEN").ok(),
             rate_limit_max: env_u32("PYLON_RATE_LIMIT_MAX", 100),
             rate_limit_window: Duration::from_secs(env_u64("PYLON_RATE_LIMIT_WINDOW", 60)),
-            fn_rate_limit_max: env_u32("PYLON_FN_RATE_LIMIT_MAX", 30),
+            fn_rate_limit_max: env_u32("PYLON_FN_RATE_LIMIT_MAX", 120),
             fn_rate_limit_window: Duration::from_secs(env_u64("PYLON_FN_RATE_LIMIT_WINDOW", 60)),
             functions_dir: env_str("PYLON_FUNCTIONS_DIR", "functions"),
             functions_runtime: std::env::var("PYLON_FUNCTIONS_RUNTIME").ok(),

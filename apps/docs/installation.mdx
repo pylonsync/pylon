@@ -158,7 +158,7 @@ my-app/
 | `PYLON_RATE_LIMIT_MAX` | `100` | Max anonymous requests per window (per IP). Kept low, because anonymous traffic is the main target for repeated login attempts. |
 | `PYLON_RATE_LIMIT_MAX_AUTHED` | `1000` | Max authenticated requests per window (per user id). Higher than the anonymous limit, because polling dashboards routinely exceed 100 requests/min for one legitimate user. |
 | `PYLON_RATE_LIMIT_WINDOW` | `60` | Window in seconds. Applies to both the anonymous and authenticated limits. |
-| `PYLON_FN_RATE_LIMIT_MAX` | `30` | Function calls per window |
+| `PYLON_FN_RATE_LIMIT_MAX` | `120` | Function calls per window |
 
 ### Dev shortcuts
 

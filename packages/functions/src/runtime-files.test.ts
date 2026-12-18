@@ -230,3 +230,31 @@ test("a bad ttlSecs fails in the function and a long one is sent capped", async 
   expect(sent).toHaveLength(1);
   expect(sent[0]).toMatchObject({ op: "external_url", file_id: "file_y", ttl_secs: 7 * 86400 });
 });
+
+const LEGACY_STORE_SCRIPT = `
+import { buildActionFiles } from ${JSON.stringify(RUNTIME)};
+
+const stored = await buildActionFiles("c_legacy").store("hello bytes", {
+  name: "photo.jpg",
+  contentType: "image/jpeg",
+  public: true,
+});
+process.stdout.write(JSON.stringify({ probe: "stored", stored }) + "\\n");
+process.exit(0);
+`;
+
+test("ctx.files.store resolves when a legacy host replies without echoing op_id", async () => {
+  const frames = await runProbe(LEGACY_STORE_SCRIPT, (frame, send) => {
+    if (frame.type !== "files_op" || frame.op !== "store") return;
+    // Simulate a pre-0.22.96 host that saves the file and replies with call_id only.
+    send({
+      type: "result",
+      call_id: "c_legacy",
+      data: { id: "asset_1", url: "https://cdn.example.com/photo.jpg", size: 11 },
+    });
+  });
+  expect(frames.find((f) => f.probe === "stored")).toEqual({
+    probe: "stored",
+    stored: { id: "asset_1", url: "https://cdn.example.com/photo.jpg", size: 11 },
+  });
+});
