@@ -173,8 +173,22 @@ const PG_HEAD_LOCK_KEY: i64 = 7_079_108_111_110_002;
 /// sequence and write them after commit, so a head started while one of
 /// them runs hands out numbers it also uses.
 #[cfg(feature = "postgres-live")]
+fn pg_error_detail(e: &postgres::Error) -> String {
+    use std::error::Error;
+    let mut detail = format!("{e}");
+    let mut src: Option<&dyn Error> = e.source();
+    while let Some(s) = src {
+        detail.push_str(": ");
+        detail.push_str(&format!("{s}"));
+        src = s.source();
+    }
+    detail
+}
+
+#[cfg(feature = "postgres-live")]
 pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<Head, DataError> {
-    let err = |e: postgres::Error| data_error("PG_CHANGE_LOG_BOOTSTRAP_FAILED", e.to_string());
+    let err =
+        |e: postgres::Error| data_error("PG_CHANGE_LOG_BOOTSTRAP_FAILED", pg_error_detail(&e));
     let mut tx = client.transaction().map_err(err)?;
     // Before the DDL: concurrent CREATE TABLE IF NOT EXISTS can fail on a
     // duplicate catalog key.
@@ -206,7 +220,7 @@ pub fn pg_bootstrap(client: &mut postgres::Client, legacy: PgLegacy) -> Result<H
             "SELECT seq, gap_floor FROM pylon_change_head WHERE id = 1",
             &[],
         )
-        .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", e.to_string()))?
+        .map_err(|e| data_error("PG_CHANGE_HEAD_READ_FAILED", pg_error_detail(&e)))?
     {
         // Commit: the DDL above may have recreated a missing log table.
         tx.commit().map_err(err)?;
@@ -275,7 +289,7 @@ pub fn pg_append(
              WHERE id = 1 RETURNING seq",
             &[&n],
         )
-        .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", e.to_string()))?
+        .map_err(|e| data_error("PG_CHANGE_HEAD_UPDATE_FAILED", pg_error_detail(&e)))?
         .get(0);
     let seqs: Vec<i64> = (last - n + 1..=last).collect();
     for (event, seq) in events.iter_mut().zip(&seqs) {
@@ -293,7 +307,7 @@ pub fn pg_append(
          SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::jsonb[], $7::text[])",
         &[&seqs, &entities, &row_ids, &kinds, &data, &prev, &timestamps],
     )
-    .map_err(|e| data_error("PG_CHANGE_LOG_INSERT_FAILED", e.to_string()))?;
+    .map_err(|e| data_error("PG_CHANGE_LOG_INSERT_FAILED", pg_error_detail(&e)))?;
     Ok(())
 }
 

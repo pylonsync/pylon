@@ -33,8 +33,14 @@ use pylon_kernel::{AppManifest, ManifestPolicy};
 /// Implementations should bound the lookup at a single row (existence
 /// only), and SHOULD support both top-level fields and one-level nested
 /// paths. Multi-level nesting is YAGNI right now.
+pub use pylon_kernel::row_filter::ExistsOp;
+
 pub trait PolicyDataResolver: Send + Sync {
-    fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool;
+    fn entity_exists(
+        &self,
+        entity: &str,
+        conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
+    ) -> bool;
 }
 
 thread_local! {
@@ -151,13 +157,19 @@ impl Drop for ExistsMemo {
 /// expression, so no sorting is needed — and sorting would be wrong anyway if
 /// it ever collapsed two different orderings that the store treats
 /// differently.
-fn exists_memo_key(entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> String {
+fn exists_memo_key(
+    entity: &str,
+    conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
+) -> String {
     let mut key = String::with_capacity(entity.len() + 16 * conditions.len());
     key.push_str(entity);
-    for (path, value) in conditions {
+    for (path, op, value) in conditions {
         key.push('\u{1f}');
         key.push_str(&path.join("."));
-        key.push('=');
+        match op {
+            ExistsOp::Eq => key.push('='),
+            ExistsOp::Ne => key.push_str("!="),
+        }
         // Serialized rather than Display'd so a string "1" and a number 1
         // can't collide into the same answer.
         key.push_str(&value.to_string());
@@ -170,7 +182,7 @@ fn exists_memo_key(entity: &str, conditions: &[(Vec<String>, serde_json::Value)]
 fn resolve_exists(
     resolver: &dyn PolicyDataResolver,
     entity: &str,
-    conditions: &[(Vec<String>, serde_json::Value)],
+    conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
 ) -> bool {
     let key = EXISTS_MEMO.with(|m| {
         m.borrow()
@@ -1401,13 +1413,13 @@ impl ScopeFilter<'_> {
     fn exists(
         &self,
         entity: &str,
-        conditions: &[(Vec<String>, Ast)],
+        conditions: &[(Vec<String>, ExistsOp, Ast)],
     ) -> Option<pylon_kernel::row_filter::RowFilter> {
         use pylon_kernel::row_filter::{ExistsValue, RowFilter};
         let is_text = |ty: &str| ty == "string" || ty.starts_with("id(");
         let target = self.field_types.get(entity)?;
         let mut out = Vec::with_capacity(conditions.len());
-        for (path, rhs) in conditions {
+        for (path, op, rhs) in conditions {
             let [field] = path.as_slice() else {
                 return None;
             };
@@ -1419,19 +1431,29 @@ impl ScopeFilter<'_> {
                 Some(_) => return None,
                 None if rhs.uses_row() => return None,
                 None => match self.env.value_of(rhs) {
-                    // The resolver answers false for a null condition.
+                    // Literal `!= null` falls back to exact `entity_exists`
+                    // (RowFilter::Exists only carries non-null values). A
+                    // non-literal null denies, matching `EvalEnv`.
+                    Value::Null if *op == ExistsOp::Ne && matches!(rhs, Ast::Null) => return None,
                     Value::Null => return Some(RowFilter::Nothing),
                     Value::Str(s) => ExistsValue::Value(serde_json::Value::String(s)),
                     _ => return None,
                 },
             };
-            out.push((field.clone(), value));
+            out.push((field.clone(), *op, value));
         }
         Some(RowFilter::Exists {
             entity: entity.to_string(),
             conditions: out,
         })
     }
+}
+
+/// Validate a policy expression's syntax without evaluating it. Returns `Err`
+/// with the exact parse error message if the expression will fail to parse
+/// at runtime.
+pub fn validate_expression(expr: &str) -> Result<(), String> {
+    compile_expr(expr).map(|_| ())
 }
 
 /// Tokenize + parse + at-end check an expression into an `Ast`. `Err` is a
@@ -1566,15 +1588,16 @@ fn collect_user_exists(ast: &Ast, out: &mut Vec<(String, Vec<String>, Vec<String
         Ast::Exists { entity, conditions } => {
             let fields: Vec<String> = conditions
                 .iter()
-                .filter(|(_, value)| {
-                    matches!(value, Ast::Path(path) if path.len() == 2 && path[0] == "auth" && path[1] == "userId")
+                .filter(|(_, op, value)| {
+                    *op == ExistsOp::Eq
+                        && matches!(value, Ast::Path(path) if path.len() == 2 && path[0] == "auth" && path[1] == "userId")
                 })
-                .map(|(field, _)| field.join("."))
+                .map(|(field, _, _)| field.join("."))
                 .collect();
             if !fields.is_empty() {
                 let all = conditions
                     .iter()
-                    .map(|(field, _)| field.join("."))
+                    .map(|(field, _, _)| field.join("."))
                     .collect();
                 out.push((entity.clone(), fields, all));
             }
@@ -1847,7 +1870,7 @@ enum Ast {
     HasRole(String),
     /// `auth.hasAnyRole("a", "b", ...)`
     HasAnyRole(Vec<String>),
-    /// `exists(Entity where field == path/literal [and field == path/literal]*)`
+    /// `exists(Entity where field (==|!=) path/literal [and ...])`
     ///
     /// Each condition compares a field on rows of `entity` against an
     /// expression resolved in the current `EvalEnv` (so `auth.userId`,
@@ -1855,7 +1878,7 @@ enum Ast {
     /// resolver finds at least one matching row.
     Exists {
         entity: String,
-        conditions: Vec<(Vec<String>, Ast)>,
+        conditions: Vec<(Vec<String>, ExistsOp, Ast)>,
     },
     /// A path like `auth.userId` or `data.author.id`.
     Path(Vec<String>),
@@ -1898,7 +1921,9 @@ impl Ast {
             | Self::Lte(a, b)
             | Self::Gt(a, b)
             | Self::Gte(a, b) => a.uses_row() || b.uses_row(),
-            Self::Exists { conditions, .. } => conditions.iter().any(|(_, value)| value.uses_row()),
+            Self::Exists { conditions, .. } => {
+                conditions.iter().any(|(_, _, value)| value.uses_row())
+            }
             Self::True
             | Self::False
             | Self::HasRole(_)
@@ -1961,7 +1986,7 @@ impl Ast {
                 b.row_paths(out);
             }
             Self::Exists { conditions, .. } => {
-                for (_, value) in conditions {
+                for (_, _, value) in conditions {
                     value.row_paths(out);
                 }
             }
@@ -2300,8 +2325,8 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // One or more `<path> == <expr>` clauses joined by `and`.
-        let mut conditions: Vec<(Vec<String>, Ast)> = Vec::new();
+        // One or more `<path> (==|!=) <expr>` clauses joined by `and`.
+        let mut conditions: Vec<(Vec<String>, ExistsOp, Ast)> = Vec::new();
         loop {
             let path = match self.peek().cloned() {
                 Some(Token::Ident(name)) => {
@@ -2314,16 +2339,21 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
-            match self.peek() {
+            let op = match self.peek() {
                 Some(Token::Eq) => {
                     self.bump();
+                    ExistsOp::Eq
+                }
+                Some(Token::Neq) => {
+                    self.bump();
+                    ExistsOp::Ne
                 }
                 other => {
                     return Err(format!(
-                        "exists({entity} where {path:?} ...): expected `==`, got {other:?}"
+                        "exists({entity} where {path:?} ...): expected `==` or `!=`, got {other:?}"
                     ));
                 }
-            }
+            };
             // RHS uses the full atom grammar — strings, nulls, bare
             // paths into auth/data/input. We DON'T allow nested
             // `exists` here: a nested exists() would fire one
@@ -2341,7 +2371,7 @@ impl<'a> Parser<'a> {
                     "exists({entity} where ...): nested exists() in RHS is not supported"
                 ));
             }
-            conditions.push((path, rhs));
+            conditions.push((path, op, rhs));
 
             match self.peek().cloned() {
                 Some(Token::And) => {
@@ -2633,11 +2663,20 @@ impl<'a> EvalEnv<'a> {
                     }
                 };
                 // Resolve each RHS in the current env, package as
-                // (path, json_value) pairs, hand to the resolver.
-                let mut packed: Vec<(Vec<String>, serde_json::Value)> =
+                // (path, op, json_value) triples, hand to the resolver.
+                let mut packed: Vec<(Vec<String>, ExistsOp, serde_json::Value)> =
                     Vec::with_capacity(conditions.len());
-                for (path, rhs_ast) in conditions {
+                for (path, op, rhs_ast) in conditions {
                     let v = self.value_of(rhs_ast);
+                    // Deny-safe null rule: a non-literal expression (e.g. an
+                    // unset `auth.*` or missing `data.*` field) that resolves
+                    // to null must NOT turn `field != <expr>` into `IS NOT NULL`.
+                    // Only an explicit `field != null` literal tests non-null.
+                    if matches!(v, Value::Null)
+                        && !(*op == ExistsOp::Ne && matches!(rhs_ast, Ast::Null))
+                    {
+                        return EvalResult::False(format!("exists({entity} ...) null condition"));
+                    }
                     let json = match v {
                         Value::Str(s) => serde_json::Value::String(s),
                         Value::Num(n) => serde_json::Number::from_f64(n)
@@ -2646,7 +2685,7 @@ impl<'a> EvalEnv<'a> {
                         Value::Bool(b) => serde_json::Value::Bool(b),
                         Value::Null => serde_json::Value::Null,
                     };
-                    packed.push((path.clone(), json));
+                    packed.push((path.clone(), *op, json));
                 }
                 if resolve_exists(resolver, entity, &packed) {
                     EvalResult::True
@@ -3828,7 +3867,7 @@ mod tests {
     struct StubResolver {
         /// Captures each call so tests can assert on the conditions
         /// that were sent to the underlying store.
-        calls: std::sync::Mutex<Vec<(String, Vec<(Vec<String>, serde_json::Value)>)>>,
+        calls: std::sync::Mutex<Vec<(String, Vec<(Vec<String>, ExistsOp, serde_json::Value)>)>>,
         verdict: bool,
     }
 
@@ -3845,7 +3884,7 @@ mod tests {
         fn entity_exists(
             &self,
             entity: &str,
-            conditions: &[(Vec<String>, serde_json::Value)],
+            conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
         ) -> bool {
             self.calls
                 .lock()
@@ -3877,6 +3916,7 @@ mod tests {
             calls[0].1,
             vec![(
                 vec!["userId".to_string()],
+                ExistsOp::Eq,
                 serde_json::Value::String("alice".into())
             )]
         );
@@ -3904,6 +3944,7 @@ mod tests {
             conditions[0],
             (
                 vec!["orgId".to_string()],
+                ExistsOp::Eq,
                 serde_json::Value::String("org-1".into())
             )
         );
@@ -3911,9 +3952,72 @@ mod tests {
             conditions[1],
             (
                 vec!["userId".to_string()],
+                ExistsOp::Eq,
                 serde_json::Value::String("alice".into())
             )
         );
+    }
+
+    #[test]
+    fn exists_parses_not_equal_conditions() {
+        let resolver = StubResolver::new(true);
+        let r = evaluate_allow_inner(
+            "exists(User where id == auth.userId and role != \"viewer\" and isViewer != true)",
+            &AuthContext::authenticated("alice".into()),
+            None,
+            None,
+            Some(&resolver),
+        );
+        assert!(matches!(r, PolicyResult::Allowed), "got {r:?}");
+        let calls = resolver.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            vec![
+                (
+                    vec!["id".to_string()],
+                    ExistsOp::Eq,
+                    serde_json::Value::String("alice".into()),
+                ),
+                (
+                    vec!["role".to_string()],
+                    ExistsOp::Ne,
+                    serde_json::Value::String("viewer".into()),
+                ),
+                (
+                    vec!["isViewer".to_string()],
+                    ExistsOp::Ne,
+                    serde_json::Value::Bool(true),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn exists_not_equal_null_literal_allowed_but_missing_path_denies() {
+        let resolver = StubResolver::new(true);
+        // Literal `!= null` passes through to resolver as (Ne, Null).
+        let r = evaluate_allow_inner(
+            "exists(User where id == auth.userId and role != null)",
+            &AuthContext::authenticated("alice".into()),
+            None,
+            None,
+            Some(&resolver),
+        );
+        assert!(matches!(r, PolicyResult::Allowed), "got {r:?}");
+        assert_eq!(resolver.calls.lock().unwrap().len(), 1);
+
+        // Missing path `data.missing` resolving to null MUST deny without calling resolver.
+        let resolver2 = StubResolver::new(true);
+        let r2 = evaluate_allow_inner(
+            "exists(User where id == auth.userId and role != data.missing)",
+            &AuthContext::authenticated("alice".into()),
+            Some(&serde_json::json!({})),
+            None,
+            Some(&resolver2),
+        );
+        assert!(matches!(r2, PolicyResult::Denied { .. }), "got {r2:?}");
+        assert_eq!(resolver2.calls.lock().unwrap().len(), 0);
     }
 
     #[test]
@@ -4470,11 +4574,12 @@ mod exists_memo_tests {
         fn entity_exists(
             &self,
             _entity: &str,
-            conditions: &[(Vec<String>, serde_json::Value)],
+            conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
         ) -> bool {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            conditions.iter().any(|(path, v)| {
-                path.join(".") == "referenceId"
+            conditions.iter().any(|(path, op, v)| {
+                *op == ExistsOp::Eq
+                    && path.join(".") == "referenceId"
                     && v.as_str()
                         .is_some_and(|s| self.active.contains(&s.to_string()))
             })
@@ -5011,21 +5116,28 @@ mod sync_dependency_tests {
             fn entity_exists(
                 &self,
                 entity: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, ExistsOp, serde_json::Value)],
             ) -> bool {
                 assert_eq!(entity, "Member");
-                if conditions.iter().any(|(_, v)| v.is_null()) {
+                if conditions
+                    .iter()
+                    .any(|(_, op, v)| *op == ExistsOp::Eq && v.is_null())
+                {
                     return false;
                 }
                 self.0.iter().any(|(user, team)| {
-                    conditions
-                        .iter()
-                        .all(|(path, value)| match path[0].as_str() {
+                    conditions.iter().all(|(path, op, value)| {
+                        let eq = match path[0].as_str() {
                             "userId" => value == user,
                             "teamId" => value == team,
                             "role" => value == "lead" && *user == "lead",
                             _ => false,
-                        })
+                        };
+                        match op {
+                            ExistsOp::Eq => eq,
+                            ExistsOp::Ne => !eq,
+                        }
+                    })
                 })
             }
         }
@@ -5138,7 +5250,7 @@ mod sync_dependency_tests {
                 }
                 RowFilter::Exists { entity, conditions } => {
                     let mut packed = Vec::new();
-                    for (field, value) in conditions {
+                    for (field, op, value) in conditions {
                         let value = match value {
                             ExistsValue::Value(v) => v.clone(),
                             ExistsValue::Column(c) => match text(c) {
@@ -5146,7 +5258,7 @@ mod sync_dependency_tests {
                                 None => return false,
                             },
                         };
-                        packed.push((vec![field.clone()], value));
+                        packed.push((vec![field.clone()], *op, value));
                     }
                     members.entity_exists(entity, &packed)
                 }

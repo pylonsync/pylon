@@ -3848,7 +3848,11 @@ mod tests {
             open: Mutex<()>,
         }
         impl pylon_policy::PolicyDataResolver for Gate {
-            fn entity_exists(&self, _: &str, _: &[(Vec<String>, serde_json::Value)]) -> bool {
+            fn entity_exists(
+                &self,
+                _: &str,
+                _: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
+            ) -> bool {
                 self.entered.store(true, Ordering::SeqCst);
                 drop(self.open.lock().unwrap());
                 true
@@ -5439,16 +5443,15 @@ mod tests {
             fn entity_exists(
                 &self,
                 entity: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
             ) -> bool {
                 assert_eq!(entity, "Subscription");
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions
-                    .iter()
-                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["status"] && value == "active")
+                conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
+                }) && conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["status"] && value == "active"
+                })
             }
         }
 

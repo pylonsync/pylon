@@ -801,6 +801,43 @@ pub struct PgTxStore<'a> {
     crdt_touched: Mutex<Vec<(String, String)>>,
 }
 
+/// Reject fields that are not declared on `entity` in `manifest` BEFORE issuing
+/// SQL to Postgres. A failed SQL `INSERT`/`UPDATE` puts a Postgres transaction
+/// into an aborted state (`25P02`) where every subsequent statement (including
+/// change-log commit) fails with an opaque error.
+fn validate_pg_columns(
+    manifest: &AppManifest,
+    entity: &str,
+    data: &serde_json::Value,
+) -> Result<(), DataError> {
+    let Some(ent) = manifest.entities.iter().find(|e| e.name == entity) else {
+        return Ok(());
+    };
+    let Some(obj) = data.as_object() else {
+        return Ok(());
+    };
+    for key in obj.keys() {
+        if key == "id" {
+            continue;
+        }
+        if !ent.fields.iter().any(|f| f.name == *key) {
+            let valid = ent
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(DataError {
+                code: "INVALID_COLUMN".into(),
+                message: format!(
+                    "Unknown column \"{key}\" on entity \"{entity}\" -- valid columns: id, {valid}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl<'a> PgTxStore<'a> {
     pub fn new(tx: postgres::Transaction<'a>, manifest: &'a AppManifest) -> Self {
         Self {
@@ -935,6 +972,7 @@ impl<'a> PgTxStore<'a> {
         returning: bool,
     ) -> Result<(String, Option<serde_json::Value>), DataError> {
         let manifest = self.manifest;
+        validate_pg_columns(manifest, entity, data)?;
         if !self.entity_is_crdt(entity) {
             let stored = self.storage_row(entity, data);
             return self.with_tx(|tx| insert_row(tx, manifest, entity, &stored, returning));
@@ -1119,6 +1157,7 @@ impl<'a> DataStore for PgTxStore<'a> {
         data: &serde_json::Value,
     ) -> Result<Option<UpdatedRow>, DataError> {
         let manifest = self.manifest;
+        validate_pg_columns(manifest, entity, data)?;
         let stored = self.storage_row(entity, data);
         if !self.entity_is_crdt(entity) {
             return self.with_tx(|tx| {
@@ -1181,6 +1220,9 @@ impl<'a> DataStore for PgTxStore<'a> {
         entity: &str,
         rows: &[serde_json::Value],
     ) -> Result<Vec<(String, Option<serde_json::Value>)>, DataError> {
+        for row in rows {
+            validate_pg_columns(self.manifest, entity, row)?;
+        }
         if rows.len() < 2 || has_repeated_ids(rows.iter().filter_map(|r| r.get("id")?.as_str())) {
             // One at a time: a repeated id fails as it would alone.
             return rows
@@ -1230,6 +1272,9 @@ impl<'a> DataStore for PgTxStore<'a> {
         entity: &str,
         rows: &[RowUpdate],
     ) -> Result<Vec<Option<UpdatedRow>>, DataError> {
+        for row in rows {
+            validate_pg_columns(self.manifest, entity, &row.data)?;
+        }
         if rows.len() < 2 || has_repeated_ids(rows.iter().map(|row| row.id.as_str())) {
             // One at a time: a later patch of the same row sees the
             // earlier one.

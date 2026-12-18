@@ -74,7 +74,7 @@ Policies live in `pylon.manifest.json` under `policies`:
 | `auth.hasAnyRole('a','b')` | fn → bool | Match any of the roles |
 | `data.<field>` | varies | Row column value |
 
-Supported operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, parentheses, plus numeric literals and the `now` binding. Ordering compares numbers numerically and ISO-8601 strings chronologically (deny-safe otherwise). There is no arithmetic and no `in`/`ends_with`/`starts_with`. Role checks use the `auth.hasRole(...)` / `auth.hasAnyRole(...)` functions; cross-entity membership uses `exists(Entity where field == <expr> [and ...])`. String matching belongs in a function.
+Supported operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, parentheses, plus numeric literals and the `now` binding. Ordering compares numbers numerically and ISO-8601 strings chronologically (deny-safe otherwise). There is no arithmetic and no `in`/`ends_with`/`starts_with`. Role checks use the `auth.hasRole(...)` / `auth.hasAnyRole(...)` functions; cross-entity membership uses `exists(Entity where field (==|!=) <expr> [and ...])`. String matching belongs in a function.
 
 ## Common patterns
 
@@ -244,19 +244,25 @@ Treat the admin token like a root password. Rotate it quarterly. See [Token rota
 
 ## Testing policies
 
-Pylon runs policies in the same evaluator your tests can use:
+Dry-run any policy expression locally with `pylon policy test`, which runs the same Rust evaluator used in production:
 
-```typescript
-import { evalPolicy } from "@pylonsync/sdk/test";
+```bash
+pylon policy test 'auth.userId == data.authorId' \
+  --auth userId=u1 \
+  --row '{"authorId":"u1"}'
+# → ALLOW
 
-const allowed = evalPolicy(
-  "auth.userId == data.authorId",
-  { auth: { userId: "u1", isAdmin: false, roles: [] }, data: { authorId: "u1" } }
-);
-// → true
+# Update rule: --row is the stored row, --patch is the write.
+pylon policy test 'auth.tenantId == existing.orgId && auth.tenantId == data.orgId' \
+  --auth userId=u1,tenantId=t1 \
+  --row '{"orgId":"t1"}' \
+  --patch '{"orgId":"t2"}' --json
+# → {"result":"deny","reason":"..."}
 ```
 
-Or assert via the HTTP layer in integration tests:
+`pylon lint` also validates policy syntax (`PYL011`) before deploy so unparseable rules are caught early.
+
+For rules that use `exists(...)` or full end-to-end checks, assert through the HTTP layer in integration tests:
 
 ```typescript
 test("non-author can't edit", async () => {

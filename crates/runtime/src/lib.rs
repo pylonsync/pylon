@@ -3167,6 +3167,8 @@ impl Runtime {
     /// 1. Look up entity metadata (`ENTITY_NOT_FOUND` if `require_entity`
     ///    and unknown; otherwise pass `data` through untouched).
     /// 2. Validate `maxLength` against plaintext values before encryption.
+    /// 1. Validate that every field name exists in the entity schema.
+    /// 2. Validate `maxLength` against plaintext UTF-8 lengths.
     /// 3. Canonicalize `datetime` fields to UTC RFC 3339.
     /// 4. Encrypt `encrypted: true` fields via AEAD.
     /// 5. Validate `vector(dims)` field shapes and finiteness.
@@ -3184,6 +3186,13 @@ impl Runtime {
                 None => return Ok(std::borrow::Cow::Borrowed(data)),
             }
         };
+        if let Some(obj) = data.as_object() {
+            for key in obj.keys() {
+                if key != "id" {
+                    validate_column_name(key, ent)?;
+                }
+            }
+        }
         validate_field_lengths(ent, data)?;
         let mut current = match canonicalize_datetime_fields(ent, data) {
             Some(v) => std::borrow::Cow::Owned(v),
@@ -5805,6 +5814,48 @@ impl Runtime {
                                     values.push(json_to_sql_typed(ent, key, op_val));
                                     idx += 1;
                                 }
+                                "$eq" if op_val.is_null() => {
+                                    where_clauses.push(format!("{qk} IS NULL"));
+                                }
+                                "$eq" => {
+                                    where_clauses.push(format!("{qk} = ?{idx}"));
+                                    values.push(json_to_sql_typed(ent, key, op_val));
+                                    idx += 1;
+                                }
+                                "$eqAll" => {
+                                    if let Some(arr) = op_val.as_array() {
+                                        for v in arr {
+                                            if v.is_null() {
+                                                where_clauses.push(format!("{qk} IS NULL"));
+                                            } else {
+                                                where_clauses.push(format!("{qk} = ?{idx}"));
+                                                values.push(json_to_sql_typed(ent, key, v));
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                "$distinct" if op_val.is_null() => {
+                                    where_clauses.push(format!("{qk} IS NOT NULL"));
+                                }
+                                "$distinct" => {
+                                    where_clauses.push(format!("{qk} IS NOT ?{idx}"));
+                                    values.push(json_to_sql_typed(ent, key, op_val));
+                                    idx += 1;
+                                }
+                                "$distinctAll" => {
+                                    if let Some(arr) = op_val.as_array() {
+                                        for v in arr {
+                                            if v.is_null() {
+                                                where_clauses.push(format!("{qk} IS NOT NULL"));
+                                            } else {
+                                                where_clauses.push(format!("{qk} IS NOT ?{idx}"));
+                                                values.push(json_to_sql_typed(ent, key, v));
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
+                                }
                                 "$gt" => {
                                     where_clauses.push(format!("{qk} > ?{idx}"));
                                     values.push(json_to_sql_typed(ent, key, op_val));
@@ -7296,6 +7347,49 @@ fn build_filtered_sql_with_row_filter(
                                 where_clauses.push(format!("{quoted_key} != ?{idx}"));
                                 values.push(json_to_sql_typed(ent, key, op_val));
                                 idx += 1;
+                            }
+                            "$eq" if op_val.is_null() => {
+                                where_clauses.push(format!("{quoted_key} IS NULL"));
+                            }
+                            "$eq" => {
+                                where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                values.push(json_to_sql_typed(ent, key, op_val));
+                                idx += 1;
+                            }
+                            "$eqAll" => {
+                                if let Some(arr) = op_val.as_array() {
+                                    for v in arr {
+                                        if v.is_null() {
+                                            where_clauses.push(format!("{quoted_key} IS NULL"));
+                                        } else {
+                                            where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                            values.push(json_to_sql_typed(ent, key, v));
+                                            idx += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            "$distinct" if op_val.is_null() => {
+                                where_clauses.push(format!("{quoted_key} IS NOT NULL"));
+                            }
+                            "$distinct" => {
+                                where_clauses.push(format!("{quoted_key} IS NOT ?{idx}"));
+                                values.push(json_to_sql_typed(ent, key, op_val));
+                                idx += 1;
+                            }
+                            "$distinctAll" => {
+                                if let Some(arr) = op_val.as_array() {
+                                    for v in arr {
+                                        if v.is_null() {
+                                            where_clauses.push(format!("{quoted_key} IS NOT NULL"));
+                                        } else {
+                                            where_clauses
+                                                .push(format!("{quoted_key} IS NOT ?{idx}"));
+                                            values.push(json_to_sql_typed(ent, key, v));
+                                            idx += 1;
+                                        }
+                                    }
+                                }
                             }
                             "$gt" => {
                                 where_clauses.push(format!("{quoted_key} > ?{idx}"));
@@ -11962,6 +12056,18 @@ mod write_preprocessing_tests {
             .prepare_write_payload("Missing", &payload, false)
             .unwrap();
         assert_eq!(passthrough.as_ref(), &payload);
+
+        // 1b. Unknown column rejected BEFORE touching storage (SQLite or Postgres),
+        //     so Postgres transactions are never aborted by an unknown field.
+        let unknown_field = serde_json::json!({
+            "label": "ok",
+            "updatedAt": "2026-04-29T16:28:34Z",
+        });
+        let err = rt
+            .prepare_write_payload("Record", &unknown_field, true)
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_COLUMN");
+        assert!(err.message.contains("updatedAt"), "got: {}", err.message);
 
         // 2. Over-length plaintext rejected BEFORE encryption (max_length=10).
         let over_length = serde_json::json!({
