@@ -193,4 +193,50 @@ describe("MultiTabBroker", () => {
       b.events.filter((e) => e.type === "promote").length,
     ).toBeGreaterThanOrEqual(1);
   });
+
+  test("a visible tab wins leadership over an older background tab", async () => {
+    const ch = channel("visible-beats-hidden");
+    let aHidden = false;
+    const makeControlled = (isHidden: () => boolean): Promise<Tab> =>
+      new Promise((resolve) => {
+        const events: Tab["events"][number][] = [];
+        const broker = new MultiTabBroker({ isHidden });
+        broker.start(ch, {
+          onPromote: () => events.push({ type: "promote", data: broker.self.tabId }),
+          onDemote: () => events.push({ type: "demote", data: broker.self.tabId }),
+          onAppMessage: (payload, from) => events.push({ type: "app", data: { payload, from } }),
+          onLeave: (tabId) => events.push({ type: "leave", data: tabId }),
+        });
+        setTimeout(() => resolve({ broker, events }), 350);
+      });
+
+    const a = await makeControlled(() => aHidden);
+    tabs.push(a);
+    expect(a.broker.isLeader()).toBe(true);
+
+    // Tab A goes into the background, then Tab B opens in the foreground.
+    aHidden = true;
+    await new Promise((r) => setTimeout(r, 20));
+    const b = await makeControlled(() => false);
+    tabs.push(b);
+    await new Promise((r) => setTimeout(r, 350));
+
+    expect(b.broker.isLeader()).toBe(true);
+    expect(a.broker.isLeader()).toBe(false);
+    expect(a.events.some((e) => e.type === "demote")).toBe(true);
+
+    // Even if Tab A's throttled heartbeat fires later while still hidden,
+    // visible Tab B keeps leadership.
+    const aInternal = a.broker as unknown as {
+      send(msg: unknown): void;
+      self: { tabId: string; startTime: number };
+    };
+    aInternal.send({
+      type: "lead",
+      tab: { ...aInternal.self, hidden: true },
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    expect(b.broker.isLeader()).toBe(true);
+    expect(a.broker.isLeader()).toBe(false);
+  });
 });

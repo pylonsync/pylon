@@ -870,7 +870,7 @@ fn start_server(
     let fn_rl_max: u32 = std::env::var("PYLON_FN_RATE_LIMIT_MAX")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+        .unwrap_or(120);
     let fn_rl_window: u64 = std::env::var("PYLON_FN_RATE_LIMIT_WINDOW")
         .ok()
         .and_then(|v| v.parse().ok())

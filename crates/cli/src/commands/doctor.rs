@@ -216,7 +216,7 @@ fn check_oauth_pairs() -> Check {
 fn check_fn_rate_limits() -> Check {
     // Non-essential — just surface the current caps so operators can tell
     // which values apply (defaults vs overrides).
-    let max = std::env::var("PYLON_FN_RATE_LIMIT_MAX").unwrap_or_else(|_| "30".into());
+    let max = std::env::var("PYLON_FN_RATE_LIMIT_MAX").unwrap_or_else(|_| "120".into());
     let window = std::env::var("PYLON_FN_RATE_LIMIT_WINDOW").unwrap_or_else(|_| "60".into());
     Check::pass(format!(
         "Fn rate limit: {max} calls per {window}s per (user, fn)"

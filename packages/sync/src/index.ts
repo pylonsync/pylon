@@ -1561,13 +1561,22 @@ export class SyncEngine {
       // replica.
       if (!shown) this.reapplyPendingWrites(this.mutations.forwardable());
       // Follower path: rely on the leader's broadcasts for session +
-      // applied changes. The broker is wired to forward inbound
-      // messages into the engine. The sessionPromise we kicked off
-      // above resolves into the void; the leader's broadcast will
-      // deliver the authoritative view. Swallow any pending error so
-      // it doesn't surface as an unhandled rejection.
+      // applied changes. Ask the leader for its current session + sync
+      // state below, AND keep `sessionPromise` as a fallback if the
+      // leader hasn't delivered a session yet (e.g. an older tab bundle
+      // or a throttled background tab). `onlyIfUnobserved` guarantees
+      // this fallback never overwrites a session already broadcast by
+      // the leader.
       void sessionPromise.then(
-        () => {},
+        (bootstrapSession) => {
+          if (bootstrapSession === null) return;
+          if (this.session.hasObserved()) return;
+          void this.applySessionTransition(
+            bootstrapSession.session,
+            /* broadcast */ false,
+            { token: bootstrapSession.token, onlyIfUnobserved: true },
+          );
+        },
         () => {},
       );
       // Replay every subscription made BEFORE the election settled.
@@ -1793,7 +1802,17 @@ export class SyncEngine {
         });
       },
       onSyncStatusRequested: () => {
-        if (this.isMultiTabLeader && this._synced) {
+        if (!this.isMultiTabLeader) return;
+        // Late-joining followers missed the leader's bootstrap session
+        // broadcast; reply with the resolved session so `useSession()`
+        // resolves immediately instead of staying stuck unresolved.
+        if (this.session.hasObserved()) {
+          this.broadcastToTabs({
+            type: "session",
+            resolved: this.session.resolved(),
+          });
+        }
+        if (this._synced) {
           this.broadcastToTabs({ type: "synced" });
         }
       },
@@ -4513,10 +4532,13 @@ export class SyncEngine {
   async refreshResolvedSession(
     opts: { replicaAlreadyReset?: boolean } = {},
   ): Promise<void> {
-    // Followers don't fetch /api/auth/me — the leader does and
-    // broadcasts the result, which `handleMultiTabMessage` routes
-    // into the resolver.
-    if (!this.isMultiTabLeader) return;
+    // Followers don't fetch /api/auth/me directly — ask the leader to
+    // refresh and broadcast the updated session so `notifySessionChanged`,
+    // `selectOrg`, `clearOrg`, and `signOut` work from any tab.
+    if (!this.isMultiTabLeader) {
+      this.broadcastToTabs({ type: "session-check" });
+      return;
+    }
     const next = await this.fetchSessionBootstrap();
     if (next === null) return;
     await this.applySessionTransition(next.session, /* broadcast */ true, {
@@ -4656,7 +4678,11 @@ export class SyncEngine {
   private applySessionTransition(
     next: ResolvedSession,
     broadcast: boolean,
-    opts: { replicaAlreadyReset?: boolean; token?: string | null } = {},
+    opts: {
+      replicaAlreadyReset?: boolean;
+      token?: string | null;
+      onlyIfUnobserved?: boolean;
+    } = {},
   ): Promise<void> {
     const prev = this.sessionChain;
     // Swallow errors when storing back to the chain so a single
@@ -4664,6 +4690,7 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
+      if (opts.onlyIfUnobserved && this.session.hasObserved()) return;
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -4921,7 +4948,14 @@ export class SyncEngine {
    * which always fetches.
    */
   async refreshSessionIfStale(): Promise<void> {
-    if (!this.isMultiTabLeader) return;
+    if (!this.isMultiTabLeader) {
+      // A follower whose session has not resolved yet asks the leader for
+      // its cached session (and sync state) without extra HTTP calls.
+      if (!this.session.hasObserved()) {
+        this.broadcastToTabs({ type: "sync-status-request" });
+      }
+      return;
+    }
     const token = this.currentToken();
     if (this.session.hasObserved() && this.sessionToken === token) return;
     const inflight = this.sessionFetch;

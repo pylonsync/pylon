@@ -80,7 +80,7 @@ const DIRTY_QUEUE_CAP: usize = 10_000;
 
 /// Default cap on new reactive subscriptions per identity (user id, else
 /// client IP) per minute. `PYLON_REACTIVE_SUBSCRIBE_PER_MIN` changes it.
-/// Separate from the function call limit (`PYLON_FN_RATE_LIMIT_MAX`, 30 a
+/// Separate from the function call limit (`PYLON_FN_RATE_LIMIT_MAX`, 120 a
 /// minute by default): one page mounts dozens of subscriptions at once.
 const DEFAULT_SUBSCRIBES_PER_MIN: u32 = 600;
 

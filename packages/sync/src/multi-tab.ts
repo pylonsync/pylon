@@ -47,6 +47,10 @@ const ELECTION_SETTLE_MS = 250;
 interface TabIdentity {
   tabId: string;
   startTime: number;
+  /** True when the tab is currently backgrounded (`document.visibilityState === "hidden"`).
+   *  Visible tabs win leadership over background tabs so a throttled or frozen
+   *  background tab cannot stall active foreground tabs. */
+  hidden?: boolean;
 }
 
 type BrokerMessage =
@@ -88,7 +92,9 @@ export class MultiTabBroker {
   readonly self: TabIdentity = {
     tabId: generateId(),
     startTime: Date.now(),
+    hidden: false,
   };
+  private readonly checkHidden: () => boolean;
   private channel: BroadcastChannel | null = null;
   /** Roster of currently-known tabs (including self). Maintained via
    *  `hello` / `here` / `bye`. The smallest entry by
@@ -102,6 +108,15 @@ export class MultiTabBroker {
   private handlers: MultiTabHandlers | null = null;
   private started = false;
   private stopped = false;
+
+  constructor(opts?: { isHidden?: () => boolean }) {
+    this.checkHidden =
+      opts?.isHidden ??
+      (() =>
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden");
+    this.self.hidden = this.checkHidden();
+  }
 
   /** Whether the broker can run on this platform — `BroadcastChannel`
    *  is missing in Node/jsdom and old Safari. When false the engine
@@ -129,9 +144,10 @@ export class MultiTabBroker {
     this.channel = new BroadcastChannel(channelName);
     this.channel.onmessage = (ev: MessageEvent) =>
       this.handle(ev.data as BrokerMessage);
-    this.roster.set(this.self.tabId, this.self);
+    const self = this.currentSelf();
+    this.roster.set(self.tabId, self);
     // Announce; existing tabs reply with `here`, fresh tabs see this.
-    this.send({ type: "hello", tab: this.self });
+    this.send({ type: "hello", tab: self });
     // After the settle window, run a deterministic election against
     // whatever roster we collected.
     this.electionTimer = setTimeout(() => {
@@ -152,6 +168,15 @@ export class MultiTabBroker {
       typeof window.addEventListener === "function"
     ) {
       window.addEventListener("beforeunload", this.handleBeforeUnload);
+    }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function"
+    ) {
+      document.addEventListener(
+        "visibilitychange",
+        this.handleVisibilityChange,
+      );
     }
   }
 
@@ -181,6 +206,15 @@ export class MultiTabBroker {
     ) {
       window.removeEventListener("beforeunload", this.handleBeforeUnload);
     }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener(
+        "visibilitychange",
+        this.handleVisibilityChange,
+      );
+    }
   }
 
   /** True if this tab is currently the leader. Follower paths use
@@ -197,6 +231,28 @@ export class MultiTabBroker {
   }
 
   // ---- internals ----------------------------------------------------------
+
+  private currentSelf(): TabIdentity {
+    this.self.hidden = this.checkHidden();
+    const snapshot: TabIdentity = {
+      tabId: this.self.tabId,
+      startTime: this.self.startTime,
+      hidden: this.self.hidden,
+    };
+    this.roster.set(snapshot.tabId, snapshot);
+    return snapshot;
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (this.stopped || !this.started) return;
+    // When a follower comes to the foreground while the current leader is
+    // backgrounded, re-announce so the visible tab can take leadership
+    // instead of waiting on a browser-throttled background tab.
+    if (!this.checkHidden() && !this.isLeader()) {
+      this.send({ type: "hello", tab: this.currentSelf() });
+      this.scheduleElection();
+    }
+  };
 
   private handleBeforeUnload = (): void => {
     if (this.channel) {
@@ -220,15 +276,17 @@ export class MultiTabBroker {
         // carrying the full roster + current leader so the joiner can
         // converge from a single message rather than collecting N
         // separate replies.
+        const self = this.currentSelf();
         this.roster.set(msg.tab.tabId, msg.tab);
         this.send({
           type: "here",
-          tab: this.self,
+          tab: self,
           leaderTabId: this.leaderTabId,
           roster: Array.from(this.roster.values()),
         });
-        // The new tab may have a smaller (startTime, tabId) — re-elect
-        // after a settle window so we converge on the same winner.
+        // The new tab may be visible while we are hidden, or have a smaller
+        // (startTime, tabId) — re-elect after a settle window so we converge
+        // on the same winner.
         this.scheduleElection();
         break;
       }
@@ -236,6 +294,7 @@ export class MultiTabBroker {
         // Absorb the full roster so we elect against the same set as
         // the responder, not just self + responder.
         for (const t of msg.roster) {
+          if (t.tabId === this.self.tabId) continue;
           if (!this.roster.has(t.tabId)) this.roster.set(t.tabId, t);
         }
         this.roster.set(msg.tab.tabId, msg.tab);
@@ -248,6 +307,7 @@ export class MultiTabBroker {
           const winner = this.computeWinner();
           if (winner && winner.tabId === msg.leaderTabId) {
             this.leaderTabId = msg.leaderTabId;
+            this.lastLeaderHeartbeat = Date.now();
           }
         }
         break;
@@ -317,20 +377,25 @@ export class MultiTabBroker {
     }
   }
 
-  /** Smallest (startTime, tabId) wins. Deterministic across every
-   *  tab that has the same roster, so peers converge without voting.
-   *  Used both for the initial election and for sanity-checking
-   *  `lead` claims against our local view. */
+  /** Visible tabs beat background (`hidden: true`) tabs; ties break by
+   *  smallest `(startTime, tabId)`. Deterministic across every tab that
+   *  has the same roster, so peers converge without voting and a throttled
+   *  background tab never holds leadership over an active foreground tab. */
   private computeWinner(): TabIdentity | null {
+    this.currentSelf();
     let winner: TabIdentity | null = null;
     for (const t of this.roster.values()) {
       if (!winner) {
         winner = t;
         continue;
       }
+      const tHidden = Boolean(t.hidden);
+      const wHidden = Boolean(winner.hidden);
       if (
-        t.startTime < winner.startTime ||
-        (t.startTime === winner.startTime && t.tabId < winner.tabId)
+        (tHidden !== wHidden && !tHidden) ||
+        (tHidden === wHidden &&
+          (t.startTime < winner.startTime ||
+            (t.startTime === winner.startTime && t.tabId < winner.tabId)))
       ) {
         winner = t;
       }
@@ -342,11 +407,11 @@ export class MultiTabBroker {
     if (this.heartbeatTimer) return; // already promoted
     this.lastLeaderHeartbeat = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      this.send({ type: "lead", tab: this.self });
+      this.send({ type: "lead", tab: this.currentSelf() });
     }, LEADER_HEARTBEAT_MS);
     // Send one immediately so followers don't think we died during
     // the first heartbeat interval.
-    this.send({ type: "lead", tab: this.self });
+    this.send({ type: "lead", tab: this.currentSelf() });
     this.handlers?.onPromote();
   }
 
