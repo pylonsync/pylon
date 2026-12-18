@@ -16,6 +16,7 @@ import {
   type TransportConfig,
 } from "./transport";
 import { LocalStore, type WriteSource } from "./local-store";
+import { SnapshotRows } from "./snapshot";
 import {
   byCreatedAt,
   MutationQueue,
@@ -2405,12 +2406,7 @@ export class SyncEngine {
   private enqueueApply(
     changes: ChangeEvent[],
     targetCursor?: SyncCursor,
-    opts: {
-      fromBroadcast?: boolean;
-      isPull?: boolean;
-      logEpoch?: string | null;
-      isSnapshot?: boolean;
-    } = {},
+    opts: ApplyOptions = {},
   ): Promise<void> {
     // Pull fence: while any pull is in flight, hold live WS frames + tab
     // broadcasts so they can't advance the cursor past rows the pull hasn't
@@ -2542,12 +2538,7 @@ export class SyncEngine {
   private async applyBatch(
     changes: ChangeEvent[],
     targetCursor: SyncCursor | undefined,
-    opts: {
-      fromBroadcast?: boolean;
-      isPull?: boolean;
-      logEpoch?: string | null;
-      isSnapshot?: boolean;
-    },
+    opts: ApplyOptions,
     epoch: number,
   ): Promise<void> {
     // Queued before a replica reset: these changes belong to the wiped
@@ -2587,6 +2578,13 @@ export class SyncEngine {
         if (c.seq > high) high = c.seq;
       }
     }
+    // Decide membership on the apply queue, after earlier pages and before
+    // any cursor write. A failed delete must hold back the entire checkpoint.
+    if (opts.completeSnapshot && targetCursor) {
+      if (targetCursor.last_seq < this.cursor.last_seq) return;
+      const { rows, entities } = opts.completeSnapshot;
+      rows.appendDeletes(filtered, entities, targetCursor.last_seq, this.store);
+    }
     for (const c of filtered) this.noteReconcileTouched(c.entity, c.row_id);
     // Pick the cursor target. Explicit `targetCursor` (from pull) wins
     // — pull's response carries the server's authoritative current_seq
@@ -2601,32 +2599,9 @@ export class SyncEngine {
       candidate && candidate.last_seq > this.cursor.last_seq ? candidate : null;
     let cursorOnDisk = false;
     if (filtered.length > 0) {
-      const persistence = this.persistence;
-      if (persistence?.saveBatch && this.store._persistFn) {
-        // One transaction for the rows and the advanced cursor: they
-        // commit or abort together. Once persistence degraded, the
-        // cursor stays frozen on disk (see `persistDegraded`).
-        const rows = this.store.applyInMemory(filtered);
-        const cursorToSave = advance && !this.persistDegraded ? advance : null;
-        const durable = await persistence.saveBatch(rows, cursorToSave);
-        if (!durable) this.persistDegraded = true;
-        cursorOnDisk = durable && cursorToSave !== null;
-      } else if (this.store._persistFn) {
-        // Row by row, in order. Stop writing once a reset happened: the
-        // reset cleared disk and later rows would land after it.
-        const rows = this.store.applyInMemory(filtered);
-        let durable = true;
-        for (const row of rows) {
-          if (epoch !== this.replicaEpoch) break;
-          const result = this.store._persistFn(row);
-          if (result instanceof Promise && (await result) === false) durable = false;
-        }
-        // A row in this batch didn't reach disk (quota / abort). Latch
-        // the degraded flag so we never persist a cursor ahead of the
-        // durable replica — the next cold start must re-pull this gap.
-        if (!durable) this.persistDegraded = true;
-      } else {
-        this.store.applyInMemory(filtered);
+      const rows = this.store.applyInMemory(filtered);
+      if (this.store._persistFn) {
+        cursorOnDisk = await this.persistRows(rows, advance, epoch);
       }
     }
     // A reset ran while this batch was writing: it wiped memory and
@@ -2648,6 +2623,10 @@ export class SyncEngine {
         await this.persistence.saveCursor(this.cursor);
       }
     }
+    if (opts.completeSnapshot && epoch === this.replicaEpoch) {
+      this.markMatchedServer();
+      this.snapshotEpoch = epoch;
+    }
     // Multi-tab: leader fans the batch out so follower replicas
     // converge without their own WS. Skip when we ourselves
     // RECEIVED this batch from another tab — otherwise a tab that
@@ -2666,6 +2645,32 @@ export class SyncEngine {
         logEpoch: this.logEpoch,
       });
     }
+  }
+
+  /** Return true only if the batch also saved the cursor. A failed write
+   * freezes the disk cursor for this replica, including on adapter errors. */
+  private async persistRows(
+    rows: ChangeEvent[],
+    advance: SyncCursor | null,
+    epoch: number,
+  ): Promise<boolean> {
+    if (epoch !== this.replicaEpoch) return false;
+    try {
+      if (this.persistence?.saveBatch) {
+        const cursor = this.persistDegraded ? null : advance;
+        const durable = await this.persistence.saveBatch(rows, cursor);
+        if (!durable && epoch === this.replicaEpoch) this.persistDegraded = true;
+        return durable && cursor !== null;
+      }
+      for (const row of rows) {
+        if (epoch !== this.replicaEpoch) break;
+        const durable = await this.store._persistFn?.(row);
+        if (durable === false && epoch === this.replicaEpoch) this.persistDegraded = true;
+      }
+    } catch {
+      if (epoch === this.replicaEpoch) this.persistDegraded = true;
+    }
+    return false;
   }
 
   /**
@@ -2707,23 +2712,7 @@ export class SyncEngine {
       );
       if (epoch !== this.replicaEpoch) return;
       if (changes.length > 0 && this.store._persistFn) {
-        try {
-          if (this.persistence?.saveBatch) {
-            const durable = await this.persistence.saveBatch(changes, null);
-            if (epoch !== this.replicaEpoch) return;
-            if (!durable) this.persistDegraded = true;
-          } else {
-            for (const change of changes) {
-              if (epoch !== this.replicaEpoch) break;
-              const durable = await this.store._persistFn(change);
-              if (epoch !== this.replicaEpoch) return;
-              if (durable === false) this.persistDegraded = true;
-            }
-          }
-        } catch {
-          if (epoch !== this.replicaEpoch) return;
-          this.persistDegraded = true;
-        }
+        await this.persistRows(changes, null, epoch);
       }
       if (epoch !== this.replicaEpoch) return;
       // Leader fans the reconcile batch out so each follower can
@@ -3536,7 +3525,7 @@ export class SyncEngine {
       // Ids per entity seen in a snapshot (a pull from 0, or the server's
       // answer to a far-behind cursor). When the snapshot completes, local
       // rows it did not send are deleted: a snapshot has no tombstones.
-      let snapshotSeen: Map<string, Set<string>> | null = null;
+      let snapshotRows: SnapshotRows | undefined;
       // A snapshot replaced rows this replica already held (a catch-up, or a
       // pull from 0 over a cached replica), and whether its last page said
       // which entities it covers. Without that list the deletes can't be
@@ -3582,29 +3571,23 @@ export class SyncEngine {
           throw err;
         }
         if (pendingApply) await pendingApply;
+        let completeSnapshot: ApplyOptions["completeSnapshot"];
+        if (resp.snapshot) {
+          if (!startedFromZero) replacedRows = true;
+          snapshotRows ??= new SnapshotRows();
+          snapshotRows.record(resp.changes);
+          if (resp.snapshot_entities && !resp.snapshot_after) {
+            completeSnapshot = { rows: snapshotRows, entities: resp.snapshot_entities };
+            snapshotRows = undefined;
+            snapshotCompleted = true;
+          }
+        }
         pendingApply = this.enqueueApply(resp.changes, resp.cursor, {
           isPull: true,
           logEpoch: respLogEpoch,
           isSnapshot: resp.snapshot === true || startedFromZero,
+          completeSnapshot,
         });
-        if (resp.snapshot && !startedFromZero) replacedRows = true;
-        if (resp.snapshot) {
-          snapshotSeen ??= new Map();
-          for (const ev of resp.changes) {
-            let ids = snapshotSeen.get(ev.entity);
-            if (!ids) snapshotSeen.set(ev.entity, (ids = new Set()));
-            ids.add(ev.row_id);
-          }
-          if (resp.snapshot_entities) {
-            snapshotCompleted = true;
-            const entities = resp.snapshot_entities;
-            const seen = snapshotSeen;
-            const tombstoneSeq = resp.cursor.last_seq;
-            snapshotSeen = null;
-            const applied = pendingApply;
-            pendingApply = applied.then(() => this.sweepAfterSnapshot(entities, seen, tombstoneSeq));
-          }
-        }
         if (resp.changes.length >= pageRows) {
           pageRows = Math.min(pageRows * 2, SyncEngine.MAX_PULL_PAGE_ROWS);
         }
@@ -3796,32 +3779,6 @@ export class SyncEngine {
   private static readonly FIRST_PULL_PAGE_ROWS = 1000;
   /** The server's page maximum (MAX_PAGE_ROWS in routes/sync.rs). */
   private static readonly MAX_PULL_PAGE_ROWS = 10_000;
-
-  /**
-   * After a complete snapshot: delete server rows of `entities` that the
-   * snapshot did not send. Local writes stay applied.
-   * The deletes are tombstoned at the snapshot's seq, so an older event
-   * cannot bring a row back.
-   */
-  private async sweepAfterSnapshot(
-    entities: string[],
-    seen: Map<string, Set<string>>,
-    tombstoneSeq: number,
-  ): Promise<void> {
-    for (const entity of entities) {
-      const ids = seen.get(entity);
-      const removalIds: string[] = [];
-      for (const id of this.store.reconcileIds(entity)) {
-        if (ids?.has(id)) continue;
-        removalIds.push(id);
-      }
-      if (removalIds.length > 0) {
-        await this.enqueueReconcile(entity, [], removalIds, tombstoneSeq);
-      }
-    }
-    this.markMatchedServer();
-    this.snapshotEpoch = this.replicaEpoch;
-  }
 
   /** Consecutive 410 RESYNC_REQUIRED responses since the last successful
    *  pull. Used by the circuit breaker in pull() to bound the retry
@@ -6888,6 +6845,14 @@ export function createSyncEngine(
     ...(options ?? {}),
     baseUrl: resolved,
   });
+}
+
+interface ApplyOptions {
+  fromBroadcast?: boolean;
+  isPull?: boolean;
+  logEpoch?: string | null;
+  isSnapshot?: boolean;
+  completeSnapshot?: { rows: SnapshotRows; entities: string[] };
 }
 
 /** Rough size of a held change, for the hold's byte limit. */
