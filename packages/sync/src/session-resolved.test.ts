@@ -83,12 +83,12 @@ test("a follower tab joining an already-started leader resolves its session", as
   storage.set(tokenKey, env.server.signIn({ userId: "u1" }));
 
   const leader = new SyncEngine({
-    baseUrl: env.server.url,
+    baseUrl: "http://test.local",
     appName,
     persist: false,
     multiTab: true,
     transport: "poll",
-    pollIntervalMs: 60_000,
+    pollInterval: 60_000,
     storage,
   });
   let follower: SyncEngine | null = null;
@@ -111,12 +111,12 @@ test("a follower tab joining an already-started leader resolves its session", as
     }) as typeof fetch;
     try {
       follower = new SyncEngine({
-        baseUrl: env.server.url,
+        baseUrl: "http://test.local",
         appName,
         persist: false,
         multiTab: true,
         transport: "poll",
-        pollIntervalMs: 60_000,
+        pollInterval: 60_000,
         storage,
       });
       await follower.start();
