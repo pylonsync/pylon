@@ -433,25 +433,10 @@ test("a flag value before the project name is not taken as the name", () => {
 	assert.match(res.stdout, /Creating myapp \(todo\)/);
 });
 
-test("a default scaffold adds no skill and asks nothing about it", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cp-default-noskill-"));
+test("a default scaffold adds the Pylon and design skills with no network, git, or prompt", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cp-default-skill-"));
+	// An empty PATH hides npx and git, so only the bundled files can succeed.
 	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install"], {
-		cwd: dir,
-		env: { PATH: "" },
-		encoding: "utf8",
-		input: "",
-		timeout: 30000,
-	});
-	assert.equal(res.status, 0, res.stderr);
-	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
-	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
-	assert.doesNotMatch(res.stdout, /Pylon skill/);
-});
-
-test("--skill adds the skill with no network, git, or prompt", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cp-skill-"));
-	// An empty PATH hides npx and git, so only the bundled file can succeed.
-	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install", "--skill"], {
 		cwd: dir,
 		env: { PATH: "" },
 		encoding: "utf8",
@@ -497,6 +482,20 @@ test("--skill adds the skill with no network, git, or prompt", () => {
 	);
 });
 
+test("--skill is still accepted as a no-op", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cp-skill-flag-"));
+	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install", "--skill"], {
+		cwd: dir,
+		env: { PATH: "" },
+		encoding: "utf8",
+		input: "",
+		timeout: 30000,
+	});
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(existsSync(join(dir, "myapp", ".agents", "skills", "pylon", "SKILL.md")));
+	assert.ok(existsSync(join(dir, "myapp", ".agents", "skills", "emil-design-eng", "SKILL.md")));
+});
+
 test("the published package ships the design skills", () => {
 	const pkg = JSON.parse(readFileSync(resolve(HERE, "..", "package.json"), "utf8"));
 	assert.ok(pkg.files.includes("design-skills"));
@@ -504,10 +503,15 @@ test("the published package ships the design skills", () => {
 
 test("--no-skill adds no skill", () => {
 	const dir = mkdtempSync(join(tmpdir(), "cp-noskill-"));
-	const res = runScaffold({ name: "myapp", template: "barebones", cwd: dir });
+	const res = spawnSync(
+		process.execPath,
+		[CLI, "myapp", "--template", "barebones", "--bun", "--skip-install", "--no-skill"],
+		{ cwd: dir, env: { PATH: "" }, encoding: "utf8", input: "", timeout: 30000 },
+	);
 	assert.equal(res.status, 0, res.stderr);
 	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
 	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
+	assert.doesNotMatch(res.stdout, /Pylon skill/);
 });
 
 // Templates put no colored text on a tinted background (pastel avatars,
