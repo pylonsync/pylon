@@ -835,18 +835,33 @@ test("the tinted-chip check catches the patterns it is for", () => {
 // ui-sdk, the `/internal/design` and `/internal/components` reference pages,
 // and the agent rules that tell an agent to reuse and compose components.
 const TEMPLATES_DIR = resolve(HERE, "..", "templates");
-const FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR).filter(
-	(name) =>
-		existsSync(join(TEMPLATES_DIR, name, "app.ts")) &&
-		existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
-);
+const UNIFIED_FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR)
+	.filter(
+		(name) =>
+			existsSync(join(TEMPLATES_DIR, name, "app.ts")) &&
+			existsSync(join(TEMPLATES_DIR, name, "app", "layout.tsx")),
+	)
+	.map((name) => ({ name, root: join(TEMPLATES_DIR, name) }));
+const BACKEND_DIR = join(TEMPLATES_DIR, "backend");
+const MONOREPO_FRONTEND_TEMPLATES = existsSync(BACKEND_DIR)
+	? readdirSync(BACKEND_DIR)
+			.map((name) => ({
+				name: `backend/${name}`,
+				root: join(BACKEND_DIR, name, "apps", "api"),
+			}))
+			.filter(
+				({ root }) =>
+					existsSync(join(root, "app.ts")) &&
+					existsSync(join(root, "app", "layout.tsx")),
+			)
+	: [];
+const FRONTEND_TEMPLATES = [...UNIFIED_FRONTEND_TEMPLATES, ...MONOREPO_FRONTEND_TEMPLATES];
 
 test("there are frontend templates to check", () => {
-	assert.ok(FRONTEND_TEMPLATES.length >= 20, `found ${FRONTEND_TEMPLATES.length}`);
+	assert.ok(FRONTEND_TEMPLATES.length >= 22, `found ${FRONTEND_TEMPLATES.length}`);
 });
 
-for (const name of FRONTEND_TEMPLATES) {
-	const root = join(TEMPLATES_DIR, name);
+for (const { name, root } of FRONTEND_TEMPLATES) {
 	const read = (...parts) => readFileSync(join(root, ...parts), "utf8");
 
 	test(`${name}: depends on ui-sdk and on no other component library`, () => {
