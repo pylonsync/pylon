@@ -154,6 +154,14 @@
     "Helvetica Neue", Arial, sans-serif;
 }
 
+@layer base {
+  *,
+  ::after,
+  ::before {
+    border-color: var(--border);
+  }
+}
+
 html {
   -webkit-text-size-adjust: 100%;
 }
