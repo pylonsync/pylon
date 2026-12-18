@@ -204,6 +204,45 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
         }
     }
 
+    // PYL011 — policy expression fails to parse. Run across every policy in
+    //          the manifest (including action-only policies where `entity` is
+    //          None) because the policy engine fails closed on parse errors.
+    for policy in &manifest.policies {
+        let policy_name = &policy.name;
+        let target = policy
+            .entity
+            .as_deref()
+            .or(policy.action.as_deref())
+            .unwrap_or("manifest");
+        for (field_name, expr) in [
+            (
+                "allow",
+                (!policy.allow.is_empty()).then_some(policy.allow.as_str()),
+            ),
+            ("allowRead", policy.allow_read.as_deref()),
+            ("allowInsert", policy.allow_insert.as_deref()),
+            ("allowUpdate", policy.allow_update.as_deref()),
+            ("allowDelete", policy.allow_delete.as_deref()),
+            ("allowWrite", policy.allow_write.as_deref()),
+        ] {
+            let Some(expr) = expr.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            if let Err(err) = pylon_policy::validate_expression(expr) {
+                findings.push(Finding {
+                    rule: "PYL011",
+                    severity: Severity::Warning,
+                    entity: policy.entity.clone(),
+                    policy: Some(policy_name.to_string()),
+                    message: format!(
+                        "Policy \"{policy_name}\" has an invalid `{field_name}` expression on \"{target}\" ({err}). Invalid policies always deny non-admin callers at runtime.",
+                    ),
+                    fix: "Fix the policy syntax and dry-run it with `pylon policy test '<expr>' --auth userId=u1`.",
+                });
+            }
+        }
+    }
+
     // Function-level lint (PYL005-PYL006) lives elsewhere — the
     // manifest doesn't carry function bodies, so those rules require
     // either a Bun handshake or a TS AST pass. Keeping the
@@ -303,37 +342,6 @@ fn check_policy(
                     fix: "Add `existing.<field> == auth.<id>` alongside the `data.<field>` clause. The payload-side check confirms the new value; the existing-side check confirms the caller already owned the row.",
                 });
             }
-        }
-    }
-
-    // PYL011 — policy expression fails to parse. At runtime the policy
-    //          engine fails closed (always denies), so a typo or unsupported
-    //          operator silently blocks every non-admin caller.
-    for (field_name, expr) in [
-        (
-            "allow",
-            (!policy.allow.is_empty()).then_some(policy.allow.as_str()),
-        ),
-        ("allowRead", policy.allow_read.as_deref()),
-        ("allowInsert", policy.allow_insert.as_deref()),
-        ("allowUpdate", policy.allow_update.as_deref()),
-        ("allowDelete", policy.allow_delete.as_deref()),
-        ("allowWrite", policy.allow_write.as_deref()),
-    ] {
-        let Some(expr) = expr.filter(|s| !s.trim().is_empty()) else {
-            continue;
-        };
-        if let Err(err) = pylon_policy::validate_expression(expr) {
-            findings.push(Finding {
-                rule: "PYL011",
-                severity: Severity::Warning,
-                entity: Some(entity_name.to_string()),
-                policy: Some(policy_name.to_string()),
-                message: format!(
-                    "Policy \"{policy_name}\" has an invalid `{field_name}` expression on \"{entity_name}\" ({err}). Invalid policies always deny non-admin callers at runtime.",
-                ),
-                fix: "Fix the policy syntax and dry-run it with `pylon policy test '<expr>' --auth userId=u1`.",
-            });
         }
     }
 
@@ -1370,12 +1378,24 @@ mod tests {
                     "Contact",
                     &[("update", "exists(User where id == auth.userId and !(role == \"viewer\"))")],
                 ),
+                ManifestPolicy {
+                    name: "bad_action_policy".into(),
+                    action: Some("runJob".into()),
+                    allow: "auth.userId != null and auth.isAdmin".into(),
+                    ..Default::default()
+                },
             ],
         );
         let findings = lint_manifest(&m);
         let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
-        assert_eq!(pyl011.len(), 1, "expected 1 PYL011 finding: {findings:?}");
-        assert_eq!(pyl011[0].policy.as_deref(), Some("bad_syntax"));
-        assert!(pyl011[0].message.contains("allowUpdate"));
+        assert_eq!(pyl011.len(), 2, "expected 2 PYL011 findings: {findings:?}");
+        assert!(pyl011.iter().any(
+            |f| f.policy.as_deref() == Some("bad_syntax") && f.message.contains("allowUpdate")
+        ));
+        assert!(pyl011.iter().any(|f| {
+            f.policy.as_deref() == Some("bad_action_policy")
+                && f.entity.is_none()
+                && f.message.contains("runJob")
+        }));
     }
 }

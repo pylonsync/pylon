@@ -5814,6 +5814,27 @@ impl Runtime {
                                     values.push(json_to_sql_typed(ent, key, op_val));
                                     idx += 1;
                                 }
+                                "$eq" if op_val.is_null() => {
+                                    where_clauses.push(format!("{qk} IS NULL"));
+                                }
+                                "$eq" => {
+                                    where_clauses.push(format!("{qk} = ?{idx}"));
+                                    values.push(json_to_sql_typed(ent, key, op_val));
+                                    idx += 1;
+                                }
+                                "$eqAll" => {
+                                    if let Some(arr) = op_val.as_array() {
+                                        for v in arr {
+                                            if v.is_null() {
+                                                where_clauses.push(format!("{qk} IS NULL"));
+                                            } else {
+                                                where_clauses.push(format!("{qk} = ?{idx}"));
+                                                values.push(json_to_sql_typed(ent, key, v));
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
+                                }
                                 "$distinct" if op_val.is_null() => {
                                     where_clauses.push(format!("{qk} IS NOT NULL"));
                                 }
@@ -7326,6 +7347,27 @@ fn build_filtered_sql_with_row_filter(
                                 where_clauses.push(format!("{quoted_key} != ?{idx}"));
                                 values.push(json_to_sql_typed(ent, key, op_val));
                                 idx += 1;
+                            }
+                            "$eq" if op_val.is_null() => {
+                                where_clauses.push(format!("{quoted_key} IS NULL"));
+                            }
+                            "$eq" => {
+                                where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                values.push(json_to_sql_typed(ent, key, op_val));
+                                idx += 1;
+                            }
+                            "$eqAll" => {
+                                if let Some(arr) = op_val.as_array() {
+                                    for v in arr {
+                                        if v.is_null() {
+                                            where_clauses.push(format!("{quoted_key} IS NULL"));
+                                        } else {
+                                            where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                            values.push(json_to_sql_typed(ent, key, v));
+                                            idx += 1;
+                                        }
+                                    }
+                                }
                             }
                             "$distinct" if op_val.is_null() => {
                                 where_clauses.push(format!("{quoted_key} IS NOT NULL"));

@@ -6556,6 +6556,26 @@ mod auth_gate_tests {
                 FnAuthMode::Public,
                 false,
                 serde_json::json!({ "rawBody": { "type": "string", "optional": true } }),
+            )
+            .define_with_args(
+                "mixedRequiredRaw",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({
+                    "rawBody": { "type": "string" },
+                    "source": { "type": "string", "optional": true },
+                }),
+            )
+            .define_with_args(
+                "typedWithOptionalRaw",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({
+                    "token": { "type": "string" },
+                    "rawBody": { "type": "string", "optional": true },
+                }),
             );
 
         let payload = r#"{"token":"tok_1","message":"hi"}"#;
@@ -6589,10 +6609,32 @@ mod auth_gate_tests {
                 None,
             );
             assert_eq!(raw_status, 200, "{raw_body}");
+
+            // Webhook declaring required `rawBody` alongside optional typed fields
+            // keeps `{ rawBody }` even for non-JSON payloads.
+            let (mixed_status, mixed_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/mixedRequiredRaw",
+                "plain-text-payload",
+                None,
+            );
+            assert_eq!(mixed_status, 200, "{mixed_body}");
+
+            // Webhook declaring typed fields + optional `rawBody` gets parsed fields
+            // plus `rawBody` populated from the raw request string.
+            let (opt_raw_status, opt_raw_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/typedWithOptionalRaw",
+                r#"{"token":"tok_2"}"#,
+                None,
+            );
+            assert_eq!(opt_raw_status, 200, "{opt_raw_body}");
         });
 
         let calls = fns.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].0, "chatbotReply");
         assert_eq!(
             calls[0].1,
@@ -6602,6 +6644,16 @@ mod auth_gate_tests {
         assert_eq!(
             calls[1].1,
             serde_json::json!({"rawBody": "Body=hi&From=%2B1555"})
+        );
+        assert_eq!(calls[2].0, "mixedRequiredRaw");
+        assert_eq!(
+            calls[2].1,
+            serde_json::json!({"rawBody": "plain-text-payload"})
+        );
+        assert_eq!(calls[3].0, "typedWithOptionalRaw");
+        assert_eq!(
+            calls[3].1,
+            serde_json::json!({"token": "tok_2", "rawBody": r#"{"token":"tok_2"}"#})
         );
     }
 

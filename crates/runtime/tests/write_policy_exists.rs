@@ -269,3 +269,94 @@ fn exists_write_rule_supports_not_equal_and_multiple_conditions() {
         "NULL optional role is distinct from 'viewer'/'suspended' and must be allowed"
     );
 }
+
+#[test]
+fn exists_write_rule_combines_eq_and_ne_on_same_field() {
+    let manifest = AppManifest {
+        entities: vec![
+            ManifestEntity {
+                name: "User".into(),
+                fields: vec![string_field("role")],
+                ..Default::default()
+            },
+            ManifestEntity {
+                name: "AllowedDoc".into(),
+                fields: vec![string_field("title")],
+                ..Default::default()
+            },
+            ManifestEntity {
+                name: "ContradictionDoc".into(),
+                fields: vec![string_field("title")],
+                ..Default::default()
+            },
+        ],
+        policies: vec![
+            ManifestPolicy {
+                name: "consistent_eq_and_ne".into(),
+                entity: Some("AllowedDoc".into()),
+                allow: "".into(),
+                allow_insert: Some(
+                    "exists(User where id == auth.userId and role == \"user\" and role != \"viewer\")"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            ManifestPolicy {
+                name: "contradictory_eq_and_ne".into(),
+                entity: Some("ContradictionDoc".into()),
+                allow: "".into(),
+                allow_insert: Some(
+                    "exists(User where id == auth.userId and role == \"user\" and role != \"user\")"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
+    let user_id = rt
+        .insert("User", &serde_json::json!({ "role": "user" }))
+        .unwrap();
+
+    let policy = PolicyEngine::from_manifest(rt.manifest());
+    policy.set_resolver(Arc::new(pylon_runtime::datastore::DataStoreResolver::new(
+        Arc::clone(&rt) as Arc<dyn pylon_http::DataStore>,
+    )));
+    let change_log = ChangeLog::new();
+    let auth = AuthContext::authenticated(user_id);
+    let ctx = MutationCtx {
+        store: rt.as_ref(),
+        change_log: &change_log,
+        notifier: &pylon_router::NoopNotifier,
+        policy: &policy,
+        plugin_hooks: &pylon_router::NoopPluginHooks,
+        auth: &auth,
+        bypass_policy: false,
+    };
+    let data = serde_json::json!({ "title": "t" });
+
+    assert!(
+        apply_mutation(
+            &ctx,
+            MutationOp::Insert {
+                entity: "AllowedDoc",
+                data: &data,
+            },
+        )
+        .is_ok(),
+        "role == 'user' and role != 'viewer' must allow"
+    );
+    assert!(
+        apply_mutation(
+            &ctx,
+            MutationOp::Insert {
+                entity: "ContradictionDoc",
+                data: &data,
+            },
+        )
+        .is_err(),
+        "role == 'user' and role != 'user' must deny rather than dropping !="
+    );
+}

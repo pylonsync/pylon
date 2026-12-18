@@ -560,9 +560,12 @@ fn webhook_args(
     args_schema: Option<&serde_json::Value>,
     body: &str,
 ) -> Result<serde_json::Value, (u16, String)> {
-    let expects_typed_args = args_schema
-        .and_then(|v| v.as_object())
-        .is_some_and(|obj| obj.keys().any(|k| k != "rawBody"));
+    let schema_obj = args_schema.and_then(|v| v.as_object());
+    let has_required_raw_body = schema_obj
+        .and_then(|o| o.get("rawBody"))
+        .is_some_and(|v| !v.get("optional").and_then(|b| b.as_bool()).unwrap_or(false));
+    let expects_typed_args =
+        !has_required_raw_body && schema_obj.is_some_and(|obj| obj.keys().any(|k| k != "rawBody"));
     if !expects_typed_args {
         return Ok(serde_json::json!({ "rawBody": body }));
     }
@@ -570,7 +573,13 @@ fn webhook_args(
         return Ok(serde_json::json!({}));
     }
     match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(val @ serde_json::Value::Object(_)) => Ok(val),
+        Ok(serde_json::Value::Object(mut map)) => {
+            if schema_obj.is_some_and(|o| o.contains_key("rawBody")) && !map.contains_key("rawBody")
+            {
+                map.insert("rawBody".into(), serde_json::Value::String(body.into()));
+            }
+            Ok(serde_json::Value::Object(map))
+        }
         Ok(_) => Err((
             400,
             json_error(
