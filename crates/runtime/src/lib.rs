@@ -685,6 +685,22 @@ pub(crate) fn is_secret_field(
             || (!user.expose.is_empty() && !user.expose.iter().any(|field| field == name)))
 }
 
+/// The fields the automatic FTS5 table `<Entity>_fts` indexes: text
+/// fields that are not secret (see [`is_secret_field`]) and not marked
+/// `unsearchable()`. Empty means the entity has no FTS table.
+pub(crate) fn auto_fts_fields<'a>(
+    manifest: &AppManifest,
+    entity: &'a ManifestEntity,
+) -> Vec<&'a str> {
+    entity
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type.as_str(), "string" | "richtext" | "text"))
+        .filter(|f| !f.unsearchable && !is_secret_field(manifest, entity, f))
+        .map(|f| f.name.as_str())
+        .collect()
+}
+
 /// Search text, facet, and sort lists must not name a secret
 /// field (see [`is_secret_field`]). Fails boot instead of indexing it.
 fn validate_search_fields(manifest: &AppManifest) -> Result<(), RuntimeError> {
@@ -2137,13 +2153,7 @@ impl Runtime {
             // The FTS table is a contentless external-content table pointed at
             // the entity table, so SQLite keeps it consistent via triggers we
             // install below.
-            let text_fields: Vec<&str> = entity
-                .fields
-                .iter()
-                .filter(|f| matches!(f.field_type.as_str(), "string" | "richtext" | "text"))
-                .filter(|f| !f.unsearchable && !is_secret_field(&manifest, entity, f))
-                .map(|f| f.name.as_str())
-                .collect();
+            let text_fields = auto_fts_fields(&manifest, entity);
             let fts_name = format!("{}_fts", entity.name);
             // Columns of the FTS table as it exists on disk (empty = no
             // table). Migrations only ALTER the entity table, so when the
@@ -4979,6 +4989,7 @@ impl Runtime {
             return Ok(rows);
         }
         let ent = self.require_entity(entity)?;
+        self.require_auto_fts(ent, filter)?;
         let conn = self.lock_read_conn()?;
 
         let fields = ent.fields.as_slice();
@@ -5054,6 +5065,7 @@ impl Runtime {
             .map_err(data_err_to_runtime);
         }
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let (sql, values) = build_filtered_sql_with_row_filter(
             entity,
             definition,
@@ -5100,6 +5112,7 @@ impl Runtime {
     ) -> Result<bool, RuntimeError> {
         self.refuse_search_while_index_builds(entity, filter)?;
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let mut limited = match filter.as_object() {
             Some(obj) => obj.clone(),
             None => serde_json::Map::new(),
@@ -5153,6 +5166,27 @@ impl Runtime {
         Ok(())
     }
 
+    /// `$search` on SQLite joins `<Entity>_fts`, which exists only when
+    /// the entity has a field to index. Without one, refuse with
+    /// `SEARCH_NOT_CONFIGURED` instead of failing on the missing table, so
+    /// callers can run the query without `$search`.
+    fn require_auto_fts(
+        &self,
+        ent: &ManifestEntity,
+        filter: &serde_json::Value,
+    ) -> Result<(), RuntimeError> {
+        if filter.get("$search").is_some() && auto_fts_fields(self.manifest(), ent).is_empty() {
+            return Err(RuntimeError {
+                code: "SEARCH_NOT_CONFIGURED".into(),
+                message: format!(
+                    "Entity \"{}\" has no searchable text field: each text field is secret or unsearchable()",
+                    ent.name
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// [`Runtime::count_matching`] on a given SQLite connection, so a count
     /// inside a transaction sees that transaction's writes.
     pub fn count_matching_with_conn(
@@ -5163,6 +5197,7 @@ impl Runtime {
     ) -> Result<u64, RuntimeError> {
         self.refuse_search_while_index_builds(entity, filter)?;
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let (sql, values) = build_filtered_sql(entity, definition, filter, true)?;
         let params: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|value| value.as_ref()).collect();
@@ -11969,6 +12004,32 @@ mod search_secret_field_tests {
         )
         .unwrap();
         assert_eq!(rt.list("Envelope").unwrap().len(), 3);
+    }
+
+    /// With no searchable text field left there is no `<Entity>_fts`
+    /// table. `$search` is refused with `SEARCH_NOT_CONFIGURED` (which the
+    /// router answers by running the query without `$search`), not a
+    /// failed join on the missing table.
+    #[test]
+    fn search_without_an_index_is_not_configured() {
+        let rt = Runtime::in_memory(envelope_manifest(true, true)).unwrap();
+        assert!(!fts_table_exists(&rt, "Envelope"));
+        rt.insert(
+            "Envelope",
+            &serde_json::json!({ "subject": "hello", "body": "Y2lwaGVydGV4dA" }),
+        )
+        .unwrap();
+        let search = serde_json::json!({ "$search": "hello" });
+        let refused =
+            |e: RuntimeError| assert_eq!(e.code, "SEARCH_NOT_CONFIGURED", "{}", e.message);
+        refused(rt.query_filtered("Envelope", &search).unwrap_err());
+        refused(rt.count_filtered("Envelope", &search).unwrap_err());
+        refused(rt.count_matching("Envelope", &search).unwrap_err());
+        refused(rt.exists_matching("Envelope", &search).unwrap_err());
+        // Without `$search` the same reads work.
+        let all = serde_json::json!({});
+        assert_eq!(rt.query_filtered("Envelope", &all).unwrap().len(), 1);
+        assert_eq!(rt.count_matching("Envelope", &all).unwrap(), 1);
     }
 
     #[test]
