@@ -1379,19 +1379,18 @@ mod tests {
             fn entity_exists(
                 &self,
                 entity: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
             ) -> bool {
                 assert_eq!(entity, "Subscription");
                 // Acquires `self.clients.lock()`; would deadlock if
                 // `broadcast_change` held the shard lock during policy eval.
                 assert_eq!(self.shard.count(), 5);
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions
-                    .iter()
-                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["status"] && value == "active")
+                conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
+                }) && conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["status"] && value == "active"
+                })
             }
         }
 

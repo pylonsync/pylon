@@ -157,3 +157,115 @@ fn an_exists_rule_on_a_crdt_push_does_not_deadlock_on_in_memory_sqlite() {
     assert!(member, "a member may push");
     assert_eq!(rt.get_by_id("Note", &id).unwrap().unwrap()["title"], "b");
 }
+
+#[test]
+fn exists_write_rule_supports_not_equal_and_multiple_conditions() {
+    let manifest = AppManifest {
+        entities: vec![
+            ManifestEntity {
+                name: "User".into(),
+                fields: vec![
+                    ManifestField {
+                        name: "role".into(),
+                        field_type: "string".into(),
+                        optional: true,
+                        ..Default::default()
+                    },
+                    ManifestField {
+                        name: "isViewer".into(),
+                        field_type: "bool".into(),
+                        optional: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ManifestEntity {
+                name: "Contact".into(),
+                fields: vec![string_field("userId"), string_field("name")],
+                sync: true,
+                ..Default::default()
+            },
+        ],
+        policies: vec![ManifestPolicy {
+            name: "contact_owner".into(),
+            entity: Some("Contact".into()),
+            allow: "".into(),
+            allow_read: Some(
+                "auth.userId != null && (data.userId == auth.userId || auth.isAdmin)".into(),
+            ),
+            allow_insert: Some(
+                "auth.userId != null && exists(User where id == auth.userId and role != \"viewer\" and role != \"suspended\" and isViewer != true)"
+                    .into(),
+            ),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
+    let writer_id = rt
+        .insert(
+            "User",
+            &serde_json::json!({ "role": "user", "isViewer": false }),
+        )
+        .unwrap();
+    let viewer_id = rt
+        .insert(
+            "User",
+            &serde_json::json!({ "role": "viewer", "isViewer": false }),
+        )
+        .unwrap();
+    let suspended_id = rt
+        .insert(
+            "User",
+            &serde_json::json!({ "role": "suspended", "isViewer": false }),
+        )
+        .unwrap();
+    let bool_viewer_id = rt
+        .insert(
+            "User",
+            &serde_json::json!({ "role": "user", "isViewer": true }),
+        )
+        .unwrap();
+    let null_role_id = rt
+        .insert("User", &serde_json::json!({ "isViewer": false }))
+        .unwrap();
+
+    let policy = PolicyEngine::from_manifest(rt.manifest());
+    policy.set_resolver(Arc::new(pylon_runtime::datastore::DataStoreResolver::new(
+        Arc::clone(&rt) as Arc<dyn pylon_http::DataStore>,
+    )));
+    let change_log = ChangeLog::new();
+
+    let try_insert = |user_id: &str| {
+        let auth = AuthContext::authenticated(user_id.into());
+        let ctx = MutationCtx {
+            store: rt.as_ref(),
+            change_log: &change_log,
+            notifier: &pylon_router::NoopNotifier,
+            policy: &policy,
+            plugin_hooks: &pylon_router::NoopPluginHooks,
+            auth: &auth,
+            bypass_policy: false,
+        };
+        let data = serde_json::json!({ "userId": user_id, "name": "Acme" });
+        apply_mutation(
+            &ctx,
+            MutationOp::Insert {
+                entity: "Contact",
+                data: &data,
+            },
+        )
+        .is_ok()
+    };
+
+    assert!(try_insert(&writer_id), "regular user must be allowed");
+    assert!(!try_insert(&viewer_id), "viewer role must be denied");
+    assert!(!try_insert(&suspended_id), "suspended role must be denied");
+    assert!(!try_insert(&bool_viewer_id), "isViewer=true must be denied");
+    assert!(
+        try_insert(&null_role_id),
+        "NULL optional role is distinct from 'viewer'/'suspended' and must be allowed"
+    );
+}

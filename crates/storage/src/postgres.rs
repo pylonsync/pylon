@@ -2305,6 +2305,31 @@ pub mod live {
                                             "!=".into(),
                                             value_to_pg(v),
                                         )),
+                                        "$distinct" if v.is_null() => where_clauses
+                                            .push(format!("{} IS NOT NULL", col_ref(field))),
+                                        "$distinct" => planned.push((
+                                            field.into(),
+                                            "IS DISTINCT FROM".into(),
+                                            value_to_pg(v),
+                                        )),
+                                        "$distinctAll" => {
+                                            if let Some(arr) = v.as_array() {
+                                                for x in arr {
+                                                    if x.is_null() {
+                                                        where_clauses.push(format!(
+                                                            "{} IS NOT NULL",
+                                                            col_ref(field)
+                                                        ));
+                                                    } else {
+                                                        planned.push((
+                                                            field.into(),
+                                                            "IS DISTINCT FROM".into(),
+                                                            value_to_pg(x),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
                                         "$gt" => {
                                             planned.push((field.into(), ">".into(), value_to_pg(v)))
                                         }

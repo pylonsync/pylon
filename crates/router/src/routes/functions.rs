@@ -395,7 +395,10 @@ pub(crate) fn handle(
             }
 
             let request = request_info(ctx, format!("{:?}", method).to_uppercase(), url, body);
-            let args = serde_json::json!({ "rawBody": body });
+            let args = match webhook_args(def.args_schema.as_ref(), body) {
+                Ok(args) => args,
+                Err(err_resp) => return Some(err_resp),
+            };
 
             return Some(
                 match fn_ops.call(action_name, args, auth, None, Some(request), None) {
@@ -541,4 +544,46 @@ pub(crate) fn handle(
     }
 
     None
+}
+
+/// Build the `args` object for a `/api/webhooks/<action>` call.
+///
+/// When the action declares typed `args` (any field other than `rawBody`),
+/// parse the JSON object body so declared validators and `args.*` work the
+/// same as on `/api/fn/<action>` while `ctx.request.rawBody` still carries
+/// the exact raw bytes for signature checks.
+///
+/// Actions with no `args`, `args: {}`, or only `rawBody` keep the raw-body
+/// envelope `{ "rawBody": body }` so non-JSON webhook payloads (e.g. Twilio
+/// form-encoded requests) and raw-body handlers continue to work unchanged.
+fn webhook_args(
+    args_schema: Option<&serde_json::Value>,
+    body: &str,
+) -> Result<serde_json::Value, (u16, String)> {
+    let expects_typed_args = args_schema
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| obj.keys().any(|k| k != "rawBody"));
+    if !expects_typed_args {
+        return Ok(serde_json::json!({ "rawBody": body }));
+    }
+    if body.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(val @ serde_json::Value::Object(_)) => Ok(val),
+        Ok(_) => Err((
+            400,
+            json_error(
+                "INVALID_JSON",
+                "Webhook action with typed args requires a JSON object body",
+            ),
+        )),
+        Err(e) => Err((
+            400,
+            json_error(
+                "INVALID_JSON",
+                &format!("Webhook body is not valid JSON: {e}"),
+            ),
+        )),
+    }
 }

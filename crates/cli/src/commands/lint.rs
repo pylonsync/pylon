@@ -306,6 +306,37 @@ fn check_policy(
         }
     }
 
+    // PYL011 — policy expression fails to parse. At runtime the policy
+    //          engine fails closed (always denies), so a typo or unsupported
+    //          operator silently blocks every non-admin caller.
+    for (field_name, expr) in [
+        (
+            "allow",
+            (!policy.allow.is_empty()).then_some(policy.allow.as_str()),
+        ),
+        ("allowRead", policy.allow_read.as_deref()),
+        ("allowInsert", policy.allow_insert.as_deref()),
+        ("allowUpdate", policy.allow_update.as_deref()),
+        ("allowDelete", policy.allow_delete.as_deref()),
+        ("allowWrite", policy.allow_write.as_deref()),
+    ] {
+        let Some(expr) = expr.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if let Err(err) = pylon_policy::validate_expression(expr) {
+            findings.push(Finding {
+                rule: "PYL011",
+                severity: Severity::Warning,
+                entity: Some(entity_name.to_string()),
+                policy: Some(policy_name.to_string()),
+                message: format!(
+                    "Policy \"{policy_name}\" has an invalid `{field_name}` expression on \"{entity_name}\" ({err}). Invalid policies always deny non-admin callers at runtime.",
+                ),
+                fix: "Fix the policy syntax and dry-run it with `pylon policy test '<expr>' --auth userId=u1`.",
+            });
+        }
+    }
+
     // PYL004 — read-only policy. Default-deny catches the gap at
     //          runtime, but flagging makes it visible.
     let has_read = read.as_deref().is_some_and(|s| !s.is_empty());
@@ -1308,7 +1339,7 @@ mod tests {
                     ("insert", "data.authorId == auth.userId"),
                     (
                         "update",
-                        "existing.authorId == auth.userId and data.authorId == auth.userId",
+                        "existing.authorId == auth.userId && data.authorId == auth.userId",
                     ),
                     ("delete", "existing.authorId == auth.userId"),
                 ],
@@ -1316,5 +1347,35 @@ mod tests {
         );
         let findings = lint_manifest(&m);
         assert!(findings.is_empty(), "expected clean manifest: {findings:?}");
+    }
+
+    #[test]
+    fn pyl011_flags_unparseable_policy_expressions_and_accepts_exists_ne() {
+        let m = manifest(
+            vec![
+                entity_with("User", vec![field("role")]),
+                entity_with("Contact", vec![field("userId")]),
+            ],
+            vec![
+                policy_with(
+                    "good_exists_ne",
+                    "Contact",
+                    &[(
+                        "insert",
+                        "auth.userId != null && exists(User where id == auth.userId and role != \"viewer\")",
+                    )],
+                ),
+                policy_with(
+                    "bad_syntax",
+                    "Contact",
+                    &[("update", "exists(User where id == auth.userId and !(role == \"viewer\"))")],
+                ),
+            ],
+        );
+        let findings = lint_manifest(&m);
+        let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
+        assert_eq!(pyl011.len(), 1, "expected 1 PYL011 finding: {findings:?}");
+        assert_eq!(pyl011[0].policy.as_deref(), Some("bad_syntax"));
+        assert!(pyl011[0].message.contains("allowUpdate"));
     }
 }

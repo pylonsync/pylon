@@ -644,7 +644,11 @@ impl DataStoreResolver {
 }
 
 impl pylon_policy::PolicyDataResolver for DataStoreResolver {
-    fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool {
+    fn entity_exists(
+        &self,
+        entity: &str,
+        conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
+    ) -> bool {
         pylon_router::StoreResolver(self.store.as_ref()).entity_exists(entity, conditions)
     }
 }
@@ -10935,16 +10939,16 @@ mod ssr_client_read_fence_tests {
             fn entity_exists(
                 &self,
                 _: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
             ) -> bool {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.active.load(Ordering::SeqCst)
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["orgId"] && value == "org-a")
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["userId"] && value == "u1")
+                    && conditions.iter().any(|(path, op, value)| {
+                        *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-a"
+                    })
+                    && conditions.iter().any(|(path, op, value)| {
+                        *op == pylon_policy::ExistsOp::Eq && path == &["userId"] && value == "u1"
+                    })
             }
         }
         let mut m = note_manifest();
@@ -11866,22 +11870,42 @@ mod resolver_exists_tests {
         assert!(resolver.entity_exists(
             "OrgMember",
             &[
-                (vec!["orgId".into()], serde_json::json!("org_1")),
-                (vec!["userId".into()], serde_json::json!("user_1")),
+                (
+                    vec!["orgId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::json!("org_1"),
+                ),
+                (
+                    vec!["userId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::json!("user_1"),
+                ),
             ],
         ));
         // Non-matching row -> false via exists_matching.
         assert!(!resolver.entity_exists(
             "OrgMember",
             &[
-                (vec!["orgId".into()], serde_json::json!("org_1")),
-                (vec!["userId".into()], serde_json::json!("user_2")),
+                (
+                    vec!["orgId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::json!("org_1"),
+                ),
+                (
+                    vec!["userId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::json!("user_2"),
+                ),
             ],
         ));
         // Unknown entity -> fails closed (false).
         assert!(!resolver.entity_exists(
             "DoesNotExist",
-            &[(vec!["orgId".into()], serde_json::json!("org_1"))],
+            &[(
+                vec!["orgId".into()],
+                pylon_policy::ExistsOp::Eq,
+                serde_json::json!("org_1"),
+            )],
         ));
         assert_eq!(exists_calls.load(Ordering::SeqCst), 3);
 
@@ -11889,8 +11913,16 @@ mod resolver_exists_tests {
         assert!(!resolver.entity_exists(
             "OrgMember",
             &[
-                (vec!["orgId".into()], serde_json::json!("org_1")),
-                (vec!["userId".into()], serde_json::Value::Null),
+                (
+                    vec!["orgId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::json!("org_1"),
+                ),
+                (
+                    vec!["userId".into()],
+                    pylon_policy::ExistsOp::Eq,
+                    serde_json::Value::Null,
+                ),
             ],
         ));
         assert_eq!(exists_calls.load(Ordering::SeqCst), 3);

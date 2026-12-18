@@ -6311,7 +6311,7 @@ mod auth_gate_tests {
         reply: Option<serde_json::Value>,
         /// The `RequestInfo` of the last call.
         last_request: std::sync::Mutex<Option<pylon_functions::protocol::RequestInfo>>,
-        /// Per-function (type, auth mode, internal). Unlisted functions are
+        /// Per-function (type, auth mode, internal, args_schema). Unlisted functions are
         /// non-internal `auth: "user"` mutations.
         defs: std::collections::HashMap<
             String,
@@ -6319,6 +6319,7 @@ mod auth_gate_tests {
                 pylon_functions::protocol::FnType,
                 pylon_functions::registry::FnAuthMode,
                 bool,
+                Option<serde_json::Value>,
             ),
         >,
     }
@@ -6349,7 +6350,23 @@ mod auth_gate_tests {
         ) -> Self {
             self.registered.push(name.to_string());
             self.defs
-                .insert(name.to_string(), (fn_type, auth, internal));
+                .insert(name.to_string(), (fn_type, auth, internal, None));
+            self
+        }
+
+        fn define_with_args(
+            mut self,
+            name: &str,
+            fn_type: pylon_functions::protocol::FnType,
+            auth: pylon_functions::registry::FnAuthMode,
+            internal: bool,
+            args_schema: serde_json::Value,
+        ) -> Self {
+            self.registered.push(name.to_string());
+            self.defs.insert(
+                name.to_string(),
+                (fn_type, auth, internal, Some(args_schema)),
+            );
             self
         }
 
@@ -6361,15 +6378,17 @@ mod auth_gate_tests {
     impl FnOps for RecordingFnOps {
         fn get_fn(&self, name: &str) -> Option<pylon_functions::registry::FnDef> {
             self.registered.iter().any(|n| n == name).then(|| {
-                let (fn_type, auth, internal) = self.defs.get(name).cloned().unwrap_or((
-                    pylon_functions::protocol::FnType::Mutation,
-                    pylon_functions::registry::FnAuthMode::User,
-                    false,
-                ));
+                let (fn_type, auth, internal, args_schema) =
+                    self.defs.get(name).cloned().unwrap_or((
+                        pylon_functions::protocol::FnType::Mutation,
+                        pylon_functions::registry::FnAuthMode::User,
+                        false,
+                        None,
+                    ));
                 pylon_functions::registry::FnDef {
                     name: name.to_string(),
                     fn_type,
-                    args_schema: None,
+                    args_schema,
                     internal,
                     auth,
                     timeout_secs: None,
@@ -6512,6 +6531,78 @@ mod auth_gate_tests {
             assert_eq!(ct, "application/json");
             assert!(ctx.take_response_headers().is_empty());
         });
+    }
+
+    #[test]
+    fn webhook_populates_typed_args_from_json_body_and_preserves_raw_body() {
+        use pylon_functions::protocol::FnType;
+        use pylon_functions::registry::FnAuthMode;
+
+        let anon = AuthContext::anonymous();
+        let fns = RecordingFnOps::new(&[], false)
+            .define_with_args(
+                "chatbotReply",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({
+                    "token": { "type": "string" },
+                    "message": { "type": "string" },
+                }),
+            )
+            .define_with_args(
+                "rawWebhook",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({ "rawBody": { "type": "string", "optional": true } }),
+            );
+
+        let payload = r#"{"token":"tok_1","message":"hi"}"#;
+        with_ctx_functions(&anon, empty_manifest(), Some(&fns), |ctx| {
+            let (status, body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/chatbotReply",
+                payload,
+                None,
+            );
+            assert_eq!(status, 200, "{body}");
+
+            // Malformed JSON rejected before invoking typed-args action.
+            let (bad_status, bad_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/chatbotReply",
+                "not-json",
+                None,
+            );
+            assert_eq!(bad_status, 400, "{bad_body}");
+            assert!(bad_body.contains("INVALID_JSON"), "{bad_body}");
+
+            // Raw-body-only webhook still accepts non-JSON payloads as `{ rawBody }`.
+            let (raw_status, raw_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/rawWebhook",
+                "Body=hi&From=%2B1555",
+                None,
+            );
+            assert_eq!(raw_status, 200, "{raw_body}");
+        });
+
+        let calls = fns.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "chatbotReply");
+        assert_eq!(
+            calls[0].1,
+            serde_json::json!({"token": "tok_1", "message": "hi"})
+        );
+        assert_eq!(calls[1].0, "rawWebhook");
+        assert_eq!(
+            calls[1].1,
+            serde_json::json!({"rawBody": "Body=hi&From=%2B1555"})
+        );
     }
 
     #[test]
@@ -7513,14 +7604,14 @@ mod auth_gate_tests {
             fn entity_exists(
                 &self,
                 entity: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
             ) -> bool {
                 assert_eq!(entity, "Membership");
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 !self.revoked.load(Ordering::SeqCst)
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["ownerId"] && value == "u-1")
+                    && conditions.iter().any(|(path, op, value)| {
+                        *op == pylon_policy::ExistsOp::Eq && path == &["ownerId"] && value == "u-1"
+                    })
             }
         }
         let resolver = std::sync::Arc::new(MembershipResolver {
@@ -7650,16 +7741,15 @@ mod auth_gate_tests {
             fn entity_exists(
                 &self,
                 entity: &str,
-                conditions: &[(Vec<String>, serde_json::Value)],
+                conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
             ) -> bool {
                 assert_eq!(entity, "OrgMember");
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                conditions
-                    .iter()
-                    .any(|(path, value)| path == &["orgId"] && value == "org-1")
-                    && conditions
-                        .iter()
-                        .any(|(path, value)| path == &["userId"] && value == "u-1")
+                conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["orgId"] && value == "org-1"
+                }) && conditions.iter().any(|(path, op, value)| {
+                    *op == pylon_policy::ExistsOp::Eq && path == &["userId"] && value == "u-1"
+                })
             }
         }
 

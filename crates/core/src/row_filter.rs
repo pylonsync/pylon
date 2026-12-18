@@ -29,6 +29,13 @@ pub enum CompareAs {
     Time,
 }
 
+/// How an `exists(...)` condition compares a target column with a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExistsOp {
+    Eq,
+    Ne,
+}
+
 /// The right side of an `exists` condition.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExistsValue {
@@ -57,11 +64,12 @@ pub enum RowFilter {
     },
     /// The column is null.
     IsNull(String),
-    /// A row of `entity` has every `(column, value)`: text equality, false
-    /// when a scanned-row column is null.
+    /// A row of `entity` satisfies every `(column, op, value)` condition:
+    /// text equality (`Eq`) or distinctness (`Ne`), false when a scanned-row
+    /// column is null.
     Exists {
         entity: String,
-        conditions: Vec<(String, ExistsValue)>,
+        conditions: Vec<(String, ExistsOp, ExistsValue)>,
     },
 }
 
@@ -186,7 +194,11 @@ pub trait SqlDialect {
     fn is_null(&mut self, column: &str) -> Option<String>;
 
     /// [`RowFilter::Exists`].
-    fn exists(&mut self, entity: &str, conditions: &[(String, ExistsValue)]) -> Option<String>;
+    fn exists(
+        &mut self,
+        entity: &str,
+        conditions: &[(String, ExistsOp, ExistsValue)],
+    ) -> Option<String>;
 }
 
 #[cfg(test)]
@@ -209,7 +221,11 @@ mod tests {
         fn is_null(&mut self, column: &str) -> Option<String> {
             (column != "skip").then(|| format!("{column} IS NULL"))
         }
-        fn exists(&mut self, entity: &str, _: &[(String, ExistsValue)]) -> Option<String> {
+        fn exists(
+            &mut self,
+            entity: &str,
+            _: &[(String, ExistsOp, ExistsValue)],
+        ) -> Option<String> {
             Some(format!("EXISTS {entity}"))
         }
     }

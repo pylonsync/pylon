@@ -62,7 +62,7 @@ auth.hasRole("admin")               // role check
 auth.hasAnyRole("admin", "owner")   // any-of role check
 ago("30d")                          // timestamp that duration before now (s/m/h/d/w)
 len(data.bio)                       // string length in characters
-exists(Entity where field == <expr> [and field == <expr>]*)   // correlated subquery
+exists(Entity where field (==|!=) <expr> [and field (==|!=) <expr>]*)   // correlated subquery
 ```
 
 Ordering (`<` `<=` `>` `>=`) compares **numbers** numerically, two **strings** chronologically when both are valid ISO-8601 timestamps (else lexicographically), and is **deny-safe** otherwise: comparing null, a boolean, or a number against a non-numeric string is always false. This is what makes `data.publishAt <= now` deny rows that aren't published yet.
