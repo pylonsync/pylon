@@ -1136,7 +1136,11 @@ public actor SyncEngine {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
                 failedReconcile[entity] = nil
-                dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: reconcileWatches[watch]?.touched ?? [])
+                let touched = reconcileWatches[watch]?.touched ?? []
+                dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: touched)
+                // A kept row may have changed before the failing page was
+                // asked for: fetched again by `scheduleReconcileRetry`.
+                if !touched.isEmpty { recordReconcileFailure(entity) }
                 continue
             } catch {
                 // A reset during the fetch dropped the old replica's retries.

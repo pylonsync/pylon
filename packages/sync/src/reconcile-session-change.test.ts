@@ -12,6 +12,7 @@ type Internal = {
   cursor: { last_seq: number };
   enqueueApply(changes: unknown[], target?: unknown, opts?: { fromBroadcast?: boolean }): Promise<void>;
   enqueueReconcilePlan(...args: unknown[]): Promise<void>;
+  chainApply(step: () => Promise<void>): Promise<void>;
 };
 
 async function until(what: string, done: () => boolean, ms = 5_000): Promise<void> {
@@ -88,10 +89,42 @@ describe("reconcile across a session change or a change event", () => {
     await env!.flush();
     fetch404.release();
 
-    expect((await outcome).done).toEqual(["Request"]);
+    expect(await outcome).toMatchObject({ done: [], skipped: ["Request"] });
     await env!.flush();
     expect(env!.engine.store.get("Request", "r1")).toBeNull();
     expect(env!.engine.store.get("Request", "r9")).not.toBeNull();
+  });
+
+  test("a dropped entity keeps a row whose change event waited in the apply queue", async () => {
+    const engine = await leader();
+    const fetch404 = holdRequestFetch(404);
+    const outcome = engine.reconcileInner(["Request"]);
+    await until("the fetch starts", fetch404.started);
+    // Hold the apply queue, as slow persistence does, then queue an update
+    // of r1 behind it.
+    let unblock: () => void = () => {};
+    void engine.chainApply(() => new Promise<void>((resolve) => (unblock = resolve)));
+    void engine.enqueueApply(
+      [
+        {
+          seq: engine.cursor.last_seq + 1,
+          entity: "Request",
+          row_id: "r1",
+          kind: "update",
+          data: { id: "r1", title: "Monitor arm" },
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      undefined,
+      { fromBroadcast: true },
+    );
+    fetch404.release();
+    await new Promise((r) => setTimeout(r, 50));
+    unblock();
+
+    expect(await outcome).toMatchObject({ done: [], skipped: ["Request"] });
+    await env!.flush();
+    expect(env!.engine.store.get("Request", "r1")).toMatchObject({ title: "Monitor arm" });
   });
 
   test("a failed fetch that spans a session change is reported as skipped", async () => {

@@ -342,7 +342,7 @@ final class ConnectionFenceTests: XCTestCase {
     }
 
     /// An entity the server removed (404) keeps the row a change event
-    /// wrote during the fetch: the event is newer than the answer.
+    /// wrote during the fetch, and is read again.
     func testAnEmptyAnswerKeepsARowAChangeWroteDuringTheFetch() async throws {
         let server = LogServer()
         let sockets = Sockets()
@@ -360,6 +360,9 @@ final class ConnectionFenceTests: XCTestCase {
         XCTAssertTrue(kept)
         let dropped = await row(engine, "t1")
         XCTAssertFalse(dropped)
+        // The kept row may predate the failing read, so the entity is read
+        // again.
+        try await waitUntil("the entity is read again") { await server.listReads > before + 1 }
         await engine.stop()
     }
 
