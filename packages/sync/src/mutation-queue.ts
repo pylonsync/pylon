@@ -279,8 +279,14 @@ export class MutationQueue {
   /** Counts `attachPersistence` calls. A save for an earlier backend does
    *  not change what the queue knows about the current one. */
   private attachment = 0;
-  /** The highest change count a finished save attempt covered. */
+  /** The highest change count covered by a finished save attempt that
+   *  every earlier attempt finished before. */
   private attempted = 0;
+  /** Save attempts in the order they started, until each one and every
+   *  attempt before it has finished. Overlapping saves on an ordered
+   *  backend can finish out of order: a later one that fails at once
+   *  must not confirm the writes of an earlier one still running. */
+  private attempts: Array<{ covered: number; done: boolean }> = [];
   /** `saved()` callers, each released once an attempt covers its count. */
   private saveWaiters: { count: number; resolve: () => void }[] = [];
   /** `savedElsewhere()` callers, by op id. */
@@ -587,7 +593,7 @@ export class MutationQueue {
         this.finishHydration?.();
         this.finishHydration = null;
         // No save follows the read: release callers waiting for one.
-        if (!this.saving && this.savesAtOnce.size === 0) this.releaseWaiters(Infinity);
+        this.releaseWhenIdle();
       }
     }
   }
@@ -1104,7 +1110,11 @@ export class MutationQueue {
   saved(): Promise<void> {
     return this.hydrated.then(() => {
       const count = this.changeCount;
-      if (count <= this.attempted || (!this.saving && this.savesAtOnce.size === 0 && !this.atOnceQueued)) return;
+      if (count <= this.attempted) return;
+      // A read started since `saved()` was called (`hydrate`) saves these
+      // changes after it: wait for that save.
+      const reading = this.finishHydration !== null;
+      if (!reading && !this.saving && this.savesAtOnce.size === 0 && !this.atOnceQueued) return;
       return new Promise<void>((resolve) => this.saveWaiters.push({ count, resolve }));
     });
   }
@@ -1136,7 +1146,13 @@ export class MutationQueue {
   }
 
   private scheduleSave(): void {
-    if (!this.canSave()) return;
+    if (!this.canSave()) {
+      // Nothing left to write (an entry left the queue before its save
+      // started): release the callers this makes whole.
+      this.releaseStored();
+      this.releaseWhenIdle();
+      return;
+    }
     if (this.canSaveAtOnce()) {
       // The changes made in one task (a loop of adds, one event handler)
       // share a save. The microtask runs before the task ends, also in a
@@ -1145,8 +1161,7 @@ export class MutationQueue {
       this.atOnceQueued = true;
       queueMicrotask(() => {
         this.atOnceQueued = false;
-        if (!this.canSave()) return;
-        if (this.canSaveAtOnce()) this.saveAtOnce();
+        if (this.canSave() && this.canSaveAtOnce()) this.saveAtOnce();
         else this.scheduleSave();
       });
       return;
@@ -1177,6 +1192,7 @@ export class MutationQueue {
     // Every dirty entry is in an unfinished save at its current count.
     if (batch.size === 0) return;
     for (const [id, count] of batch) this.writing.set(id, count);
+    const attempt = this.startAttempt();
     const save: Promise<void> = this.saveOnce(persistence, attachment, batch).then((ok) => {
       this.savesAtOnce.delete(save);
       // Done with these entries. After a failure they stay dirty, and the
@@ -1184,8 +1200,7 @@ export class MutationQueue {
       for (const [id, count] of batch) {
         if (this.writing.get(id) === count) this.writing.delete(id);
       }
-      this.attempted = Math.max(this.attempted, covered);
-      this.releaseWaiters(covered);
+      this.finishAttempt(attempt, covered);
       // A failed save leaves its entries dirty. A later change saves them
       // with it; the retry covers the case with no later change.
       if (!ok) this.scheduleRetry();
@@ -1203,13 +1218,13 @@ export class MutationQueue {
     try {
       while (this.attachment === attachment && this.canSave()) {
         const covered = this.changeCount;
+        const attempt = this.startAttempt();
         const ok = await this.saveOnce(persistence, attachment);
         // A wipe's first save covers changes up to the wipe; later ones
         // go in the save after it (see `saveOnce`).
         const reached = Math.min(covered, this.coveredLimit);
         this.coveredLimit = Infinity;
-        this.attempted = Math.max(this.attempted, reached);
-        this.releaseWaiters(reached);
+        this.finishAttempt(attempt, reached);
         // Changes made during a failed attempt are tried at once, unless
         // the engine stopped: a newer engine may own the storage now.
         if (!ok && (this.stopped || this.changeCount === covered)) {
@@ -1229,6 +1244,23 @@ export class MutationQueue {
   private releaseWhenIdle(): void {
     if (this.saving || this.savesAtOnce.size > 0 || this.atOnceQueued) return;
     if (this.storage !== "reading" && !this.finishHydration) this.releaseWaiters(Infinity);
+  }
+
+  private startAttempt(): { covered: number; done: boolean } {
+    const attempt = { covered: 0, done: false };
+    this.attempts.push(attempt);
+    return attempt;
+  }
+
+  /** An attempt finished. `attempted` moves past it once every attempt
+   *  that started before it has finished too. */
+  private finishAttempt(attempt: { covered: number; done: boolean }, covered: number): void {
+    attempt.covered = covered;
+    attempt.done = true;
+    while (this.attempts[0]?.done) {
+      this.attempted = Math.max(this.attempted, this.attempts.shift()!.covered);
+    }
+    this.releaseWaiters(this.attempted);
   }
 
   private releaseWaiters(covered: number): void {
@@ -1306,11 +1338,25 @@ export class MutationQueue {
     for (const [id, count] of batch) {
       if (this.dirty.get(id) === count) this.dirty.delete(id);
     }
-    this.saveFailures = 0;
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
+    // An overlapping save that failed left entries that no running save
+    // writes: its retry stays.
+    if (!this.failedEntriesLeft()) {
+      this.saveFailures = 0;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     this.releaseStored();
     return true;
+  }
+
+  /** A save failed, and a dirty entry is in no running save at its
+   *  current count. */
+  private failedEntriesLeft(): boolean {
+    if (this.saveFailures === 0) return false;
+    for (const [id, count] of this.dirty) {
+      if (this.writing.get(id) !== count) return true;
+    }
+    return false;
   }
 
   /**

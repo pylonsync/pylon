@@ -34,12 +34,12 @@ final class MutationQueueSaveAtOnceTests: XCTestCase {
             finishers.append(done)
             lock.unlock()
         }
-        /// End the write at `index`.
-        func finish(_ index: Int) {
+        /// End the write at `index`, with `error` when given.
+        func finish(_ index: Int, error: Error? = nil) {
             lock.lock()
             let done = finishers[index]
             lock.unlock()
-            done(nil)
+            done(error)
         }
     }
 
@@ -115,5 +115,79 @@ final class MutationQueueSaveAtOnceTests: XCTestCase {
         // The retry waits 1 s. The app goes to the background now.
         await queue.saveNow()
         try await waitUntil("the save runs again before the retry", timeout: 0.5) { await store.calls == 2 }
+    }
+
+    /// Parity with "a failed save is retried when a later overlapping save
+    /// succeeds".
+    func testAFailedSaveIsRetriedWhenALaterOverlappingSaveSucceeds() async throws {
+        let store = HeldStore()
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        let first = Task { await queue.add(change("a")) }
+        try await waitUntil("the first save starts") { store.calls.count == 1 }
+        let second = Task { await queue.add(change("b")) }
+        try await waitUntil("the second save starts") { store.calls.count == 2 }
+        // The first save fails, then the second succeeds.
+        store.finish(0, error: URLError(.cannotWriteToFile))
+        _ = await first.value
+        store.finish(1)
+        _ = await second.value
+        // The retry after 1 s saves "a" again.
+        try await waitUntil("the failed entry is saved again", timeout: 2) { store.calls.count == 3 }
+        guard store.calls.count == 3 else { return }
+        XCTAssertEqual(store.calls.last, ["a"])
+        store.finish(2)
+        try await waitUntil("nothing is left to save") { await queue.dirtyCount == 0 }
+    }
+
+    /// Parity with "saved() waits for an earlier save when a later one
+    /// fails first".
+    func testAWriteWaitsForItsSaveWhenALaterSaveFailsFirst() async throws {
+        let store = HeldStore()
+        let queue = MutationQueue(persistence: store)
+        await queue.hydrate()
+        let returned = Flag()
+        let first = Task {
+            await queue.add(change("a"))
+            returned.set()
+        }
+        try await waitUntil("the first save starts") { store.calls.count == 1 }
+        let second = Task { await queue.add(change("b")) }
+        try await waitUntil("the second save starts") { store.calls.count == 2 }
+        // The later save fails first. The earlier one has not finished.
+        store.finish(1, error: URLError(.cannotWriteToFile))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(returned.isSet, "the first write returns only after its own save")
+        store.finish(0)
+        _ = await first.value
+        _ = await second.value
+        XCTAssertTrue(returned.isSet)
+    }
+
+    /// A read that finds entries added before storage attached saves them,
+    /// and returns once that save is done.
+    func testHydrationWaitsForTheSaveItStarts() async throws {
+        let store = HeldStore()
+        let queue = MutationQueue()
+        _ = await queue.add(change("a"))
+        await queue.attachPersistence(store)
+        let done = Flag()
+        let read = Task {
+            await queue.hydrate()
+            done.set()
+        }
+        try await waitUntil("the save after the read starts") { store.calls.count == 1 }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(done.isSet, "hydrate returns after its save")
+        store.finish(0)
+        await read.value
+        XCTAssertTrue(done.isSet)
+    }
+
+    final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.lock(); value = true; lock.unlock() }
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     }
 }

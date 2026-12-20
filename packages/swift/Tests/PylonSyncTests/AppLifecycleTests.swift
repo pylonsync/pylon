@@ -357,6 +357,60 @@ final class AppLifecycleTests: XCTestCase {
         await engine.stop()
     }
 
+    /// A write queue backend whose first write fails and whose second
+    /// write blocks its caller until `release()`. The queue calls it from
+    /// inside its actor, so the queue stays busy meanwhile.
+    final class BlockingQueueStore: OrderedMutationQueuePersistence, @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private var _blocked = false
+        private let gate = DispatchSemaphore(value: 0)
+        var blocked: Bool { lock.lock(); defer { lock.unlock() }; return _blocked }
+        func release() { gate.signal() }
+        func saveAll(_ mutations: [PendingMutation]) async throws {}
+        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {}
+        func startSaveChanges(
+            upserts: [PendingMutation],
+            removedIds: [String],
+            done: @escaping @Sendable (Error?) -> Void
+        ) {
+            lock.lock()
+            calls += 1
+            let call = calls
+            if call == 2 { _blocked = true }
+            lock.unlock()
+            if call == 1 { done(URLError(.cannotWriteToFile)); return }
+            if call == 2 { gate.wait() }
+            done(nil)
+        }
+    }
+
+    func testAForegroundDuringTheBackgroundSaveLeavesTheAppConnected() async throws {
+        let server = Server()
+        let sockets = Sockets()
+        let engine = await makeEngine(server, sockets)
+        await engine.start()
+        let store = BlockingQueueStore()
+        await engine.mutations.attachPersistence(store)
+        await engine.mutations.hydrate()
+        // The first save fails, so the background step saves again.
+        _ = await engine.mutations.add(ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
+        let background = Task { await engine.enterBackground() }
+        while !store.blocked { try await Task.sleep(nanoseconds: 5_000_000) }
+        // The foreground step runs while the background step waits for the
+        // write queue.
+        let foreground = Task { await engine.enterForeground() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        store.release()
+        await background.value
+        await foreground.value
+        let connected = await engine.connected
+        XCTAssertTrue(connected, "the app is back: it stays connected")
+        XCTAssertFalse(sockets.last?.isClosed ?? true)
+        await engine.stop()
+    }
+
     func testForegroundAndNetworkRecoveryLeaveOneSocketOpen() async throws {
         let server = Server()
         let sockets = Sockets()

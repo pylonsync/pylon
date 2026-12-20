@@ -204,3 +204,117 @@ test("enterBackground stores the write queue at once", async () => {
   await env.engine.enterBackground();
   expect(saves).toBe(1);
 });
+
+/** A backend whose saves wait until the test ends each one, with success
+ *  or with an error. */
+function settledStore() {
+  const calls: string[][] = [];
+  const settle: Array<(error?: Error) => void> = [];
+  const store: MutationQueuePersistence = {
+    ordered: true,
+    loadAll: async () => [],
+    saveAll: async () => {},
+    saveChanges: (upserts, removed) => {
+      calls.push([...upserts.map((m) => m.id), ...removed]);
+      return new Promise<void>((resolve, reject) => settle.push((e) => (e ? reject(e) : resolve())));
+    },
+  };
+  return { store, calls, settle };
+}
+
+test("a failed save is retried when a later overlapping save succeeds", async () => {
+  const { store, calls, settle } = settledStore();
+  const queue = new MutationQueue(store);
+  await queue.hydrate();
+  queue.add(change("a"));
+  await nextTask();
+  queue.add(change("b"));
+  await nextTask();
+  expect(calls).toEqual([["a"], ["b"]]);
+  const stored = queue.storedAll(["a", "b"]);
+  // The first save fails, then the second succeeds.
+  settle[0](new Error("disk busy"));
+  await nextTask();
+  settle[1]();
+  await nextTask();
+  // The retry after 1 s saves "a" again.
+  await new Promise((r) => setTimeout(r, 1100));
+  expect(calls).toEqual([["a"], ["b"], ["a"]]);
+  settle[2]();
+  expect(await stored).toBe(true);
+});
+
+test("saved() waits for an earlier save when a later one fails first", async () => {
+  const { store, settle } = settledStore();
+  const queue = new MutationQueue(store);
+  await queue.hydrate();
+  queue.add(change("a"));
+  await endOfTask();
+  let saved = false;
+  void queue.saved().then(() => (saved = true));
+  await endOfTask();
+  queue.add(change("b"));
+  await endOfTask();
+  expect(settle).toHaveLength(2);
+  // The later save fails first. The earlier one has not finished.
+  settle[1](new Error("DataCloneError"));
+  await nextTask();
+  expect(saved).toBe(false);
+  settle[0]();
+  await nextTask();
+  expect(saved).toBe(true);
+});
+
+test("saved() waits for the save after a read that starts in the same task", async () => {
+  const calls: string[][] = [];
+  let finishRead!: () => void;
+  const read = new Promise<void>((r) => (finishRead = r));
+  const queue = new MutationQueue({
+    ordered: true,
+    loadAll: async () => {
+      await read;
+      return [];
+    },
+    saveAll: async () => {},
+    saveChanges: async (upserts) => {
+      calls.push(upserts.map((m) => m.id));
+    },
+  });
+  queue.add(change("a"));
+  let saved = false;
+  void queue.saved().then(() => (saved = true));
+  void queue.hydrate();
+  await nextTask();
+  expect(saved).toBe(false);
+  finishRead();
+  await nextTask();
+  await nextTask();
+  expect(calls).toEqual([["a"]]);
+  expect(saved).toBe(true);
+});
+
+test("storedAll resolves when the entry leaves before its save starts", async () => {
+  const { store, calls } = heldStore(true);
+  const queue = new MutationQueue(store);
+  await queue.hydrate();
+  const id = queue.add({ entity: "A", row_id: "1", kind: "delete" });
+  const stored = queue.storedAll([id]);
+  queue.remove(id);
+  await nextTask();
+  // Never written, so nothing to save or delete.
+  expect(calls).toEqual([]);
+  expect(await stored).toBe(true);
+});
+
+test("a save that cannot be cloned from a tab that is no longer the writer reports the writer change", async () => {
+  const disk = await openDisk();
+  const first = new IndexedDBMutationPersistence(disk);
+  await first.claim();
+  await first.saveChanges([entry("a")], []);
+  await new IndexedDBMutationPersistence(disk).claim();
+  const bad = { ...entry("b"), change: { ...change("b"), data: { f: () => 1 } } } as unknown as PendingMutation;
+  let error: unknown;
+  await first.saveChanges([entry("c"), bad], []).catch((e) => (error = e));
+  expect(error).toBeInstanceOf(QueueWriterChangedError);
+  expect((await first.loadAll()).map((m) => m.id)).toEqual(["a"]);
+});

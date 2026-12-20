@@ -162,8 +162,15 @@ public actor MutationQueue {
     /// Set by `stop()`: no retries until `resume()`. Saves of changes
     /// already made still run.
     private var stopped = false
-    /// The highest change count a finished save attempt covered.
+    /// The highest change count covered by a finished save attempt that
+    /// every earlier attempt finished before.
     private var attempted = 0
+    /// Save attempts in the order they started, until each one and every
+    /// attempt before it has finished. Overlapping saves can finish out of
+    /// order: a later one must not confirm the writes of an earlier one
+    /// still running. TS `attempts`.
+    private var attempts: [(key: Int, covered: Int, done: Bool)] = []
+    private var nextAttemptKey = 0
     /// `flush` callers, each released once an attempt covers its count.
     private var saveWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     /// Counts `attachPersistence` calls: a save loop stops when it changes.
@@ -265,8 +272,7 @@ public actor MutationQueue {
         storage = .reading
         defer { finishHydration() }
         // A restart reads what this queue's earlier saves wrote.
-        await saving?.value
-        for save in savesAtOnce.values { await save.value }
+        await awaitSaves()
         let loaded: [PendingMutation]
         do {
             loaded = try await persistence.loadAll()
@@ -281,7 +287,7 @@ public actor MutationQueue {
             storage = .read
             scheduleSave()
             finishHydration()
-            await saving?.value
+            await awaitSaves()
             return
         }
         let stored = Set(loaded.map(\.id))
@@ -370,7 +376,17 @@ public actor MutationQueue {
         scheduleSave()
         // Writes waiting on the read now wait for their own save attempt.
         finishHydration()
+        await awaitSaves()
+    }
+
+    /// Wait for the save loop and every save started at once, also the
+    /// ones that start while this waits.
+    private func awaitSaves() async {
         await saving?.value
+        while let save = savesAtOnce.values.first {
+            await save.value
+            await saving?.value
+        }
     }
 
     private func finishHydration() {
@@ -655,6 +671,7 @@ public actor MutationQueue {
         for m in upserts { local.remove(m.id) }
         let covered = changeCount
         let started = attachment
+        let attempt = startAttempt()
         let key = nextSaveKey
         nextSaveKey += 1
         var finish: AsyncStream<Bool>.Continuation!
@@ -666,12 +683,14 @@ public actor MutationQueue {
         savesAtOnce[key] = Task { [weak self] in
             var ok = false
             for await value in result { ok = value }
-            await self?.finishSaveAtOnce(key, batch: batch, covered: covered, attachment: started, ok: ok)
+            await self?.finishSaveAtOnce(
+                key, attempt: attempt, batch: batch, covered: covered, attachment: started, ok: ok)
         }
     }
 
     private func finishSaveAtOnce(
         _ key: Int,
+        attempt: Int,
         batch: [String: (count: Int, entry: PendingMutation?)],
         covered: Int,
         attachment started: Int,
@@ -689,12 +708,9 @@ public actor MutationQueue {
             }
             var seen = Set<String>()
             dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
-            saveFailures = 0
-            retryTask?.cancel()
-            retryTask = nil
+            clearRetryUnlessFailedEntriesLeft()
         }
-        attempted = max(attempted, covered)
-        releaseWaiters(covered)
+        finishAttempt(attempt, covered: covered)
         // A failed save leaves its entries dirty. A later change saves them
         // with it; the retry covers the case with no later change.
         if !ok, attachment == started { scheduleRetry() }
@@ -716,9 +732,9 @@ public actor MutationQueue {
         let started = attachment
         while let current = persistence, attachment == started, canSave() {
             let covered = changeCount
+            let attempt = startAttempt()
             let ok = await saveOnce(current, attachment: started)
-            attempted = max(attempted, covered)
-            releaseWaiters(covered)
+            finishAttempt(attempt, covered: covered)
             // Changes made during a failed attempt are tried at once,
             // unless the engine stopped: a newer engine may own the
             // storage now.
@@ -777,10 +793,38 @@ public actor MutationQueue {
         }
         var seen = Set<String>()
         dirtyOrder = dirtyOrder.filter { dirty[$0] != nil && seen.insert($0).inserted }
+        clearRetryUnlessFailedEntriesLeft()
+        return true
+    }
+
+    /// A save succeeded. An overlapping save that failed may have left
+    /// entries that no running save writes: their retry stays.
+    private func clearRetryUnlessFailedEntriesLeft() {
+        if saveFailures > 0, dirty.contains(where: { writing[$0.key] != $0.value.count }) { return }
         saveFailures = 0
         retryTask?.cancel()
         retryTask = nil
-        return true
+    }
+
+    private func startAttempt() -> Int {
+        let key = nextAttemptKey
+        nextAttemptKey += 1
+        attempts.append((key, 0, false))
+        return key
+    }
+
+    /// An attempt finished. `attempted` moves past it once every attempt
+    /// that started before it has finished too.
+    private func finishAttempt(_ key: Int, covered: Int) {
+        if let i = attempts.firstIndex(where: { $0.key == key }) {
+            attempts[i].covered = covered
+            attempts[i].done = true
+        }
+        while let first = attempts.first, first.done {
+            attempted = max(attempted, first.covered)
+            attempts.removeFirst()
+        }
+        releaseWaiters(attempted)
     }
 
     /// Retry after 1 s, doubling to 30 s. The entries stay queued in

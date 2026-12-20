@@ -478,12 +478,17 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
     // Requests run in order, so the check answers before any write runs. A
     // tab that is not the writer aborts, which undoes the writes.
     const check = tx.objectStore(CURSOR_STORE).get(QUEUE_WRITER_KEY);
+    // A value the store cannot hold throws here. The writes sent before it
+    // are undone by an abort once the check answers, and the error is
+    // reported then, unless the check shows another writer: that comes
+    // first, so the queue detaches instead of retrying.
+    let writeError: unknown = undefined;
+    let writeFailed = false;
     try {
       write(tx.objectStore(MUTATIONS_STORE));
     } catch (err) {
-      // A value the store cannot hold: write nothing.
-      tx.abort();
-      return Promise.reject(err);
+      writeFailed = true;
+      writeError = err;
     }
     check.onsuccess = () => {
       const record = check.result as { writer?: string } | undefined;
@@ -492,18 +497,25 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
         tx.abort();
         return;
       }
+      if (writeFailed) {
+        tx.abort();
+        return;
+      }
       // Commit without waiting for the end of the task.
       if (typeof tx.commit === "function") tx.commit();
     };
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      // After a failed writer check, the abort fails the sent writes too:
-      // `onabort` reports it.
+      // After a failed writer check or write, the abort fails the sent
+      // writes too: `onabort` reports it.
       tx.onerror = () => {
-        if (!replaced) reject(tx.error ?? new Error("mutation queue save failed"));
+        if (!replaced && !writeFailed) reject(tx.error ?? new Error("mutation queue save failed"));
       };
-      tx.onabort = () =>
-        reject(replaced ? new QueueWriterChangedError() : (tx.error ?? new Error("mutation queue save aborted")));
+      tx.onabort = () => {
+        if (replaced) reject(new QueueWriterChangedError());
+        else if (writeFailed) reject(writeError);
+        else reject(tx.error ?? new Error("mutation queue save aborted"));
+      };
     });
   }
 
