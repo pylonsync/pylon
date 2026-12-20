@@ -82,41 +82,16 @@ export interface WorkspaceData {
  */
 const TEAM_ENTITIES = ["User", "Member", "Settings", "Request", "Activity"] as const;
 
-/**
- * How long the workspace waits for the reconcile and for the replica to hold
- * the team's rows, both together.
- */
+/** How long the workspace waits for the replica to hold the account's
+ *  Member row after a join. */
 const TEAM_LOAD_TIMEOUT_MS = 15_000;
 
+/** How long to wait between two fetches of the team's rows. */
+const TEAM_LOAD_RETRY_MS = 1_000;
+
 interface Replica {
-  reconcileAndWait(entities: string[]): Promise<boolean>;
+  reconcile(entities: string[]): Promise<void>;
   store: { list(entity: string): Array<Record<string, unknown>> };
-}
-
-/**
- * The localStorage key that marks the account's team load as complete. The
- * replica is stored across page loads, so the mark is too. With no mark (a
- * load that failed or timed out, or one from before the mark existed), the
- * next load reconciles again, also when the replica holds the account's
- * Member row: the other entities can still be missing.
- */
-const teamLoadedKey = (userId: string) => `__APP_NAME_KEBAB__:team-loaded:${userId}`;
-
-function teamLoaded(userId: string): boolean {
-  try {
-    return window.localStorage.getItem(teamLoadedKey(userId)) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function setTeamLoaded(userId: string, loaded: boolean): void {
-  try {
-    if (loaded) window.localStorage.setItem(teamLoadedKey(userId), "1");
-    else window.localStorage.removeItem(teamLoadedKey(userId));
-  } catch {
-    // Storage blocked: the next load reconciles again.
-  }
 }
 
 /**
@@ -124,35 +99,39 @@ function setTeamLoaded(userId: string, loaded: boolean): void {
  *
  * The first sync can run before `joinTeam` put the account on the team, when
  * the policies showed it none of the team's rows, and a later pull sends only
- * rows that change after it. So after a join, when the replica does not hold
- * this account's Member row, or when no earlier load completed, reconcile
- * the team's entities and wait until every fetch succeeded and its rows are
- * in this tab's replica.
+ * rows that change after it. So after a join, or when the replica does not
+ * hold this account's Member row, fetch the team's entities again
+ * (`reconcile`) until the Member row is in the replica.
+ *
+ * Only the tab that leads the open tabs fetches; its rows reach every tab.
+ * `reconcile` in another tab does nothing, so the loop asks again each
+ * second: a tab that comes to the front becomes the leader and fetches. A
+ * fetch that stops at the row cap still applies the rows it read, so a large
+ * team does not block the load. After TEAM_LOAD_TIMEOUT_MS the load fails,
+ * and the gate offers to check again.
  */
 async function loadTeamRows(replica: Replica, userId: string, joined: boolean): Promise<void> {
   const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
-  if (!joined && linked() && teamLoaded(userId)) return;
-  setTeamLoaded(userId, false);
+  if (!joined && linked()) return;
   const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
-  // The reconcile can wait for queued writes, slow fetches and retries, so
-  // the deadline covers it too.
-  const reconcile: { loaded: boolean | null; error: unknown } = { loaded: null, error: null };
-  replica.reconcileAndWait([...TEAM_ENTITIES]).then(
-    (loaded) => {
-      reconcile.loaded = loaded;
-    },
-    (error: unknown) => {
-      reconcile.error = error ?? new Error("The team data did not load.");
-    },
-  );
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // One fetch at a time: a fetch that does not answer is not sent again.
+  let fetching: Promise<void> | null = null;
   for (;;) {
-    if (reconcile.error) throw reconcile.error;
-    if (reconcile.loaded === false) throw new Error("The team data did not load.");
-    if (reconcile.loaded && linked()) break;
+    const started = Date.now();
+    if (!fetching) {
+      const request: Promise<void> = replica.reconcile([...TEAM_ENTITIES]).finally(() => {
+        if (fetching === request) fetching = null;
+      });
+      // A failure after the deadline has no caller left to report to.
+      request.catch(() => {});
+      fetching = request;
+    }
+    await Promise.race([fetching, pause(TEAM_LOAD_RETRY_MS)]);
+    if (linked()) return;
     if (Date.now() >= deadline) throw new Error("The team data did not load.");
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await pause(Math.max(0, TEAM_LOAD_RETRY_MS - (Date.now() - started)));
   }
-  setTeamLoaded(userId, true);
 }
 
 type Access =
