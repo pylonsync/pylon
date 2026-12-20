@@ -26,7 +26,7 @@ import {
   type MutationQueuePersistence,
   type PendingMutation,
 } from "./mutation-queue";
-import { MultiTabOrchestrator } from "./multi-tab-orchestrator";
+import { MultiTabOrchestrator, type ReconciledFull } from "./multi-tab-orchestrator";
 import {
   IndexedDBUploadStore,
   UploadManager,
@@ -429,6 +429,9 @@ interface PendingReconcile {
   attempts: number;
   /** When the next fetch may run, on the `monotonicMs` clock. */
   dueAt: number;
+  /** Follower requests (`reconcile-request`) waiting for this entity. The
+   *  reconcile that answers them sends every fetched row to the tabs. */
+  requests: string[];
 }
 
 function perfNow(): number {
@@ -1834,9 +1837,11 @@ export class SyncEngine {
     return {
       onInitialLeader: () => {
         this.isMultiTabLeader = true;
+        this.takeOwnReconcileRequests();
       },
       onLatePromote: () => {
         this.isMultiTabLeader = true;
+        this.takeOwnReconcileRequests();
         void this.onMultiTabPromoted();
       },
       onDemote: () => {
@@ -1873,6 +1878,24 @@ export class SyncEngine {
         void this.enqueueReconcile(entity, upserts, removalIds, tombstoneSeq, {
           fromBroadcast: true,
         });
+      },
+      onReconciledFullReceived: (full: ReconciledFull) => {
+        if (this.isMultiTabLeader) return;
+        // This tab may lack rows the leader already has, so it compares
+        // the fetched rows with its own replica.
+        const touched = new Set(full.touched);
+        void this.enqueueReconcilePlan(
+          full.entity,
+          full.tombstoneSeq,
+          () => this.planEntityReconcile(full.entity, full.rows, full.truncated, touched),
+          { fromBroadcast: true },
+        );
+        for (const request of full.requests) {
+          const entities = this.reconcileRequests.get(request);
+          if (!entities) continue;
+          entities.delete(full.entity);
+          if (entities.size === 0) this.reconcileRequests.delete(request);
+        }
       },
       onResetReceived: (wipeMutations: boolean) => {
         this.followerResetPendingSync = true;
@@ -2129,11 +2152,19 @@ export class SyncEngine {
           void this.reconcile([entity]);
         }
       },
-      onReconcileRequest: (entities: string[]) => {
+      onReconcileRequest: (entities: string[], _fromTabId: string, request?: string) => {
         // Leader path: a follower called `reconcile(entities)`. Pending
         // reconciles retry a failed fetch until it lands.
         if (!this.isMultiTabLeader) return;
-        this.queuePendingReconcile(entities);
+        this.queuePendingReconcile(entities, request);
+      },
+      onReplayReconcileRequests: () => {
+        // Follower path: the previous leader closed before it answered
+        // these.
+        if (this.isMultiTabLeader) return;
+        for (const [request, entities] of this.reconcileRequests) {
+          this.broadcastToTabs({ type: "reconcile-request", entities: [...entities], request });
+        }
       },
       onReplayObservedEntities: () => {
         // Follower path: re-declare every observed entity to the new
@@ -2807,12 +2838,21 @@ export class SyncEngine {
 
   /** `enqueueReconcile`, with the rows decided when the step runs on the
    *  apply queue, after every change event queued ahead of it. `plan`
-   *  returns null to apply nothing. */
+   *  returns null to apply nothing.
+   *
+   *  `share`: the fetch that `plan` compares, for an entity that follower
+   *  tabs asked for. A follower can lack rows that this tab has, and the
+   *  diff against this tab's replica leaves those rows out. So the leader
+   *  sends every fetched row instead of the diff, also when the diff is
+   *  empty, and each tab compares them with its own replica. */
   private enqueueReconcilePlan(
     entity: string,
     tombstoneSeq: number,
     plan: () => { upserts: Row[]; removalIds: string[] } | null,
-    opts: { fromBroadcast?: boolean } = {},
+    opts: {
+      fromBroadcast?: boolean;
+      share?: { rows: Row[]; truncated: boolean; touched: ReadonlySet<string>; requests: string[] };
+    } = {},
   ): Promise<void> {
     const epoch = this.replicaEpoch;
     return this.chainApply(async () => {
@@ -2820,7 +2860,14 @@ export class SyncEngine {
       const planned = plan();
       if (planned === null) return;
       const { upserts, removalIds } = planned;
-      if (upserts.length === 0 && removalIds.length === 0) return;
+      const share = this.isMultiTabLeader && !opts.fromBroadcast ? opts.share : undefined;
+      // The touched ids as they are when the plan ran: the tabs apply the
+      // same change events before this message.
+      const touched = share ? [...share.touched] : [];
+      if (upserts.length === 0 && removalIds.length === 0) {
+        if (share) this.broadcastReconciledFull(entity, share, touched, tombstoneSeq);
+        return;
+      }
       const changes = this.store.applyReconcileInMemory(
         entity, upserts, removalIds, tombstoneSeq,
       );
@@ -2849,7 +2896,9 @@ export class SyncEngine {
       // converge without its own fetch. Suppress when we ourselves
       // received this batch via the channel (promotion mid-flight
       // would otherwise echo it).
-      if (this.isMultiTabLeader && !opts.fromBroadcast) {
+      if (share) {
+        this.broadcastReconciledFull(entity, share, touched, tombstoneSeq);
+      } else if (this.isMultiTabLeader && !opts.fromBroadcast) {
         this.broadcastToTabs({
           type: "reconciled",
           entity,
@@ -2859,6 +2908,24 @@ export class SyncEngine {
         });
       }
     });
+  }
+
+  private broadcastReconciledFull(
+    entity: string,
+    share: { rows: Row[]; truncated: boolean; requests: string[] },
+    touched: string[],
+    tombstoneSeq: number,
+  ): void {
+    const message: { type: "reconciled-full" } & ReconciledFull = {
+      type: "reconciled-full",
+      entity,
+      rows: share.rows,
+      truncated: share.truncated,
+      touched,
+      tombstoneSeq,
+      requests: share.requests,
+    };
+    this.broadcastToTabs(message);
   }
 
   /**
@@ -4124,12 +4191,31 @@ export class SyncEngine {
   async reconcile(entities?: string[]): Promise<void> {
     if (!this.isMultiTabLeader && entities && entities.length > 0) {
       // Only the leader fetches. It reconciles these, retrying a failed
-      // fetch, and the `reconciled` broadcast updates this tab's replica.
-      // The promise does not wait for that.
-      this.broadcastToTabs({ type: "reconcile-request", entities: [...entities] });
+      // fetch, and sends the fetched rows back (`reconciled-full`). This
+      // tab keeps the request until that answer arrives, and sends it
+      // again to the next leader if this leader closes first. The promise
+      // does not wait for the answer.
+      const request = generateId();
+      this.reconcileRequests.set(request, new Set(entities));
+      this.broadcastToTabs({ type: "reconcile-request", entities: [...entities], request });
       return;
     }
     return this.reconcileAndRetrySkips(entities, false);
+  }
+
+  /** Follower path: this tab's reconcile requests that no leader answered
+   *  yet, as request id to the entities still waiting. */
+  private reconcileRequests = new Map<string, Set<string>>();
+
+  /** This tab became the leader: it reconciles the entities it asked the
+   *  previous leader for itself. */
+  private takeOwnReconcileRequests(): void {
+    const entities = new Set<string>();
+    for (const waiting of this.reconcileRequests.values()) {
+      for (const e of waiting) entities.add(e);
+    }
+    this.reconcileRequests.clear();
+    if (entities.size > 0) this.queuePendingReconcile([...entities]);
   }
 
   /** `force`: a full sweep runs even within `reconcileMinIntervalMs` of
@@ -4146,9 +4232,13 @@ export class SyncEngine {
     // Clear only requests this pass covers: one made after it started (a
     // hint during the fetch) may name rows its response does not hold.
     // A permanent failure clears them too: a retry would fail again.
+    // An entity a follower asked for stays pending: only the pending
+    // reconcile sends the fetched rows to the tabs.
     for (const e of [...done, ...failed]) {
-      const requestedAt = this.pendingReconcile.get(e)?.seq;
-      if (requestedAt !== undefined && requestedAt <= startedAt) this.pendingReconcile.delete(e);
+      const pending = this.pendingReconcile.get(e);
+      if (pending !== undefined && pending.seq <= startedAt && pending.requests.length === 0) {
+        this.pendingReconcile.delete(e);
+      }
     }
     if (skipped.length > 0) this.queuePendingReconcile(skipped);
   }
@@ -4189,16 +4279,18 @@ export class SyncEngine {
    * PENDING_RECONCILE_RETRY_MAX_MS; a new request for an entity in backoff
    * keeps its due time.
    */
-  private queuePendingReconcile(entities: string[]): void {
+  private queuePendingReconcile(entities: string[], request?: string): void {
     const dueAt = monotonicMs() + SyncEngine.PENDING_RECONCILE_DEBOUNCE_MS;
     for (const e of entities) {
       const current = this.pendingReconcile.get(e);
+      const requests = current?.requests ?? [];
       // An entity already pending keeps its due time: hints that keep
       // coming do not hold it back, and one in backoff stays in it.
       this.pendingReconcile.set(e, {
         seq: ++this.pendingReconcileSeq,
         attempts: current?.attempts ?? 0,
         dueAt: current === undefined ? dueAt : current.dueAt,
+        requests: request === undefined || requests.includes(request) ? requests : [...requests, request],
       });
     }
     this.schedulePendingReconcile();
@@ -4263,7 +4355,11 @@ export class SyncEngine {
         if (taken.size === 0) return null;
         // Only a flush that fetches counts toward the once-a-second spacing.
         this.lastPendingReconcileAt = now;
-        return this.reconcileInner([...taken.keys()]);
+        const requests = new Map<string, string[]>();
+        for (const [e, p] of taken) {
+          if (p.requests.length > 0) requests.set(e, p.requests);
+        }
+        return this.reconcileInner([...taken.keys()], requests);
       });
       skipped = result === null ? [] : result.skipped;
     } catch {
@@ -4280,7 +4376,8 @@ export class SyncEngine {
       const attempts = (taken.get(e)?.attempts ?? 0) + 1;
       const dueAt = now + SyncEngine.pendingReconcileBackoffMs(attempts);
       const newer = this.pendingReconcile.get(e);
-      this.pendingReconcile.set(e, { seq: newer?.seq ?? ++this.pendingReconcileSeq, attempts, dueAt });
+      const requests = [...new Set([...(taken.get(e)?.requests ?? []), ...(newer?.requests ?? [])])];
+      this.pendingReconcile.set(e, { seq: newer?.seq ?? ++this.pendingReconcileSeq, attempts, dueAt, requests });
     }
     this.schedulePendingReconcile();
   }
@@ -4362,7 +4459,12 @@ export class SyncEngine {
   } | null = null;
   private scopedReconcileSeq = 0;
 
-  private async reconcileInner(entities?: string[]): Promise<ReconcileOutcome> {
+  /** `requests`: for an entity that follower tabs asked for, the request
+   *  ids. Its fetched rows go to the tabs as a `reconciled-full` message. */
+  private async reconcileInner(
+    entities?: string[],
+    requests?: ReadonlyMap<string, string[]>,
+  ): Promise<ReconcileOutcome> {
     const startedAt = this.pendingReconcileSeq;
     // Same reasoning as pullInner: the leader reconciles, broadcasts
     // results, and follower replicas converge via the channel.
@@ -4461,8 +4563,12 @@ export class SyncEngine {
         // A replica reset during the fetch wiped the rows this fetch
         // would be compared with; the pull after the reset refills them.
         () => this.session.signature() === sessionBeforeFetch && this.replicaEpoch === epochBeforeFetch,
+        requests?.get(entity),
       );
+      // Not applied: reported as skipped, like a session change found
+      // when the fetch ends, so a requested entity is fetched again.
       if (applied) done.push(entity);
+      else skipped.push(entity);
     };
     // Fan out the per-entity fetches in parallel. Bootstrap reconcile
     // used to serialize 5 entities × ~60ms each → 300ms of dead time
@@ -4571,15 +4677,21 @@ export class SyncEngine {
     truncated: boolean,
     touched: ReadonlySet<string>,
     stillValid: () => boolean,
+    requests?: string[],
   ): Promise<boolean> {
     let applied = true;
-    await this.enqueueReconcilePlan(entity, tombstoneSeq, () => {
-      if (!stillValid()) {
-        applied = false;
-        return null;
-      }
-      return this.planEntityReconcile(entity, serverRows, truncated, touched);
-    });
+    await this.enqueueReconcilePlan(
+      entity,
+      tombstoneSeq,
+      () => {
+        if (!stillValid()) {
+          applied = false;
+          return null;
+        }
+        return this.planEntityReconcile(entity, serverRows, truncated, touched);
+      },
+      { share: requests && requests.length > 0 ? { rows: serverRows, truncated, touched, requests } : undefined },
+    );
     return applied;
   }
 

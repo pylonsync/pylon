@@ -6,6 +6,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 
+import { SyncEngine } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
 
 type Internal = {
@@ -36,7 +37,11 @@ describe("reconcile on a follower tab", () => {
 
     await env.engine.reconcile(["Request", "Member"]);
 
-    expect(sent).toContainEqual({ type: "reconcile-request", entities: ["Request", "Member"] });
+    expect(sent).toContainEqual({
+      type: "reconcile-request",
+      entities: ["Request", "Member"],
+      request: expect.any(String),
+    });
   });
 
   test("the leader fetches the entities a follower asked for", async () => {
@@ -110,5 +115,153 @@ describe("reconcile on a follower tab", () => {
     engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"] }, "other-tab");
     await env.flush(500);
     expect(fetches).toBe(before);
+  });
+});
+
+/** A second tab of the app in `env`: same storage, same channel. */
+function openTab(env: TestEnv, appName: string): SyncEngine {
+  return new SyncEngine({
+    baseUrl: "http://test.invalid",
+    appName,
+    persist: false,
+    storage: (env.engine as unknown as { storage: never }).storage,
+    transport: "poll",
+    reconcileMinIntervalMs: 0,
+    multiTab: true,
+  });
+}
+
+function isLeader(engine: SyncEngine): boolean {
+  return (engine as unknown as Internal).isMultiTabLeader;
+}
+
+async function until(what: string, done: () => boolean, ms = 5_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+describe("reconcile on a follower tab, with two tabs", () => {
+  let env: TestEnv | null = null;
+  const tabs: SyncEngine[] = [];
+  afterEach(async () => {
+    for (const tab of tabs) tab.stop();
+    tabs.length = 0;
+    if (env) await env.dispose();
+    env = null;
+  });
+
+  test("the follower gets rows the leader already has", async () => {
+    let joined = false;
+    const appName = `follower-reconcile-${Math.random()}`;
+    env = createTestEnv({
+      transport: "poll",
+      multiTab: true,
+      appName,
+      // r2 becomes readable when the user joins, with no change event.
+      visible: (entity, rows) =>
+        entity === "Request" && !joined ? rows.filter((r) => r.id !== "r2") : rows,
+    });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [
+      { id: "r1", title: "Monitor" },
+      { id: "r2", title: "Laptop" },
+    ]);
+    await env.start();
+    expect(isLeader(env.engine)).toBe(true);
+    expect(env.engine.store.get("Request", "r1")).not.toBeNull();
+
+    const follower = openTab(env, appName);
+    tabs.push(follower);
+    await follower.start();
+    expect(isLeader(follower)).toBe(false);
+    // The follower opened after the leader had r1 and missed it.
+    expect(follower.store.get("Request", "r1")).toBeNull();
+
+    joined = true;
+    await follower.reconcile(["Request"]);
+    await until(
+      "the follower has both rows",
+      () => follower.store.get("Request", "r1") !== null && follower.store.get("Request", "r2") !== null,
+    );
+    expect(env.engine.store.get("Request", "r2")).not.toBeNull();
+  });
+
+  test("a request survives the leader closing before it answers", async () => {
+    let joined = false;
+    const appName = `follower-reconcile-${Math.random()}`;
+    env = createTestEnv({
+      transport: "poll",
+      multiTab: true,
+      appName,
+      visible: (entity, rows) => (entity === "Request" && !joined ? [] : rows),
+    });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [{ id: "r1", title: "Monitor" }]);
+    await env.start();
+
+    const follower = openTab(env, appName);
+    tabs.push(follower);
+    await follower.start();
+    expect(isLeader(follower)).toBe(false);
+    // A change the follower gets from the leader, so its cursor is not
+    // zero and its pull as the next leader sends no snapshot.
+    env.server.insert("Note", { id: "n1", body: "hello" });
+    await env.engine.pull();
+    await until("the follower has n1", () => follower.store.get("Note", "n1") !== null);
+
+    joined = true;
+    await follower.reconcile(["Request"]);
+    // The leader closes inside its debounce, before it fetches.
+    env.engine.stop();
+    await until("the follower becomes the leader", () => isLeader(follower));
+    await until("the follower has r1", () => follower.store.get("Request", "r1") !== null);
+  });
+
+  test("a request is sent again to a new leader that is another tab", async () => {
+    let joined = false;
+    const appName = `follower-reconcile-${Math.random()}`;
+    env = createTestEnv({
+      transport: "poll",
+      multiTab: true,
+      appName,
+      visible: (entity, rows) => (entity === "Request" && !joined ? [] : rows),
+    });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [{ id: "r1", title: "Monitor" }]);
+    await env.start();
+
+    const other = openTab(env, appName);
+    tabs.push(other);
+    await other.start();
+    const requester = openTab(env, appName);
+    tabs.push(requester);
+    await requester.start();
+    env.server.insert("Note", { id: "n1", body: "hello" });
+    await env.engine.pull();
+    await until(
+      "both followers have n1",
+      () => other.store.get("Note", "n1") !== null && requester.store.get("Note", "n1") !== null,
+    );
+    // The election picks the tab that started first, so the other follower
+    // becomes the leader, and the requester sends its request again.
+    const internal = requester as unknown as Internal;
+    const forwarded: unknown[] = [];
+    const send = internal.broadcastToTabs.bind(requester);
+    internal.broadcastToTabs = (payload: unknown) => {
+      forwarded.push(payload);
+      send(payload);
+    };
+
+    joined = true;
+    await requester.reconcile(["Request"]);
+    env.engine.stop();
+    await until("the other follower becomes the leader", () => isLeader(other));
+    await until("the requester has r1", () => requester.store.get("Request", "r1") !== null);
+    expect(isLeader(requester)).toBe(false);
+    const requests = forwarded.filter((m) => (m as { type?: string }).type === "reconcile-request");
+    expect(requests.length).toBe(2);
   });
 });
