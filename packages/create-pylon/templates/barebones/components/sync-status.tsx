@@ -3,7 +3,7 @@ import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { NoteRow } from "@/lib/notes";
-import { describeWrite, type OutboxWrite } from "@/lib/outbox";
+import { describeWrite, sentText, type OutboxWrite } from "@/lib/outbox";
 import { syncLabel, unsentLabel, type ConnectionStatus } from "@/lib/sync-label";
 
 
@@ -54,17 +54,21 @@ export function SyncStatus({ status, online, pending, failed, notes, onRetry, on
             <CircleAlert />
             {failed.length === 1 ? "1 change refused" : `${failed.length} changes refused`}
           </PopoverTrigger>
-          <PopoverContent align="start" className="w-80">
+          <PopoverContent align="start" className="max-h-[var(--available-height)] w-80 overflow-y-auto">
             <PopoverHeader>
               <PopoverTitle>The server refused these changes</PopoverTitle>
               <PopoverDescription>
-                Retry sends the change again and replaces later edits of the same field. Discard removes the change.
+                Retry sends the change again and replaces later edits of the same field. Discard removes the
+                change from this list. A note that is open in the editor keeps its text and saves it again.
               </PopoverDescription>
             </PopoverHeader>
             <ul className="flex flex-col gap-3">
               {failed.map((write) => (
                 <li key={write.id} className="flex flex-col gap-1.5 border-t pt-3 text-sm">
                   <span className="line-clamp-2 font-medium [overflow-wrap:anywhere]">{describeWrite(write, notes)}</span>
+                  {sentText(write) ? (
+                    <span className="line-clamp-2 text-muted-foreground [overflow-wrap:anywhere]">{sentText(write)}</span>
+                  ) : null}
                   <span className="text-muted-foreground [overflow-wrap:anywhere]">
                     {write.error ?? "No reason was given."}
                   </span>

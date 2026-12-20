@@ -19,6 +19,23 @@ export function queuedBy(before: ReadonlySet<string>, pending: OutboxWrite[], ro
   return pending.find((write) => write.kind === "update" && write.rowId === rowId && !before.has(write.id))?.id;
 }
 
+/** Longest text `sentText` shows. */
+const PREVIEW_LENGTH = 60;
+
+/**
+ * The text a refused change sends, as "Title: …" or "Text: …", so two
+ * refused changes to one note can be told apart. Null for a write that sends
+ * no text (a new note, a delete, a pin).
+ */
+export function sentText(write: OutboxWrite): string | null {
+  if (write.kind !== "update") return null;
+  const field = typeof write.data?.body === "string" ? "body" : typeof write.data?.title === "string" ? "title" : null;
+  if (!field) return null;
+  const text = (write.data![field] as string).replace(/\s+/g, " ").trim();
+  const shown = text.length > PREVIEW_LENGTH ? `${text.slice(0, PREVIEW_LENGTH - 1)}…` : text;
+  return `${field === "body" ? "Text" : "Title"}: “${shown}”`;
+}
+
 /** A short name for a refused write: what it did, and to which note. */
 export function describeWrite(write: OutboxWrite, notes: NoteRow[]): string {
   const note = notes.find((n) => n.id === write.rowId);

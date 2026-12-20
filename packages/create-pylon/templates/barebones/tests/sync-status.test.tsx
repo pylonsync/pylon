@@ -90,6 +90,9 @@ test("two refused changes to the same note each keep Retry and Discard", () => {
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "2 changes refused" }));
+  // Each names the text it sends, so the two can be told apart.
+  expect(screen.getByText("Text: “Old”")).toBeDefined();
+  expect(screen.getByText("Text: “New”")).toBeDefined();
   expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(2);
   expect(screen.getAllByRole("button", { name: "Discard" })).toHaveLength(2);
 });

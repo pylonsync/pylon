@@ -63,9 +63,10 @@ data.
   notes needs no page request. A note made offline opens at once. A queued
   save that the server refuses later shows "Not saved" in the editor.
 - **Refused changes.** The footer lists each change the server refused, with
-  its note, and Retry and Discard. Retry sends the change again, so it replaces
-  later edits of the same field. Discard removes the change. A refused change
-  stays in the list until you pick one.
+  its note and the text it sends, and Retry and Discard. Retry sends the change
+  again, so it replaces later edits of the same field. Discard removes the
+  change from the list; a note open in the editor keeps its text and saves it
+  again. A refused change stays in the list until you pick one.
 - **Server function.** Duplicate calls `functions/duplicateNote.ts` with the
   text on the screen. It reads the note with the caller's access and refuses a
   note that is not theirs.

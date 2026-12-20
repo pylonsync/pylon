@@ -48,6 +48,7 @@ test("each failed write keeps Retry and Discard, also two writes of one todo", (
   const retry = screen.getAllByRole("button", { name: "Retry" });
   const discard = screen.getAllByRole("button", { name: "Discard" });
   expect(retry).toHaveLength(2);
+  expect(screen.getAllByText("Retry sends it again and replaces later changes to this todo.")).toHaveLength(2);
   expect(discard).toHaveLength(2);
   fireEvent.click(retry[1]!);
   fireEvent.click(discard[0]!);

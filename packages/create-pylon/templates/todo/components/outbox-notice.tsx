@@ -76,6 +76,7 @@ export function OutboxNotice({
             <AlertDescription className="[overflow-wrap:anywhere]">
               {title ? <span className="line-clamp-2">“{title}”</span> : null}
               <span className="block">{write.error ?? "No reason was given."}</span>
+              <span className="block">Retry sends it again and replaces later changes to this todo.</span>
             </AlertDescription>
             {/* Below the text, not in AlertAction: AlertAction keeps room
                 for one button, and the title runs under two. */}
