@@ -6,7 +6,12 @@
 //! - A nested call of a draining call still runs on the old child.
 //! - A call still running when the drain bound ends fails with
 //!   RUNNER_EXITED and runs once only. A function call is never retried.
-//! - An SSR render cut off that way runs again once on the new child.
+//! - An SSR render cut off that way runs again once on the new child, also
+//!   when the swap stopped the child while the host answered the render.
+//! - A call's timeout starts after it passes the swap gate.
+//! - A nested call runs on its parent's child, and fails when that child
+//!   has stopped.
+//! - A new child that exits during the drain is not published.
 //!
 //! The crash path (`respawn`) still kills first, so its in-flight calls fail.
 //!
@@ -25,16 +30,31 @@ use pylon_http::{DataError, DataStore};
 /// Answers `call` and `render_route` frames:
 /// - `pid` returns the child's pid.
 /// - `slow` waits `args.ms`, appends a line to `args.log`, returns the pid.
+/// - `ticking` sends a `stream` frame every 50 ms for `args.ms`, then
+///   returns the pid. The frames keep its idle timeout from running out.
+/// - `held` returns the pid once the file `args.release` exists.
 /// - `outer` waits `args.ms`, then calls `pid` through `run_fn` and returns
 ///   `{ outer, nested }` pids.
 /// - A render waits for the `delay` in its URL query, then answers
-///   `pid <pid>`.
+///   `pid <pid>`. With `nested=1` it first calls `pid` through `run_fn`.
+///
+/// A child started while the file `exit-after-ready` is next to the script
+/// exits 80 ms after its handshake.
 const FAKE_RUNTIME: &str = r#"
 const fs = require("fs");
+const path = require("path");
 const readline = require("readline");
 const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const pending = new Map();
 out({ type: "ready", functions: [] });
+if (fs.existsSync(path.join(__dirname, "exit-after-ready"))) {
+  setTimeout(() => process.exit(0), 80);
+}
+const respond = (callId) => {
+  out({ type: "response_start", call_id: callId, status: 200, headers: { "content-type": "text/html" } });
+  out({ type: "render_chunk", call_id: callId, data: Buffer.from("pid " + process.pid).toString("base64") });
+  out({ type: "render_done", call_id: callId });
+};
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);
   if (m.type === "result" && pending.has(m.call_id)) {
@@ -52,6 +72,22 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         fs.appendFileSync(args.log, "ran\n");
         out({ type: "return", call_id: m.call_id, value: process.pid });
       }, args.ms);
+    } else if (m.fn_name === "ticking") {
+      const end = Date.now() + args.ms;
+      const tick = setInterval(() => {
+        if (Date.now() < end) {
+          out({ type: "stream", call_id: m.call_id, data: "tick" });
+          return;
+        }
+        clearInterval(tick);
+        out({ type: "return", call_id: m.call_id, value: process.pid });
+      }, 50);
+    } else if (m.fn_name === "held") {
+      const wait = setInterval(() => {
+        if (!fs.existsSync(args.release)) return;
+        clearInterval(wait);
+        out({ type: "return", call_id: m.call_id, value: process.pid });
+      }, 10);
     } else if (m.fn_name === "outer") {
       setTimeout(() => {
         pending.set(m.call_id, (nested) =>
@@ -61,11 +97,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }, args.ms);
     }
   } else if (m.type === "render_route") {
-    const delay = Number(new URL(m.url, "http://x").searchParams.get("delay") || 0);
+    const query = new URL(m.url, "http://x").searchParams;
+    const delay = Number(query.get("delay") || 0);
     setTimeout(() => {
-      out({ type: "response_start", call_id: m.call_id, status: 200, headers: { "content-type": "text/html" } });
-      out({ type: "render_chunk", call_id: m.call_id, data: Buffer.from("pid " + process.pid).toString("base64") });
-      out({ type: "render_done", call_id: m.call_id });
+      if (query.get("nested") === "1") {
+        pending.set(m.call_id, () => respond(m.call_id));
+        out({ type: "run_fn", call_id: m.call_id, fn_name: "pid", fn_type: "query", args: {} });
+      } else {
+        respond(m.call_id);
+      }
     }, delay);
   }
 });
@@ -173,6 +213,18 @@ fn wait_until_busy(runner: &FnRunner) {
     }
 }
 
+/// Wait until a `replace` on `runner` has closed its swap gate.
+fn wait_until_swapping(runner: &FnRunner) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runner.is_swapping() {
+        assert!(
+            Instant::now() < deadline,
+            "the replace never started draining"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn a_call_in_flight_finishes_on_the_old_child_during_a_replace() {
     if !bun_available() {
@@ -182,32 +234,34 @@ fn a_call_in_flight_finishes_on_the_old_child_during_a_replace() {
     let dir = scratch_dir("drain");
     let runner = start(&dir);
     let old_pid = pid(&runner);
-    let log = dir.join("slow.log");
+    let release = dir.join("release");
 
+    // Returns only when the test creates `release`, so the swap drains
+    // for as long as the test needs.
     let in_flight = {
         let runner = Arc::clone(&runner);
-        let log = log.clone();
-        std::thread::spawn(move || {
-            call(
-                &runner,
-                "slow",
-                serde_json::json!({ "ms": 800, "log": log }),
-            )
-        })
+        let release = release.clone();
+        std::thread::spawn(move || call(&runner, "held", serde_json::json!({ "release": release })))
     };
     wait_until_busy(&runner);
+    let replacing = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || runner.replace(Duration::from_secs(10)))
+    };
+    wait_until_swapping(&runner);
 
     // A call that arrives while the swap drains waits, then runs on the
     // new child.
-    let replacing = {
-        let runner = Arc::clone(&runner);
-        std::thread::spawn(move || runner.replace(Duration::from_secs(5)))
-    };
-    std::thread::sleep(Duration::from_millis(300));
     let arriving = {
         let runner = Arc::clone(&runner);
         std::thread::spawn(move || pid(&runner))
     };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !arriving.is_finished(),
+        "the arriving call did not wait at the swap gate"
+    );
+    std::fs::write(&release, "").unwrap();
 
     let finished = in_flight.join().unwrap();
     assert_eq!(
@@ -219,7 +273,213 @@ fn a_call_in_flight_finishes_on_the_old_child_during_a_replace() {
     let new_pid = pid(&runner);
     assert_ne!(new_pid, old_pid, "the replace started a new child");
     assert_eq!(arriving.join().unwrap(), new_pid);
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n");
+    runner.kill();
+}
+
+/// A call's budget starts once it is registered. Time spent waiting at the
+/// swap gate does not count, so a call that waited longer than its timeout
+/// still runs on the new child.
+#[test]
+fn the_call_timeout_starts_after_the_swap_gate() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("gate-timeout");
+    let runner = start(&dir);
+    runner.set_call_timeout(Duration::from_millis(250));
+    let old_pid = pid(&runner);
+
+    let in_flight = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || call(&runner, "ticking", serde_json::json!({ "ms": 1200 })))
+    };
+    wait_until_busy(&runner);
+    let replacing = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || runner.replace(Duration::from_secs(10)))
+    };
+    wait_until_swapping(&runner);
+    let arrived = Instant::now();
+    let arriving = call(&runner, "pid", serde_json::json!({}));
+    assert!(
+        arrived.elapsed() > Duration::from_millis(250),
+        "the call did not wait at the swap gate for longer than its timeout"
+    );
+    let new_pid = arriving
+        .expect("a call that waited at the swap gate runs with its full budget")
+        .as_u64()
+        .unwrap();
+    assert_ne!(new_pid, old_pid);
+    in_flight
+        .join()
+        .unwrap()
+        .expect("the in-flight call finishes");
+    replacing.join().unwrap().expect("the replace succeeds");
+    assert_eq!(pid(&runner), new_pid, "the new child is still serving");
+    runner.kill();
+}
+
+/// The same for an SSR render.
+#[test]
+fn the_render_timeout_starts_after_the_swap_gate() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("gate-render-timeout");
+    let runner = start(&dir);
+    runner.set_call_timeout(Duration::from_millis(250));
+    let old_pid = pid(&runner);
+
+    let in_flight = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || call(&runner, "ticking", serde_json::json!({ "ms": 1200 })))
+    };
+    wait_until_busy(&runner);
+    let replacing = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || runner.replace(Duration::from_secs(10)))
+    };
+    wait_until_swapping(&runner);
+    let arrived = Instant::now();
+    let body = render(&runner, "/");
+    assert!(arrived.elapsed() > Duration::from_millis(250));
+    let body = body.expect("a render that waited at the swap gate runs with its full budget");
+    assert_ne!(body, format!("pid {old_pid}"));
+    in_flight
+        .join()
+        .unwrap()
+        .expect("the in-flight call finishes");
+    replacing.join().unwrap().expect("the replace succeeds");
+    runner.kill();
+}
+
+/// A new child that exits after its handshake, while the old child drains,
+/// is not published. The old child keeps serving.
+#[test]
+fn a_replacement_child_that_exits_during_the_drain_is_not_published() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("dead-replacement");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+    std::fs::write(dir.join("exit-after-ready"), "").unwrap();
+
+    let rendering = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || render(&runner, "/?delay=750"))
+    };
+    wait_until_busy(&runner);
+    let err = runner
+        .replace(Duration::from_secs(5))
+        .expect_err("the replace reports the dead child");
+    assert!(err.contains("exited"), "{err}");
+    assert_eq!(
+        rendering
+            .join()
+            .unwrap()
+            .expect("the render on the old child finishes"),
+        format!("pid {old_pid}")
+    );
+    assert_eq!(pid(&runner), old_pid, "the old child keeps serving");
+    assert!(runner.is_alive());
+    runner.kill();
+}
+
+/// A nested call binds to its parent's child. When a replace stopped that
+/// child while the nested call waited (for a database connection, say), the
+/// nested call fails. It does not run on the new child for a parent that
+/// the replace stopped.
+#[test]
+fn a_nested_call_does_not_run_on_a_child_published_after_its_parent_started() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("nested-bound");
+    let runner = start(&dir);
+    let nested_result: Arc<std::sync::Mutex<Option<Result<u64, String>>>> = Default::default();
+    {
+        let weak = Arc::downgrade(&runner);
+        let nested_result = Arc::clone(&nested_result);
+        runner.set_nested_call_hook(Box::new(move |name, fn_type, args, auth, _| {
+            // Wait past the drain bound, as a nested mutation waiting for
+            // the write connection would.
+            std::thread::sleep(Duration::from_millis(600));
+            let runner = weak.upgrade().expect("the runner is alive");
+            let result = runner.call_inner(&NullStore, name, fn_type, args, auth, None, None);
+            *nested_result.lock().unwrap() = Some(
+                result
+                    .as_ref()
+                    .map(|(v, _)| v.as_u64().unwrap())
+                    .map_err(|e| e.code.clone()),
+            );
+            result.map(|(v, _)| v).map_err(|e| (e.code, e.message))
+        }));
+    }
+
+    let outer = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || call(&runner, "outer", serde_json::json!({ "ms": 0 })))
+    };
+    wait_until_busy(&runner);
+    std::thread::sleep(Duration::from_millis(50));
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    let outer = outer.join().unwrap();
+    assert!(outer.is_err(), "the outer call was cut off: {outer:?}");
+    assert_eq!(
+        nested_result.lock().unwrap().clone(),
+        Some(Err("RUNNER_EXITED".to_string())),
+        "the nested call ran after its parent's child was stopped"
+    );
+    runner.kill();
+}
+
+/// A replace can stop the child while the host answers a render's nested
+/// query. The render then fails with a write error, not RUNNER_EXITED, and
+/// still runs again on the new child.
+#[test]
+fn a_render_cut_off_during_a_host_reply_renders_again_on_the_new_child() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("render-host-reply");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+    {
+        let weak = Arc::downgrade(&runner);
+        runner.set_nested_call_hook(Box::new(move |name, fn_type, args, auth, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            let runner = weak.upgrade().expect("the runner is alive");
+            runner
+                .call_inner(&NullStore, name, fn_type, args, auth, None, None)
+                .map(|(v, _)| v)
+                .map_err(|e| (e.code, e.message))
+        }));
+    }
+
+    let rendering = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || render(&runner, "/?nested=1"))
+    };
+    wait_until_busy(&runner);
+    std::thread::sleep(Duration::from_millis(50));
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    let new_pid = pid(&runner);
+    assert_ne!(new_pid, old_pid);
+    let body = rendering
+        .join()
+        .unwrap()
+        .expect("the render runs again on the new child");
+    assert_eq!(body, format!("pid {new_pid}"));
     runner.kill();
 }
 

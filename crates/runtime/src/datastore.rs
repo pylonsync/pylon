@@ -5610,6 +5610,11 @@ impl FnOpsImpl {
 
         match def.fn_type {
             FnType::Mutation => {
+                // Take the runner's swap admission before the permit and the
+                // write connection. A mutation that held them while it
+                // waited at the swap gate would block a draining action's
+                // nested `ctx.runMutation` until the drain ends.
+                let _admission = runner.admit();
                 // Bound concurrent mutation transactions before acquiring a
                 // SQLite write lock or Postgres pool slot so a burst of slow
                 // Bun IPC calls cannot starve reads/auth or pile up HTTP threads.
