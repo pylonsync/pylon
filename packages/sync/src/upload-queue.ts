@@ -396,6 +396,14 @@ export class UploadManager {
     // Stored before the call returns: a page closed right after this keeps
     // the file.
     await this.store.put(record);
+    // The first session may have resolved during the save: `stampPendingOwner`
+    // ran before this record was in `records`. Stamp it here.
+    const resolved = record.ownerPending ? this.host.currentOwner() : undefined;
+    if (resolved !== undefined) {
+      record.owner = resolved;
+      delete record.ownerPending;
+      await this.store.put(record);
+    }
     this.records.set(localId, record);
     const done = new Promise<UploadedFile>((resolve, reject) => {
       const list = this.waiters.get(localId) ?? [];

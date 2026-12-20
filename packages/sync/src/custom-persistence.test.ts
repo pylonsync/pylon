@@ -224,18 +224,49 @@ test("another user's queued writes stay stored but hidden on a page rendered for
   }
 });
 
-test("a new write on such a page waits for the session instead of taking the stored replica's owner", async () => {
-  const mem = await storedWriteOfUser1();
-  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+/** Run an offline engine on a page rendered for `pageUser`. */
+async function offlineRunOnPage(mem: MemoryPersistenceWithQueue, pageUser: string, write?: string) {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = pageUser;
   try {
     globalThis.fetch = offlineFetch();
+    const run = makeEngine(mem, { pageSession: true });
+    await run.start();
+    if (write) await run.insert("Workout", { title: write });
+    return run;
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+}
+
+test("a new write on such a page belongs to the page's user, also in a later run for another user", async () => {
+  const mem = await storedWriteOfUser1();
+  const second = await offlineRunOnPage(mem, "user-2", "User 2 offline");
+  expect(titles(second)).toEqual(["User 2 offline"]);
+  const added = mem.queued.find((m) => m.change.data?.title === "User 2 offline");
+  expect(added?.owner).toBe("user-2");
+  expect(added?.ownerPending).toBeUndefined();
+  await second.stop();
+
+  // Before user 2's session ever resolved, user 3 opens the app.
+  engine = await offlineRunOnPage(mem, "user-3");
+  expect(titles(engine)).toEqual([]);
+  expect(engine.outbox().pending).toEqual([]);
+  expect(mem.queued.map((m) => m.owner)).toEqual(["user-1", "user-2"]);
+});
+
+test("when the session confirms the page's user, that user's queued writes stay on screen after the replica reset", async () => {
+  const mem = await storedWriteOfUser1();
+  await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = sessionOnlyFetch("user-2");
     engine = makeEngine(mem, { pageSession: true });
     await engine.start();
-    await engine.insert("Workout", { title: "User 2 offline" });
+    for (let i = 0; i < 50 && !engine.sessionResolved(); i++) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(engine.sessionResolved()).toBe(true);
+    // user 1's stored row and write are gone; user 2's write still shows.
     expect(titles(engine)).toEqual(["User 2 offline"]);
-    const added = mem.queued.find((m) => m.change.data?.title === "User 2 offline");
-    expect(added?.owner).toBeUndefined();
-    expect(added?.ownerPending).toBe(true);
   } finally {
     delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
   }

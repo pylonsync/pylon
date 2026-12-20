@@ -203,6 +203,27 @@ describe("mutation owner", () => {
     persistence.connection?.close();
   });
 
+  test("a leader whose session is known pushes a follower's write made before that tab knew the user", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "uB" });
+    await env.start();
+    (env.engine as unknown as { broadcastToTabs: (p: unknown) => void }).broadcastToTabs = () => {};
+    const forwarded: PendingMutation = {
+      id: "op-p",
+      change: { entity: "Note", row_id: "n-p", kind: "insert", data: { id: "n-p" }, op_id: "op-p" },
+      status: "pending",
+      ownerPending: true,
+    };
+    (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    })
+      .multiTabHooks()
+      .onMutationsForwarded([forwarded]);
+    await env.flush(20);
+    expect(env.server.receivedPushKeys).toContain("Note/n-p");
+    expect(env.engine.pendingCount()).toBe(0);
+  });
+
   test("an update from a follower tab keeps its session owner when forwarded", async () => {
     const engine = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
     const internals = engine as unknown as {

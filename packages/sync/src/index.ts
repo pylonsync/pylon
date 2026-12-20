@@ -682,9 +682,8 @@ export class SyncEngine {
   /**
    * The user a server-rendered page names, when the stored replica belongs
    * to another user (see `startInner`). Set until the session resolves.
-   * While it is set, a new write has no owner yet (it waits for the
-   * session, `ownerPending`), and the stored writes of another user are
-   * kept in the queue but not shown.
+   * While it is set, a new write or upload belongs to this user, and the
+   * stored writes of another user are kept in the queue but not shown.
    */
   private pageOwner: string | undefined = undefined;
 
@@ -1035,7 +1034,7 @@ export class SyncEngine {
   outbox(): Outbox {
     const version = this.mutations.version();
     const uploadVersion = this.uploads.version();
-    const owner = this.outboxViewer();
+    const owner = this.currentOwner();
     if (
       this.outboxCache &&
       this.outboxCache.version === version &&
@@ -1942,7 +1941,16 @@ export class SyncEngine {
       onMutationsForwarded: (ops: PendingMutation[]) => {
         const settled = this.answerSettledForwards(ops);
         ops = ops.filter((op) => !settled.has(op.id));
+        // A follower made these before it knew who is signed in. The tabs
+        // share the token, so once this tab's session is known, the writes
+        // belong to its user, as this tab's own writes do at the first
+        // session (`stampPendingOwner`).
+        const known =
+          this.session.hasObserved() && !this.identityPending
+            ? { owner: this.session.resolved().userId }
+            : null;
         for (const op of ops) {
+          const adopted = op.ownerPending === true && known !== null ? known : null;
           // Track that this op originated on a follower tab so the leader
           // delegates `onConflict` firing to the originating tab instead of
           // firing `onConflict` on both tabs (which would double-retry).
@@ -1951,8 +1959,8 @@ export class SyncEngine {
           this.mutations.add(
             op.change,
             op.prevRow,
-            op.owner,
-            op.ownerPending,
+            adopted ? adopted.owner : op.owner,
+            adopted ? false : op.ownerPending,
             op.createdAt,
             op.autoBaseSeq,
             op.queuedAt,
@@ -3380,6 +3388,12 @@ export class SyncEngine {
     // of a signed-out user and discards the ones of another user.
     await this.resetReplica({ wipeMutations: false });
     this.persistReplicaIdentity();
+    // The reset cleared the writes on screen. The new user's queued writes
+    // show again over the rows the next pull brings.
+    this.store.applyPendingWrites(
+      this.mutations.pending().filter((m) => writeShownTo(m, now)),
+      (m) => this.writeSource(m),
+    );
   }
 
   /**
@@ -5126,21 +5140,15 @@ export class SyncEngine {
   }
 
   /** The user a write made now belongs to: the resolved session, or,
-   *  before `/api/auth/me` answered this run, the identity the replica
-   *  was tagged with on disk. `undefined` = unknown. */
+   *  before `/api/auth/me` answered this run, the user the page was
+   *  rendered for when it names another user than the replica's, else
+   *  the identity the replica was tagged with on disk. `undefined` =
+   *  unknown. The owner is stored with the write, so a later run, or the
+   *  leader tab, pushes it only as that user. */
   private currentOwner(): string | null | undefined {
     if (this.session.hasObserved()) return this.session.resolved().userId;
-    // The page names another user than the replica's: the owner is not
-    // known until the session resolves.
-    if (this.pageOwner !== undefined) return undefined;
+    if (this.pageOwner !== undefined) return this.pageOwner;
     return this._replicaIdentity;
-  }
-
-  /** The user whose queued writes the outbox shows: the owner of new
-   *  writes, or, while that waits for the session, the page's user. */
-  private outboxViewer(): string | null | undefined {
-    if (!this.session.hasObserved() && this.pageOwner !== undefined) return this.pageOwner;
-    return this.currentOwner();
   }
 
   /**

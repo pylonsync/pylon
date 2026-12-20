@@ -246,3 +246,47 @@ describe("queued uploads survive a reload", () => {
     }
   });
 });
+
+// The first session can resolve while a new upload is being saved:
+// `stampPendingOwner` runs before the upload is in the queue's records.
+describe("an upload saved while the first session resolves", () => {
+  test("gets the session's user once its save finishes", async () => {
+    const { MemoryUploadStore, UploadManager } = await import("./upload-queue");
+    let owner: string | null | undefined = undefined;
+    const manager = new UploadManager({
+      transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
+      currentOwner: () => owner,
+      ownerForNewUpload: () => owner,
+      isLeader: () => false,
+      isRunning: () => true,
+      update: () => {},
+      changed: () => {},
+      broadcast: () => {},
+      later: () => {},
+    });
+    const store = new MemoryUploadStore();
+    let release: () => void = () => {};
+    let slow = true;
+    const put = store.put.bind(store);
+    store.put = async (record) => {
+      if (slow) {
+        slow = false;
+        await new Promise<void>((r) => (release = r));
+      }
+      return put(record);
+    };
+    await manager.attachStore(store);
+    const queued = manager.enqueue(photo(), { attach: target });
+    await new Promise((r) => setTimeout(r, 0));
+    // The session resolves during the save.
+    owner = "rep1";
+    await manager.stampPendingOwner("rep1");
+    release();
+    const { localId } = await queued;
+    expect(manager.get(localId)).toMatchObject({ owner: "rep1" });
+    expect(manager.get(localId)?.ownerPending).toBeUndefined();
+    const [saved] = await store.list();
+    expect(saved).toMatchObject({ owner: "rep1" });
+    expect(saved?.ownerPending).toBeUndefined();
+  });
+});
