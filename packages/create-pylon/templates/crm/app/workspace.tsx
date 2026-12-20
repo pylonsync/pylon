@@ -128,9 +128,11 @@ export function Workspace({
   // Until a sync confirms its rows, the views show their loading state. The
   // seed syncs in more than one batch: waiting for that sync keeps a
   // half-synced board (empty stage columns) off the screen, also in a tab
-  // that opens while another tab's seed syncs.
+  // that opens while another tab's seed syncs. A page that mounts again on a
+  // route change does not wait again.
   const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
   const { seeding } = useDemoSeed({
+    scope: userId ?? "",
     loading: replicaLoading,
     empty: companyList.length === 0 && contactList.length === 0 && dealList.length === 0,
     seed: () => callFn<{ seeded: boolean }>("seedWorkspace", {}),

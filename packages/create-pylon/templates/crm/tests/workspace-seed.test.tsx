@@ -5,6 +5,7 @@ import * as realReact from "@pylonsync/react";
 import * as realClient from "@pylonsync/client";
 import type { WorkspaceData } from "../app/workspace";
 import { SEED_COMPANIES, SEED_CONTACTS, SEED_DEALS } from "../lib/seed";
+import { forgetSeedConfirmation } from "../lib/use-demo-seed";
 
 afterEach(cleanup);
 
@@ -16,6 +17,7 @@ const answers: ((seeded: boolean | Error) => void)[] = [];
 const syncs: ((ok: boolean) => void)[] = [];
 const rows: Record<string, unknown[]> = {};
 let replicaLoading = true;
+let signedIn = "u1";
 let rowsChanged = () => {};
 mock.module("@pylonsync/react", () => ({
   ...realReact,
@@ -39,7 +41,7 @@ mock.module("@pylonsync/react", () => ({
 }));
 mock.module("@pylonsync/client", () => ({
   ...realClient,
-  useAuth: () => ({ userId: "u1", signOut: async () => {} }),
+  useAuth: () => ({ userId: signedIn, signOut: async () => {} }),
 }));
 const { Workspace } = await import("../app/workspace");
 
@@ -87,7 +89,9 @@ function reset() {
   syncs.length = 0;
   seen = [];
   replicaLoading = true;
+  signedIn = "u1";
   for (const key of Object.keys(rows)) delete rows[key];
+  forgetSeedConfirmation();
 }
 
 /** Rows for the whole seed, as the replica holds them once it has synced. */
@@ -277,4 +281,33 @@ test("a workspace with deals and no companies shows its deals and does not call 
   expect(calls).toEqual(["syncNow"]);
   expect(seen.at(-1)!.loading).toBe(false);
   expect(seen.at(-1)!.deals.length).toBe(1);
+});
+
+// Each CRM page mounts its own Workspace: a route change mounts it again.
+test("a workspace that mounts again after a confirmed sync shows its rows at once", async () => {
+  reset();
+  rows.Deal = [{ id: "d1", title: "Fleet rollout", stage: "lead" }];
+  replicaLoading = false;
+  renderWorkspace();
+  expect(calls).toEqual(["syncNow"]);
+  await endSync();
+  expect(seen.at(-1)!.loading).toBe(false);
+
+  cleanup();
+  seen = [];
+  renderWorkspace();
+  expect(calls).toEqual(["syncNow"]);
+  expect(seen.filter((data) => data.loading)).toEqual([]);
+  expect(seen.at(-1)!.deals.length).toBe(1);
+
+  // Another user signs in: the rows are in a new replica, so they are
+  // confirmed again.
+  cleanup();
+  seen = [];
+  signedIn = "u2";
+  renderWorkspace();
+  expect(calls).toEqual(["syncNow", "syncNow"]);
+  expect(seen.at(-1)!.loading).toBe(true);
+  await endSync();
+  expect(seen.at(-1)!.loading).toBe(false);
 });

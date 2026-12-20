@@ -1,14 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { useDemoSeed } from "../lib/use-demo-seed";
+import { forgetSeedConfirmation, useDemoSeed } from "../lib/use-demo-seed";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  forgetSeedConfirmation();
+});
 
 const wait = (ms: number) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
 
 test("the page stops loading when no sync succeeds before the deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
+      scope: "u1",
       loading: false,
       empty: true,
       seed: async () => ({ seeded: true }),
@@ -25,6 +29,7 @@ test("the page stops loading when no sync succeeds before the deadline", async (
 test("the page stops loading when the seed call does not answer before the deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
+      scope: "u1",
       loading: false,
       empty: true,
       seed: () => new Promise(() => {}),
@@ -41,6 +46,7 @@ test("the page stops loading when the seed call does not answer before the deadl
 test("the page stops loading when the sync does not finish before the deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
+      scope: "u1",
       loading: false,
       empty: true,
       seed: async () => ({ seeded: true }),
@@ -58,6 +64,7 @@ test("an answer that comes after the deadline does not bring the loading state b
   let answer: (value: { seeded: boolean }) => void = () => {};
   const { result } = renderHook(() =>
     useDemoSeed({
+      scope: "u1",
       loading: false,
       empty: true,
       seed: () => new Promise((resolve) => (answer = resolve)),
@@ -74,6 +81,7 @@ test("an answer that comes after the deadline does not bring the loading state b
 test("a first load with rows shows them when the sync does not end before the confirm deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
+      scope: "u1",
       loading: false,
       empty: false,
       seed: async () => ({ seeded: true }),

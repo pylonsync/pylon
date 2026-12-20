@@ -14,8 +14,12 @@ import { useEffect, useRef, useState } from "react";
  * another tab or device started: the seed's rows sync in more than one
  * batch. Then `seeding` stays true until one sync ends, for at most
  * `confirmMs`. A failed sync (offline) ends it at once, and the views show
- * what the replica holds.
+ * what the replica holds. The confirmation holds for the page's lifetime:
+ * a view that mounts again for the same `scope` (a route change) shows the
+ * rows at once. Another `scope` (another signed-in user, whose replica is
+ * new) confirms again.
  *
+ * - `scope`: the replica the rows are in, as the signed-in user's id.
  * - `loading`: the replica has not finished its first load.
  * - `empty`: the replica holds no records, so the workspace needs a seed.
  * - `seed`: the call that fills the workspace. It resolves `seeded: false`
@@ -37,7 +41,16 @@ export const SEED_CONFIRM_MS = 3_000;
 
 type Phase = "unstarted" | "confirming" | "calling" | "catching-up" | "done";
 
+/** The `scope` whose rows a sync confirmed on this page, or null. */
+let confirmedScope: string | null = null;
+
+/** Forget the confirmation, as a new page load does (tests). */
+export function forgetSeedConfirmation(): void {
+  confirmedScope = null;
+}
+
 export function useDemoSeed({
+  scope,
   loading,
   empty,
   seed,
@@ -46,6 +59,7 @@ export function useDemoSeed({
   retryMs = SEED_RETRY_MS,
   confirmMs = SEED_CONFIRM_MS,
 }: {
+  scope: string;
   loading: boolean;
   empty: boolean;
   seed: () => Promise<{ seeded: boolean }>;
@@ -68,11 +82,13 @@ export function useDemoSeed({
   const catchUpRef = useRef(catchUp);
   catchUpRef.current = catchUp;
 
+  const confirmed = confirmedScope === scope && !empty;
+
   useEffect(() => {
     if (loading || called.current) return;
     called.current = true;
     if (!empty) {
-      setPhase("confirming");
+      setPhase(confirmedScope === scope ? "done" : "confirming");
       return;
     }
     setPhase("calling");
@@ -85,7 +101,7 @@ export function useDemoSeed({
       // has an empty state that offers to create the first record.
       () => setPhase((p) => (p === "calling" ? "done" : p)),
     );
-  }, [loading, empty]);
+  }, [loading, empty, scope]);
 
   useEffect(() => {
     if (phase !== "catching-up") return;
@@ -96,20 +112,24 @@ export function useDemoSeed({
     };
     catchUpRef.current().then((ok) => {
       if (!current) return;
-      if (ok) setPhase((p) => (p === "catching-up" ? "done" : p));
-      else retry();
+      if (ok) {
+        confirmedScope = scope;
+        setPhase((p) => (p === "catching-up" ? "done" : p));
+      } else retry();
     }, retry);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [phase, attempt, retryMs]);
+  }, [phase, attempt, retryMs, scope]);
 
   useEffect(() => {
     if (phase !== "confirming") return;
     let current = true;
     const finish = () => {
-      if (current) setPhase((p) => (p === "confirming" ? "done" : p));
+      if (!current) return;
+      confirmedScope = scope;
+      setPhase((p) => (p === "confirming" ? "done" : p));
     };
     catchUpRef.current().then(finish, finish);
     const timer = setTimeout(finish, confirmMs);
@@ -117,7 +137,7 @@ export function useDemoSeed({
       current = false;
       clearTimeout(timer);
     };
-  }, [phase, confirmMs]);
+  }, [phase, confirmMs, scope]);
 
   // A call that does not answer, or rows that do not sync (the connection
   // dropped), must not keep the page loading.
@@ -131,6 +151,7 @@ export function useDemoSeed({
   // The render where the replica first loads comes before the effect, so
   // `phase` is still "unstarted" there. Counting it as seeding keeps that
   // render from painting an empty or part-synced board.
-  const seeding = waiting || phase === "confirming" || (phase === "unstarted" && !loading);
+  const seeding =
+    waiting || phase === "confirming" || (phase === "unstarted" && !loading && !confirmed);
   return { seeding };
 }
