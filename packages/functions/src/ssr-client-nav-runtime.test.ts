@@ -12,7 +12,9 @@
 //     of a full page load of the old build per click, and an offline page
 //     keeps its screen;
 //   - a build manifest of another build (an older service worker's cached
-//     copy) is not used.
+//     copy) is not used;
+//   - a fetched page rendered for another signed-in user is a full page
+//     load, so the sync engine starts again for that user.
 
 import { beforeAll, describe, expect, test } from "bun:test";
 import path from "node:path";
@@ -35,17 +37,19 @@ async function runFixture(mode?: string): Promise<Record<string, any>> {
 }
 
 beforeAll(async () => {
-  const [main, stale, restore, review] = await Promise.all([
+  const [main, stale, restore, review, userChange] = await Promise.all([
     runFixture(),
     runFixture("stale-manifest"),
     runFixture("scroll-restore"),
     runFixture("scroll-review"),
+    runFixture("user-change"),
   ]);
   report = {
     ...main,
     staleManifest: stale.staleManifest,
     scrollRestore: restore.scrollRestore,
     scrollReview: review.scrollReview,
+    userChange: userChange.userChange,
   };
 }, 60_000);
 
@@ -58,7 +62,24 @@ describe("instant client navigation", () => {
     expect(report.hydrated.serverUserId).toBe("u1");
     // A client-only navigation has no new session.
     expect(report.fast.serverUserId).toBe("u1");
-    expect(report.slow.serverUserId).toBe("u2");
+    // The same user, with another tenant: the page renders.
+    expect(report.slow.serverUserId).toBe("u1");
+    expect(report.slow.fullLoads).toEqual([]);
+  });
+
+  test("a fetched page rendered for another signed-in user is a full page load", () => {
+    const { otherUser, signedOut, signedIn } = report.userChange;
+    expect(otherUser.fullLoads).toEqual(["/slow"]);
+    expect(otherUser.heading).toBe("home /");
+    // The engine is not told about the other user before the load.
+    expect(otherUser.serverUserId).toBe("u1");
+    // Signed out: the page renders and the user id clears.
+    expect(signedOut.fullLoads).toEqual([]);
+    expect(signedOut.heading).toBe("slow /slow");
+    expect(signedOut.serverUserId).toBeNull();
+    // Signed in from a signed-out page.
+    expect(signedIn.fullLoads).toEqual(["/slow"]);
+    expect(signedIn.serverUserId).toBeNull();
   });
 
   test('a click on a route with navigation = "client" makes no page fetch', () => {

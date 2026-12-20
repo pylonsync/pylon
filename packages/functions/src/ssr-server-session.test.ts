@@ -69,6 +69,14 @@ test("an engine that does not use the page's session renders the loading state",
   expect(alice.html).not.toContain("GATE:app");
 });
 
+test("a bucketed gate over such an engine does not read the session and stays bucketable", async () => {
+  const dir = makeApp(gatePage('export const cache = "auth-bucketed";\nexport const revalidate = 300;', false));
+  const alice = await render(dir, "alice");
+  expect(alice.html).toContain("GATE:loading");
+  expect(alice.headers["x-pylon-bucket"]).toBe("300");
+  expect(JSON.stringify(alice.data)).not.toContain("alice");
+});
+
 test("an anonymous render keeps the loading state and stays cacheable", async () => {
   const dir = makeApp(gatePage("export const revalidate = 300;"));
   const anon = await render(dir, null);

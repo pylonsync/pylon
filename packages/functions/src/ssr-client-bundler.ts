@@ -1254,6 +1254,17 @@ async function navigateNow(href, opts) {
     fullLoad();
     return;
   }
+  // The page was rendered for a signed-in user other than the one of the
+  // page on screen. The running sync engine can hold rows stored for the
+  // user before, so a full load starts it again for the new user.
+  if ("serverSession" in data) {
+    const nextUser = (data.serverSession && data.serverSession.userId) || null;
+    const shownUser = serverSession ? serverSession.userId : null;
+    if (nextUser !== null && nextUser !== shownUser) {
+      fullLoad();
+      return;
+    }
+  }
   // The server runs another build: this page's route files cannot render
   // its pages.
   const otherBuild =
@@ -1283,6 +1294,7 @@ async function navigateNow(href, opts) {
   syncHeadMeta(doc);
   setNavParams(data);
   // A bucketed page's data leaves the session out: keep the one we have.
+  // The same user's session can change (roles, tenant); a null one clears it.
   if ("serverSession" in data) setServerSession(data.serverSession || null);
   // Keep currentSeed set for the rest of this nav: useRouteData renders the seed
   // as CONTENT (not a Suspense fallback) and upgrades it to real data in place,

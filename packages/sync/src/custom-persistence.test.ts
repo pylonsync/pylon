@@ -177,6 +177,86 @@ test("rows stored for the page's user hydrate as before", async () => {
   }
 });
 
+/** A stored replica and queue of user-1, with one offline insert of user-1. */
+async function storedWriteOfUser1(): Promise<MemoryPersistenceWithQueue> {
+  const mem = new MemoryPersistenceWithQueue();
+  mem.identity = "user-1";
+  mem.cursor = { last_seq: 42 };
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached", ownerId: "user-1" }]]));
+  globalThis.fetch = offlineFetch();
+  const first = makeEngine(mem);
+  await first.start();
+  await first.insert("Workout", { title: "User 1 offline" });
+  await first.stop();
+  expect(mem.queued.map((m) => m.owner)).toEqual(["user-1"]);
+  return mem;
+}
+
+/** A server that answers `/api/auth/me` for `userId` and nothing else. */
+function sessionOnlyFetch(userId: string): typeof fetch {
+  return (async (input: RequestInfo | URL) => {
+    if (String(input).includes("/api/auth/me")) {
+      return new Response(
+        JSON.stringify({ user_id: userId, tenant_id: null, is_admin: false, roles: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new TypeError("network down");
+  }) as typeof fetch;
+}
+
+const titles = (e: SyncEngine) => e.store.list("Workout").map((r) => r.title);
+
+test("another user's queued writes stay stored but hidden on a page rendered for a signed-in user", async () => {
+  const mem = await storedWriteOfUser1();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    expect(titles(engine)).toEqual([]);
+    expect(engine.outbox().pending).toEqual([]);
+    // The write stays queued until the session says whose it is.
+    expect(engine.pendingCount()).toBe(1);
+    expect(mem.queued.map((m) => m.owner)).toEqual(["user-1"]);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("a new write on such a page waits for the session instead of taking the stored replica's owner", async () => {
+  const mem = await storedWriteOfUser1();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    await engine.insert("Workout", { title: "User 2 offline" });
+    expect(titles(engine)).toEqual(["User 2 offline"]);
+    const added = mem.queued.find((m) => m.change.data?.title === "User 2 offline");
+    expect(added?.owner).toBeUndefined();
+    expect(added?.ownerPending).toBe(true);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("when the session names the stored replica's user, that user's queued writes show again", async () => {
+  const mem = await storedWriteOfUser1();
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = sessionOnlyFetch("user-1");
+    engine = makeEngine(mem, { pageSession: true });
+    await engine.start();
+    for (let i = 0; i < 50 && !engine.sessionResolved(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(engine.sessionResolved()).toBe(true);
+    expect(titles(engine)).toContain("User 1 offline");
+    expect(engine.outbox().pending.length).toBe(1);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
 // An engine for another server (its own baseUrl) or with its own token
 // has its own user. The page's user says nothing about its rows.
 test("an engine that does not use the page's session ignores the page's user", async () => {

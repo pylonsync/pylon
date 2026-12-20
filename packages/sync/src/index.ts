@@ -477,6 +477,16 @@ function serverUserIdHint(): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+/** Whether `viewer` sees a queued write: a write of unknown owner, one whose
+ *  owner waits for the session, or one push would send as `viewer` (the
+ *  outbox's rule). */
+function writeShownTo(
+  m: { owner?: string | null; ownerPending?: boolean },
+  viewer: string | null,
+): boolean {
+  return m.owner === undefined || m.ownerPending === true || ownerVerdict(m.owner, viewer) === "send";
+}
+
 export class SyncEngine {
   private config: SyncEngineConfig;
   private cursor: SyncCursor = { last_seq: 0 };
@@ -665,6 +675,15 @@ export class SyncEngine {
    * see, because a fresh engine has no prior token to compare against.
    */
   private _replicaIdentity: string | null | undefined = undefined;
+
+  /**
+   * The user a server-rendered page names, when the stored replica belongs
+   * to another user (see `startInner`). Set until the session resolves.
+   * While it is set, a new write has no owner yet (it waits for the
+   * session, `ownerPending`), and the stored writes of another user are
+   * kept in the queue but not shown.
+   */
+  private pageOwner: string | undefined = undefined;
 
   /**
    * Sticky flag: a persisted row/cursor write degraded (IDB quota /
@@ -1013,7 +1032,7 @@ export class SyncEngine {
   outbox(): Outbox {
     const version = this.mutations.version();
     const uploadVersion = this.uploads.version();
-    const owner = this.currentOwner();
+    const owner = this.outboxViewer();
     if (
       this.outboxCache &&
       this.outboxCache.version === version &&
@@ -1293,7 +1312,9 @@ export class SyncEngine {
   /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`),
    *  each from where it comes from (`writeSource`). */
   private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
-    this.store.applyPendingWrites(pending, (m) => this.writeSource(m));
+    const viewer = this.session.hasObserved() ? undefined : this.pageOwner;
+    const shown = viewer === undefined ? pending : pending.filter((m) => writeShownTo(m, viewer));
+    this.store.applyPendingWrites(shown, (m) => this.writeSource(m));
   }
 
   /** Where a queued write comes from, after a read or mirror of the
@@ -1511,6 +1532,7 @@ export class SyncEngine {
           serverUserId !== undefined &&
           this._replicaIdentity !== undefined &&
           this._replicaIdentity !== serverUserId;
+        if (foreign) this.pageOwner = serverUserId;
         let hydrated = false;
         for (const [entity, rows] of foreign ? [] : Object.entries(cached)) {
           for (const row of rows) {
@@ -4869,6 +4891,16 @@ export class SyncEngine {
         this.flipRebuildEpoch = null;
         const firstResolution = !this.session.hasObserved();
         this.session.commitObservation(next);
+        // The page named another user than the stored replica's, so the
+        // stored writes were shown for the page's user. Show the ones of
+        // the user the session names.
+        if (this.pageOwner !== undefined) {
+          this.pageOwner = undefined;
+          this.store.applyPendingWrites(
+            this.mutations.pending().filter((m) => writeShownTo(m, next.userId)),
+            (m) => this.writeSource(m),
+          );
+        }
         // The reset above tagged the replica with the outgoing user (the
         // session was not committed yet). Re-tag it with the new owner.
         if (userFlipped && this.isMultiTabLeader) this.persistReplicaIdentity();
@@ -4998,7 +5030,17 @@ export class SyncEngine {
    *  was tagged with on disk. `undefined` = unknown. */
   private currentOwner(): string | null | undefined {
     if (this.session.hasObserved()) return this.session.resolved().userId;
+    // The page names another user than the replica's: the owner is not
+    // known until the session resolves.
+    if (this.pageOwner !== undefined) return undefined;
     return this._replicaIdentity;
+  }
+
+  /** The user whose queued writes the outbox shows: the owner of new
+   *  writes, or, while that waits for the session, the page's user. */
+  private outboxViewer(): string | null | undefined {
+    if (!this.session.hasObserved() && this.pageOwner !== undefined) return this.pageOwner;
+    return this.currentOwner();
   }
 
   /**

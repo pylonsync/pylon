@@ -73,9 +73,12 @@ function serverSessionContext(): React.Context<ServerSessionValue | null> {
 }
 
 /** The signed-in session the server rendered this page for, as a
- *  `ResolvedSession`, or null outside a signed-in server-rendered page. */
-function useServerSession(): ResolvedSession | null {
-  const value = useContext(serverSessionContext())?.session ?? null;
+ *  `ResolvedSession`, or null outside a signed-in server-rendered page.
+ *  With `enabled` false it is null and the context's `session` is not
+ *  read: on the server, a read counts as reading the request's user. */
+function useServerSession(enabled: boolean): ResolvedSession | null {
+  const context = useContext(serverSessionContext());
+  const value = enabled ? (context?.session ?? null) : null;
   const userId = value?.userId ?? null;
   const tenantId = value?.tenantId ?? null;
   const isAdmin = value?.isAdmin === true;
@@ -97,13 +100,12 @@ function useServerSession(): ResolvedSession | null {
  * `notifySessionChanged()` step after every auth mutation.
  */
 export function useSession(sync: SyncEngine): UseSessionReturn {
-  const pageSession = useServerSession();
   // Until the engine has its own answer, a signed-in page uses the session
   // the server read from the request. Both the server render and the
   // hydration see it, so they agree, and a signed-in reload paints signed in.
   // Only an engine that uses the page's session gets it: an engine with its
   // own baseUrl or token has its own user (`SyncEngineConfig.pageSession`).
-  const serverSession = sync.usesPageSession() ? pageSession : null;
+  const serverSession = useServerSession(sync.usesPageSession());
   const session = useSyncExternalStore(
     (cb) => sync.store.subscribe(cb),
     () => (sync.sessionResolved() ? sync.resolvedSession() : serverSession ?? sync.resolvedSession()),

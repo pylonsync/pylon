@@ -117,12 +117,12 @@ let win: any;
 let rt: any;
 let dir = "";
 
-/** The server session each page's data carries. The user changes between
- *  the first page and /slow (another account signed in, in another tab);
- *  /reports leaves the field out, as a bucketed page does. */
+/** The server session each page's data carries. The same user has another
+ *  tenant on /slow (selected in another tab); /reports leaves the field
+ *  out, as a bucketed page does. The `user-change` mode changes /slow's. */
 const SERVER_SESSIONS: Record<string, unknown> = {
   "/": { userId: "u1", tenantId: null, isAdmin: false, roles: [] },
-  "/slow": { userId: "u2", tenantId: null, isAdmin: false, roles: [] },
+  "/slow": { userId: "u1", tenantId: "t1", isAdmin: false, roles: [] },
 };
 
 function pylonData(component: string, pathname: string, build = serverBuild): string {
@@ -292,6 +292,8 @@ async function setUp() {
 
 interface Observation {
   heading: string | null;
+  /** Full page loads the runtime started since the last observation. */
+  fullLoads: string[];
   pathname: string;
   pageFetches: string[];
   historyLength: number;
@@ -310,6 +312,7 @@ function observe(): Observation {
     scrolls: [...scrolls],
     title: win.document.title,
     serverUserId: (globalThis as any)[Symbol.for("@pylonsync/sync.serverUserId")] ?? null,
+    fullLoads: fullLoads.splice(0),
   };
   fetches.length = 0;
   scrolls.length = 0;
@@ -679,6 +682,33 @@ async function scrollReview(): Promise<Record<string, any>> {
   return out;
 }
 
+/** A fetched page rendered for another signed-in user: another account
+ *  signed in, in another tab. */
+async function userChange() {
+  await setUp();
+  const out: Record<string, Observation> = {};
+  observe();
+  // u1 -> u2.
+  SERVER_SESSIONS["/slow"] = { userId: "u2", tenantId: null, isAdmin: false, roles: [] };
+  click("toslow");
+  await settle();
+  out.otherUser = observe();
+  // u1 -> signed out: the page renders, and the session clears.
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  out.signedOut = observe();
+  // Signed out -> u2.
+  click("tofast");
+  await settle();
+  observe();
+  SERVER_SESSIONS["/slow"] = { userId: "u2", tenantId: null, isAdmin: false, roles: [] };
+  click("toslow");
+  await settle();
+  out.signedIn = observe();
+  return out;
+}
+
 async function scrollRestore() {
   await setUp();
   await settle();
@@ -689,6 +719,7 @@ try {
   if (MODE === "scroll-restore") report.scrollRestore = await scrollRestore();
   else if (MODE === "scroll-review") report.scrollReview = await scrollReview();
   else if (MODE === "stale-manifest") report.staleManifest = await staleManifest();
+  else if (MODE === "user-change") report.userChange = await userChange();
   else await defaultFlow();
 } finally {
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
