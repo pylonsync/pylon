@@ -14,7 +14,7 @@ import { APP_NAME } from "@/lib/app";
 import { useNow, useOnline } from "@/lib/browser";
 import type { NoteRow, NoteText } from "@/lib/notes";
 import { useOpenWhenLoaded } from "@/lib/open-when-loaded";
-import { queuedBy, replacedFailures } from "@/lib/outbox";
+import { queuedBy } from "@/lib/outbox";
 import { isEditable, shortcutFor } from "@/lib/shortcuts";
 import { reportFailure } from "@/lib/report-failure";
 import { useTheme } from "@/lib/theme";
@@ -127,9 +127,6 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
       else continue;
       watched.current.delete(opId);
     }
-    // A later write replaces these failures, so their Retry cannot put older
-    // text back. When the later write is refused too, only it stays.
-    for (const opId of replacedFailures(box.failed)) db.sync.dismissWrite(opId);
   }, []);
   useEffect(settleOutbox, [outbox, settleOutbox]);
 
@@ -328,7 +325,7 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
               notes={notes}
               // A retry the server refuses again goes back to the failed list.
               onRetry={(id) => void outbox.retry(id).catch(() => {})}
-              onDismiss={outbox.dismiss}
+              onDiscard={outbox.dismiss}
             />
             <ThemeToggle theme={theme} onThemeChange={setTheme} />
           </>

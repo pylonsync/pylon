@@ -13,7 +13,9 @@ import { describeWrite, pendingNotice, SLOW_MS, type OutboxWrite, type Todo } fr
  * queue gets a notice when the app is offline, or when a write waits longer
  * than SLOW_MS, counted from when its id first shows in `pending` (a Retry
  * is a new id). A write that the server refuses moves to `failed`. Each
- * failed write shows what it tried to do, the todo, and Retry and Dismiss.
+ * failed write shows what it tried to do, the todo, and Retry and Discard.
+ * It stays until the user picks one. Retry sends the write again, so it
+ * replaces later changes to the same field.
  */
 export function OutboxNotice({
   pending,
@@ -21,14 +23,14 @@ export function OutboxNotice({
   todos,
   offline,
   onRetry,
-  onDismiss,
+  onDiscard,
 }: {
   pending: OutboxWrite[];
   failed: OutboxWrite[];
   todos: Todo[];
   offline: boolean;
   onRetry: (id: string) => void;
-  onDismiss: (id: string) => void;
+  onDiscard: (id: string) => void;
 }) {
   const queuedAt = useQueuedAt(pending);
   const [, setTick] = useState(0);
@@ -81,8 +83,8 @@ export function OutboxNotice({
               <Button size="xs" variant="outline" onClick={() => onRetry(write.id)}>
                 Retry
               </Button>
-              <Button size="xs" variant="ghost" onClick={() => onDismiss(write.id)}>
-                Dismiss
+              <Button size="xs" variant="ghost" onClick={() => onDiscard(write.id)}>
+                Discard
               </Button>
             </div>
           </Alert>

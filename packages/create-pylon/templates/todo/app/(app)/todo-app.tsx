@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { db, useOutbox, useSyncStatus } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
 import { OutboxNotice } from "@/components/outbox-notice";
-import { isOffline, isQueued, replacedFailures, sortTodos, type Todo } from "@/lib/todos";
+import { isOffline, isQueued, sortTodos, type Todo } from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -45,13 +45,6 @@ function LiveTodos() {
       throw err;
     }
   }
-
-  const { failed, dismiss } = outbox;
-  useEffect(() => {
-    // A later write replaces these failures, so their Retry cannot undo it.
-    // When the later write fails too, only it stays.
-    for (const id of replacedFailures(failed)) dismiss(id);
-  }, [failed, dismiss]);
 
   function toggle(todo: Todo, done: boolean) {
     db.update("Todo", todo.id, { done }).catch(
@@ -105,7 +98,7 @@ function LiveTodos() {
         offline={offline}
         // A retry the server refuses again goes back to the failed list.
         onRetry={(id) => void outbox.retry(id).catch(() => {})}
-        onDismiss={outbox.dismiss}
+        onDiscard={outbox.dismiss}
       />
       {loading && todos.length === 0 ? (
         <TodoListSkeleton />

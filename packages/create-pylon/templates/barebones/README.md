@@ -63,12 +63,9 @@ data.
   notes needs no page request. A note made offline opens at once. A queued
   save that the server refuses later shows "Not saved" in the editor.
 - **Refused changes.** The footer lists each change the server refused, with
-  its note. A later save of the same field removes the older entry as soon as
-  the later save is queued, so Retry cannot put old text over new text. The
-  sync engine marks the replaced write (`replacedBy` in the outbox) from the
-  stored queue, so the rule holds after a reload and in every tab. It does not
-  use the device clock. A Retry of a refused new note does not remove the
-  refused changes to that note: each keeps its Retry.
+  its note, and Retry and Discard. Retry sends the change again, so it replaces
+  later edits of the same field. Discard removes the change. A refused change
+  stays in the list until you pick one.
 - **Server function.** Duplicate calls `functions/duplicateNote.ts` with the
   text on the screen. It reads the note with the caller's access and refuses a
   note that is not theirs.

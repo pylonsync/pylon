@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { MutationQueue } from "@pylonsync/react";
 import {
   countTodos,
   filterTodos,
@@ -8,7 +7,6 @@ import {
   pendingNotice,
   SLOW_MS,
   sortTodos,
-  replacedFailures,
   type OutboxWrite,
   type Todo,
 } from "../lib/todos";
@@ -40,36 +38,6 @@ test("a write still queued on this device is not reported as synced", () => {
   expect(isQueued(pending, "delete", ["a", "b"])).toBe(true);
   expect(isQueued(pending, "update", ["a"])).toBe(false);
   expect(isQueued([], "delete", ["a"])).toBe(false);
-});
-
-test("a failed write that a later write replaces goes; the latest failed write stays", () => {
-  const failed: OutboxWrite[] = [
-    { id: "rename", kind: "update", rowId: "a", data: { title: "Old" }, replacedBy: "rename2" },
-    { id: "toggle", kind: "update", rowId: "a", data: { done: true } },
-    { id: "rename2", kind: "update", rowId: "a", data: { title: "New" } },
-  ];
-  expect(replacedFailures(failed)).toEqual(["rename"]);
-});
-
-test("a Retry of a failed new todo keeps the failed rename of that todo", () => {
-  // Offline: a new todo, then a rename. The server rejects both, and the
-  // user retries the new todo.
-  const queue = new MutationQueue();
-  const insert = queue.add({ entity: "Todo", row_id: "t1", kind: "insert", data: { id: "t1", title: "Milk" } });
-  const rename = queue.add({ entity: "Todo", row_id: "t1", kind: "update", data: { title: "Oat milk" } });
-  queue.markFailed(insert, "rejected");
-  queue.markFailed(rename, "rejected");
-  queue.retry(insert, undefined, undefined);
-  const marks = queue.replacements();
-  const failed: OutboxWrite[] = queue.failed().map((m) => ({
-    id: m.id,
-    kind: m.change.kind,
-    rowId: m.change.row_id,
-    data: m.change.data,
-    replacedBy: marks.get(m.id),
-  }));
-  expect(failed.map((w) => w.id)).toEqual([rename]);
-  expect(replacedFailures(failed)).toEqual([]);
 });
 
 test("a tab that is still connecting is not offline", () => {

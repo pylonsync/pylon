@@ -18,16 +18,16 @@ interface SyncStatusProps {
   /** The notes, to name the note of each refused write. */
   notes: NoteRow[];
   onRetry: (id: string) => void;
-  onDismiss: (id: string) => void;
+  onDiscard: (id: string) => void;
 }
 
 /**
  * The connection state ("Live", "Reconnecting…", "Offline") with a dot, and
  * the count of changes that are not on the server. A change the server
  * refused shows a button that lists it, with its note, and Retry and
- * Dismiss. A later save of the same fields removes a refused change.
+ * Discard. A refused change stays in the list until the user picks one.
  */
-export function SyncStatus({ status, online, pending, failed, notes, onRetry, onDismiss }: SyncStatusProps) {
+export function SyncStatus({ status, online, pending, failed, notes, onRetry, onDiscard }: SyncStatusProps) {
   const { label, state } = syncLabel(status, online);
   const unsent = unsentLabel(pending.length);
   return (
@@ -57,7 +57,9 @@ export function SyncStatus({ status, online, pending, failed, notes, onRetry, on
           <PopoverContent align="start" className="w-80">
             <PopoverHeader>
               <PopoverTitle>The server refused these changes</PopoverTitle>
-              <PopoverDescription>Retry a change, or dismiss it to drop it.</PopoverDescription>
+              <PopoverDescription>
+                Retry sends the change again and replaces later edits of the same field. Discard removes the change.
+              </PopoverDescription>
             </PopoverHeader>
             <ul className="flex flex-col gap-3">
               {failed.map((write) => (
@@ -70,8 +72,8 @@ export function SyncStatus({ status, online, pending, failed, notes, onRetry, on
                     <Button size="xs" variant="outline" onClick={() => onRetry(write.id)}>
                       Retry
                     </Button>
-                    <Button size="xs" variant="ghost" onClick={() => onDismiss(write.id)}>
-                      Dismiss
+                    <Button size="xs" variant="ghost" onClick={() => onDiscard(write.id)}>
+                      Discard
                     </Button>
                   </span>
                 </li>

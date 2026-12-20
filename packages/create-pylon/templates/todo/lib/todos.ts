@@ -64,8 +64,6 @@ export interface OutboxWrite {
   data?: Record<string, unknown>;
   createdAt?: number;
   error?: string;
-  /** Op id of a later write that replaces this write (see `replacedFailures`). */
-  replacedBy?: string;
 }
 
 /** What a failed write tried to do, for the alert that offers Retry. */
@@ -86,18 +84,6 @@ export function describeWrite(write: OutboxWrite, todos: Todo[]): { action: stri
     };
   }
   return { action: "The server did not change the todo", title: row?.title ?? null };
-}
-
-/**
- * The failed writes that a later write to the same todo replaces: a later
- * write of every field they set, or a later delete. A Retry of one would
- * undo the later write. The sync engine sets `replacedBy` from the stored
- * queue, in the order the writes reached it, not from the device clock, so
- * every tab and every reload agree. A new todo sent again does not replace
- * the failed edits made after it: they keep their Retry.
- */
-export function replacedFailures(failed: OutboxWrite[]): string[] {
-  return failed.filter((write) => write.replacedBy !== undefined).map((write) => write.id);
 }
 
 /**

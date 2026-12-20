@@ -1,5 +1,5 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { OutboxNotice } from "../components/outbox-notice";
 import { SLOW_MS, type OutboxWrite, type Todo } from "../lib/todos";
 
@@ -12,7 +12,7 @@ const todos: Todo[] = [
   { id: "a", title: "Buy milk", done: false },
   { id: "b", title: "Call Sam", done: true },
 ];
-const props = { todos, onRetry: () => {}, onDismiss: () => {} };
+const props = { todos, onRetry: () => {}, onDiscard: () => {} };
 
 test("each failed write names what it tried to do and the todo", () => {
   const failed: OutboxWrite[] = [
@@ -26,6 +26,33 @@ test("each failed write names what it tried to do and the todo", () => {
   expect(screen.getByText("The server did not rename the todo")).toBeDefined();
   expect(screen.getByText("“Call Sam today”")).toBeDefined();
   expect(screen.getByText("The server did not mark the todo as done")).toBeDefined();
+});
+
+test("each failed write keeps Retry and Discard, also two writes of one todo", () => {
+  const retried: string[] = [];
+  const discarded: string[] = [];
+  const failed: OutboxWrite[] = [
+    { id: "old", kind: "update", rowId: "a", data: { title: "Old" }, error: "Denied" },
+    { id: "new", kind: "update", rowId: "a", data: { title: "New" }, error: "Denied" },
+  ];
+  render(
+    <OutboxNotice
+      {...props}
+      pending={[]}
+      failed={failed}
+      offline={false}
+      onRetry={(id) => retried.push(id)}
+      onDiscard={(id) => discarded.push(id)}
+    />,
+  );
+  const retry = screen.getAllByRole("button", { name: "Retry" });
+  const discard = screen.getAllByRole("button", { name: "Discard" });
+  expect(retry).toHaveLength(2);
+  expect(discard).toHaveLength(2);
+  fireEvent.click(retry[1]!);
+  fireEvent.click(discard[0]!);
+  expect(retried).toEqual(["new"]);
+  expect(discarded).toEqual(["old"]);
 });
 
 test("a write online gets no notice until it waits SLOW_MS", () => {
