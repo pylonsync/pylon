@@ -111,14 +111,17 @@ another workspace or skip the free plan's project cap.
 - **Workspace deletion and billing:** `functions/deleteWorkspace.ts` refuses
   while a subscription renews, and it expires the open Checkout pages before
   the delete commits. After the delete, a `WorkspaceCleanup` job cancels the
-  workspace's Stripe subscriptions, expires its Checkout pages again, and
-  refunds each subscription created after the delete started. The
-  `cleanupDeletedWorkspaces` cron runs the job every minute for an hour, and
-  retries a failed Stripe call until it succeeds. Without
+  workspace's Stripe subscriptions and expires its Checkout pages again. For
+  each subscription created after the delete started, it voids the unpaid
+  invoices and refunds the paid ones. The `cleanupDeletedWorkspaces` cron
+  checks every five minutes for an hour, and after that until each payment and
+  refund of those subscriptions has ended. It saves each step when the step
+  ends, and retries a failed Stripe call until it succeeds. Without
   `STRIPE_SECRET_KEY`, the job waits until the key is set.
 - **More than one subscription:** two first Checkouts at the same time can
   give a workspace two subscriptions. The Billing page shows a card for each,
-  and each card's buttons act on its own subscription.
+  with the billing interval and the Stripe subscription ID, and each card's
+  buttons act on its own subscription.
 
 ## Deploy
 

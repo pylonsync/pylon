@@ -38,6 +38,8 @@ export interface Subscription {
   stripeSubscriptionId?: string;
   cancelAtPeriodEnd?: boolean;
   currentPeriodEnd?: string;
+  /** True for a yearly price. Missing on rows the webhook wrote before it stored the interval. */
+  annual?: boolean | null;
 }
 
 /** Workspace roles a person can have. Only an owner can delete the workspace. */

@@ -2,19 +2,30 @@ import { mutation, v } from "@pylonsync/functions";
 import { BATCH } from "../lib/project-lock";
 import { nextCleanupStep } from "../lib/workspace-billing";
 
-// Internal: saves the result of one check of a deleted workspace's Stripe
-// customers (lib/workspace-billing.ts, runCleanup). When the job ends, it
-// deletes the job, the workspace's OrgStripeCustomer rows, and the
-// subscription rows that webhooks added after the delete.
-export default mutation<{ id: string; error?: string }, { done: boolean }>({
+// Internal: saves the result of one round of checks of a deleted workspace's
+// Stripe customers (lib/workspace-billing.ts, runCleanup). After a round that
+// succeeded, the next round starts with no progress. A failed round keeps its
+// progress. When the job ends, it deletes the job, the workspace's
+// OrgStripeCustomer rows, and the subscription rows that webhooks added after
+// the delete.
+export default mutation<
+  { id: string; error?: string; settled?: boolean; waiting?: string },
+  { done: boolean }
+>({
   internal: true,
-  args: { id: v.string(), error: v.optional(v.string()) },
+  args: {
+    id: v.string(),
+    error: v.optional(v.string()),
+    // False while a payment or refund of a new subscription has not ended.
+    settled: v.optional(v.boolean()),
+    waiting: v.optional(v.string()),
+  },
   async handler(ctx, args) {
     const job = await ctx.db.unsafe.get("WorkspaceCleanup", args.id);
     if (!job) return { done: true };
     const step = nextCleanupStep(
       { deletedAt: String(job.deletedAt), attempts: Number(job.attempts ?? 0) },
-      args.error === undefined ? { ok: true } : { ok: false },
+      args.error === undefined ? { ok: true, settled: args.settled ?? true } : { ok: false },
       Date.now(),
     );
     if (!step.done) {
@@ -22,6 +33,7 @@ export default mutation<{ id: string; error?: string }, { done: boolean }>({
         attempts: step.attempts,
         nextAttemptAt: step.nextAttemptAt,
         lastError: args.error ?? null,
+        ...(args.error === undefined ? { progress: {}, waiting: args.waiting ?? null } : {}),
       });
       return { done: false };
     }

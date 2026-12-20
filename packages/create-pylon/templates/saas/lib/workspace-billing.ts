@@ -94,70 +94,139 @@ export async function endSubscriptions(call: StripeCall, subs: StripeSub[]): Pro
   return ended;
 }
 
+/** A payment intent as an invoice holds it: its id, or the object with `expand`. */
+type InvoicePayment = string | { id: string; status?: string } | null | undefined;
+
+interface Invoice {
+  id: string;
+  status: string;
+  amount_paid?: number;
+  payment_intent?: InvoicePayment;
+}
+
+interface Refund {
+  id: string;
+  status: string;
+  amount?: number;
+}
+
+/** Refund statuses that can still change to succeeded or failed. */
+const REFUND_UNSETTLED = ["pending", "requires_action"];
+/** Refund statuses after which Stripe does not refund. */
+const REFUND_FAILED = ["failed", "canceled"];
+
 /**
- * Refunds the paid invoices of each subscription that Stripe created at or
- * after `sinceMs` (Unix ms). Those started from a Checkout page that was
- * still open when the workspace was deleted, so nobody pays for a deleted
- * workspace. Each refund has an idempotency key per invoice, and an invoice
- * that is already refunded counts as done.
+ * Refunds the payment of one paid invoice. Returns "done" when Stripe
+ * refunded all of it, and "waiting" while a refund is pending or needs
+ * action. A refund that failed or was canceled is made again with a new
+ * idempotency key; the call then throws, so the job tries again later.
  */
-export async function refundSubscriptionsCreatedSince(
-  call: StripeCall,
-  subs: StripeSub[],
-  sinceMs: number,
-): Promise<number> {
-  let refunded = 0;
-  for (const sub of subs) {
-    // Stripe's `created` is in whole seconds.
-    if (sub.created === undefined || sub.created < Math.floor(sinceMs / 1000)) continue;
-    const invoices = await listAll<{ id: string; amount_paid?: number; payment_intent?: string | null }>(
-      call,
-      `/invoices?subscription=${encodeURIComponent(sub.id)}&status=paid`,
+async function refundInvoice(call: StripeCall, invoice: Invoice, paymentIntent: string): Promise<"done" | "waiting"> {
+  const refunds = await listAll<Refund>(call, `/refunds?payment_intent=${encodeURIComponent(paymentIntent)}`);
+  if (refunds.some((r) => REFUND_UNSETTLED.includes(r.status))) return "waiting";
+  const refunded = refunds.filter((r) => r.status === "succeeded").reduce((sum, r) => sum + (r.amount ?? 0), 0);
+  if (refunded >= (invoice.amount_paid ?? 0)) return "done";
+  const failed = refunds.filter((r) => REFUND_FAILED.includes(r.status)).length;
+  let refund: Refund;
+  try {
+    refund = await call<Refund>(
+      "POST",
+      "/refunds",
+      { payment_intent: paymentIntent, metadata: { reason: "workspace_deleted", invoice: invoice.id } },
+      // A new key after each failed refund, so Stripe makes a new refund
+      // instead of returning the failed one.
+      { idempotencyKey: `workspace-cleanup-refund-${invoice.id}-${failed}` },
     );
-    for (const invoice of invoices) {
-      if (!invoice.payment_intent || !invoice.amount_paid) continue;
-      try {
-        await call(
-          "POST",
-          "/refunds",
-          { payment_intent: invoice.payment_intent, metadata: { reason: "workspace_deleted", invoice: invoice.id } },
-          { idempotencyKey: `workspace-cleanup-refund-${invoice.id}` },
-        );
-        refunded++;
-      } catch (err) {
-        if ((err as { code?: string }).code !== "charge_already_refunded") throw err;
-      }
-    }
+  } catch (err) {
+    if ((err as { code?: string }).code === "charge_already_refunded") return "done";
+    throw err;
   }
-  return refunded;
+  if (refund.status === "succeeded") return "done";
+  if (REFUND_UNSETTLED.includes(refund.status)) return "waiting";
+  throw new Error(`Stripe did not refund invoice ${invoice.id}: the refund ${refund.id} is ${refund.status}.`);
 }
 
 /**
- * Expires the customer's open Checkout pages, cancels the customer's
- * subscriptions that have not ended, and refunds the subscriptions created
- * at or after `refundSinceMs`. The cleanup job runs it for each customer of
- * a deleted workspace. Each step runs even when another fails; the function
- * throws when any failed.
+ * Makes sure nobody pays for the subscriptions that Stripe created at or
+ * after `sinceMs` (Unix ms). Those started from a Checkout page that was
+ * still open when the workspace was deleted. For each invoice of those
+ * subscriptions:
+ *
+ * - draft: deleted, so it is never sent.
+ * - open or uncollectible: voided, so Stripe does not collect it. While a
+ *   payment is processing (for example a bank debit), the invoice cannot be
+ *   voided; it is "waiting" until the payment ends.
+ * - paid: refunded (refundInvoice).
+ *
+ * Returns the invoices that are waiting for a payment or a refund to end.
+ * The cleanup job checks them again until none is left.
  */
-export async function endCustomerBilling(call: StripeCall, customerId: string, refundSinceMs?: number): Promise<void> {
-  const failures: string[] = [];
-  const attempt = async <T>(step: string, work: () => Promise<T>): Promise<T | null> => {
-    try {
-      return await work();
-    } catch (err) {
-      failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
-      return null;
-    }
-  };
-  await attempt("expire Checkout pages", () => expireOpenCheckouts(call, customerId));
-  const subs = await attempt("list subscriptions", () => listSubscriptions(call, customerId));
-  if (subs) {
-    await attempt("cancel subscriptions", () => endSubscriptions(call, subs));
-    if (refundSinceMs !== undefined) {
-      await attempt("refund new subscriptions", () => refundSubscriptionsCreatedSince(call, subs, refundSinceMs));
+export async function settleNewSubscriptionPayments(
+  call: StripeCall,
+  subs: StripeSub[],
+  sinceMs: number,
+): Promise<string[]> {
+  const waiting: string[] = [];
+  for (const sub of subs) {
+    // Stripe's `created` is in whole seconds.
+    if (sub.created === undefined || sub.created < Math.floor(sinceMs / 1000)) continue;
+    const invoices = await listAll<Invoice>(
+      call,
+      `/invoices?subscription=${encodeURIComponent(sub.id)}&expand%5B%5D=data.payment_intent`,
+    );
+    for (const invoice of invoices) {
+      const payment = invoice.payment_intent;
+      const paymentId = typeof payment === "string" ? payment : payment?.id;
+      const paymentStatus = typeof payment === "object" ? payment?.status : undefined;
+      if (invoice.status === "draft") {
+        await call("DELETE", `/invoices/${encodeURIComponent(invoice.id)}`);
+      } else if (invoice.status === "open" || invoice.status === "uncollectible") {
+        if (paymentStatus === "processing") {
+          waiting.push(`invoice ${invoice.id}: a payment is processing`);
+        } else {
+          await call("POST", `/invoices/${encodeURIComponent(invoice.id)}/void`);
+        }
+      } else if (invoice.status === "paid" && paymentId && invoice.amount_paid) {
+        if ((await refundInvoice(call, invoice, paymentId)) === "waiting") {
+          waiting.push(`invoice ${invoice.id}: the refund is not complete`);
+        }
+      }
     }
   }
-  if (failures.length > 0) throw new Error(failures.join("; "));
+  return waiting;
+}
+
+/** The steps of the cleanup job for one customer, in order. */
+export const CLEANUP_STEPS = ["expire", "cancel", "refund"] as const;
+export type CleanupStepName = (typeof CLEANUP_STEPS)[number];
+
+/**
+ * One cleanup step for one customer of a deleted workspace:
+ *
+ * - expire: expires the customer's open Checkout pages.
+ * - cancel: cancels the customer's subscriptions that have not ended.
+ * - refund: settleNewSubscriptionPayments for the subscriptions created at
+ *   or after `refundSinceMs`.
+ *
+ * Returns the reasons to check again (only refund has them). Throws when a
+ * Stripe call fails.
+ */
+export async function runCleanupStep(
+  call: StripeCall,
+  customerId: string,
+  step: CleanupStepName,
+  refundSinceMs: number,
+): Promise<string[]> {
+  if (step === "expire") {
+    await expireOpenCheckouts(call, customerId);
+    return [];
+  }
+  const subs = await listSubscriptions(call, customerId);
+  if (step === "cancel") {
+    await endSubscriptions(call, subs);
+    return [];
+  }
+  return settleNewSubscriptionPayments(call, subs, refundSinceMs);
 }
 
 /**
@@ -216,36 +285,60 @@ export async function workspaceCustomerIds(ctx: Reader, orgId: string): Promise<
 export const CLEANUP_WINDOW_MS = 60 * 60 * 1000;
 /** Time between two checks in the cleanup window. */
 export const CLEANUP_EVERY_MS = 5 * 60 * 1000;
+/** Time between two checks after the window, while a payment or refund has not ended. */
+export const CLEANUP_WAITING_EVERY_MS = 60 * 60 * 1000;
 /** The longest wait before the job tries again after a failed check. */
 const CLEANUP_MAX_BACKOFF_MS = 60 * 60 * 1000;
 
 /**
- * What the cleanup job does after one check of a deleted workspace's Stripe
- * customers.
+ * What the cleanup job does after one round, that is one check of each
+ * step of each customer of a deleted workspace.
  *
  * A Checkout request that started before the delete can create a Checkout
  * page after it. So the job checks again every CLEANUP_EVERY_MS until
- * CLEANUP_WINDOW_MS after the delete, and ends after the first check that
- * succeeds after that. A failed check is tried again with a longer wait each
- * time, without a limit.
+ * CLEANUP_WINDOW_MS after the delete. After the window, the job ends after
+ * the first round that succeeds with each payment and refund settled
+ * (`settled`); while one is not settled, it checks again every
+ * CLEANUP_WAITING_EVERY_MS. A failed round is tried again with a longer wait
+ * each time, without a limit.
  */
 export function nextCleanupStep(
   job: { deletedAt: string; attempts: number },
-  outcome: { ok: true } | { ok: false },
+  outcome: { ok: true; settled: boolean } | { ok: false },
   now: number,
 ): { done: true } | { done: false; attempts: number; nextAttemptAt: string } {
   const windowEnd = Date.parse(job.deletedAt) + CLEANUP_WINDOW_MS;
   if (outcome.ok) {
-    if (now >= windowEnd) return { done: true };
-    return {
-      done: false,
-      attempts: 0,
-      nextAttemptAt: new Date(Math.min(now + CLEANUP_EVERY_MS, windowEnd)).toISOString(),
-    };
+    if (now < windowEnd) {
+      return {
+        done: false,
+        attempts: 0,
+        nextAttemptAt: new Date(Math.min(now + CLEANUP_EVERY_MS, windowEnd)).toISOString(),
+      };
+    }
+    if (outcome.settled) return { done: true };
+    return { done: false, attempts: 0, nextAttemptAt: new Date(now + CLEANUP_WAITING_EVERY_MS).toISOString() };
   }
   const attempts = job.attempts + 1;
   const wait = Math.min(60_000 * 2 ** (attempts - 1), CLEANUP_MAX_BACKOFF_MS);
   return { done: false, attempts, nextAttemptAt: new Date(now + wait).toISOString() };
+}
+
+/**
+ * The steps that ended in the current round of a cleanup job, by
+ * `customerId:step`: "done", or "waiting" when a payment or refund has not
+ * settled. Saved on WorkspaceCleanup.progress after each step.
+ */
+export type CleanupProgress = Record<string, "done" | "waiting">;
+
+/** Reads WorkspaceCleanup.progress. A value of another shape counts as no progress. */
+export function parseCleanupProgress(value: unknown): CleanupProgress {
+  const progress: CleanupProgress = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return progress;
+  for (const [key, state] of Object.entries(value)) {
+    if (state === "done" || state === "waiting") progress[key] = state;
+  }
+  return progress;
 }
 
 /** A WorkspaceCleanup row with the customers to check. */
@@ -257,29 +350,51 @@ export interface CleanupJob {
   refundSince: string;
   attempts: number;
   customerIds: string[];
+  progress: CleanupProgress;
 }
 
 /**
- * One check of a deleted workspace's Stripe customers, and its result saved
- * on the job. Returns false when a Stripe call failed; the job then tries
- * again later.
+ * Runs the steps of the current round that are not done, and saves each
+ * step when it ends (_recordWorkspaceCleanupStep). So a run that stops at
+ * its time budget does not repeat the steps that ended: the next run starts
+ * at the first step that is not done. A step that is "waiting" runs again.
+ * A step that fails does not stop the other steps.
+ *
+ * When each step of the round ended, the round result is saved
+ * (_recordWorkspaceCleanup) and the next round starts with no progress.
+ * Returns false when a step failed; the job then tries again later.
  */
 export async function runCleanup(
   ctx: Pick<ActionCtx, "runMutation">,
   call: StripeCall,
-  job: Pick<CleanupJob, "id" | "customerIds" | "refundSince">,
+  job: Pick<CleanupJob, "id" | "customerIds" | "refundSince" | "progress">,
 ): Promise<boolean> {
   let error: string | null = null;
   const refundSinceMs = Date.parse(job.refundSince);
+  const progress: CleanupProgress = { ...job.progress };
+  const waiting: string[] = [];
   for (const customerId of job.customerIds) {
-    try {
-      await endCustomerBilling(call, customerId, refundSinceMs);
-    } catch (err) {
-      error = `${customerId}: ${err instanceof Error ? err.message : String(err)}`;
-      console.error(`workspace cleanup: the Stripe check of customer ${customerId} failed`, err);
+    for (const step of CLEANUP_STEPS) {
+      const key = `${customerId}:${step}`;
+      if (progress[key] === "done") continue;
+      try {
+        const reasons = await runCleanupStep(call, customerId, step, refundSinceMs);
+        progress[key] = reasons.length > 0 ? "waiting" : "done";
+        waiting.push(...reasons.map((reason) => `${customerId}: ${reason}`));
+        await ctx.runMutation("_recordWorkspaceCleanupStep", { id: job.id, key, state: progress[key] });
+      } catch (err) {
+        error = `${customerId} ${step}: ${err instanceof Error ? err.message : String(err)}`;
+        console.error(`workspace cleanup: the ${step} step of customer ${customerId} failed`, err);
+      }
     }
   }
-  await ctx.runMutation("_recordWorkspaceCleanup", error === null ? { id: job.id } : { id: job.id, error });
+  const settled = !Object.values(progress).includes("waiting");
+  await ctx.runMutation(
+    "_recordWorkspaceCleanup",
+    error === null
+      ? { id: job.id, settled, ...(waiting.length > 0 ? { waiting: waiting.join("; ") } : {}) }
+      : { id: job.id, error },
+  );
   return error === null;
 }
 

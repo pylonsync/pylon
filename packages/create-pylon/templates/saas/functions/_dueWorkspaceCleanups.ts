@@ -1,5 +1,5 @@
 import { query, v } from "@pylonsync/functions";
-import { recordedCustomerIds, type CleanupJob } from "../lib/workspace-billing";
+import { parseCleanupProgress, recordedCustomerIds, type CleanupJob } from "../lib/workspace-billing";
 
 // Internal: the WorkspaceCleanup jobs that are due, with their Stripe
 // customers, for cleanupDeletedWorkspaces.
@@ -22,6 +22,7 @@ export default query<{ now: string; limit: number }, CleanupJob[]>({
         refundSince: String(row.refundSince ?? row.deletedAt),
         attempts: Number(row.attempts ?? 0),
         customerIds: await recordedCustomerIds(ctx, orgId),
+        progress: parseCleanupProgress(row.progress),
       });
     }
     return jobs;

@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { PlanCard } from "../components/billing/plan-card";
+import { BillingView } from "../app/dashboard/billing-view";
 import { ConfirmDialog } from "../components/confirm-dialog";
 import { MembersPage } from "../components/members/members-page";
 import { MEMBER_SKELETON_ROWS } from "../lib/workspace";
@@ -254,6 +255,46 @@ test("the cancel dialog stays open and shows the error when Stripe refuses the c
   await waitFor(() => expect(onCancel).toHaveBeenCalled());
   expect(await within(dialog).findByText("The subscription was not canceled")).toBeDefined();
   expect(screen.getByRole("alertdialog")).toBeDefined();
+});
+
+test("two subscriptions with the same plan and renewal date show their interval and id", async () => {
+  const renews = "2026-04-01T00:00:00Z";
+  render(
+    <BillingView
+      tenantId="o"
+      role="owner"
+      subscriptions={[
+        { id: "s1", referenceId: "o", plan: "pro", status: "trialing", currentPeriodEnd: renews, stripeSubscriptionId: "sub_month", annual: false },
+        { id: "s2", referenceId: "o", plan: "pro", status: "trialing", currentPeriodEnd: renews, stripeSubscriptionId: "sub_year", annual: true },
+      ]}
+    />,
+  );
+  expect(screen.getByText("Billed monthly.")).toBeDefined();
+  expect(screen.getByText("Billed yearly.")).toBeDefined();
+  expect(screen.getByText("sub_month")).toBeDefined();
+  expect(screen.getByText("sub_year")).toBeDefined();
+
+  // Another subscription renews, so the cancel does not move the workspace to the free plan.
+  fireEvent.click(screen.getAllByRole("button", { name: "Cancel subscription" })[0]!);
+  const dialog = await screen.findByRole("alertdialog");
+  expect(within(dialog).getByText(/The workspace stays on Pro because another subscription renews/)).toBeDefined();
+  expect(within(dialog).queryByText(/free plan/)).toBeNull();
+});
+
+test("one subscription shows no id, and its cancel moves the workspace to the free plan", async () => {
+  render(
+    <BillingView
+      tenantId="o"
+      role="owner"
+      subscriptions={[
+        { id: "s1", referenceId: "o", plan: "pro", status: "active", currentPeriodEnd: "2026-04-01T00:00:00Z", stripeSubscriptionId: "sub_1" },
+      ]}
+    />,
+  );
+  expect(screen.queryByText("sub_1")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel subscription" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(within(dialog).getByText(/Then the workspace moves to the free plan/)).toBeDefined();
 });
 
 test("the members tab shows no count while the roster loads past the server's cap", () => {

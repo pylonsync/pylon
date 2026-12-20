@@ -22,6 +22,8 @@ export type BillingAction = "upgrade" | "manage" | "restore";
  */
 export function PlanCard({
   subscription,
+  showSubscriptionId = false,
+  otherRenews = false,
   canManage,
   interval,
   busy,
@@ -33,6 +35,10 @@ export function PlanCard({
   onRestore,
 }: {
   subscription: Subscription | null;
+  /** Show the Stripe subscription id. Set when the page shows more than one subscription. */
+  showSubscriptionId?: boolean;
+  /** Another subscription of the workspace renews, so a cancel here keeps the workspace on Pro. */
+  otherRenews?: boolean;
   canManage: boolean;
   interval: BillingInterval;
   /** The action in progress, if any. */
@@ -64,9 +70,15 @@ export function PlanCard({
       <CardContent className="space-y-1 text-sm text-muted-foreground">
         {active ? (
           <>
+            {typeof active.annual === "boolean" ? <p>Billed {active.annual ? "yearly" : "monthly"}.</p> : null}
             {active.currentPeriodEnd ? (
               <p>
                 {active.cancelAtPeriodEnd ? "Ends on" : "Renews on"} {formatDate(active.currentPeriodEnd)}.
+              </p>
+            ) : null}
+            {showSubscriptionId && active.stripeSubscriptionId ? (
+              <p>
+                Stripe subscription ID: <span className="font-mono text-xs">{active.stripeSubscriptionId}</span>
               </p>
             ) : null}
             {active.status === "trialing" && active.currentPeriodEnd && !active.cancelAtPeriodEnd ? (
@@ -142,11 +154,7 @@ export function PlanCard({
           if (!next) setCancelError(null);
         }}
         title="Cancel the subscription?"
-        description={
-          active?.currentPeriodEnd
-            ? `Pro stays on until ${formatDate(active.currentPeriodEnd)}. Then the workspace moves to the free plan. You can resume before that date.`
-            : "The workspace moves to the free plan at the end of the period. You can resume before then."
-        }
+        description={cancelDescription(active, otherRenews)}
         confirmLabel="Cancel subscription"
         pendingLabel="Canceling…"
         onConfirm={async () => {
@@ -169,4 +177,17 @@ export function PlanCard({
       </ConfirmDialog>
     </Card>
   );
+}
+
+/** The text of the cancel dialog for one subscription. */
+function cancelDescription(active: Subscription | null, otherRenews: boolean): string {
+  const end = active?.currentPeriodEnd ? formatDate(active.currentPeriodEnd) : null;
+  if (otherRenews) {
+    return end
+      ? `This subscription stops on ${end}. The workspace stays on Pro because another subscription renews. You can resume before that date.`
+      : "This subscription stops at the end of the period. The workspace stays on Pro because another subscription renews. You can resume before then.";
+  }
+  return end
+    ? `Pro stays on until ${end}. Then the workspace moves to the free plan. You can resume before that date.`
+    : "The workspace moves to the free plan at the end of the period. You can resume before then.";
 }

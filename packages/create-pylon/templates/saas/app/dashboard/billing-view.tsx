@@ -16,8 +16,9 @@ import { isActiveSubscription, isManager, type Subscription } from "@/lib/worksp
  * available.
  *
  * A workspace can have more than one subscription (two first Checkouts at the
- * same time). The page shows a card for each, and each card's actions send
- * that subscription's id.
+ * same time). The page shows a card for each, with the billing interval and
+ * the Stripe subscription id, and each card's actions send that
+ * subscription's id.
  */
 export function BillingView({
   tenantId,
@@ -73,6 +74,10 @@ export function BillingView({
           key={subscription?.id ?? "none"}
           tenantId={tenantId}
           subscription={subscription}
+          showSubscriptionId={subscriptions.length > 1}
+          otherRenews={subscriptions.some(
+            (other) => other !== subscription && isActiveSubscription(other) && !other.cancelAtPeriodEnd,
+          )}
           canManage={canManage}
           interval={interval}
           upgrade={upgrade}
@@ -93,6 +98,8 @@ export function BillingView({
 function SubscriptionCard({
   tenantId,
   subscription,
+  showSubscriptionId,
+  otherRenews,
   canManage,
   interval,
   upgrade,
@@ -102,6 +109,8 @@ function SubscriptionCard({
 }: {
   tenantId: string;
   subscription: Subscription | null;
+  showSubscriptionId: boolean;
+  otherRenews: boolean;
   canManage: boolean;
   interval: BillingInterval;
   upgrade: { busy: boolean; error: string | null };
@@ -130,6 +139,8 @@ function SubscriptionCard({
   return (
     <PlanCard
       subscription={subscription}
+      showSubscriptionId={showSubscriptionId}
+      otherRenews={otherRenews}
       canManage={canManage}
       interval={interval}
       busy={upgrade.busy ? "upgrade" : busy}

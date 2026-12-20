@@ -28,10 +28,12 @@ type Result = { ok: true; projects: number; tasks: number };
 //    read. When the workspace has a Stripe customer, it also adds a
 //    WorkspaceCleanup job that is due at once.
 // 4. The cleanupDeletedWorkspaces cron (every minute) runs the job, also
-//    after a restart: it expires the open Checkout pages again, cancels each
-//    subscription that has not ended, and refunds each subscription created
-//    after step 1 started (a Checkout page that finished during the delete).
-//    The job checks again for an hour. This action does not call Stripe
+//    after a restart: it expires the open Checkout pages again, and cancels
+//    each subscription that has not ended. For each subscription created
+//    after this action started (a Checkout page that finished during the
+//    delete), it voids the unpaid invoices and refunds the paid ones. The
+//    job checks again for an hour, and after that until each payment and
+//    refund of those subscriptions has ended. This action does not call Stripe
 //    after the commit, so a slow Stripe answer cannot make a finished delete
 //    time out.
 export default action<{ orgId: string }, Result>({
@@ -64,9 +66,11 @@ export default action<{ orgId: string }, Result>({
 
     const deleted = await ctx.runMutation<Result & { cleanupId: string | null }>(
       "_deleteWorkspaceData",
+      // Without the Stripe key, the cleanup job still refunds from checkedAt,
+      // the time before the delete.
       call
         ? { orgId: args.orgId, checkedCustomerIds: stripeCustomerIds, checkedAt }
-        : { orgId: args.orgId },
+        : { orgId: args.orgId, checkedAt },
     );
     return { ok: deleted.ok, projects: deleted.projects, tasks: deleted.tasks };
   },
