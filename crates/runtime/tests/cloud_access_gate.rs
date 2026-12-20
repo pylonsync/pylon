@@ -1980,6 +1980,18 @@ fn the_gate_answers_preflights_and_callbacks_on_a_sibling_host() {
     assert_eq!(r.status, 302, "{} {}", r.head, r.body);
     assert_eq!(r.header("Location"), Some("/inbox"));
     assert!(r.set_cookie(ACCESS_COOKIE).is_some());
+
+    // Only a GET is the callback. A HEAD page load on that path goes to the
+    // canonical host like any other page load.
+    let r = request(
+        port,
+        "HEAD",
+        "/_pylon/cloud-access/callback?code=x&state=y",
+        &[("Host", &sibling), ("Accept", "text/html")],
+        "",
+    );
+    assert_eq!(r.status, 308, "{}", r.head);
+    assert!(r.state_cookie().is_none(), "{}", r.head);
 }
 
 #[test]

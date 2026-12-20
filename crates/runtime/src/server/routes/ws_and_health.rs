@@ -42,8 +42,10 @@ pub(super) fn canonical_redirect(
         .headers()
         .iter()
         .any(|h| h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket"));
+    // The gate's callback is a GET, as in `CloudAccess::classify`.
     let left_to_gate = gated
-        && (*request.method() == Method::Options || path == crate::cloud_access::CALLBACK_PATH);
+        && (*request.method() == Method::Options
+            || (*request.method() == Method::Get && path == crate::cloud_access::CALLBACK_PATH));
     if is_probe || is_ws_upgrade || left_to_gate {
         return Some(request);
     }
