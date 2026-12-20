@@ -960,6 +960,17 @@ final class SyncEngineParityP1Tests: XCTestCase {
         XCTAssertNotNil(store.get("Big", id: "b1"))
     }
 
+    /// A fetch that stopped at the row cap did not read every row:
+    /// `reconcileAndWait` reports it. Parity with the TS engine.
+    func testReconcileAndWaitReportsATruncatedFetch() async throws {
+        let server = Server()
+        await server.pageForever("Big")
+        let (engine, _) = await makeEngine(server)
+        await engine.refreshResolvedSession()
+        let loaded = await engine.reconcileAndWait(["Big"])
+        XCTAssertFalse(loaded)
+    }
+
     // MARK: P1-3 — a transient push failure retries with backoff
 
     func testTransientPushFailureRetries() async throws {

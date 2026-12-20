@@ -320,6 +320,10 @@ public actor SyncEngine {
     /// is fetched again with its own backoff until a fetch succeeds.
     /// Parity with the TS `pendingReconcile` retry.
     private var failedReconcile: [String: ReconcileRetry] = [:]
+    /// Whether each entity's last reconcile fetch applied every row
+    /// (`true`), or failed or stopped at the row cap (`false`). Read by
+    /// `reconcileAndWait`.
+    private var reconcileOutcomes: [String: Bool] = [:]
     /// Sleeps until the earliest due retry.
     private var reconcileRetryTask: Task<Void, Never>?
     private static let reconcileRetryBaseMs: UInt64 = 250
@@ -971,6 +975,18 @@ public actor SyncEngine {
         await reconcile(entities, ignoringInterval: false)
     }
 
+    /// Compare `entities` with the server, like `reconcile(entities)`, and
+    /// return `true` when every entity's fetch succeeded, read every row (no
+    /// row cap), and its rows are in the replica. `false` when a fetch failed
+    /// or stopped at the row cap, or the replica was reset during the call.
+    /// Parity with the TS `reconcileAndWait()`.
+    public func reconcileAndWait(_ entities: [String]) async -> Bool {
+        if entities.isEmpty { return true }
+        for entity in entities { reconcileOutcomes[entity] = nil }
+        await reconcile(entities, ignoringInterval: true)
+        return entities.allSatisfy { reconcileOutcomes[$0] == true }
+    }
+
     private func reconcile(_ entities: [String]?, ignoringInterval: Bool) async {
         let minIntervalMs = 2000.0
         if entities == nil, !ignoringInterval,
@@ -1134,9 +1150,11 @@ public actor SyncEngine {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
                 failedReconcile[entity] = nil
-                dropEntity(entity, tombstoneSeq: tombstoneSeq)
+                dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: reconcileWatches[watch]?.touched ?? [])
+                reconcileOutcomes[entity] = true
                 continue
             } catch {
+                reconcileOutcomes[entity] = false
                 // A reset during the fetch dropped the old replica's retries.
                 guard replicaEpoch == epochBefore else { continue }
                 // Offline, 408, 429 or a 5xx: fetched again by
@@ -1158,7 +1176,11 @@ public actor SyncEngine {
             }
             // A replica reset during the fetch wiped the rows this fetch
             // would be compared with; the pull after the reset refills them.
-            if replicaEpoch != epochBefore { continue }
+            if replicaEpoch != epochBefore {
+                reconcileOutcomes[entity] = false
+                continue
+            }
+            reconcileOutcomes[entity] = !truncated
             // Change events that arrived during the fetch. The fetch still
             // applies; only the rows those events wrote are left alone,
             // because the fetch may have read them before the event. An
@@ -1217,8 +1239,10 @@ public actor SyncEngine {
     /// Drop every (unprotected) local row for an entity that became
     /// unreadable (403, policy revoked) or removed (404) — keeping them
     /// around just leaks invisible state.
-    private func dropEntity(_ entity: String, tombstoneSeq: Int64) {
-        let removalIds = store.reconcileIds(entity)
+    /// Remove the entity's rows, except the ones change events wrote during
+    /// the fetch (`touched`): they are newer than the answer.
+    private func dropEntity(_ entity: String, tombstoneSeq: Int64, touched: Set<String>) {
+        let removalIds = store.reconcileIds(entity).filter { !touched.contains($0) }
         if removalIds.isEmpty { return }
         store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
     }

@@ -189,6 +189,28 @@ describe("reconcile on a follower tab, with two tabs", () => {
     expect(env.engine.store.get("Request", "r2")).not.toBeNull();
   });
 
+  test("reconcileAndWait in a follower resolves once the rows are in its replica", async () => {
+    let joined = false;
+    const appName = `follower-reconcile-${Math.random()}`;
+    env = createTestEnv({
+      transport: "poll",
+      multiTab: true,
+      appName,
+      visible: (entity, rows) => (entity === "Request" && !joined ? [] : rows),
+    });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [{ id: "r1", title: "Monitor" }]);
+    await env.start();
+    const follower = openTab(env, appName);
+    tabs.push(follower);
+    await follower.start();
+    expect(isLeader(follower)).toBe(false);
+    joined = true;
+    const loaded = await follower.reconcileAndWait(["Request"]);
+    expect(loaded).toBe(true);
+    expect(follower.store.get("Request", "r1")).not.toBeNull();
+  });
+
   test("a request survives the leader closing before it answers", async () => {
     let joined = false;
     const appName = `follower-reconcile-${Math.random()}`;
@@ -377,6 +399,101 @@ describe("follower reconcile requests, answers and hand-over", () => {
     await follower.start();
     expect(isLeader(follower)).toBe(false);
     await until("the follower has r1", () => follower.store.get("Request", "r1") !== null);
+  });
+
+  /** Hold the Request entity's reconcile fetches until `release` is
+   *  called, then answer each with `status`. `count` is the number of
+   *  fetches started. */
+  function holdRequestFetch(status: number): { count: () => number; release: () => void; started: () => boolean } {
+    const serve = globalThis.fetch;
+    let fetches = 0;
+    let open: () => void = () => {};
+    let released = false;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/entities/Request/cursor")) {
+        fetches += 1;
+        if (!released) await gate;
+        return new Response(JSON.stringify({ error: { code: "X", message: "x" } }), { status });
+      }
+      return serve(input, init);
+    }) as typeof fetch;
+    return {
+      count: () => fetches,
+      started: () => fetches > 0,
+      release: () => {
+        released = true;
+        open();
+      },
+    };
+  }
+
+  test("an empty answer keeps a row that a change event wrote during the fetch", async () => {
+    const { engine, sent } = await leader();
+    const fetch404 = holdRequestFetch(404);
+    engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"], request: "q1" }, "tab-2");
+    await until("the fetch starts", fetch404.started);
+    const internal = env!.engine as unknown as {
+      cursor: { last_seq: number };
+      enqueueApply(changes: unknown[], target?: unknown, opts?: { fromBroadcast?: boolean }): Promise<void>;
+    };
+    const seq = internal.cursor.last_seq + 1;
+    void internal.enqueueApply(
+      [{ seq, entity: "Request", row_id: "r9", kind: "insert", data: { id: "r9", title: "Desk" }, timestamp: new Date().toISOString() }],
+      undefined,
+      { fromBroadcast: true },
+    );
+    await env!.flush();
+    fetch404.release();
+    await until("the request is answered", () => sent.some((m) => m.type === "reconciled-full"));
+    await env!.flush();
+    expect(env!.engine.store.get("Request", "r9")).not.toBeNull();
+    expect(sent.find((m) => m.type === "reconciled-full")).toMatchObject({ rows: [], touched: ["r9"], requests: ["q1"] });
+  });
+
+  test("a failed fetch that spans a session change is fetched again", async () => {
+    const { engine, sent } = await leader();
+    const harnessFetch = globalThis.fetch;
+    const fetch400 = holdRequestFetch(400);
+    engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"], request: "q1" }, "tab-2");
+    await until("the fetch starts", fetch400.started);
+    // The session changes while the fetch runs, so its answer is for the
+    // session before.
+    const session = (env!.engine as unknown as { session: { signature(): string } }).session;
+    const signature = session.signature.bind(session);
+    session.signature = () => `${signature()}|changed`;
+    globalThis.fetch = harnessFetch;
+    fetch400.release();
+    await until("the request is answered", () => sent.some((m) => m.type === "reconciled-full"), 5_000);
+    expect(sent).not.toContainEqual(expect.objectContaining({ type: "reconcile-failed" }));
+    expect(sent.find((m) => m.type === "reconciled-full")).toMatchObject({ entity: "Request", requests: ["q1"] });
+  });
+
+  test("reconcileAndWait in the leader reports whether the fetch succeeded", async () => {
+    await leader();
+    expect(await env!.engine.reconcileAndWait(["Request"])).toBe(true);
+    failRequestFetch(400);
+    expect(await env!.engine.reconcileAndWait(["Request"])).toBe(false);
+  });
+
+  test("a request sent again while its fetch runs is fetched and answered once", async () => {
+    const { engine, sent } = await leader();
+    const fetch400 = holdRequestFetch(400);
+    const request = { type: "reconcile-request", entities: ["Request"], request: "q1" };
+    engine.orchestrator.handleMessage(request, "tab-2");
+    await until("the fetch starts", fetch400.started);
+    // tab-2 sends its open requests again after an election.
+    engine.orchestrator.handleMessage(request, "tab-2");
+    await env!.flush(1_500);
+    fetch400.release();
+    await until("the request is answered", () => sent.some((m) => m.type === "reconcile-failed"));
+    // And once more after the answer, before tab-2 read it.
+    engine.orchestrator.handleMessage(request, "tab-2");
+    await env!.flush(1_500);
+    expect(fetch400.count()).toBe(1);
+    expect(sent.filter((m) => m.type === "reconcile-failed")).toHaveLength(1);
   });
 
   test("a tab that takes the lead and loses it before it fetched sends its requests on", async () => {
