@@ -6185,6 +6185,10 @@ impl pylon_router::FnOps for FnOpsImpl {
                             // still running when traffic starts takes the
                             // same runner.
                             let _in_flight = crate::frontend::RenderInFlight::start();
+                            // Held like a request's render, so a dev rebuild
+                            // of the client bundle does not delete the
+                            // manifest this render reads.
+                            let _bundle_read = crate::frontend::BundleRead::enter();
                             last = runner.render_route(
                                 component,
                                 layouts.clone(),

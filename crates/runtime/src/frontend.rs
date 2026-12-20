@@ -5805,15 +5805,22 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     let Some((fn_ops, app_dir)) = dev_rebuild_ctx().lock().unwrap().clone() else {
         return Err("no reload context registered by the dev server".to_string());
     };
+    // No SSR routes means no client bundle: the respawn below is the whole
+    // reload. Open tabs (a legacy `web/dist` frontend) still get the ping.
+    let app_dir = app_dir.filter(|_| what.rebuild_client);
+    // A reload that rebuilds the client holds new renders from before the
+    // runtime swap until the rebuild ends. Otherwise a render could run the
+    // new server code against the old client manifest.
+    let rebuild = app_dir
+        .as_ref()
+        .map(|_| BundleRebuild::begin(BUNDLE_REBUILD_DRAIN));
     let mut fn_count = 0;
     if what.respawn_runtime {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
     }
-    // No SSR routes means no client bundle: the respawn above is the whole
-    // reload. Open tabs (a legacy `web/dist` frontend) still get the ping.
-    let Some(app_dir) = app_dir.filter(|_| what.rebuild_client) else {
+    let Some(app_dir) = app_dir else {
         ping_dev_reload_clients();
         return Ok(fn_count);
     };
@@ -5821,7 +5828,6 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     // stale hash: invalidate the memo, then rebuild synchronously. The rebuild
     // re-memoizes the cache and rewrites `client-build/manifest.json` (read by
     // the SSR render path), keeping the reloaded HTML + its assets coherent.
-    let rebuild = BundleRebuild::begin(BUNDLE_REBUILD_DRAIN);
     *cached_bundle_outdir().lock().unwrap() = None;
     let built = warm_client_bundle(&fn_ops, &app_dir);
     drop(rebuild);

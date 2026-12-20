@@ -1,0 +1,270 @@
+//! A dev rebuild of the client bundle and the SSR renders stay apart:
+//!
+//! - The boot warm-up render holds the bundle like a request's render, so a
+//!   rebuild does not build while it runs.
+//! - A reload that swaps the runtime and rebuilds the client holds new
+//!   renders from before the swap, so no render runs the new server code
+//!   against the old client manifest.
+//!
+//! The runtime is a scripted Bun child (`fake-runtime.js` below). Needs
+//! `bun` on PATH (skipped with a message otherwise).
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pylon_kernel::*;
+use pylon_runtime::Runtime;
+
+const ADMIN: &str = "testadmin_dev_reload_bundle";
+
+fn bun_available() -> bool {
+    std::process::Command::new("bun")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "pylon-dev-reload-bundle-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn free_port() -> u16 {
+    for _ in 0..200 {
+        let base = 20_000 + rand::random::<u16>() % 8_000;
+        if (0..4).all(|o| pylon_runtime::listen::port_is_free(base + o)) {
+            return base;
+        }
+    }
+    panic!("no free port block");
+}
+
+fn get_status(port: u16, path: &str) -> u16 {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return 0;
+    };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok();
+    raw.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Speaks the runner protocol for the boot warm-up, client builds and
+/// renders. Every file it uses is in `FAKE_DIR`.
+///
+/// - `bundle_client` writes `client-build/manifest.json` with the pid of
+///   the child that built it. It appends a line to `violations.log` when a
+///   render is in flight in any child.
+/// - A render marks itself in flight with a `render-*` file. With
+///   `hold=<name>` in its query it waits until the `release-<name>` file
+///   exists; the warm-up render (no query) waits for `release-warm`. It answers
+///   `child <pid> manifest <pid that built the manifest>`.
+/// - A child started while `slow-start` exists sends its handshake after
+///   600 ms.
+const FAKE_RUNTIME: &str = r#"
+const fs = require("fs");
+const path = require("path");
+const readline = require("readline");
+const dir = process.env.FAKE_DIR;
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const ready = () => out({ type: "ready", functions: [] });
+if (fs.existsSync(path.join(dir, "slow-start"))) setTimeout(ready, 600);
+else ready();
+const waitFor = (file, then) => {
+  const t = setInterval(() => {
+    if (!fs.existsSync(file)) return;
+    clearInterval(t);
+    then();
+  }, 10);
+};
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "bundle_client") {
+    const busy = fs.readdirSync(dir).filter((f) => f.startsWith("render-"));
+    if (busy.length > 0) {
+      fs.appendFileSync(path.join(dir, "violations.log"), `build ${process.pid} during ${busy.join(",")}\n`);
+    }
+    const outdir = path.join(dir, "client-build");
+    fs.mkdirSync(outdir, { recursive: true });
+    const manifest = path.join(outdir, "manifest.json");
+    fs.writeFileSync(manifest, JSON.stringify({ builtBy: process.pid }));
+    out({ type: "bundle_client_result", call_id: m.call_id, path: manifest, outdir });
+  } else if (m.type === "render_route") {
+    const query = m.search_params || {};
+    const marker = path.join(dir, `render-${process.pid}-${m.call_id}`);
+    fs.writeFileSync(marker, "");
+    const answer = () => {
+      const manifest = path.join(dir, "client-build", "manifest.json");
+      const builtBy = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")).builtBy : 0;
+      fs.unlinkSync(marker);
+      out({ type: "response_start", call_id: m.call_id, status: 200, headers: { "content-type": "text/plain" } });
+      out({ type: "render_chunk", call_id: m.call_id, data: Buffer.from(`child ${process.pid} manifest ${builtBy}`).toString("base64") });
+      out({ type: "render_done", call_id: m.call_id });
+    };
+    const name = query.hold || (query.probe ? null : "warm");
+    if (name) waitFor(path.join(dir, `release-${name}`), answer);
+    else answer();
+  }
+});
+"#;
+
+fn get(port: u16, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok();
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn renders_in_flight(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("render-")
+        })
+        .count()
+}
+
+/// "child <pid> manifest <pid>" from a render's body.
+fn render_pids(body: &str) -> (u64, u64) {
+    let words: Vec<&str> = body.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| *w == "child")
+        .unwrap_or_else(|| panic!("not a render answer: {body}"));
+    (
+        words[at + 1].parse().unwrap(),
+        words[at + 3].parse().unwrap(),
+    )
+}
+
+#[test]
+fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = tmp_dir("app");
+    std::fs::create_dir_all(dir.join("functions")).unwrap();
+    std::fs::write(dir.join("fake-runtime.js"), FAKE_RUNTIME).unwrap();
+    // SAFETY: set before the server thread starts; this binary has one test.
+    unsafe {
+        std::env::set_var("FAKE_DIR", &dir);
+        std::env::set_var("PYLON_DEV_MODE", "1");
+        std::env::set_var("PYLON_ADMIN_TOKEN", ADMIN);
+        std::env::set_var("PYLON_FUNCTIONS_DIR", dir.join("functions"));
+        std::env::set_var("PYLON_FUNCTIONS_RUNTIME", dir.join("fake-runtime.js"));
+        std::env::set_var("PYLON_FN_POOL_SIZE", "1");
+    }
+    let manifest = AppManifest {
+        manifest_version: MANIFEST_VERSION,
+        name: "dev-reload-bundle".into(),
+        version: "0.1.0".into(),
+        routes: vec![ManifestRoute {
+            path: "/".into(),
+            mode: "ssr".into(),
+            component: Some("app/page".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rt = Arc::new(Runtime::in_memory(manifest).unwrap());
+    let port = free_port();
+    std::thread::spawn(move || {
+        let _ = pylon_runtime::server::start(rt, port);
+    });
+    wait_for("the server is up", || get_status(port, "/health") == 200);
+
+    // 1. The boot warm-up render is in flight. A rebuild waits for it.
+    wait_for("the warm-up render starts", || renders_in_flight(&dir) == 1);
+    let rebuild = std::thread::spawn(|| {
+        pylon_runtime::frontend::trigger_dev_reload_with(pylon_runtime::frontend::DevReload {
+            respawn_runtime: false,
+            rebuild_client: true,
+        })
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(dir.join("release-warm"), "").unwrap();
+    rebuild.join().unwrap().expect("the rebuild succeeds");
+    assert!(
+        !dir.join("violations.log").exists(),
+        "the client bundle was built during the warm-up render: {}",
+        std::fs::read_to_string(dir.join("violations.log")).unwrap_or_default()
+    );
+
+    // 2. A reload that swaps the runtime and rebuilds the client. A render
+    // is in flight on the old child, so the swap drains, and a request
+    // arrives while the new child starts.
+    let held = std::thread::spawn(move || get(port, "/?hold=first"));
+    wait_for("the held render starts", || renders_in_flight(&dir) == 1);
+    std::fs::write(dir.join("slow-start"), "").unwrap();
+    let reload = std::thread::spawn(|| {
+        pylon_runtime::frontend::trigger_dev_reload_with(pylon_runtime::frontend::DevReload {
+            respawn_runtime: true,
+            rebuild_client: true,
+        })
+    });
+    // Past the new child's 600 ms start: the swap now waits for the held
+    // render.
+    std::thread::sleep(Duration::from_millis(1500));
+    let arriving = std::thread::spawn(move || get(port, "/?probe=1"));
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(dir.join("release-first"), "").unwrap();
+
+    let (status, body) = held.join().unwrap();
+    assert_eq!(status, 200, "the held render failed: {body}");
+    let (status, body) = arriving.join().unwrap();
+    assert_eq!(status, 200, "the arriving render failed: {body}");
+    reload.join().unwrap().expect("the reload succeeds");
+    let (child, built_by) = render_pids(&body);
+    assert_eq!(
+        child, built_by,
+        "the render ran the new server code against the old client manifest: {body}"
+    );
+    assert!(
+        !dir.join("violations.log").exists(),
+        "the client bundle was built during a render: {}",
+        std::fs::read_to_string(dir.join("violations.log")).unwrap_or_default()
+    );
+}
