@@ -8,6 +8,7 @@ import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
 import { isOpen } from "@/lib/pipeline";
+import type { SeedHolds } from "@/lib/seed";
 import { useDemoSeed } from "@/lib/use-demo-seed";
 
 export interface CompanyRow {
@@ -124,19 +125,17 @@ export function Workspace({
   const dealList = deals ?? [];
 
   // A brand-new workspace gets a realistic pipeline once, so the app never
-  // opens on an empty board. `seedWorkspace` no-ops when anything exists.
-  // Until a sync confirms its rows, the views show their loading state. The
-  // seed syncs in more than one batch: waiting for that sync keeps a
-  // half-synced board (empty stage columns) off the screen, also in a tab
-  // that opens while another tab's seed syncs. A page that mounts again on a
-  // route change does not wait again.
+  // opens on an empty board. `seedWorkspace` writes nothing when anything
+  // exists, and answers how many rows the user can read. Until the replica
+  // holds them, the views show their loading state: the rows sync in more
+  // than one batch, and a half-synced board shows empty stage columns. A
+  // page that mounts again on a route change does not wait again.
   const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
   const { seeding } = useDemoSeed({
     scope: userId ?? "",
     loading: replicaLoading,
-    empty: companyList.length === 0 && contactList.length === 0 && dealList.length === 0,
-    seed: () => callFn<{ seeded: boolean }>("seedWorkspace", {}),
-    catchUp: () => db.sync.syncNow(),
+    holds: { companies: companyList.length, contacts: contactList.length, deals: dealList.length },
+    seed: () => callFn<{ seeded: boolean; holds: SeedHolds }>("seedWorkspace", {}),
   });
   const loading = replicaLoading || seeding;
 

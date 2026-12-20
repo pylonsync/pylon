@@ -1,5 +1,5 @@
 import { mutation, type DbReader } from "@pylonsync/functions";
-import { SEED_TEAM, shapeSeed } from "../lib/seed";
+import { SEED_COUNT_CAP, SEED_TEAM, shapeSeed, type SeedHolds } from "../lib/seed";
 import { ensureDemoUser } from "../lib/demo-team";
 
 /** Whether the workspace holds any company, contact or deal. */
@@ -10,28 +10,37 @@ async function hasRecords(db: DbReader): Promise<boolean> {
   return false;
 }
 
+/** The companies, contacts and deals the caller can read, up to
+ *  SEED_COUNT_CAP of each. `ctx.db` reads with the caller's access, so a
+ *  stricter read policy counts only what that user's replica gets. */
+async function readableHolds(db: DbReader): Promise<SeedHolds> {
+  const count = async (entity: string) => (await db.query(entity, { $limit: SEED_COUNT_CAP })).length;
+  return { companies: await count("Company"), contacts: await count("Contact"), deals: await count("Deal") };
+}
+
 /**
  * Fill a brand-new workspace with a realistic pipeline, once.
  *
- * The client calls this after sign-in. It returns immediately if any company,
+ * The client calls this after sign-in. It writes nothing if any company,
  * contact or deal already exists, so it is safe to call on every load and
  * never duplicates the fixtures or touches real data. An advisory lock stops
- * two first loads from seeding twice.
+ * two first loads from seeding twice. The answer says how many rows the
+ * caller can read (`holds`): the client waits until its replica has them.
  *
  * Deals are spread across the person who signed in and four demo teammates
  * (see SEED_TEAM and lib/demo-team.ts). Delete this function,
  * lib/seed.ts, and the `seedWorkspace` call in app/workspace.tsx once the
  * workspace has real customers, then delete the demo users.
  */
-export default mutation<Record<string, never>, { seeded: boolean }>({
+export default mutation<Record<string, never>, { seeded: boolean; holds: SeedHolds }>({
   auth: "user",
   args: {},
   async handler(ctx) {
     // The guard is "has anything at all", not "has the seed", so a workspace
     // whose demo rows were deleted on purpose stays deleted.
-    if (await hasRecords(ctx.db)) return { seeded: false };
+    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db) };
     await ctx.db.advisoryLock("crm_seed_workspace");
-    if (await hasRecords(ctx.db)) return { seeded: false };
+    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db) };
 
     const seed = shapeSeed();
     const me = ctx.auth.userId;
@@ -81,6 +90,6 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       });
     }
 
-    return { seeded: true };
+    return { seeded: true, holds: await readableHolds(ctx.db) };
   },
 });

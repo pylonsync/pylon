@@ -8,6 +8,22 @@
 // this file can be edited (or emptied) without reading any server code.
 
 /**
+ * How many companies, contacts and deals the caller can read, as
+ * `seedWorkspace` answers it. The client shows the workspace once its replica
+ * holds at least this many of each, so a board that is still syncing does not
+ * show. Each count stops at SEED_COUNT_CAP.
+ */
+export interface SeedHolds {
+  companies: number;
+  contacts: number;
+  deals: number;
+}
+
+/** The highest count in `SeedHolds`. A larger workspace waits for this many
+ *  rows of each entity, not for all of them. */
+export const SEED_COUNT_CAP = 200;
+
+/**
  * The demo sales team. Each becomes a User row with no
  * password (see lib/demo-team.ts); they exist so deals have realistic owners.
  */
