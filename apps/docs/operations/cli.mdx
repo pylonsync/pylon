@@ -33,6 +33,20 @@ pylon logout       # delete ~/.config/pylon/credentials.json
 
 `PYLON_CLOUD_URL` overrides the default `https://www.pylonsync.com` for staging or self-hosted Stack0 Cloud installs.
 
+## Organizations
+
+A project belongs to an organization. The dashboard asks for one when you sign up.
+
+```bash
+pylon orgs list                    # your orgs and your role in each
+pylon orgs create "Acme Inc"       # create an org; you are its owner
+pylon orgs create Acme --slug acme # set the slug (otherwise it comes from the name)
+```
+
+If your account has no org, `pylon deploy` and `pylon projects create` ask for a
+name and create one in a terminal. In CI or with `--json` they stop and print the
+`pylon orgs create` command to run.
+
 ## Project context
 
 Most commands target a single project. Resolution order (first match wins):

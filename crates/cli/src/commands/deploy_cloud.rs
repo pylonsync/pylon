@@ -1069,12 +1069,19 @@ fn ensure_deploy_project(
 
     let default_slug = crate::commands::cloud_projects::current_dir_slug();
 
-    // Non-interactive (CI / --json / piped): don't guess a slug — tell them how.
+    // Non-interactive (CI / --json / piped): don't guess a slug — tell them
+    // how, starting with the org when the account has none.
     if json_mode || !std::io::stdin().is_terminal() {
-        return Err(
-            "No project is linked here. Create one first:\n  pylon projects create\nthen re-run `pylon deploy` (or pass --project <slug>)."
-                .to_string(),
-        );
+        let no_project = "No project is linked here. Create one first:\n  pylon projects create\nthen re-run `pylon deploy` (or pass --project <slug>).";
+        return Err(match crate::commands::cloud_orgs::list_orgs(creds) {
+            Ok(orgs) if orgs.is_empty() => format!(
+                "{}\n{no_project}",
+                crate::commands::cloud_orgs::no_org_text(
+                    &crate::commands::cloud_orgs::suggested_org_name(creds.user_email.as_deref())
+                )
+            ),
+            _ => no_project.to_string(),
+        });
     }
 
     #[derive(serde::Deserialize)]
@@ -1147,27 +1154,17 @@ fn create_project_for_deploy(
 ) -> Result<String, String> {
     use crate::commands::cloud_projects::{create_failure_text, create_project, NewProject};
 
-    #[derive(serde::Deserialize)]
-    struct OrgRow {
-        id: String,
-        slug: String,
-    }
-    let orgs: Vec<OrgRow> = crate::cloud_client::post_json(creds, "/api/fn/listMyOrgsForCli", &())
-        .map_err(|e| format!("Couldn't list your orgs: {e}"))?;
-    if orgs.is_empty() {
-        return Err(format!(
-            "Your account has no organizations — finish signup at {}/dashboard.",
-            crate::cloud_client::dashboard_url()
-        ));
-    }
-    let org = if orgs.len() == 1 {
-        &orgs[0]
-    } else {
-        return Err(
-            "You belong to multiple orgs — run `pylon projects create --org <org>`, \
-             then `pylon deploy`."
-                .into(),
-        );
+    // An account with no org is asked for a name and gets one here, so the
+    // first deploy does not stop at the org step.
+    let org = match crate::commands::cloud_orgs::ensure_org(creds, false)? {
+        crate::commands::cloud_orgs::OrgChoice::One(org) => org,
+        crate::commands::cloud_orgs::OrgChoice::Several(_) => {
+            return Err(
+                "You belong to multiple orgs — run `pylon projects create --org <org>`, \
+                 then `pylon deploy`."
+                    .into(),
+            )
+        }
     };
 
     let created = create_project(

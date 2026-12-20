@@ -142,6 +142,7 @@ fn run() -> ExitCode {
         Some("logout") => commands::login::run_logout(&args, json_mode),
         Some("logs") => commands::cloud_logs::run(&args, json_mode),
         Some("members") => commands::cloud_members::run(&args, json_mode),
+        Some("orgs") => commands::cloud_orgs::run(&args, json_mode),
         Some("migrate") => commands::migrate::run(&args, json_mode),
         Some("projects") => commands::cloud_projects::run(&args, json_mode),
         Some("restart") => commands::cloud_restart::run(&args, json_mode),
@@ -215,7 +216,7 @@ fn run() -> ExitCode {
 // Known commands for did-you-mean suggestions
 // ---------------------------------------------------------------------------
 
-const TOP_LEVEL_COMMANDS: [&str; 47] = [
+const TOP_LEVEL_COMMANDS: [&str; 48] = [
     "audit",
     "backup",
     "billing",
@@ -246,6 +247,7 @@ const TOP_LEVEL_COMMANDS: [&str; 47] = [
     "logs",
     "members",
     "migrate",
+    "orgs",
     "plugins",
     "projects",
     "restart",
@@ -455,6 +457,24 @@ fn print_command_help(cmd: &str) -> bool {
             println!("  -h, --help         Show this help");
             true
         }
+        "orgs" => {
+            println!("pylon orgs — list and create Stack0 Cloud organizations");
+            println!();
+            println!("Usage:");
+            println!("  pylon orgs list");
+            println!("  pylon orgs create <name> [--slug <slug>]");
+            println!();
+            println!("Projects belong to an organization. `create` makes you its owner.");
+            println!("Without --slug, the slug comes from the name.");
+            println!();
+            println!("Options:");
+            println!(
+                "  --slug <slug>      Org slug: lowercase letters, digits and dashes, 2-50 chars"
+            );
+            println!("  --json             Emit machine-readable output");
+            println!("  -h, --help         Show this help");
+            true
+        }
         "secrets" => {
             println!("pylon secrets — manage project secrets");
             println!();
@@ -526,6 +546,7 @@ fn print_usage() {
     println!("  logout                    Remove stored Stack0 Cloud credentials");
     println!("  whoami                    Show the signed-in account, cloud, and active project");
     println!("  link                      Connect this project to a GitHub repo for auto-deploy");
+    println!("  orgs     [list|create]    List your organizations / create one");
     println!("  projects [list|create|use|current] List / create / set / show cloud projects");
     println!("  secrets  [list|set|rm|import] Manage project secrets");
     println!("  logs tail                 Tail the project's request log");

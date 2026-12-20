@@ -19,6 +19,7 @@ pub mod cloud_fn;
 pub mod cloud_jobs;
 pub mod cloud_logs;
 pub mod cloud_members;
+pub mod cloud_orgs;
 pub mod cloud_projects;
 pub mod cloud_restart;
 pub mod cloud_runtime;

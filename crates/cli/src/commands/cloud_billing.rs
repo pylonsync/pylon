@@ -39,9 +39,8 @@ fn resolve_org(args: &[String], creds: &Credentials) -> Result<OrgRow, String> {
     let mut orgs: Vec<OrgRow> = post_json(creds, "/api/fn/listMyOrgsForCli", &())
         .map_err(|e| format!("Couldn't list your orgs: {e}"))?;
     if orgs.is_empty() {
-        return Err(format!(
-            "Your account has no organizations — finish signup at {}/dashboard.",
-            dashboard_url()
+        return Err(crate::commands::cloud_orgs::no_org_text(
+            &crate::commands::cloud_orgs::suggested_org_name(creds.user_email.as_deref()),
         ));
     }
     match wanted {

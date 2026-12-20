@@ -216,7 +216,7 @@ fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
                 } else {
                     println!("✓ Signed in as {}", resp.user.email);
                     println!("  Cloud: {cloud}");
-                    println!("  Run `pylon deploy` from any Pylon project to ship it.");
+                    println!("{}", next_step_after_login(&creds));
                 }
                 return ExitCode::Ok;
             }
@@ -248,6 +248,14 @@ fn run_device_flow(cloud: &str, json_mode: bool) -> ExitCode {
             }
         }
     }
+}
+
+/// The line after "Signed in": the org step when the account has no org,
+/// otherwise `pylon deploy`. A failed org lookup falls back to the deploy line.
+fn next_step_after_login(creds: &Credentials) -> String {
+    use crate::commands::cloud_orgs::{list_orgs, login_next_step, suggested_org_name};
+    let org_count = list_orgs(creds).ok().map(|orgs| orgs.len());
+    login_next_step(org_count, &suggested_org_name(creds.user_email.as_deref()))
 }
 
 /// Prove a freshly-redeemed token actually authenticates before we
@@ -338,6 +346,7 @@ fn run_with_token(cloud: &str, token: &str, json_mode: bool) -> ExitCode {
     } else {
         println!("✓ Signed in as {email}");
         println!("  Cloud: {cloud}");
+        println!("{}", next_step_after_login(&creds));
     }
     ExitCode::Ok
 }
@@ -411,6 +420,7 @@ fn run_with_code(cloud: &str, code: &str, json_mode: bool) -> ExitCode {
     } else {
         println!("✓ Signed in as {}", resp.user.email);
         println!("  Cloud: {cloud}");
+        println!("{}", next_step_after_login(&creds));
     }
     ExitCode::Ok
 }

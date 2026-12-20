@@ -1055,6 +1055,8 @@ Once logged in (`pylon login`, or via the dashboard's "Hand off to your coding a
 
 ```bash
 pylon whoami                             # account + cloud + active project
+pylon orgs list                          # your orgs and your role in each
+pylon orgs create "Acme Inc"             # create an org (needed before the first project)
 pylon projects list                     # all projects you can see
 pylon projects create my-app            # create + provision a project, set it as context
 pylon projects use my-app               # set current project for this dir
@@ -1086,7 +1088,7 @@ Every command accepts `--json` for piping to `jq`. Project context resolves from
 
 **`pylon restart`** (pylon ≥ 0.4.5) cycles the running process on the code already deployed. Reach for it when the app is wedged or crash-looping — `pylon deploy` rebuilds for no reason and `deployments rollback` ships older code. A stopped machine is started rather than restarted, and multi-region projects cycle one region at a time. Exits non-zero if any region failed to come back, so a script won't move on from a half-recovered app. Requires org owner or admin.
 
-**Project creation** (pylon ≥ 0.3.317): `pylon projects create <slug> [--name <name>] [--org <org-slug>] [--region iad] [--db sqlite|postgres] [--no-wait]`. Creates the project, waits for the Fly machine to provision (~30–60s; Postgres adds a managed-DB provision), pins it as the local context, and prints the live `https://<slug>.stack0.app` URL — so login → create → deploy runs end-to-end without the dashboard. `--org` is only needed when the account belongs to multiple orgs. On older CLI versions (or if the account has no org yet), create the project in the dashboard and run `pylon projects use <slug>` instead.
+**Project creation** (pylon ≥ 0.3.317): `pylon projects create <slug> [--name <name>] [--org <org-slug>] [--region iad] [--db sqlite|postgres] [--no-wait]`. Creates the project, waits for the Fly machine to provision (~30–60s; Postgres adds a managed-DB provision), pins it as the local context, and prints the live `https://<slug>.stack0.app` URL — so login → create → deploy runs end-to-end without the dashboard. `--org` is only needed when the account belongs to multiple orgs. An account with no org needs one first: `pylon orgs create <name>`. In a terminal, `pylon projects create` and `pylon deploy` ask for the name and create it; in CI or with `--json` they stop and print that command.
 
 ### Multi-machine (horizontal scaling)
 
@@ -1253,7 +1255,7 @@ For MCP, use the CLI's `pylon mcp` (see above).
 
 ### Stack0 Cloud
 Managed Pylon at `cloud.stack0.dev`. Same binary, same APIs.
-- `pylon login` → `pylon projects create <slug>` → `pylon deploy`
+- `pylon login` → `pylon orgs create <name>` (only when the account has no org) → `pylon projects create <slug>` → `pylon deploy`
 - Custom domains via `pylon domains add`
 - Environment vars via `pylon secrets` (`pylon env` only prints the reference list)
 - Includes: managed Postgres, TLS, magic-link email, OAuth (your creds), file storage, Studio, logs/metrics

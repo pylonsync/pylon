@@ -20,6 +20,7 @@ use serde::Deserialize;
 use crate::cloud_client::{
     dashboard_url, post_json, post_json_detailed, require_credentials, CloudError, Credentials,
 };
+use crate::commands::cloud_orgs::{ensure_org, list_orgs, OrgChoice, OrgRow};
 use crate::output;
 use crate::project_context::{clear_context_file, write_context_file};
 
@@ -401,13 +402,14 @@ pub(crate) fn create_failure_text(
     text
 }
 
-#[derive(Deserialize)]
-struct OrgRow {
-    id: String,
-    slug: String,
-    name: String,
-    #[allow(dead_code)]
-    role: String,
+fn print_orgs(orgs: &[OrgRow]) {
+    if orgs.is_empty() {
+        return;
+    }
+    eprintln!("  Your orgs:");
+    for o in orgs {
+        eprintln!("    {}  ({})", o.slug, o.name);
+    }
 }
 
 #[derive(Deserialize)]
@@ -447,47 +449,39 @@ fn run_create(args: &[String], json_mode: bool) -> ExitCode {
     // Resolve the target org. The server enforces membership again on
     // create; this lookup exists so slugs stay the user-facing
     // currency and single-org users never have to think about orgs.
-    let orgs: Vec<OrgRow> = match post_json(&creds, "/api/fn/listMyOrgsForCli", &()) {
-        Ok(o) => o,
-        Err(e) => {
-            output::print_error(&e);
-            return ExitCode::Error;
-        }
-    };
-    if orgs.is_empty() {
-        output::print_error("Your account has no organizations.");
-        eprintln!(
-            "  Finish signup at: {}/dashboard",
-            crate::cloud_client::dashboard_url()
-        );
-        return ExitCode::Error;
-    }
-    let org = match &opts.org {
-        Some(wanted) => match orgs.iter().find(|o| &o.slug == wanted) {
-            Some(o) => o,
-            None => {
-                output::print_error(&format!(
-                    "You're not a member of an org with slug \"{wanted}\"."
-                ));
-                eprintln!("  Your orgs:");
-                for o in &orgs {
-                    eprintln!("    {}  ({})", o.slug, o.name);
+    // An account with no org is offered one (see cloud_orgs::ensure_org).
+    let org: OrgRow = match &opts.org {
+        Some(wanted) => {
+            let orgs = match list_orgs(&creds) {
+                Ok(o) => o,
+                Err(e) => {
+                    output::print_error(&e);
+                    return ExitCode::Error;
                 }
+            };
+            match orgs.iter().find(|o| &o.slug == wanted) {
+                Some(o) => o.clone(),
+                None => {
+                    output::print_error(&format!(
+                        "You're not a member of an org with slug \"{wanted}\"."
+                    ));
+                    print_orgs(&orgs);
+                    return ExitCode::Usage;
+                }
+            }
+        }
+        None => match ensure_org(&creds, json_mode) {
+            Ok(OrgChoice::One(o)) => o,
+            Ok(OrgChoice::Several(orgs)) => {
+                output::print_error("You belong to multiple orgs — pass --org <slug>.");
+                print_orgs(&orgs);
                 return ExitCode::Usage;
+            }
+            Err(e) => {
+                output::print_error(&e);
+                return ExitCode::Error;
             }
         },
-        None => {
-            if orgs.len() == 1 {
-                &orgs[0]
-            } else {
-                output::print_error("You belong to multiple orgs — pass --org <slug>.");
-                eprintln!("  Your orgs:");
-                for o in &orgs {
-                    eprintln!("    {}  ({})", o.slug, o.name);
-                }
-                return ExitCode::Usage;
-            }
-        }
     };
 
     let slug_from_folder = opts.slug.is_none();
