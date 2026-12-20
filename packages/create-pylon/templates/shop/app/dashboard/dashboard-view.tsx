@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster, toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { useDetailRead } from "@/lib/use-detail-read";
 import { DashboardHeader } from "@/components/dashboard/dashboard-header";
 import { StatCards } from "@/components/dashboard/stat-cards";
 import { OrderTabs } from "@/components/dashboard/order-tabs";
@@ -124,42 +125,35 @@ export function DashboardView({ email }: { email: string }) {
   }, [clock]);
 
   const live = (row: OrderRow | null) => (row ? (list.rows?.find((o) => o.id === row.id) ?? row) : null);
-  // When the order in the sheet or the cancel dialog is not in the loaded
-  // rows, read it by id, so a change from the webhook or another tab shows
-  // there too. An order that no longer exists closes them. Only the newest
-  // read counts. A refused read closes them and loads the dashboard again,
-  // which shows the refusal. A failed read closes them and shows the error,
-  // so no action runs on an order that was not read.
-  const openedId = opened?.id;
-  const cancellingId = cancelling?.id;
-  const detailGeneration = useRef(0);
-  useEffect(() => {
-    if (!list.rows) return;
-    const mine = ++detailGeneration.current;
-    for (const [id, set] of [
-      [openedId, setOpened],
-      [cancellingId, setCancelling],
-    ] as const) {
-      if (!id || list.rows.some((o) => o.id === id)) continue;
-      const close = () => set((cur) => (cur?.id === id ? null : cur));
-      void callFn<OrderResult>("orderForOwner", { orderId: id })
-        .then((answer) => {
-          if (mine !== detailGeneration.current) return;
-          if (!answer.authorized) {
-            close();
-            void reload();
-            return;
-          }
-          set((cur) => (cur?.id === id ? answer.order : cur));
-        })
-        .catch((err) => {
-          if (mine !== detailGeneration.current) return;
-          close();
-          toast("The order did not load", { description: err instanceof Error ? err.message : undefined });
-        });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [list.rows, openedId, cancellingId]);
+  // When the order in the sheet or the cancel dialog is not in the
+  // loaded rows, read it by id (lib/use-detail-read.ts), so a change from
+  // another tab shows there too. The sheet and the dialog share one read, and
+  // its answer applies to both. An order that no longer exists closes them.
+  // A refused read closes them and loads the dashboard again, which shows the
+  // refusal. A failed read closes them and shows the error, so no action runs
+  // on an order that was not read.
+  const both = (id: string, next: OrderRow | null) => {
+    const apply = (cur: OrderRow | null) => (cur?.id === id ? next : cur);
+    setOpened(apply);
+    setCancelling(apply);
+  };
+  useDetailRead<OrderRow>({
+    ids: [opened?.id, cancelling?.id],
+    rows: list.rows,
+    read: async (id) => {
+      const answer = await callFn<OrderResult>("orderForOwner", { orderId: id });
+      return answer.authorized ? { authorized: true, row: answer.order } : { authorized: false };
+    },
+    onRow: both,
+    onRefused: (id) => {
+      both(id, null);
+      void reload();
+    },
+    onFailed: (id, err) => {
+      both(id, null);
+      toast("The order did not load", { description: err instanceof Error ? err.message : undefined });
+    },
+  });
   const open = live(opened);
   // The live row, so the dialog closes when the order can no longer be
   // cancelled, for example when the webhook releases an unpaid cart.

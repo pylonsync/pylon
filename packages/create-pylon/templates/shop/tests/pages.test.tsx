@@ -203,7 +203,7 @@ test("loads the counts and the open tab again on the clock, with no live change"
   }
 });
 
-test("an older read of the order in the sheet does not replace a newer one", async () => {
+test("list changes during a read of the order in the sheet do not drop its answer", async () => {
   let rows = [paid];
   const reads: Array<(value: unknown) => void> = [];
   answer = ({ name }) => {
@@ -215,22 +215,57 @@ test("an older read of the order in the sheet does not replace a newer one", asy
   const view = render(<DashboardView email="owner@example.com" />);
   fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
   await screen.findByRole("dialog");
-
-  // The order leaves the list, and two stock changes read it twice.
+  const lists = () => calls.filter((c) => c.name === "ordersForOwner").length;
+  // The order leaves the list, and the sheet reads it by id.
   rows = [];
-  products = [{ ...fig, stock: 6 }];
+  products = [{ ...fig, stock: 21 }];
   view.rerender(<DashboardView email="owner@example.com" />);
   await waitFor(() => expect(reads).toHaveLength(1));
-  products = [{ ...fig, stock: 5 }];
+  // Three more list changes arrive while the read runs. They do not start more reads.
+  const listsBefore = lists();
+  products = [{ ...fig, stock: 22 }];
   view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 0));
+  products = [{ ...fig, stock: 23 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 1));
+  products = [{ ...fig, stock: 24 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 2));
+  expect(reads).toHaveLength(1);
+  // The read answers with the cancelled order. The sheet shows it.
+  await act(async () => reads[0]({ authorized: true, order: { ...paid, status: "cancelled" } }));
+  const actionGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Mark fulfilled" }) === null;
+  await waitFor(() => expect(actionGone()).toBe(true));
+  // The changes during the read start one more read, and no other.
   await waitFor(() => expect(reads).toHaveLength(2));
-  // The newer read answers first with the cancelled order, then the older one with the old status.
   await act(async () => reads[1]({ authorized: true, order: { ...paid, status: "cancelled" } }));
-  const fulfillGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Mark fulfilled" }) === null;
-  await waitFor(() => expect(fulfillGone()).toBe(true));
-  await act(async () => reads[0]({ authorized: true, order: paid }));
   await new Promise((r) => setTimeout(r, 20));
-  expect(fulfillGone()).toBe(true);
+  expect(reads).toHaveLength(2);
+  expect(actionGone()).toBe(true);
+});
+test("the sheet and the cancel dialog share one read of the order, and a failed read closes both", async () => {
+  let rows = [paid];
+  answer = async ({ name }) => {
+    if (name === "orderSummaryForOwner") return summary(2);
+    if (name === "ordersForOwner") return { authorized: true, tab: "open", rows, next: null };
+    if (name === "orderForOwner") throw new Error("The network is down.");
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  const sheet = await screen.findByRole("dialog");
+  fireEvent.click(within(sheet).getByRole("button", { name: "Cancel order" }));
+  await screen.findByRole("alertdialog");
+  // The order leaves the list while the sheet and the cancel dialog show it.
+  rows = [];
+  products = [{ ...fig, stock: 25 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(document.querySelector('[role="alertdialog"]') === null).toBe(true));
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.filter((c) => c.name === "orderForOwner")).toHaveLength(1);
+  expect(toasts).toEqual(["The order did not load"]);
 });
 
 test("a refused or failed read of the order in the sheet closes the sheet", async () => {

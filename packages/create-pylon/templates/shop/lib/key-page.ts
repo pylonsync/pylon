@@ -117,11 +117,12 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
 
 /**
  * True when `value` meets the $gt, $gte, $lt and $lte bounds of `range`. For
- * a datetime key, values compare as instants, so "…T05:00:00Z" equals
- * "…T05:00:00.000Z", and a value that is not a date is out of range. For a
- * string key, values compare as strings.
+ * a datetime key, a value that is not a date is out of range, with or
+ * without bounds, and values compare as instants, so "…T05:00:00Z" equals
+ * "…T05:00:00.000Z". For a string key, values compare as strings.
  */
 function inRange(value: string, range: Filter | undefined, keyType: KeyPageOptions["keyType"]): boolean {
+  if (keyType === "datetime" && !Number.isFinite(Date.parse(value))) return false;
   if (!range) return true;
   const order = (a: string, b: string) => {
     if (keyType === "string") return a < b ? -1 : a > b ? 1 : 0;

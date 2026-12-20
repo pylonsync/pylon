@@ -83,6 +83,24 @@ describe("usePagedList", () => {
     await q.release();
   });
 
+  test("refreshIfIdle lets a running Show more page finish", async () => {
+    const q = fakeQuery(["a", "b", "c", "d"]);
+    const { result } = renderHook(() => usePagedList<Row>("tab", q.fetchPage, 2));
+    await q.release();
+    act(() => result.current.showMore());
+    // Timer ticks while the page loads do not start a refresh.
+    act(() => void result.current.refreshIfIdle());
+    act(() => void result.current.refreshIfIdle());
+    expect(q.waiting).toHaveLength(1);
+    await q.release();
+    expect(idsOf(result.current.rows)).toEqual(["a", "b", "c", "d"]);
+    expect(result.current.loadingMore).toBe(false);
+    // With the page in, a tick loads the list again.
+    act(() => void result.current.refreshIfIdle());
+    expect(q.waiting).toHaveLength(1);
+    await q.release();
+  });
+
   test("a refresh during Show more loads that page again after it", async () => {
     const q = fakeQuery(["b", "c", "d", "e", "f"]);
     const { result } = renderHook(() => usePagedList<Row>("tab", q.fetchPage, 2));

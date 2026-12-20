@@ -16,8 +16,9 @@ export interface PagedList<T> {
   /** Load the list again from the start, as many rows as are loaded now. */
   refresh: () => Promise<void>;
   /**
-   * Load the list again unless a load runs now. For a timer: a slow load
-   * finishes instead of starting again on each tick.
+   * Load the list again unless a load or a "Show more" page runs now. For a
+   * timer: a slow load or page finishes instead of starting again on each
+   * tick.
    */
   refreshIfIdle: () => Promise<void>;
 }
@@ -47,6 +48,8 @@ export function usePagedList<T extends { id: string }>(
   // True from a "Show more" click until its rows are in the list. A refresh
   // that starts or runs meanwhile loads that page after it, from its own cursor.
   const moreWanted = useRef(false);
+  // The "Show more" page request, while it runs.
+  const paging = useRef<Promise<void> | null>(null);
   const loaded = useRef(0);
   const fetchRef = useRef(fetchPage);
   fetchRef.current = fetchPage;
@@ -59,7 +62,7 @@ export function usePagedList<T extends { id: string }>(
   const fail = (err: unknown) => setError(err instanceof Error ? err.message : String(err));
 
   const loadMore = useCallback((cursor: PageCursor, mine: number) => {
-    void fetchRef
+    const request: Promise<void> = fetchRef
       .current(cursor)
       .then((answer) => {
         // A newer load replaced the list. If it is a refresh, it loads this page again.
@@ -81,7 +84,11 @@ export function usePagedList<T extends { id: string }>(
         if (mine !== generation.current) return;
         fail(err);
         wantMore(false);
+      })
+      .finally(() => {
+        if (paging.current === request) paging.current = null;
       });
+    paging.current = request;
   }, []);
 
   /**
@@ -146,7 +153,7 @@ export function usePagedList<T extends { id: string }>(
   }, [next, loadMore]);
 
   const refreshIfIdle = useCallback(
-    (): Promise<void> => running.current ?? refresh(),
+    (): Promise<void> => running.current ?? paging.current ?? refresh(),
     [refresh],
   );
 
