@@ -116,6 +116,7 @@ functions/stripeWebhook.ts public webhook: verify signature, settle the order
 functions/{markGroupPaid,releaseGroup}.ts  internal: settle/restore on webhook
 functions/ordersForOwner.ts  owner-only query: one page of a tab, with customer PII
 functions/orderSummaryForOwner.ts  owner-only query: tab counts and sales totals
+functions/orderForOwner.ts   owner-only query: one order by id, for the open sheet
 functions/{fulfill,cancel}Order.ts, restockProduct.ts  owner-only mutations
 app/(marketing)/layout.tsx       announcement bar, nav, footer
 app/(marketing)/page.tsx         the storefront (server-rendered)

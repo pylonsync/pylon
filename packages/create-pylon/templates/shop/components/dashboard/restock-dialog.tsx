@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,7 +34,15 @@ export function RestockDialog({
 }) {
   const [amount, setAmount] = useState("10");
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
+  // The request belongs to one product. Another product opened meanwhile is
+  // not locked, and the end of the request closes the dialog only while it
+  // shows the same product.
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const shownId = useRef<string | null>(null);
+  useEffect(() => {
+    shownId.current = product?.id ?? null;
+  });
+  const pending = product !== null && pendingId === product.id;
 
   // Start again only when another product opens. A live stock change gives
   // a new row for the same product and keeps what the owner typed.
@@ -55,14 +63,15 @@ export function RestockDialog({
       return;
     }
     setError(null);
-    setPending(true);
+    const id = product.id;
+    setPendingId(id);
     try {
       await onRestock(product, add);
-      onOpenChange(false);
+      if (shownId.current === id) onOpenChange(false);
     } catch {
       // The dialog stays open. The caller shows the error.
     } finally {
-      setPending(false);
+      setPendingId((cur) => (cur === id ? null : cur));
     }
   }
 

@@ -22,6 +22,7 @@ import {
   ORDER_PAGE,
   canCancel,
   type OrderPageResult,
+  type OrderResult,
   type OrderRow,
   type OrderSummaryResult,
   type OrderTab,
@@ -29,6 +30,9 @@ import {
 } from "@/lib/shop";
 
 type Summary = Extract<OrderSummaryResult, { authorized: true }>;
+
+/** How often the open dashboard loads again. A paid cart changes no stock, so no live change shows it. */
+const CLOCK_MS = 60_000;
 
 // The owner's live dashboard. Stock rides the public Product entity
 // (`db.useQuery`), so the stock list updates live as orders land; that same
@@ -41,6 +45,11 @@ export function DashboardView({ email }: { email: string }) {
   // Changes whenever any product's stock moves: a new order landed, or one
   // was cancelled or restocked.
   const liveKey = products.map((p) => `${p.id}:${p.stock}`).join(",");
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setClock((n) => n + 1), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const [tab, setTab] = useState<OrderTab>("open");
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -66,9 +75,14 @@ export function DashboardView({ email }: { email: string }) {
     ORDER_PAGE,
   );
 
+  // Each summary load takes a number, and only the newest one is shown, so
+  // a slow answer cannot replace newer counts.
+  const summaryGeneration = useRef(0);
   async function loadSummary() {
+    const mine = ++summaryGeneration.current;
     try {
       const r = await callFn<OrderSummaryResult>("orderSummaryForOwner", {});
+      if (mine !== summaryGeneration.current) return;
       if (!r.authorized) {
         setSummaryDenied(true);
         return;
@@ -77,7 +91,7 @@ export function DashboardView({ email }: { email: string }) {
       setSummaryDenied(false);
       setSummaryError(null);
     } catch (e) {
-      setSummaryError(e instanceof Error ? e.message : String(e));
+      if (mine === summaryGeneration.current) setSummaryError(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -87,21 +101,42 @@ export function DashboardView({ email }: { email: string }) {
 
   useEffect(() => {
     void loadSummary();
+    // Load the counts again when stock moves, when the owner opens a tab (its
+    // rows are read now, so its count must be too), and on the clock.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, tab, clock]);
 
   const firstLive = useRef(true);
   useEffect(() => {
-    // The list loads its first page itself. Later stock changes load it again.
+    // The list loads its first page itself. Later stock changes and the clock load it again.
     if (firstLive.current) {
       firstLive.current = false;
       return;
     }
     void list.refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, clock]);
 
   const live = (row: OrderRow | null) => (row ? (list.rows?.find((o) => o.id === row.id) ?? row) : null);
+  // When the order in the sheet or the cancel dialog is not in the loaded
+  // rows, read it by id, so a change from the webhook or another tab shows
+  // there too. An order that no longer exists closes them.
+  const openedId = opened?.id;
+  const cancellingId = cancelling?.id;
+  useEffect(() => {
+    if (!list.rows) return;
+    for (const [id, set] of [
+      [openedId, setOpened],
+      [cancellingId, setCancelling],
+    ] as const) {
+      if (!id || list.rows.some((o) => o.id === id)) continue;
+      void callFn<OrderResult>("orderForOwner", { orderId: id })
+        .then((answer) => {
+          if (answer.authorized) set((cur) => (cur?.id === id ? answer.order : cur));
+        })
+        .catch(() => {});
+    }
+  }, [list.rows, openedId, cancellingId]);
   const open = live(opened);
   // The live row, so the dialog closes when the order can no longer be
   // cancelled, for example when the webhook releases an unpaid cart.

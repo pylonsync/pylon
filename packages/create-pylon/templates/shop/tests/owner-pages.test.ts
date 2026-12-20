@@ -121,6 +121,22 @@ describe("sales totals", () => {
     expect(sales.reduce((n, o) => n + Number(o.qty) * Number(o.unitPriceCents), 0)).toBe(33500);
   });
 
+  test("start from the orders that exist before the first total is kept", async () => {
+    const { db, ctx, table } = await setup(2);
+    // Sales from before the shop kept totals: 5 × $20, past the server's limit. No SalesTotal row.
+    for (let i = 0; i < 5; i++) await addOrder(db, ["paid", "reserved", "fulfilled"][i % 3], `2026-01-01T00:0${i}:00.000Z`);
+    await addOrder(db, "pending", "2026-01-01T00:06:00.000Z");
+    await addOrder(db, "cancelled", "2026-01-01T00:07:00.000Z");
+    expect(table("SalesTotal")).toHaveLength(0);
+    expect((await summary(ctx)).stats).toMatchObject({ unitsSold: 5, revenueCents: 10000 });
+
+    // The first change writes the row from the orders, with the change in it.
+    const paid = table("Order").find((o) => o.status === "paid")!;
+    await run(cancelOrder, ctx, { orderId: paid.id });
+    expect(table("SalesTotal")).toMatchObject([{ units: 4, revenueCents: 8000 }]);
+    expect((await summary(ctx)).stats).toMatchObject({ unitsSold: 4, revenueCents: 8000 });
+  });
+
   test("markGroupPaid and releaseGroup reach every line of a large cart", async () => {
     const { db, ctx, table } = await setup(2);
     for (let i = 0; i < 9; i++) await db.insert("Order", { orderGroupId: "big", productSlug: "fig", qty: 1, unitPriceCents: 2000, status: "pending", createdAt: "2026-01-01T00:00:00.000Z" });

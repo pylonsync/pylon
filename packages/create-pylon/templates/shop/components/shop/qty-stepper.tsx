@@ -10,6 +10,7 @@ export function QtyStepper({
   onDec,
   onInc,
   small,
+  disabled = false,
 }: {
   qty: number;
   max: number;
@@ -18,6 +19,7 @@ export function QtyStepper({
   onDec: () => void;
   onInc: () => void;
   small?: boolean;
+  disabled?: boolean;
 }) {
   const size = small ? "icon-sm" : "icon";
   return (
@@ -29,7 +31,7 @@ export function QtyStepper({
         small ? "h-9 px-0.5" : "h-10 px-1",
       )}
     >
-      <Button variant="ghost" size={size} className="rounded-full" aria-label={`Remove one ${label}`} onClick={onDec}>
+      <Button variant="ghost" size={size} className="rounded-full" aria-label={`Remove one ${label}`} disabled={disabled} onClick={onDec}>
         <Minus />
       </Button>
       <span aria-label={`${qty} in cart`} className="min-w-7 text-center text-[13.5px] font-medium tabular-nums">
@@ -40,7 +42,7 @@ export function QtyStepper({
         size={size}
         className="rounded-full"
         aria-label={`Add one ${label}`}
-        disabled={qty >= max}
+        disabled={disabled || qty >= max}
         onClick={onInc}
       >
         <Plus />

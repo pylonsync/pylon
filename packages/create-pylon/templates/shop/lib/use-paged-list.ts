@@ -33,74 +33,112 @@ export function usePagedList<T extends { id: string }>(
   const [loadingMore, setLoadingMore] = useState(false);
   const [denied, setDenied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Each load takes a number. An answer for an older number is dropped, so a
-  // slow answer for the last tab cannot replace the open tab's rows.
+  // Each load of the list takes a number. An answer for an older number is
+  // dropped, so a slow answer for the last tab cannot replace the open tab's
+  // rows, and a "Show more" page cannot join a list loaded after it started.
   const generation = useRef(0);
+  // The newest refresh, while it runs. An older refresh waits for it.
+  const running = useRef<Promise<void> | null>(null);
+  // True from a "Show more" click until its rows are in the list. A refresh
+  // that starts or runs meanwhile loads that page after it, from its own cursor.
+  const moreWanted = useRef(false);
   const loaded = useRef(0);
   const fetchRef = useRef(fetchPage);
   fetchRef.current = fetchPage;
 
+  const wantMore = (on: boolean) => {
+    moreWanted.current = on;
+    setLoadingMore(on);
+  };
+
   const fail = (err: unknown) => setError(err instanceof Error ? err.message : String(err));
 
-  const refresh = useCallback(async () => {
-    const mine = ++generation.current;
-    const target = Math.max(firstPage, loaded.current);
-    try {
-      const all: T[] = [];
-      let cursor: PageCursor | null = null;
-      // Stop when the server says no row is left, when an answer is empty,
-      // or when the list is as long as before. A short page does not stop it.
-      do {
-        const answer = await fetchRef.current(cursor);
+  const loadMore = useCallback((cursor: PageCursor, mine: number) => {
+    void fetchRef
+      .current(cursor)
+      .then((answer) => {
+        // A newer load replaced the list. If it is a refresh, it loads this page again.
         if (mine !== generation.current) return;
         if (!answer.authorized) {
           setDenied(true);
-          return;
+        } else {
+          setRows((prev) => {
+            const seen = new Set((prev ?? []).map((r) => r.id));
+            const merged = [...(prev ?? []), ...answer.rows.filter((r) => !seen.has(r.id))];
+            loaded.current = merged.length;
+            return merged;
+          });
+          setNext(answer.rows.length === 0 ? null : answer.next);
         }
-        all.push(...answer.rows);
-        cursor = answer.next;
-        if (answer.rows.length === 0) cursor = null;
-      } while (cursor && all.length < target);
-      loaded.current = all.length;
-      setRows(all);
-      setNext(cursor);
-      setDenied(false);
-      setError(null);
-    } catch (err) {
-      if (mine === generation.current) fail(err);
-    }
-  }, [firstPage]);
+        wantMore(false);
+      })
+      .catch((err) => {
+        if (mine !== generation.current) return;
+        fail(err);
+        wantMore(false);
+      });
+  }, []);
+
+  /**
+   * Loads the list again. The promise settles when the list shows a load that
+   * started after this call: a refresh that a newer one replaces waits for it.
+   */
+  const refresh = useCallback((): Promise<void> => {
+    const mine = ++generation.current;
+    const target = Math.max(firstPage, loaded.current);
+    const run = (async () => {
+      try {
+        const all: T[] = [];
+        let cursor: PageCursor | null = null;
+        // Stop when the server says no row is left, when an answer is empty,
+        // or when the list is as long as before. A short page does not stop it.
+        do {
+          const answer = await fetchRef.current(cursor);
+          if (mine !== generation.current) return running.current ?? undefined;
+          if (!answer.authorized) {
+            setDenied(true);
+            wantMore(false);
+            return;
+          }
+          all.push(...answer.rows);
+          cursor = answer.next;
+          if (answer.rows.length === 0) cursor = null;
+        } while (cursor && all.length < target);
+        loaded.current = all.length;
+        setRows(all);
+        setNext(cursor);
+        setDenied(false);
+        setError(null);
+        if (moreWanted.current) {
+          if (cursor) loadMore(cursor, mine);
+          else wantMore(false);
+        }
+      } catch (err) {
+        if (mine !== generation.current) return running.current ?? undefined;
+        fail(err);
+        wantMore(false);
+      } finally {
+        if (mine === generation.current) running.current = null;
+      }
+    })();
+    running.current = run;
+    return run;
+  }, [firstPage, loadMore]);
 
   useEffect(() => {
     loaded.current = 0;
     setRows(null);
     setNext(null);
+    wantMore(false);
     void refresh();
   }, [listKey, refresh]);
 
   const showMore = useCallback(() => {
-    if (!next || loadingMore) return;
-    const mine = generation.current;
-    setLoadingMore(true);
-    void fetchRef
-      .current(next)
-      .then((answer) => {
-        if (mine !== generation.current) return;
-        if (!answer.authorized) {
-          setDenied(true);
-          return;
-        }
-        setRows((prev) => {
-          const seen = new Set((prev ?? []).map((r) => r.id));
-          const merged = [...(prev ?? []), ...answer.rows.filter((r) => !seen.has(r.id))];
-          loaded.current = merged.length;
-          return merged;
-        });
-        setNext(answer.rows.length === 0 ? null : answer.next);
-      })
-      .catch(fail)
-      .finally(() => setLoadingMore(false));
-  }, [next, loadingMore]);
+    if (!next || moreWanted.current) return;
+    wantMore(true);
+    // While a refresh runs, the page loads after it, from the refreshed cursor.
+    if (!running.current) loadMore(next, generation.current);
+  }, [next, loadMore]);
 
   return { rows, hasMore: next !== null, loadingMore, denied, error, showMore, refresh };
 }

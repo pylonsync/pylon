@@ -10,6 +10,7 @@ import { publishShelf } from "@/lib/shelf-store";
 import { ProductCard } from "@/components/shop/product-card";
 import { ProductGrid, ProductGridSkeleton } from "@/components/shop/product-grid";
 import { CartSheet } from "@/components/shop/cart-sheet";
+import { useCheckoutDraft } from "@/components/shop/checkout-form";
 
 // The storefront, and the realtime part of this template. The grid subscribes
 // to the public Product entity with `db.useQuery`, so every card's stock
@@ -44,6 +45,7 @@ function Shop() {
   // live cart when it takes the last units, so the sheet shows this copy
   // until the checkout answers.
   const [held, setHeld] = useState<CartEntry[] | null>(null);
+  const draft = useCheckoutDraft();
 
   // Seed the catalog from config on first visit (idempotent server-side).
   useEffect(() => {
@@ -62,7 +64,11 @@ function Shop() {
     return [...products].sort((a, b) => (idx.get(a.slug) ?? 99) - (idx.get(b.slug) ?? 99));
   }, [products]);
 
+  // A change the shopper makes to the cart. It waits while checkout holds the
+  // cart, and it clears the last checkout error, which was about the old cart.
   function setQty(slug: string, qty: number) {
+    if (placing) return;
+    draft.setError(null);
     const stock = bySlug.get(slug)?.stock ?? 0;
     const clamped = Math.max(0, Math.min(qty, stock));
     cart.setLines((c: CartLines) => {
@@ -161,6 +167,7 @@ function Shop() {
         totals={cartTotals(held ?? entries, terms)}
         freeOverCents={terms.freeOverCents}
         placing={placing}
+        draft={draft}
         onSetQty={setQty}
         onCheckout={checkout}
       />

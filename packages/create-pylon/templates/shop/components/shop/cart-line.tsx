@@ -7,9 +7,12 @@ import { QtyStepper } from "./qty-stepper";
 export function CartLine({
   entry,
   onSetQty,
+  disabled = false,
 }: {
   entry: CartEntry;
   onSetQty: (qty: number) => void;
+  /** True while checkout holds the cart. */
+  disabled?: boolean;
 }) {
   const { product, qty } = entry;
   return (
@@ -29,10 +32,11 @@ export function CartLine({
             qty={qty}
             max={product.stock}
             label={product.name}
+            disabled={disabled}
             onDec={() => onSetQty(qty - 1)}
             onInc={() => onSetQty(qty + 1)}
           />
-          <Button variant="link" size="sm" className="text-muted-foreground" onClick={() => onSetQty(0)}>
+          <Button variant="link" size="sm" className="text-muted-foreground" disabled={disabled} onClick={() => onSetQty(0)}>
             Remove
           </Button>
         </div>

@@ -58,8 +58,9 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
   if (own !== undefined && (own === null || typeof own !== "object")) {
     throw new Error(`pageByKey: the filter on ${o.key} must be an operator object`);
   }
-  // Each cursor comes from a row that matched the filter, so `at` is inside
-  // any range the filter puts on the key, and replacing that range is safe.
+  // The queries below replace the filter's range on the key with the cursor,
+  // so a cursor outside that range (from another day or tab) gets no rows.
+  if (o.after && !inRange(o.after.at, own as Filter | undefined)) return { rows: [], next: null };
   const sameKey = (at: string, afterId?: string): Filter => ({
     ...o.filter,
     [o.key]: at,
@@ -69,10 +70,11 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
     ...o.filter,
     [o.key]: { ...(own as Filter | undefined), [o.dir === "asc" ? "$gt" : "$lt"]: at },
   });
+  // Reads one row at most, so checking for more rows does not grow with the list.
+  const any = async (filter: Filter) => (await db.query(o.entity, { ...filter, $limit: 1 })).length > 0;
   const finish = async (rows: T[], cursor: PageCursor): Promise<KeyPage<T>> => {
-    const left =
-      (await db.count(o.entity, sameKey(cursor.at, cursor.id))) + (await db.count(o.entity, beyond(cursor.at)));
-    return { rows, next: left > 0 ? cursor : null };
+    const more = (await any(sameKey(cursor.at, cursor.id))) || (await any(beyond(cursor.at)));
+    return { rows, next: more ? cursor : null };
   };
 
   let rows: T[] = [];
@@ -89,9 +91,9 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
     const lastId = rows.at(-1)?.id;
     if (lastId !== undefined) {
       const cursor = { at: o.after.at, id: lastId };
-      if (rows.length >= o.size || (await db.count(o.entity, sameKey(cursor.at, cursor.id))) > 0) {
-        return finish(rows, cursor);
-      }
+      if (rows.length >= o.size) return finish(rows, cursor);
+      // A row with this key is left, so the next page exists.
+      if (await any(sameKey(cursor.at, cursor.id))) return { rows, next: cursor };
     }
     rest = beyond(o.after.at);
   }
@@ -106,4 +108,22 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
   const last = rows.at(-1);
   if (!last) return { rows: [], next: null };
   return finish(rows, { at: String(last[o.key as keyof T]), id: last.id });
+}
+
+/**
+ * True when `value` meets the $gt, $gte, $lt and $lte bounds of `range`. Two
+ * dates compare as instants, so "…T05:00:00Z" equals "…T05:00:00.000Z".
+ * Other values compare as strings.
+ */
+function inRange(value: string, range: Filter | undefined): boolean {
+  if (!range) return true;
+  const order = (a: string, b: string) => {
+    const x = Date.parse(a);
+    const y = Date.parse(b);
+    if (Number.isFinite(x) && Number.isFinite(y)) return x - y;
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+  const bound = (op: string, ok: (c: number) => boolean) =>
+    range[op] === undefined || ok(order(value, String(range[op])));
+  return bound("$gt", (c) => c > 0) && bound("$gte", (c) => c >= 0) && bound("$lt", (c) => c < 0) && bound("$lte", (c) => c <= 0);
 }

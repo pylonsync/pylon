@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProductCard } from "../components/shop/product-card";
-import { CheckoutForm } from "../components/shop/checkout-form";
+import { CheckoutForm, useCheckoutDraft } from "../components/shop/checkout-form";
 import { CartSheet } from "../components/shop/cart-sheet";
 import { OrderTabs } from "../components/dashboard/order-tabs";
 import { OrderList } from "../components/dashboard/order-list";
@@ -61,23 +61,51 @@ describe("cartTotals", () => {
   });
 });
 
+/** A cart sheet whose caller keeps the checkout draft, like the storefront. */
+function Sheet({
+  rows,
+  placing = false,
+  onSetQty = () => {},
+  onCheckout,
+}: {
+  rows: Array<{ product: ProductRow; qty: number }>;
+  placing?: boolean;
+  onSetQty?: (slug: string, qty: number) => void;
+  onCheckout: (details: { name: string; email: string }) => Promise<string | null>;
+}) {
+  const draft = useCheckoutDraft();
+  return (
+    <CartSheet
+      open
+      onOpenChange={() => {}}
+      entries={rows}
+      totals={cartTotals(rows, terms)}
+      freeOverCents={terms.freeOverCents}
+      placing={placing}
+      draft={draft}
+      onSetQty={onSetQty}
+      onCheckout={onCheckout}
+    />
+  );
+}
+
 describe("CartSheet", () => {
+  test("the cart cannot change while checkout holds it", () => {
+    const onSetQty = mock(() => {});
+    render(<Sheet rows={[{ product: product("fig", 1900, 5), qty: 2 }]} placing onSetQty={onSetQty} onCheckout={async () => null} />);
+    for (const name of ["Remove one Fig", "Add one Fig", "Remove"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(onSetQty).not.toHaveBeenCalled();
+  });
+
   test("keeps the checkout fields and error when the cart empties while the order is placed", async () => {
     const entries = [{ product: product("fig", 1900, 5), qty: 1 }];
     let answer: (value: string | null) => void = () => {};
     const onCheckout = mock(() => new Promise<string | null>((resolve) => (answer = resolve)));
-    const sheet = (rows: typeof entries) => (
-      <CartSheet
-        open
-        onOpenChange={() => {}}
-        entries={rows}
-        totals={cartTotals(rows, terms)}
-        freeOverCents={terms.freeOverCents}
-        placing={false}
-        onSetQty={() => {}}
-        onCheckout={onCheckout}
-      />
-    );
+    const sheet = (rows: typeof entries) => <Sheet rows={rows} onCheckout={onCheckout} />;
     const view = render(sheet(entries));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ana" } });
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@example.com" } });
@@ -201,6 +229,21 @@ describe("OrderList", () => {
 });
 
 describe("CancelOrderDialog", () => {
+  test("a request for one order does not lock or close the dialog for another", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    const view = render(<CancelOrderDialog order={orders[0]} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel order" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    // The list reloads first and the first order leaves it. The owner opens another.
+    view.rerender(<CancelOrderDialog order={{ ...orders[0], id: "other" }} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    expect(screen.getByRole("button", { name: "Cancel order" }).hasAttribute("disabled")).toBe(false);
+    finish();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
   test("Escape does not close the dialog while the cancel runs", async () => {
     const onOpenChange = mock((_: boolean) => {});
     let finish: () => void = () => {};
@@ -225,6 +268,20 @@ describe("parseUnits", () => {
 
 describe("RestockDialog", () => {
   const fig = product("fig", 3200, 4);
+
+  test("a restock of one product does not lock or close the dialog for another", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onRestock = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    const view = render(<RestockDialog product={fig} onOpenChange={onOpenChange} onRestock={onRestock} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add stock" }));
+    await waitFor(() => expect(onRestock).toHaveBeenCalledTimes(1));
+    view.rerender(<RestockDialog product={product("pear", 2800, 2)} onOpenChange={onOpenChange} onRestock={onRestock} />);
+    expect(screen.getByRole("button", { name: "Add stock" }).hasAttribute("disabled")).toBe(false);
+    finish();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
 
   test("refuses a count that is not a whole number", () => {
     const onRestock = mock(async () => {});

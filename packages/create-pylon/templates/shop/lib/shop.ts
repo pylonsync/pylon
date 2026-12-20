@@ -24,6 +24,8 @@ export type OrderPageResult =
   | { authorized: true; tab: OrderTab; rows: OrderRow[]; next: PageCursor | null }
   | { authorized: false };
 
+export type OrderResult = { authorized: true; order: OrderRow | null } | { authorized: false };
+
 export type OrderSummaryResult =
   | {
       authorized: true;
@@ -142,9 +144,12 @@ export interface OrderStats {
   revenueCents: number;
 }
 
+/** The statuses of a sale: these orders count toward units sold and revenue. */
+export const SALE_STATUSES = ["paid", "reserved", "fulfilled"] as const;
+
 /** A paid, reserved or fulfilled order counts toward units sold and revenue. */
 export function isSale(status: string): boolean {
-  return status === "paid" || status === "reserved" || status === "fulfilled";
+  return (SALE_STATUSES as readonly string[]).includes(status);
 }
 
 // A paid or reserved order is waiting to ship.

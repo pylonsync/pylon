@@ -1,15 +1,19 @@
-// The owner dashboard with a fake `@pylonsync/react`: the test answers each
-// server call.
+// The storefront and the owner dashboard with a fake `@pylonsync/react`:
+// `products` is the live Product set, and the test answers each server call.
+// Bun shares a module mock between test files, so both pages are tested here.
 import { afterEach, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { OrderRow } from "../lib/shop";
+import { act } from "react";
+import type { OrderRow, ProductRow } from "../lib/shop";
 
 type Call = { name: string; args: Record<string, unknown> };
 const calls: Call[] = [];
 let answer: (call: Call) => Promise<unknown> = async () => null;
+let products: ProductRow[] = [];
 
 mock.module("@pylonsync/react", () => ({
-  db: { useQuery: () => ({ data: [], loading: false, error: null }) },
+  db: { useQuery: () => ({ data: products, loading: false, error: null }) },
+  useRouter: () => ({ push: () => {} }),
   Link: ({ href, children, ...rest }: { href: string; children?: React.ReactNode }) => (
     <a href={href} {...rest}>
       {children}
@@ -22,14 +26,44 @@ mock.module("@pylonsync/react", () => ({
   },
 }));
 mock.module("@pylonsync/client", () => ({
+  EnsureGuest: ({ children }: { children: unknown }) => children,
   useAuth: () => ({ signOut: async () => {} }),
 }));
 
 const { DashboardView } = await import("../app/dashboard/dashboard-view");
+const { ShopGrid } = await import("../app/(marketing)/shop-client");
+const { cart } = await import("../lib/cart-store");
 
 afterEach(() => {
   cleanup();
   calls.length = 0;
+  products = [];
+  cart.setLines(() => ({}));
+  cart.close();
+});
+
+const fig: ProductRow = {
+  id: "p1",
+  slug: "fig",
+  name: "Fig Candle",
+  priceCents: 3200,
+  description: null,
+  image: "/fig.jpg",
+  stock: 5,
+};
+
+test("a change to the cart clears the last checkout error", async () => {
+  products = [fig];
+  answer = async () => null;
+  render(<ShopGrid />);
+  fireEvent.click(screen.getByRole("button", { name: /Add to cart/ }));
+  act(() => cart.open());
+  fireEvent.click(await screen.findByRole("button", { name: /Check out/ }));
+  expect(await screen.findByText("Enter your name and email.")).toBeDefined();
+  // The shopper removes the product. The error was about the old cart.
+  fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+  await screen.findByText("Your cart is empty");
+  expect(screen.queryByText("Enter your name and email.")).toBeNull();
 });
 
 const paid: OrderRow = {
@@ -72,4 +106,90 @@ test("closes the order sheet when a reload is refused", async () => {
   fireEvent.click(within(sheet).getByRole("button", { name: "Mark fulfilled" }));
   expect(await screen.findByText("Only the owner can see orders")).toBeDefined();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+const summary = (unitsSold: number) => ({
+  authorized: true,
+  counts: { open: 1, pending: 0, fulfilled: 0, cancelled: 0 },
+  stats: { toFulfill: 1, unitsSold, revenueCents: 4000 },
+});
+
+test("shows only the newest counts when two loads overlap, and loads them again for a tab", async () => {
+  const waiting: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "orderSummaryForOwner") return new Promise((resolve) => waiting.push(resolve));
+    if (name === "ordersForOwner") return Promise.resolve({ authorized: true, tab: "open", rows: [paid], next: null });
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  waiting[0](summary(101));
+  expect(await screen.findByText("101")).toBeDefined();
+
+  // Two stock changes start two loads. The older one answers last.
+  products = [{ ...fig, stock: 4 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(2));
+  products = [{ ...fig, stock: 3 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(3));
+  waiting[2](summary(303));
+  expect(await screen.findByText("303")).toBeDefined();
+  waiting[1](summary(202));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByText("202")).toBeNull();
+
+  // A paid cart changes no stock. Opening a tab loads the counts with its rows.
+  fireEvent.mouseDown(screen.getByRole("tab", { name: /Awaiting payment/ }));
+  fireEvent.click(screen.getByRole("tab", { name: /Awaiting payment/ }));
+  await waitFor(() => expect(waiting).toHaveLength(4));
+});
+
+test("reads the order in the sheet by id when it leaves the loaded rows", async () => {
+  let rows = [paid];
+  answer = async ({ name }) => {
+    if (name === "orderSummaryForOwner") return summary(2);
+    if (name === "ordersForOwner") return { authorized: true, tab: "open", rows, next: null };
+    if (name === "orderForOwner") return { authorized: true, order: { ...paid, status: "cancelled" } };
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  const sheet = await screen.findByRole("dialog");
+  expect(within(sheet).getByRole("button", { name: "Mark fulfilled" })).toBeDefined();
+
+  // Another tab cancels the order. The stock change reloads the list without it.
+  rows = [];
+  products = [{ ...fig, stock: 7 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.some((c) => c.name === "orderForOwner" && c.args.orderId === "o1")).toBe(true));
+  await waitFor(() => expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Mark fulfilled" })).toBeNull());
+});
+
+test("loads the counts and the open tab again on the clock, with no live change", async () => {
+  // Keep the dashboard's one-minute timer, so the test runs it by hand.
+  const realSetInterval = globalThis.setInterval;
+  let tick: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    if (ms === 60_000) tick = fn;
+    return realSetInterval(() => {}, 1 << 30);
+  }) as typeof setInterval;
+  try {
+    answer = async ({ name }) => {
+      if (name === "orderSummaryForOwner") return summary(2);
+      if (name === "ordersForOwner") return { authorized: true, tab: "open", rows: [paid], next: null };
+      return null;
+    };
+    render(<DashboardView email="owner@example.com" />);
+    await screen.findByRole("button", { name: "2× Fig Candle" });
+    const count = (name: string) => calls.filter((c) => c.name === name).length;
+    const before = { summary: count("orderSummaryForOwner"), list: count("ordersForOwner") };
+
+    // Stripe marks a cart paid, which changes no stock. The next tick shows it.
+    act(() => tick());
+    await waitFor(() => expect(count("orderSummaryForOwner")).toBeGreaterThan(before.summary));
+    await waitFor(() => expect(count("ordersForOwner")).toBeGreaterThan(before.list));
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
 });

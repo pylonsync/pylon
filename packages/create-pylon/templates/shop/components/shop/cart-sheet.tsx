@@ -8,7 +8,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { EmptyState } from "@/components/empty-state";
 import { formatPrice, type CartEntry, type CartTotals } from "@/lib/shop";
 import { CartLine } from "./cart-line";
-import { CheckoutForm, useCheckoutDraft } from "./checkout-form";
+import { CheckoutForm, type CheckoutDraft } from "./checkout-form";
 
 /**
  * The cart, in a sheet from the right. On a phone the sheet fills the screen.
@@ -21,6 +21,7 @@ export function CartSheet({
   totals,
   freeOverCents,
   placing,
+  draft,
   onSetQty,
   onCheckout,
 }: {
@@ -30,12 +31,15 @@ export function CartSheet({
   totals: CartTotals;
   freeOverCents: number;
   placing: boolean;
+  /**
+   * The checkout fields and error. The caller keeps them: live stock can
+   * empty the cart while an order is placed, and the answer still has a
+   * place to show.
+   */
+  draft: CheckoutDraft;
   onSetQty: (slug: string, qty: number) => void;
   onCheckout: (details: { name: string; email: string }) => Promise<string | null>;
 }) {
-  // The sheet keeps the checkout fields and error. Live stock can empty the
-  // cart while an order is placed; the answer still has a place to show.
-  const draft = useCheckoutDraft();
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full gap-0 bg-background sm:max-w-[460px]">
@@ -89,6 +93,7 @@ export function CartSheet({
                 <CartLine
                   key={entry.product.slug}
                   entry={entry}
+                  disabled={placing}
                   onSetQty={(qty) => onSetQty(entry.product.slug, qty)}
                 />
               ))}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,7 +24,15 @@ export function CancelOrderDialog({
   onOpenChange: (open: boolean) => void;
   onCancel: (order: OrderRow) => Promise<void>;
 }) {
-  const [pending, setPending] = useState(false);
+  // The request belongs to one order. Another order opened meanwhile is not
+  // locked, and the end of the request closes the dialog only while it shows
+  // the same order.
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const shownId = useRef<string | null>(null);
+  useEffect(() => {
+    shownId.current = order?.id ?? null;
+  });
+  const pending = order !== null && pendingId === order.id;
   return (
     <AlertDialog open={order !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
@@ -42,14 +50,15 @@ export function CancelOrderDialog({
             disabled={pending}
             onClick={async () => {
               if (!order) return;
-              setPending(true);
+              const id = order.id;
+              setPendingId(id);
               try {
                 await onCancel(order);
-                onOpenChange(false);
+                if (shownId.current === id) onOpenChange(false);
               } catch {
                 // The dialog stays open. The caller shows the error.
               } finally {
-                setPending(false);
+                setPendingId((cur) => (cur === id ? null : cur));
               }
             }}
           >
