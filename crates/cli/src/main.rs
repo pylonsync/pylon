@@ -680,6 +680,18 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_on_the_runtime_crate_applies_to_the_dev_targets() {
+        let shown = printed_with("warn,pylon_runtime=info");
+        for line in ["startup-info", "request-arrived", "ssr-uncached"] {
+            assert!(shown.contains(line), "pylon_runtime=info hid {line}");
+        }
+        let hidden = printed_with("info,pylon_runtime=warn");
+        for line in ["startup-info", "request-arrived", "ssr-uncached"] {
+            assert!(!hidden.contains(line), "pylon_runtime=warn showed {line}");
+        }
+    }
+
+    #[test]
     fn other_commands_keep_every_info_line() {
         for command in [Some("start"), None] {
             let out = printed_with(&default_log_filter(command));

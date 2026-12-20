@@ -200,11 +200,13 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
         Some(g) => g,
         None => return Err(request),
     };
+    let log_context = crate::metrics::take_current_request();
     let _ = std::thread::Builder::new()
         .name("pylon-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _slot = slot;
+            crate::metrics::resume_current_request(log_context);
             let _ = request.respond(response);
             metrics.record_request(&method, status);
         });
@@ -370,11 +372,13 @@ pub(super) fn spawn_hub_sse(
         metrics.record_request(method, 200);
         return Ok(());
     };
+    let log_context = crate::metrics::take_current_request();
     let _ = std::thread::Builder::new()
         .name("pylon-fn-stream".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _slot = slot;
+            crate::metrics::resume_current_request(log_context);
             let prelude = if legacy_quiet { "" } else { "retry: 1000\n\n" };
             if body.send(prelude.as_bytes()).is_err() {
                 metrics.record_request(method, 200);

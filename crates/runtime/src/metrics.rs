@@ -288,6 +288,24 @@ pub fn set_current_request(url: &str, started: std::time::Instant) {
     });
 }
 
+/// The response-log context of a request, moved from the thread that read
+/// the request to the thread that sends a streaming response. Without it,
+/// `record_request` on the stream thread has no path and logs no response
+/// line.
+pub struct RequestLogContext(CurrentRequest);
+
+/// Take this thread's request context, to hand to a stream thread with
+/// [`resume_current_request`].
+pub fn take_current_request() -> Option<RequestLogContext> {
+    CURRENT_REQUEST.take().map(RequestLogContext)
+}
+
+/// Make `context` this thread's request context, so the next
+/// `record_request` on this thread logs it.
+pub fn resume_current_request(context: Option<RequestLogContext>) {
+    CURRENT_REQUEST.set(context.map(|c| c.0));
+}
+
 /// Mark the in-flight request as one of Studio's own, before the caller is
 /// known. No-op when no request context exists.
 pub fn set_current_request_studio(studio: bool) {
@@ -651,6 +669,23 @@ mod tests {
         assert_eq!(row.path, "/api/entities/Deal");
         assert_eq!((row.bytes_in, row.bytes_out, row.status), (12, 345, 201));
         assert!(row.studio);
+    }
+
+    #[test]
+    fn a_streaming_response_logs_its_request_from_the_stream_thread() {
+        crate::log_ring::init_log_ring();
+        set_current_request("/api/fn-streams/stream-ctx-test", Instant::now());
+        let context = take_current_request();
+        std::thread::spawn(move || {
+            resume_current_request(context);
+            Metrics::new().record_request("GET", 200);
+        })
+        .join()
+        .unwrap();
+        let rows = log_ring().unwrap().tail_since(None);
+        assert!(rows
+            .iter()
+            .any(|r| r.path == "/api/fn-streams/stream-ctx-test" && r.status == 200));
     }
 
     #[test]
