@@ -142,7 +142,7 @@ final class TenantInvariantTests: XCTestCase {
     }
 
     private func makeEngine(
-        _ server: Server, world: World, persistence: SyncPersistence
+        _ server: Server, world: World, persistence: SyncPersistence, resolve: Bool = true
     ) async -> SyncEngine {
         let mock = MockTransport()
         mock.setHandler { [server, world] req in
@@ -185,6 +185,7 @@ final class TenantInvariantTests: XCTestCase {
         let cfg = SyncEngineConfig(
             baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
         let engine = await SyncEngine(config: cfg, client: client, persistence: persistence)
+        guard resolve else { return engine }
         await engine.refreshResolvedSession()
         await engine.pull()
         return engine
@@ -628,6 +629,75 @@ final class TenantInvariantTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(world.refusedCount, 2)
         XCTAssertLessThanOrEqual(world.refusedCount, 3)
         XCTAssertTrue(world.appliedWrites.isEmpty)
+    }
+
+    /// A write made while the first session answer saves the identity gets
+    /// the saved owner before the tenant is known. The answer stamps it with
+    /// its tenant, so it is not sent in another one.
+    func testAWriteMadeWhileTheFirstAnswerSavesTheIdentityGetsItsTenant() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let persistence = StagePersistence()
+        let engine = await makeEngine(server, world: world, persistence: persistence, resolve: false)
+        persistence.identity.arm()
+        let first = Task { await engine.refreshResolvedSession() }
+        _ = await until { persistence.identity.reached }
+        await server.primePush([503])
+        let write = Task { _ = try await engine.insert("Note", ["title": .string("early")]) }
+        _ = await until { await self.queued(engine, "early") }
+        persistence.identity.release()
+        await first.value
+        _ = try? await write.value
+        let m = await engine.mutations.pending().first
+        XCTAssertEqual(m?.tenantKnown, true)
+        XCTAssertEqual(m?.tenant, "org-a")
+
+        world.moveTo("org-b")
+        await engine.notifySessionChanged()
+        await engine.push()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(world.appliedWrites.isEmpty, "the org A write must not reach org B")
+        await engine.stop()
+    }
+
+    /// A push that ends after `stop()` starts no other push, also when a
+    /// session answer during it made the held writes sendable again.
+    func testAPushThatEndsAfterStopStartsNoOther() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let engine = await makeEngine(server, world: world, persistence: StagePersistence())
+        await engine.start()
+        await server.primePush([503])
+        _ = try await engine.insert("Note", ["title": .string("for org a")])
+        world.requestSwitch("org-b")
+        await engine.notifySessionChanged()
+
+        world.delayNextPush(300_000_000)
+        let inFlight = Task { _ = try? await engine.insert("Note", ["title": .string("for org b")]) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        await engine.stop()
+        _ = await inFlight.value
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertFalse(world.appliedWrites.contains { $0.title == "for org a" }, "a push ran after stop()")
+    }
+
+    /// A push refused in the background marks the session read as owed, so
+    /// the next `syncNow` reads it.
+    func testARefusalInTheBackgroundMakesSyncNowReadTheSession() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let engine = await makeEngine(server, world: world, persistence: StagePersistence())
+        await engine.start()
+        await engine.enterBackground()
+        world.moveTo("org-b")
+        _ = try? await engine.insert("Note", ["title": .string("made in a")])
+        _ = await engine.syncNow()
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
+        XCTAssertTrue(world.appliedWrites.isEmpty)
+        await engine.stop()
     }
 
     /// After a restart in org B, an org A write read from the stored queue

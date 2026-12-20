@@ -239,6 +239,9 @@ public actor SyncEngine {
     private var sessionChangedPushes = 0
     /// The delayed session read after repeated refusals, while it waits.
     private var sessionChangedRetry: Task<Void, Never>? = nil
+    /// The session read a refusal started, while it runs. `stop()` cancels
+    /// it, and a cancelled read applies nothing.
+    private var sessionChangedRead: Task<Void, Never>? = nil
     private var identityRetryScheduled = false
     private var identityRetryTask: Task<Void, Never>? = nil
     /// Numbers the scheduled identity retries (see `runIdentityRetry`).
@@ -513,6 +516,8 @@ public actor SyncEngine {
         cancelIdentityRetry()
         sessionChangedRetry?.cancel()
         sessionChangedRetry = nil
+        sessionChangedRead?.cancel()
+        sessionChangedRead = nil
         // No save retries from a stopped engine. `start()` waits for this.
         let queue = mutations
         queueStop = Task { await queue.stop() }
@@ -1264,7 +1269,9 @@ public actor SyncEngine {
         // that failed transiently were attempted and wait for their
         // backoff retry instead. Parity with the TS `push()`.
         let unsent = await mutations.pending().contains { !attemptedOps.contains($0.id) }
-        if unsent { await push() }
+        // A stopped or backgrounded engine pushes only when asked
+        // (`syncNow`): a push that ends after `stop()` starts no other.
+        if unsent, !stopped, !suspended || syncNowInProgress { await push() }
     }
 
     /// Op ids of pending mutations that some push already sent.
@@ -1439,10 +1446,13 @@ public actor SyncEngine {
     /// does not loop. Parity with TS `onSessionChangedPush`.
     private func onSessionChangedPush(_ pending: [PendingMutation]) async {
         await settleQueued(pending)
+        // A session read is owed from here, also when it cannot run now
+        // (in the background `syncNow` reads it).
+        sessionChangeSeq = sessionReadSeq
         let attempt = sessionChangedPushes
         sessionChangedPushes += 1
         if attempt == 0 {
-            Task { await self.notifySessionChangedUnlessStopped() }
+            sessionChangedRead = Task { await self.notifySessionChangedUnlessStopped() }
             return
         }
         guard sessionChangedRetry == nil else { return }
@@ -1455,6 +1465,7 @@ public actor SyncEngine {
     }
 
     private func runSessionChangedRetry() async {
+        sessionChangedRead = sessionChangedRetry
         sessionChangedRetry = nil
         await notifySessionChangedUnlessStopped()
     }
@@ -2519,6 +2530,12 @@ public actor SyncEngine {
             if next != resolvedSession {
                 resolvedSession = next
                 store.notify()
+            }
+            // Writes made during the awaits above (the identity save) got
+            // the saved owner and no tenant: they were made in this session.
+            if firstResolution {
+                await mutations.stampPendingOwner(next.userId, tenant: next.tenantId)
+                await mutations.stampTenant(next.tenantId)
             }
             // The writes on screen were shown for the previous session (or,
             // on the first answer, read from the stored queue): show the ones
