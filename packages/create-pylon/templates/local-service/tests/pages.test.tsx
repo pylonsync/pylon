@@ -464,3 +464,85 @@ test("a failed read of the booking ends the reads, with no queued read after it"
   expect(reads).toHaveLength(1);
   expect(toasts).toEqual(["The booking did not load"]);
 });
+
+test("the sheet keeps the newest list status when the booking leaves the list again", async () => {
+  const ref = { rows: [pending] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  await screen.findByRole("dialog");
+  const relist = async (rows: typeof pending[], slot: string) => {
+    const lists = calls.filter((x) => x.name === "bookingsForOwner").length;
+    ref.rows = rows;
+    slots = [{ id: slot, serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+    view.rerender(<DashboardView email="owner@example.com" />);
+    await waitFor(() => expect(calls.filter((x) => x.name === "bookingsForOwner").length).toBeGreaterThan(lists));
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  const confirmShown = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) !== null;
+  // The booking leaves the list, and a read of it starts.
+  await relist([], "y1");
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The list has the booking again, confirmed in another tab.
+  await relist([{ ...pending, status: "confirmed" }], "y2");
+  expect(confirmShown()).toBe(false);
+  // The read answers with the status from before. The list status stays.
+  await act(async () => reads[0].ok({ authorized: true, booking: pending }));
+  // The booking leaves the list again. The sheet keeps the confirmed status.
+  await relist([], "y3");
+  expect(confirmShown()).toBe(false);
+});
+
+test("a refused read of the booking loads the dashboard again, also when the list has the booking again", async () => {
+  const ref = { rows: [pending] };
+  let owner = true;
+  const reads: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "bookingSummaryForOwner") return Promise.resolve(owner ? summary(0) : { authorized: false });
+    if (name === "bookingsForOwner")
+      return Promise.resolve(owner ? { authorized: true, tab: "upcoming", rows: ref.rows, next: null } : { authorized: false });
+    if (name === "bookingForOwner") return new Promise((ok) => reads.push(ok));
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  slots = [{ id: "z1", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The list has the booking again. Then the owner signs out in another tab, and the read is refused.
+  const lists = calls.filter((x) => x.name === "bookingsForOwner").length;
+  ref.rows = [pending];
+  slots = [{ id: "z2", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "bookingsForOwner").length).toBeGreaterThan(lists));
+  await new Promise((r) => setTimeout(r, 20));
+  owner = false;
+  await act(async () => reads[0]({ authorized: false }));
+  await waitFor(() => expect(screen.queryByText("Only the owner can see bookings") !== null).toBe(true));
+});
+
+test("a confirm that ends after the dashboard closes starts no more reads of the booking", async () => {
+  const ref = { rows: [pending] };
+  const reads = detailFake(ref);
+  const base = answer;
+  let confirmed: (value: unknown) => void = () => {};
+  answer = (call) => (call.name === "confirmBooking" ? new Promise((ok) => (confirmed = ok)) : base(call));
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  slots = [{ id: "w1", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+  await waitFor(() => expect(calls.some((x) => x.name === "confirmBooking")).toBe(true));
+  // The owner leaves the dashboard. Then the confirm succeeds and the read fails.
+  view.unmount();
+  await act(async () => confirmed(null));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads).toHaveLength(1);
+  expect(toasts.includes("The booking did not load")).toBe(false);
+});
