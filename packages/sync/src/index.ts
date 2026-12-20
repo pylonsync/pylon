@@ -1718,13 +1718,7 @@ export class SyncEngine {
       // the leader.
       void sessionPromise.then(
         (bootstrapSession) => {
-          if (bootstrapSession === null) return;
-          if (this.session.hasObserved()) return;
-          void this.applySessionTransition(
-            bootstrapSession.session,
-            /* broadcast */ false,
-            { token: bootstrapSession.token, onlyIfUnobserved: true },
-          );
+          if (bootstrapSession !== null) void this.applyFollowerFallbackSession(bootstrapSession);
         },
         () => {},
       );
@@ -4924,6 +4918,17 @@ export class SyncEngine {
     if (token && bearerRejected(res)) this.dropRejectedToken(token);
   }
 
+  /** A follower's own `/api/auth/me` answer from bootstrap, applied only
+   *  while no session from the leader has arrived and this tab is still a
+   *  follower. `readSeq` keeps it older than any read made after it. */
+  private applyFollowerFallbackSession(read: SessionRead): Promise<boolean> {
+    return this.applySessionTransition(read.session, /* broadcast */ false, {
+      token: read.token,
+      readSeq: read.seq,
+      onlyIfUnobserved: true,
+    });
+  }
+
   /**
    * Apply a freshly-observed session through the resolver and act on
    * the verdict. Serialized via `sessionChain` so concurrent triggers
@@ -4959,7 +4964,9 @@ export class SyncEngine {
     // Callers receive the swallowed chain — they shouldn't see (or
     // need to handle) errors from a session refresh.
     this.sessionChain = prev.then(async () => {
-      if (opts.onlyIfUnobserved && this.session.hasObserved()) {
+      // A tab promoted to leader reads its own session; the read it made
+      // as a follower is older.
+      if (opts.onlyIfUnobserved && (this.session.hasObserved() || this.isMultiTabLeader)) {
         stale = true;
         return;
       }

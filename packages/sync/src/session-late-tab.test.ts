@@ -154,3 +154,39 @@ test("a retried session fetch rebuilds the replica again, with the current rows"
   expect(env.engine.store.get("Todo", "t1")).toBeTruthy();
   expect(token).toBeTruthy();
 });
+
+// A follower's own bootstrap read is a fallback for a leader session that
+// has not arrived. Once the tab is promoted, its promotion read is newer.
+type FallbackInternals = {
+  isMultiTabLeader: boolean;
+  sessionReadSeq: number;
+  applyFollowerFallbackSession(read: { session: unknown; token: string | null; seq: number }): Promise<boolean>;
+  applySessionTransition(session: unknown, broadcast: boolean, opts: { token?: string | null; readSeq?: number }): Promise<boolean>;
+};
+
+const sessionOf = (userId: string) => ({ userId, tenantId: null, isAdmin: false, roles: [] });
+
+function unstartedTab(appName: string): SyncEngine {
+  late = new SyncEngine({ baseUrl: "http://test.invalid", appName, persist: false, transport: "poll", multiTab: false });
+  return late;
+}
+
+test("a tab promoted to leader does not apply its follower fallback", async () => {
+  const tab = unstartedTab("fallback-1");
+  const internals = tab as unknown as FallbackInternals;
+  internals.isMultiTabLeader = true;
+  const applied = await internals.applyFollowerFallbackSession({ session: sessionOf("old"), token: null, seq: 1 });
+  expect(applied).toBe(false);
+  expect(tab.sessionResolved()).toBe(false);
+});
+
+test("the follower fallback does not make a later read stale", async () => {
+  const tab = unstartedTab("fallback-2");
+  const internals = tab as unknown as FallbackInternals;
+  internals.isMultiTabLeader = false;
+  // Read 1 is the bootstrap read; read 2 went out after it.
+  internals.sessionReadSeq = 2;
+  await internals.applyFollowerFallbackSession({ session: sessionOf("old"), token: null, seq: 1 });
+  await internals.applySessionTransition(sessionOf("new"), false, { token: null, readSeq: 2 });
+  expect(tab.resolvedSession().userId).toBe("new");
+});
