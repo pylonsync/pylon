@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { SyncStatus } from "../components/sync-status";
-import { ArrivalOrder, byNote, recordLaterWrite, replacedFailures, replacedStore, REPLACED_LIMIT, type Replaced } from "../lib/outbox";
+import { queuedBy, replacedFailures } from "../lib/outbox";
 import { syncLabel, unsentLabel } from "../lib/sync-label";
 
 afterEach(cleanup);
@@ -70,81 +70,30 @@ test("a refused change opens a list with Retry and Dismiss", () => {
   expect(onDismiss).toHaveBeenCalledWith("w9");
 });
 
-const update = (id: string, data: Record<string, unknown>, rowId = "n1") => ({
+const update = (id: string, data: Record<string, unknown>, rowId = "n1", replacedBy?: string) => ({
   id,
   kind: "update",
   rowId,
   data: { ...data, updatedAt: "t" },
+  ...(replacedBy ? { replacedBy } : {}),
 });
 
-/** Records a new write of `fields` on note `rowId` after the writes in `outbox`. */
-function write(record: Replaced, outbox: ReturnType<typeof update>[], rowId: string, fields: string[]) {
-  return recordLaterWrite(record, byNote(outbox).get(rowId) ?? [], fields);
-}
-
-test("a refused write is replaced by a later write of the same fields, queued or refused", () => {
-  const record: Replaced = {};
-  const outbox = [
-    update("old-body", { body: "Old" }),
-    update("old-title", { title: "Old" }),
+test("a refused write that a later write replaces goes; the latest refused write stays", () => {
+  const failed = [
+    update("old-body", { body: "Old" }, "n1", "new-body"),
     update("pin", { pinned: true }),
-    update("other-note", { body: "Old" }, "n2"),
+    update("new-body", { body: "New" }),
   ];
-  write(record, outbox, "n1", ["body", "updatedAt"]);
-  write(record, outbox, "n1", ["pinned"]);
-  const newBody = update("new-body", { body: "New" });
-  // The later refused body write replaces the earlier one and stays itself.
-  expect(replacedFailures([...outbox, newBody], record)).toEqual(["old-body", "pin"]);
+  expect(replacedFailures(failed)).toEqual(["old-body"]);
 });
 
-test("the order of writes does not come from their times", () => {
-  // The device clock went back between the two writes: the outbox has no
-  // time to compare, and the record holds which write came later.
-  const record: Replaced = {};
-  const first = update("first", { body: "A" });
-  write(record, [first], "n1", ["body"]);
-  const second = update("second", { body: "B" });
-  expect(replacedFailures([first, second], record)).toEqual(["first"]);
-  // An earlier write never replaces a later one.
-  expect(record.second).toBeUndefined();
-});
-
-test("a refused write of two fields goes once later writes set both fields", () => {
-  const record: Replaced = {};
-  const both = update("both", { title: "A", body: "B" });
-  write(record, [both], "n1", ["body"]);
-  expect(replacedFailures([both], record)).toEqual([]);
-  write(record, [both], "n1", ["title"]);
-  expect(replacedFailures([both], record)).toEqual(["both"]);
-});
-
-test("a write that arrives from another tab after a write of the same note replaces it", () => {
-  const record: Replaced = {};
-  const order = new ArrivalOrder();
-  const old = update("old", { body: "Old" });
-  const otherNote = update("other", { body: "Old" }, "n2");
-  // The writes in the outbox at the start have no known order.
-  expect(order.observe([old, otherNote], record)).toBe(false);
-  const later = update("later", { body: "New" });
-  expect(order.observe([old, otherNote, later], record)).toBe(true);
-  expect(replacedFailures([old, otherNote, later], record)).toEqual(["old"]);
-});
-
-test("the record is kept in storage, shared by the tabs, and limited in size", () => {
-  const data = new Map<string, string>();
-  const storage = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => void data.set(k, v) };
-  const tabA = replacedStore(storage);
-  const tabB = replacedStore(storage);
-  tabA.update((r) => write(r, [update("w1", { body: "A" })], "n1", ["body"]));
-  tabB.update((r) => write(r, [update("w2", { title: "A" })], "n1", ["title"]));
-  // After a reload, a new store reads both.
-  expect(replacedStore(storage).load()).toEqual({ w1: ["body"], w2: ["title"] });
-  replacedStore(storage).update((r) => {
-    for (let i = 0; i < REPLACED_LIMIT + 5; i++) r[`x${i}`] = ["body"];
-    return true;
-  });
-  const kept = replacedStore(storage).load();
-  expect(Object.keys(kept)).toHaveLength(REPLACED_LIMIT);
-  expect(kept[`x${REPLACED_LIMIT + 4}`]).toEqual(["body"]);
-  expect(kept.w1).toBeUndefined();
+test("each save finds its own queued write, also when two saves have the same edit time", () => {
+  // The outbox before each call and after it. Both writes carry the same
+  // edit time: the clock repeated.
+  const first = update("w1", { body: "A" });
+  const second = update("w2", { body: "B" });
+  expect(queuedBy(new Set(), [first], "n1")).toBe("w1");
+  expect(queuedBy(new Set(["w1"]), [first, second], "n1")).toBe("w2");
+  // A write of another note queued meanwhile is not this save's write.
+  expect(queuedBy(new Set(["w1", "w2"]), [first, second, update("w3", { body: "C" }, "n2")], "n1")).toBeUndefined();
 });
