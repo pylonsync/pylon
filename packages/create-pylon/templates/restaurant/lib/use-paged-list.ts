@@ -15,6 +15,11 @@ export interface PagedList<T> {
   showMore: () => void;
   /** Load the list again from the start, as many rows as are loaded now. */
   refresh: () => Promise<void>;
+  /**
+   * Load the list again unless a load runs now. For a timer: a slow load
+   * finishes instead of starting again on each tick.
+   */
+  refreshIfIdle: () => Promise<void>;
 }
 
 /**
@@ -140,5 +145,10 @@ export function usePagedList<T extends { id: string }>(
     if (!running.current) loadMore(next, generation.current);
   }, [next, loadMore]);
 
-  return { rows, hasMore: next !== null, loadingMore, denied, error, showMore, refresh };
+  const refreshIfIdle = useCallback(
+    (): Promise<void> => running.current ?? refresh(),
+    [refresh],
+  );
+
+  return { rows, hasMore: next !== null, loadingMore, denied, error, showMore, refresh, refreshIfIdle };
 }

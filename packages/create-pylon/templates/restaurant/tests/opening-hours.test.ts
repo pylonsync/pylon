@@ -59,10 +59,10 @@ describe("checkSeating", () => {
   });
 
   test("leaves out a seating time that does not exist on the day of the change", () => {
+    // 2027-03-14 is a Sunday.
     const seatings = seatingsForDay({
       dayISODate: "2027-03-14",
-      open: "01:00",
-      close: "03:00",
+      hours: { 0: { open: "01:00", close: "03:00" } },
       timeZone: CHICAGO,
       slotMinutes: 30,
       leadTimeHours: 0,
@@ -82,6 +82,22 @@ describe("zonedInstant", () => {
     // Berlin leaves summer time on 2027-10-31 at 03:00, so 02:30 happens twice.
     expect(new Date(zonedInstant("2027-10-31", 150, "Europe/Berlin")!).toISOString()).toBe("2027-10-31T00:30:00.000Z");
   });
+  test("zones more than 12 hours from UTC keep their times around a change of offset", () => {
+    const iso = (key: string, minutes: number, timeZone: string) => {
+      const ms = zonedInstant(key, minutes, timeZone);
+      return ms === null ? null : new Date(ms).toISOString();
+    };
+    // Chatham (UTC+13:45 in summer) goes back to UTC+12:45 on 2027-04-04 at
+    // 03:45, so 02:45 to 03:45 happens twice.
+    expect(iso("2027-04-04", 120, "Pacific/Chatham")).toBe("2027-04-03T12:15:00.000Z");
+    expect(iso("2027-04-04", 150, "Pacific/Chatham")).toBe("2027-04-03T12:45:00.000Z");
+    expect(iso("2027-04-04", 180, "Pacific/Chatham")).toBe("2027-04-03T13:15:00.000Z");
+    // On 2027-09-26 Chatham skips 02:45 to 03:45.
+    expect(iso("2027-09-26", 180, "Pacific/Chatham")).toBeNull();
+    // Kiritimati is UTC+14 and Pago Pago is UTC-11.
+    expect(iso("2027-01-01", 60, "Pacific/Kiritimati")).toBe("2026-12-31T11:00:00.000Z");
+    expect(iso("2027-01-01", 23 * 60, "Pacific/Pago_Pago")).toBe("2027-01-02T10:00:00.000Z");
+  });
 });
 
 describe("a last seating at midnight", () => {
@@ -91,8 +107,7 @@ describe("a last seating at midnight", () => {
   test("the grid ends with midnight, which is 00:00 on the next day", () => {
     const seatings = seatingsForDay({
       dayISODate: "2026-09-30",
-      open: "23:00",
-      close: "24:00",
+      hours: late,
       timeZone: CHICAGO,
       slotMinutes: 30,
       leadTimeHours: 0,
@@ -103,6 +118,21 @@ describe("a last seating at midnight", () => {
       iso(at("2026-09-30", "23:30")),
       iso(at("2026-10-01", "00:00")),
     ]);
+  });
+
+  test("when the next day opens at 00:00, midnight is a seating of the next day only", () => {
+    // Every day from 00:00 to "24:00".
+    const allDay = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [d, { open: "00:00", close: "24:00" }]));
+    const grid = (day: string) =>
+      seatingsForDay({ dayISODate: day, hours: allDay, timeZone: CHICAGO, slotMinutes: 30, leadTimeHours: 0, nowMs: 0 }).map(
+        (s) => s.startsAt,
+      );
+    const wednesday = grid("2026-09-30");
+    const thursday = grid("2026-10-01");
+    const midnight = iso(at("2026-10-01", "00:00"));
+    expect(wednesday.at(-1)).toBe(iso(at("2026-09-30", "23:30")));
+    expect(thursday[0]).toBe(midnight);
+    expect(wednesday.filter((t) => thursday.includes(t))).toEqual([]);
   });
 
   test("the server accepts midnight as the day before's last seating", () => {

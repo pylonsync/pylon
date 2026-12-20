@@ -34,6 +34,7 @@ export default query({
       entity: "Reservation",
       filter: { startsAt: { $gte: day.from, $lt: day.to } },
       key: "startsAt",
+      keyType: "datetime",
       dir: "asc",
       size: pageSize(args.size, BOOK_PAGE),
       after: parseCursor(args.after),

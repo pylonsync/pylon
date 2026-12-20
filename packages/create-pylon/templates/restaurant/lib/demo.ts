@@ -89,12 +89,9 @@ export function demoReservations(nowMs: number, cfg: Cfg, seed = 5): DemoReserva
   for (let offset = -7; offset <= 13; offset++) {
     const day = businessDayKey(offset, nowMs, r.timeZone);
     const dow = weekdayOf(day);
-    const hours = r.hours[dow];
-    if (!hours) continue;
     const seatings = seatingsForDay({
       dayISODate: day,
-      open: hours.open,
-      close: hours.close,
+      hours: r.hours,
       timeZone: r.timeZone,
       slotMinutes: r.slotMinutes,
       leadTimeHours: 0,

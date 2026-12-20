@@ -16,29 +16,34 @@ import type { DayHours } from "./site.config";
 import { addDays, dayKeyOf, minutesOf, weekdayOfKey, zonedInstant } from "./zoned-time";
 
 /**
- * The seatings of one day. `dayISODate` is a day key and `open`/`close` are
- * "HH:MM", in `timeZone`. A wall time that does not exist on that day
- * (skipped when daylight saving time starts) is left out.
+ * The seatings of one day, from its hours in `hours` (0=Sun..6=Sat, null =
+ * closed). Times are wall times in `timeZone`. A wall time that does not
+ * exist on that day (skipped when daylight saving time starts) is left out.
+ * A "24:00" last seating is 00:00 on the next day. When the next day opens
+ * at "00:00", that seating is in the next day's grid only, so one instant is
+ * one seating.
  */
 export function seatingsForDay(opts: {
   dayISODate: string;
-  open: string;
-  /** The last seating. */
-  close: string;
+  hours: Record<number, DayHours>;
   timeZone: string;
   slotMinutes: number;
   leadTimeHours: number;
   nowMs: number;
 }): { startsAt: string; past: boolean }[] {
-  const { dayISODate, timeZone, slotMinutes, leadTimeHours, nowMs } = opts;
-  const openMin = minutesOf(opts.open);
-  const closeMin = minutesOf(opts.close);
+  const { dayISODate, hours, timeZone, slotMinutes, leadTimeHours, nowMs } = opts;
+  const today = hours[weekdayOfKey(dayISODate)];
+  if (!today) return [];
+  const openMin = minutesOf(today.open);
+  const closeMin = minutesOf(today.close);
   if (openMin === null || closeMin === null || closeMin < openMin || slotMinutes <= 0) return [];
+  const nextOpen = hours[weekdayOfKey(addDays(dayISODate, 1))]?.open;
+  const nextHasMidnight = nextOpen !== undefined && minutesOf(nextOpen) === 0;
   const minStart = nowMs + leadTimeHours * 3_600_000;
 
   const out: { startsAt: string; past: boolean }[] = [];
   for (let wall = openMin; wall <= closeMin; wall += slotMinutes) {
-    // "24:00" is midnight at the end of the day: 00:00 on the next day.
+    if (wall === 24 * 60 && nextHasMidnight) break;
     const s = wall === 24 * 60 ? zonedInstant(addDays(dayISODate, 1), 0, timeZone) : zonedInstant(dayISODate, wall, timeZone);
     if (s === null) continue;
     out.push({ startsAt: new Date(s).toISOString(), past: s < minStart });
@@ -68,12 +73,9 @@ export function checkSeating(opts: {
   const day = dayKeyOf(startMs, timeZone);
   let problem: SeatingProblem = "closed";
   for (const key of [day, addDays(day, -1)]) {
-    const hoursOfDay = hours[weekdayOfKey(key)];
-    if (!hoursOfDay) continue;
     const grid = seatingsForDay({
       dayISODate: key,
-      open: hoursOfDay.open,
-      close: hoursOfDay.close,
+      hours,
       timeZone,
       slotMinutes,
       leadTimeHours: 0,

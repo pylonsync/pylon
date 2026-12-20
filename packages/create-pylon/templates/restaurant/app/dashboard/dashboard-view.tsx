@@ -126,40 +126,69 @@ export function DashboardView({ email }: { email: string }) {
 
   const firstLive = useRef(true);
   useEffect(() => {
-    // The list loads its first page itself. Later marker changes and the clock load it again.
+    // The list loads its first page itself. Later marker changes load it again.
     if (firstLive.current) {
       firstLive.current = false;
       return;
     }
     void list.refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey, clock]);
+  }, [liveKey]);
+  useEffect(() => {
+    // The clock loads the list again, unless a load runs now: a slow load
+    // finishes instead of starting again on each tick.
+    if (clock > 0) void list.refreshIfIdle();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clock]);
 
   const live = (row: ReservationRow | null) => (row ? (list.rows?.find((r) => r.id === row.id) ?? row) : null);
   // When the reservation in the sheet or the cancel dialog is not in the
   // loaded rows, read it by id, so a change from another tab shows there too.
-  // A reservation that no longer exists closes them.
+  // A reservation that no longer exists closes them. Only the newest read
+  // counts. A refused read closes them and loads the dashboard again, which
+  // shows the refusal. A failed read closes them and shows the error, so no
+  // action runs on a reservation that was not read.
   const openedId = opened?.id;
   const cancellingId = cancelling?.id;
+  const detailGeneration = useRef(0);
   useEffect(() => {
     if (!list.rows) return;
+    const mine = ++detailGeneration.current;
     for (const [id, set] of [
       [openedId, setOpened],
       [cancellingId, setCancelling],
     ] as const) {
       if (!id || list.rows.some((r) => r.id === id)) continue;
+      const close = () => set((cur) => (cur?.id === id ? null : cur));
       void callFn<ReservationResult>("reservationForOwner", { reservationId: id })
         .then((answer) => {
-          if (answer.authorized) set((cur) => (cur?.id === id ? answer.reservation : cur));
+          if (mine !== detailGeneration.current) return;
+          if (!answer.authorized) {
+            close();
+            void reload();
+            return;
+          }
+          set((cur) => (cur?.id === id ? answer.reservation : cur));
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (mine !== detailGeneration.current) return;
+          close();
+          toast("The reservation did not load", { description: err instanceof Error ? err.message : undefined });
+        });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [list.rows, openedId, cancellingId]);
   const open = live(opened);
   const changeable = (row: ReservationRow) => row.status !== "cancelled" && !isPast(row, nowMs);
   // The live row, so the dialog closes when the reservation stops being
   // changeable, for example when another tab cancels it.
   const cancelTarget = live(cancelling);
+  // A reservation that can no longer change leaves the cancel dialog, so it
+  // is not read again on each reload.
+  useEffect(() => {
+    if (cancelTarget && !changeable(cancelTarget)) setCancelling(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cancelTarget, nowMs]);
   const setStatus = (id: string, status: string) => {
     const patch = (row: ReservationRow | null) => (row?.id === id ? { ...row, status } : row);
     setOpened(patch);

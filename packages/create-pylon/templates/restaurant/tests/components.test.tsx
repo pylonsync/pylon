@@ -94,8 +94,8 @@ const row = (id: string, h: number, status: string, partySize = 2, tablesTaken =
 });
 
 const rows = [row("a", 18, "confirmed", 4), row("b", 18, "pending"), row("c", 20, "cancelled", 6, 0)];
-// Tuesday Sep 29 2026, 5 PM: before the first seating.
-const now = new Date(2026, 8, 29, 17).getTime();
+// Tuesday Sep 29 2026, 5 PM in the restaurant's time zone: before the first seating.
+const now = Date.parse(at(29, 17));
 
 describe("reservations view", () => {
   test("groups a day by seating time, with the tables the server counted", () => {

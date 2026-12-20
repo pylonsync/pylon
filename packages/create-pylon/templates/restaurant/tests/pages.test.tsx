@@ -24,6 +24,14 @@ mock.module("@pylonsync/react", () => ({
     return answer(call);
   },
 }));
+// The toast region does not show its text in happy-dom. The fake records the
+// title of each toast.
+const toasts: string[] = [];
+const toast = Object.assign((title: string) => void toasts.push(title), {
+  success: (title: string) => void toasts.push(title),
+  error: (title: string) => void toasts.push(title),
+});
+mock.module("@/components/ui/toast", () => ({ toast, Toaster: () => null }));
 mock.module("@pylonsync/client", () => ({
   EnsureGuest: ({ children }: { children: unknown }) => children,
   useAuth: () => ({ signOut: async () => {} }),
@@ -36,6 +44,7 @@ afterEach(() => {
   cleanup();
   calls.length = 0;
   markers = [];
+  toasts.length = 0;
 });
 
 test("locks the seating and keeps the details while a reservation request runs", async () => {
@@ -197,5 +206,133 @@ test("loads the counts for the new day on the clock, with no change to the marke
   } finally {
     globalThis.setInterval = realSetInterval;
     setSystemTime();
+  }
+});
+
+test("an older read of the reservation in the sheet does not replace a newer one", async () => {
+  let rows = [guest];
+  const reads: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "reservationSummaryForOwner") return Promise.resolve(summary(2));
+    if (name === "reservationsForOwner") return Promise.resolve({ authorized: true, rows, next: null });
+    if (name === "reservationForOwner") return new Promise((resolve) => reads.push(resolve));
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  await screen.findByRole("dialog");
+
+  // The reservation leaves the list, and two live updates read it twice.
+  rows = [];
+  markers = [{ id: "m4", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  markers = [];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(2));
+  // The newer read answers first with the cancelled reservation, then the older one with the old status.
+  await act(async () => reads[1]({ authorized: true, reservation: { ...guest, status: "cancelled" } }));
+  const confirmGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null;
+  await waitFor(() => expect(confirmGone()).toBe(true));
+  await act(async () => reads[0]({ authorized: true, reservation: guest }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(confirmGone()).toBe(true);
+});
+
+test("a refused or failed read of the reservation in the sheet closes the sheet", async () => {
+  for (const outcome of ["refused", "failed"] as const) {
+    let rows = [guest];
+    answer = async ({ name }) => {
+      if (name === "reservationSummaryForOwner") return summary(2);
+      if (name === "reservationsForOwner") return { authorized: true, rows, next: null };
+      if (name === "reservationForOwner") {
+        if (outcome === "failed") throw new Error("The network is down.");
+        return { authorized: false };
+      }
+      return null;
+    };
+    const view = render(<DashboardView email="owner@example.com" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+    await screen.findByRole("dialog");
+    rows = [];
+    markers = [{ id: `m-${outcome}`, startsAt: guest.startsAt }];
+    view.rerender(<DashboardView email="owner@example.com" />);
+    await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+    expect(toasts).toEqual(outcome === "failed" ? ["The reservation did not load"] : []);
+    cleanup();
+    toasts.length = 0;
+    markers = [];
+  }
+});
+
+test("a cancelled reservation leaves the cancel dialog, so later reloads do not read it", async () => {
+  let rows = [guest];
+  let cancelled = false;
+  answer = async ({ name }) => {
+    // After the cancel, the summary loads more slowly than the list.
+    if (name === "reservationSummaryForOwner") {
+      if (cancelled) await new Promise((r) => setTimeout(r, 50));
+      return summary(2);
+    }
+    if (name === "reservationsForOwner") return { authorized: true, rows, next: null };
+    if (name === "cancelReservation") {
+      rows = [];
+      cancelled = true;
+      return null;
+    }
+    if (name === "reservationForOwner") return { authorized: true, reservation: { ...guest, status: "cancelled" } };
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  const sheet = await screen.findByRole("dialog");
+  fireEvent.click(within(sheet).getByRole("button", { name: "Cancel reservation" }));
+  const confirm = await screen.findByRole("alertdialog");
+  fireEvent.click(within(confirm).getByRole("button", { name: "Cancel reservation" }));
+  await waitFor(() => expect(document.querySelector('[role="alertdialog"]') === null).toBe(true));
+  // The owner closes the sheet. Nothing is open now.
+  fireEvent.click(within(await screen.findByRole("dialog")).getAllByRole("button", { name: "Close" })[0]);
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  const reads = () => calls.filter((c) => c.name === "reservationForOwner").length;
+  const lists = () => calls.filter((c) => c.name === "reservationsForOwner").length;
+  const before = { reads: reads(), lists: lists() };
+  markers = [{ id: "m9", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(before.lists));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads()).toBe(before.reads);
+});
+
+test("the clock does not restart a list load that is still running", async () => {
+  const realSetInterval = globalThis.setInterval;
+  let tick: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    if (ms === 60_000) tick = fn;
+    return realSetInterval(() => {}, 1 << 30);
+  }) as typeof setInterval;
+  try {
+    let releaseList: () => void = () => {};
+    answer = ({ name }) => {
+      if (name === "reservationSummaryForOwner") return Promise.resolve(summary(2));
+      if (name === "reservationsForOwner") {
+        return new Promise((resolve) => {
+          releaseList = () => resolve({ authorized: true, rows: [guest], next: null });
+        });
+      }
+      return Promise.resolve(null);
+    };
+    render(<DashboardView email="owner@example.com" />);
+    const lists = () => calls.filter((c) => c.name === "reservationsForOwner").length;
+    await waitFor(() => expect(lists()).toBe(1));
+    // The first load is slow. Two ticks pass while it runs.
+    act(() => tick());
+    act(() => tick());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lists()).toBe(1);
+    await act(async () => releaseList());
+    expect(await screen.findByRole("button", { name: "Guest One" })).toBeDefined();
+  } finally {
+    globalThis.setInterval = realSetInterval;
   }
 });

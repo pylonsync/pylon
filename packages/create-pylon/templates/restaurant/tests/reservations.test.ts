@@ -44,6 +44,17 @@ describe("demo reservations", () => {
     expect([...perSeat.values()].some((n) => n === cfg.tablesPerSlot)).toBe(true);
   });
 
+  test("a midnight seating shared by two days gets no more active tables than one seating has", () => {
+    // Every day from 00:00 to "24:00", so each midnight ends one day and starts the next.
+    const allDay = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((d) => [d, { open: "00:00", close: "24:00" }]));
+    const roundTheClock = { reservations: { ...cfg, hours: allDay, tablesPerSlot: 1 } };
+    const perSeat = new Map<string, number>();
+    for (const r of demoReservations(now, roundTheClock)) {
+      if (r.status !== "cancelled") perSeat.set(r.startsAt, (perSeat.get(r.startsAt) ?? 0) + 1);
+    }
+    expect(Math.max(...perSeat.values())).toBe(1);
+  });
+
   test("only on open days, within the seating window, with valid parties", () => {
     for (const r of rows) {
       // The seating is a time the server accepts.

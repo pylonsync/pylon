@@ -71,8 +71,7 @@ function Picker() {
       if (i === 0) {
         const left = seatingsForDay({
           dayISODate: key,
-          open: hrs.open,
-          close: hrs.close,
+          hours: cfg.hours,
           timeZone: cfg.timeZone,
           slotMinutes: cfg.slotMinutes,
           leadTimeHours: cfg.leadTimeHours,
@@ -104,12 +103,9 @@ function Picker() {
 
   const seatings = useMemo<Seating[]>(() => {
     if (!day) return [];
-    const hrs = cfg.hours[weekdayOf(day)];
-    if (!hrs) return [];
     return seatingsForDay({
       dayISODate: day,
-      open: hrs.open,
-      close: hrs.close,
+      hours: cfg.hours,
       timeZone: cfg.timeZone,
       slotMinutes: cfg.slotMinutes,
       leadTimeHours: cfg.leadTimeHours,
