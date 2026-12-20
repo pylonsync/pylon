@@ -268,6 +268,14 @@ describe("addComment", () => {
     ]);
   });
 
+  test("takes the request lock before it reads the latest activity", async () => {
+    const { ctx, calls } = fakeCtx(tables(), { userId: "mem2" });
+    await run(addComment, ctx, { requestId: "r1", text: "Same model as mine?" });
+    const lock = calls.indexOf("lock:request:r1");
+    expect(lock).toBeGreaterThan(-1);
+    expect(calls.indexOf("query:Activity")).toBeGreaterThan(lock);
+  });
+
   test("refuses an empty comment and a missing request", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "mem2" });
     await expect(run(addComment, ctx, { requestId: "r1", text: "  " })).rejects.toMatchObject({

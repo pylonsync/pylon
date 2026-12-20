@@ -14,6 +14,8 @@ let queryRows: Record<string, Array<Record<string, unknown>>> = {};
 let reconcileHangs = false;
 /** The reconcile rejects with this error. */
 let reconcileFails: Error | null = null;
+/** The reconcile reports that a fetch failed. */
+let reconcileReportsFailure = false;
 const real = await import("@pylonsync/react");
 mock.module("@pylonsync/react", () => ({
   ...real,
@@ -24,13 +26,18 @@ mock.module("@pylonsync/react", () => ({
   getSync: () => ({
     reconcile: async (entities: string[]) => {
       events.push(`reconcile:${entities.join(",")}`);
-      if (reconcileHangs) return new Promise<void>(() => {});
+    },
+    // Resolves once the rows are in the replica, as the engine does.
+    reconcileAndWait: async (entities: string[]) => {
+      events.push(`reconcile:${entities.join(",")}`);
+      if (reconcileHangs) return new Promise<boolean>(() => {});
       if (reconcileFails) throw reconcileFails;
-      setTimeout(() => {
-        for (const [entity, rows] of Object.entries(afterReconcile)) {
-          replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
-        }
-      }, 150);
+      if (reconcileReportsFailure) return false;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      for (const [entity, rows] of Object.entries(afterReconcile)) {
+        replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
+      }
+      return true;
     },
     store: { list: (entity: string) => replicaRows[entity] ?? [] },
   }),
@@ -57,6 +64,8 @@ afterEach(() => {
   queryRows = {};
   reconcileHangs = false;
   reconcileFails = null;
+  reconcileReportsFailure = false;
+  window.localStorage.clear();
   shown = null;
   setSystemTime();
 });
@@ -94,8 +103,34 @@ test("an account that just joined loads the team's rows before the workspace sho
 test("an account already on the team does not fetch again", async () => {
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
   replicaRows = { Member: [MINE] };
+  window.localStorage.setItem("__APP_NAME_KEBAB__:team-loaded:u1", "1");
   await show();
   expect(events.some((e) => e.startsWith("reconcile:"))).toBe(false);
+});
+
+test("a stored replica with no completed team load fetches the team's rows once", async () => {
+  // A page load after a load that timed out once the Member row arrived.
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  replicaRows = { Member: [MINE] };
+  await show();
+  expect(events.slice(0, 3)).toEqual([
+    "call:joinTeam",
+    "reconcile:User,Member,Settings,Request,Activity",
+    "render:workspace",
+  ]);
+  cleanup();
+  events.length = 0;
+  await show();
+  expect(events.filter((e) => e.startsWith("reconcile:User,Member"))).toEqual([]);
+});
+
+test("a reconcile whose fetch failed shows an error even when the replica holds the account's Member row", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  replicaRows = { Member: [MINE] };
+  reconcileReportsFailure = true;
+  await mount();
+  expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
+  expect(events).not.toContain("render:workspace");
 });
 
 test("an account on the team whose replica lacks the team's rows fetches them", async () => {

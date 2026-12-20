@@ -14,6 +14,10 @@ export default mutation<{ requestId: string; text: string }, { ok: true; id: str
     if (text.length > LIMITS.comment) {
       throw ctx.error("INVALID_ARGS", `Keep the comment to ${LIMITS.comment} characters.`);
     }
+    // The same lock as editRequest and decideRequest: activities on one
+    // request are written one after the other, so each one reads the
+    // latest activity before it (see nextActivityAt).
+    await ctx.db.advisoryLock(`request:${args.requestId}`);
     if (!(await ctx.db.unsafe.get("Request", args.requestId))) {
       throw ctx.error("NOT_FOUND", "This request no longer exists.");
     }
