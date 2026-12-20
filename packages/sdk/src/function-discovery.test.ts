@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { discoverFunctions } from "./index";
+import { buildManifest, discoverFunctions } from "./index";
 
 describe("discoverFunctions", () => {
   const tmpdirs: string[] = [];
@@ -179,6 +179,40 @@ describe("discoverFunctions", () => {
       expect(field.type).toBe("json");
       expect(field.nullable).toBeUndefined();
     }
+  });
+
+  test("buildManifest keeps nullable on query and action inputs", async () => {
+    fns({
+      "assign.ts": fn(
+        "mutation",
+        `{
+          assigneeId: { type: "union", variants: [{ type: "id", table: "User" }, { type: "null" }] },
+          note: { type: "string" }
+        }`,
+      ),
+      "search.ts": fn(
+        "query",
+        `{ cursor: { type: "union", optional: true, variants: [{ type: "string" }, { type: "null" }] } }`,
+      ),
+    });
+    const { queries, actions } = await discoverFunctions();
+    const manifest = buildManifest({
+      name: "t",
+      version: "0.0.0",
+      entities: [],
+      routes: [],
+      queries,
+      actions,
+    });
+    const assign = manifest.actions.find((a) => a.name === "assign")!;
+    expect(assign.input).toEqual([
+      { name: "assigneeId", type: "id(User)", optional: false, unique: false, nullable: true },
+      { name: "note", type: "string", optional: false, unique: false },
+    ]);
+    const search = manifest.queries.find((q) => q.name === "search")!;
+    expect(search.input).toEqual([
+      { name: "cursor", type: "string", optional: true, unique: false, nullable: true },
+    ]);
   });
 
   test("carries the declared auth gate", async () => {

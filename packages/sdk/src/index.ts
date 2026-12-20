@@ -913,6 +913,8 @@ export interface ManifestInputField {
   type: FieldType;
   optional: boolean;
   unique: false;
+  /** The argument also accepts `null`. Left out when false. */
+  nullable?: boolean;
 }
 
 export interface ManifestQuery {
@@ -2359,16 +2361,21 @@ export async function discoverFunctions(opts?: {
   return { queries, actions, hasAgents };
 }
 
+function inputFieldToManifest(f: InputFieldDefinition): ManifestInputField {
+  return {
+    name: f.name,
+    type: f.type,
+    optional: f.optional ?? false,
+    unique: false as const,
+    ...(f.nullable ? { nullable: true } : {}),
+  };
+}
+
 export function queriesToManifest(queries: QueryDefinition[]): ManifestQuery[] {
   return queries.map((q) => {
     const result: ManifestQuery = { name: q.name };
     if (q.input && q.input.length > 0) {
-      result.input = q.input.map((f) => ({
-        name: f.name,
-        type: f.type,
-        optional: f.optional ?? false,
-        unique: false as const,
-      }));
+      result.input = q.input.map(inputFieldToManifest);
     }
     if (q.auth) result.auth = q.auth;
     return result;
@@ -2381,12 +2388,7 @@ export function actionsToManifest(
   return actions.map((a) => {
     const result: ManifestAction = { name: a.name };
     if (a.input && a.input.length > 0) {
-      result.input = a.input.map((f) => ({
-        name: f.name,
-        type: f.type,
-        optional: f.optional ?? false,
-        unique: false as const,
-      }));
+      result.input = a.input.map(inputFieldToManifest);
     }
     if (a.auth) result.auth = a.auth;
     if (a.fnType) result.fn_type = a.fnType;
