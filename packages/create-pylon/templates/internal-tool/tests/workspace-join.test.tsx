@@ -61,7 +61,7 @@ mock.module("@pylonsync/client", () => ({
   useAuth: () => ({ userId: "u1", signOut: async () => {} }),
 }));
 
-const { Workspace } = await import("../app/workspace");
+const { Workspace, forgetTeamLoad } = await import("../app/workspace");
 type Data = Parameters<Parameters<typeof Workspace>[0]["children"]>[0];
 
 const MINE = { id: "m1", email: "pat@team.test", userId: "u1", role: "member" };
@@ -78,6 +78,7 @@ afterEach(() => {
   emptyReconciles = 0;
   atReconcileStart = {};
   reconcileGate = null;
+  forgetTeamLoad();
   shown = null;
   setSystemTime();
 });
@@ -171,6 +172,51 @@ test("the workspace waits for the fetch to end when the Member row arrives first
     release();
   });
   await screen.findByText("workspace", {}, { timeout: 3000 });
+});
+
+test("a fetch that ends just after a retry pause starts is not sent again", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  afterReconcile = { Member: [MINE] };
+  let release: () => void = () => {};
+  reconcileGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1_020));
+    release();
+  });
+  await screen.findByText("workspace", {}, { timeout: 3000 });
+  expect(events.filter((e) => e === TEAM)).toHaveLength(1);
+});
+
+test("a fetch that ends after the deadline lets Check again open the workspace", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  afterReconcile = { Member: [MINE] };
+  let release: () => void = () => {};
+  reconcileGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  setSystemTime(new Date(Date.now() + 60_000));
+  expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
+  setSystemTime();
+  await act(async () => {
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  });
+
+  reconcileHangs = true;
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  events.length = 0;
+  await act(async () => {
+    screen.getByText("Check again").click();
+  });
+  await screen.findByText("workspace", {}, { timeout: 3000 });
+  expect(events.filter((e) => e === TEAM)).toHaveLength(0);
 });
 
 test("a reconcile that does not end counts toward the load timeout", async () => {

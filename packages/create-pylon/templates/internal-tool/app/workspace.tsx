@@ -102,7 +102,8 @@ interface Replica {
  * rows that change after it. So after a join, on Check again, or when the
  * replica does not hold this account's Member row, fetch the team's entities
  * again (`reconcile`). The load ends when a fetch has finished and the Member
- * row is in the replica.
+ * row is in the replica. A fetch that finishes after the deadline still
+ * counts: Check again then opens the workspace without a new fetch.
  *
  * Only the tab that leads the open tabs fetches; its rows reach every tab.
  * `reconcile` in another tab ends at once and fetches nothing, so the loop
@@ -119,24 +120,39 @@ async function loadTeamRows(replica: Replica, userId: string, refetch: boolean):
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   // One fetch at a time: a fetch that does not answer is not sent again.
   let fetching: Promise<void> | null = null;
+  let finished = false;
+  const loaded = () => finished && linked();
   for (;;) {
     const started = Date.now();
-    if (!fetching) {
-      const request: Promise<void> = replica.reconcile([...TEAM_ENTITIES]).finally(() => {
-        if (fetching === request) fetching = null;
-      });
-      // A failure after the deadline has no caller left to report to.
-      request.catch(() => {});
+    if (!fetching || finished) {
+      finished = false;
+      const request = replica.reconcile([...TEAM_ENTITIES]);
+      request.then(
+        () => {
+          if (fetching !== request) return;
+          finished = true;
+          // Also after the deadline: Check again then does not fetch again.
+          if (linked()) teamLoadedFor = userId;
+        },
+        () => {},
+      );
       fetching = request;
     }
-    const finished = await Promise.race([
-      fetching.then(() => true),
-      pause(TEAM_LOAD_RETRY_MS).then(() => false),
-    ]);
-    if (finished && linked()) return;
+    await Promise.race([fetching, pause(TEAM_LOAD_RETRY_MS)]);
+    if (loaded()) return;
     if (Date.now() >= deadline) throw new Error("The team data did not load.");
     await pause(Math.max(0, TEAM_LOAD_RETRY_MS - (Date.now() - started)));
+    if (loaded()) return;
   }
+}
+
+/** The account whose team load finished on this page, also after its
+ *  deadline. */
+let teamLoadedFor: string | null = null;
+
+/** Forget the finished load, as a new page load does (tests). */
+export function forgetTeamLoad(): void {
+  teamLoadedFor = null;
 }
 
 type Access =
@@ -175,7 +191,10 @@ export function Workspace({
     setAccess({ state: "checking" });
     callFn<{ member: boolean; role: string | null; email: string; joined: boolean }>("joinTeam", {})
       .then(async (result) => {
-        if (result.member) await loadTeamRows(getSync(), userId, result.joined || attempt > 0);
+        // Check again fetches again, unless an earlier fetch for this
+        // account finished after its deadline.
+        const refetch = result.joined || (attempt > 0 && teamLoadedFor !== userId);
+        if (result.member) await loadTeamRows(getSync(), userId, refetch);
         if (!live) return;
         setAccess(
           result.member && isRole(result.role)
