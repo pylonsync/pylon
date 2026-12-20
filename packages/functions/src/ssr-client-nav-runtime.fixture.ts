@@ -24,6 +24,8 @@ const MANIFEST = {
     "app/fast/page": { file: "fast.js", imports: [], css: [], path: "/fast", navigation: "client" },
     "app/slow/page": { file: "slow.js", imports: [], css: [], path: "/slow" },
     "app/offline/page": { file: "offline.js", imports: [], css: [], path: "/offline" },
+    // The server answers this page with 404.
+    "app/docs/slow/page": { file: "docs-slow.js", imports: [], css: [], path: "/docs/slow" },
     // Never registered by a test hydrate() call, and their files do not
     // exist: loading them fails like a file the deploy removed.
     "app/reports/page": { file: "reports-v1.js", imports: [], css: [], path: "/reports" },
@@ -294,6 +296,7 @@ async function setUp() {
   rt.hydrate("app/fast/page", Fast, [Layout], { title: "Fast" });
   rt.hydrate("app/slow/page", Slow, [Layout]);
   rt.hydrate("app/offline/page", Offline, [Layout]);
+  rt.hydrate("app/docs/slow/page", Slow, [Layout]);
 }
 
 
@@ -819,8 +822,19 @@ async function scrollReview(): Promise<Record<string, any>> {
   const refreshed = win.__pylon.navigate("/slow", { replace: true, scroll: false });
   await settle();
   const lengthAtRefresh = win.history.length;
+  // The anchor of #part is 600 px down the page.
+  const part = win.document.createElement("div");
+  part.id = "part";
+  part.scrollIntoView = () => win.scrollTo(0, 600);
+  win.document.body.appendChild(part);
   win.history.pushState(null, "", "/slow#part");
+  win.scrollTo(0, 600);
   win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  // More moves between this page's entries while the page loads.
+  await settle();
+  observe();
+  await traverse("back");
+  await traverse("forward");
   await Promise.all([seededFirst, refreshed]);
   await wait(500);
   await settle();
@@ -829,7 +843,10 @@ async function scrollReview(): Promise<Record<string, any>> {
     url: win.location.pathname + win.location.hash,
     heading: heading() ?? null,
     added: win.history.length - lengthAtRefresh,
+    scrollY: win.scrollY,
+    fetches: observe().pageFetches,
   };
+  part.remove();
 
   // 12. Back to a slow page paints its loading placeholder. A seeded push
   //     of the same page starts, and an anchor jump comes before its paint:
@@ -970,6 +987,28 @@ async function userChange() {
   await settle();
   slowDelayMs = 0;
   out.seededUrlChanged = observe();
+  // A seeded navigation to /slow; the user jumps to /slow#part while the
+  // page loads, and the page is another user's.
+  click("tofast");
+  await settle();
+  observe();
+  slowDelayMs = 300;
+  const seededAnchor = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  await settle();
+  win.history.pushState(null, "", "/slow#part");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  SERVER_SESSIONS["/slow"] = { userId: "u9", tenantId: null, isAdmin: false, roles: [] };
+  await seededAnchor;
+  await settle();
+  slowDelayMs = 0;
+  out.seededAnchorFullLoad = observe();
+  // A seeded navigation to a relative URL whose page fails to load.
+  click("tofast");
+  await settle();
+  observe();
+  await win.__pylon.navigate("docs/slow", { push: true, seed: { title: "Docs" } });
+  await settle();
+  out.seededRelative = observe();
   return out;
 }
 

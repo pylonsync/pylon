@@ -1057,6 +1057,14 @@ let activeNav = null;
 // placeholder. null while the page area shows a page.
 let pageAreaNav = null;
 
+// The scroll options of a move to another entry of the page on screen: the
+// entry's saved position. An entry with no saved position and a fragment
+// keeps the position its anchor gives it.
+function entryScrollOpts() {
+  if (typeof scrollByKey.get(entryKey) !== "number" && location.hash) return { scroll: false };
+  return { restoreScroll: true };
+}
+
 function renderedPathname() {
   return renderedPath ? new URL(renderedPath, location.href).pathname : location.pathname;
 }
@@ -1150,10 +1158,12 @@ async function navigateNow(href, opts) {
   // does nothing.
   // - The destination's entry exists (a seeded paint wrote it, or Back or
   //   Forward moved to it), or a replace names the page in the location:
-  //   put the requested URL on the entry, then reload it. Back and Forward
-  //   name no fragment, so the entry keeps its own. Page code may have
-  //   changed the URL of a seeded entry while the page loaded; the
-  //   requested URL goes back on it.
+  //   put the requested URL on the entry, then reload it. The requested URL
+  //   is the one resolved before a seeded paint changed the location. Back
+  //   and Forward name no fragment, so the entry keeps its own. An entry of
+  //   the page that the user selected while it loaded (an anchor, Back or
+  //   Forward) keeps its URL. Page code may have changed the URL of a
+  //   seeded entry while the page loaded; the requested URL goes back on it.
   // - A replace, or a navigation that does not push: replace the entry.
   // - A push to the page in the location: assigning a URL that differs
   //   only in its fragment scrolls and loads nothing, so add the entry and
@@ -1161,12 +1171,12 @@ async function navigateNow(href, opts) {
   const fullLoad = () => {
     if (myEpoch !== navEpoch) return;
     navState.settled = true;
-    const dest = new URL(href, location.href);
+    const dest = url;
     const atDest = dest.pathname + dest.search === location.pathname + location.search;
-    const explicitReplace = Boolean(opts && opts.replace);
+    const explicitReplace = Boolean(opts.replace);
     const replace = explicitReplace || !push;
-    if (didOptimistic || (atDest && replace)) {
-      const traversal = !push && !explicitReplace && atDest && !dest.hash;
+    if (didOptimistic || (atDest && (replace || opts.traversed))) {
+      const traversal = atDest && (opts.traversed || (!push && !explicitReplace && !dest.hash));
       const target = traversal ? location.href : dest.href;
       if (target !== location.href) history.replaceState(history.state, "", target);
       location.reload();
@@ -1573,34 +1583,33 @@ function installNavHandlers() {
     if (next === renderedPath) {
       // Same page, another entry (a hash, or a repeated URL): no render,
       // only the entry's position, or its anchor when none is saved.
-      // The navigation that painted the page area's loading state, still
-      // loading this page.
+      // The navigation that painted the page area's loading state, or that
+      // loads the page for an entry of it, still loading this page.
       const owner =
         activeNav && activeNav === pageAreaNav && activeNav.target === next && activeNav.opts
           ? activeNav
           : null;
-      if (pageArea === "placeholder" && owner) {
-        // It continues, and on commit it keeps this entry and restores its
-        // position.
+      const scrollOpts = entryScrollOpts();
+      if (pageArea !== "page" && owner) {
+        // It continues, and on commit (or a full load) it keeps this entry
+        // and gives it its position.
         owner.opts.traversed = true;
-        owner.opts.scrollPlan = planScroll(new URL(location.href), { restoreScroll: true });
-        return;
-      }
-      if (pageArea !== "page" && !owner) {
+        owner.opts.scrollPlan = planScroll(new URL(location.href), scrollOpts);
+        if (pageArea === "placeholder") return;
+      } else if (pageArea !== "page") {
         // The page area shows a loading state that no running navigation
         // will replace with this entry's page: load the page for this
         // entry. This stops any other navigation (a refresh, or a push that
         // has not painted), which would change this entry's URL or add one.
-        navigate(next, { push: false, restoreScroll: true });
-        return;
-      }
-      // A seeded paint of this page waits for its server data: the
-      // navigation that painted it continues. On a page that shows, any
-      // other navigation stops: one to another page (Back, then Forward
-      // before it painted) would render that page under this URL, and one
-      // of this page (a refresh, a push) would replace this entry's URL or
-      // add an entry. Scrolls record for this entry again.
-      if (!owner) {
+        // Later moves between entries of this page keep this load.
+        navigate(next, Object.assign({ push: false }, scrollOpts));
+        pageAreaNav = activeNav;
+      } else {
+        // On a page that shows, any other navigation stops: one to another
+        // page (Back, then Forward before it painted) would render that
+        // page under this URL, and one of this page (a refresh, a push)
+        // would replace this entry's URL or add an entry. Scrolls record
+        // for this entry again.
         navEpoch++;
         if (activeNav) {
           releaseScrollHold(activeNav.holdSeq);

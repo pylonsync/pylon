@@ -112,6 +112,16 @@ describe("instant client navigation", () => {
     expect(report.userChange.seededUrlChanged.fullLoads).toEqual(["reload:/slow?item=1"]);
   });
 
+  test("a full load after a jump to an anchor during a seeded navigation keeps the anchor's entry", () => {
+    expect(report.userChange.seededAnchorFullLoad.fullLoads).toEqual(["reload:/slow#part"]);
+  });
+
+  test("a seeded navigation to a relative URL reloads the URL it requested", () => {
+    const seen = report.userChange.seededRelative;
+    expect(seen.pageFetches).toEqual(["/docs/slow"]);
+    expect(seen.fullLoads).toEqual(["reload:/docs/slow"]);
+  });
+
   test("a navigation that a newer one replaced does not load a page or change history", () => {
     const { staleReplace } = report.userChange;
     expect(staleReplace.fullLoads).toEqual([]);
@@ -289,6 +299,10 @@ describe("history and scroll", () => {
       url: "/slow#part",
       heading: "slow /slow",
       added: 1,
+      // The page stays at the anchor when its data arrives.
+      scrollY: 600,
+      // Back and Forward between the page's entries keep the one load.
+      fetches: [],
     });
   });
 
