@@ -5492,7 +5492,8 @@ const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs
 /// during a rebuild either fails or starts a second build that deletes the
 /// first build's entries. A rebuild waits for the renders in flight (up to
 /// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
-/// A render that the runtime swap cut off runs again on the new child. It
+/// A reload that also swaps the runtime waits for the renders again after
+/// the swap. A render that the swap cut off runs again on the new child. It
 /// leaves the renders the rebuild waits for and runs again after the
 /// rebuild, so it reads the new manifest (see
 /// [`wait_for_bundle_rebuild_before_retry`]).
@@ -5572,6 +5573,13 @@ pub fn renders_waiting_for_bundle_rebuild() -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .waiting
+}
+
+/// Holds the bundle like a request that has not sent its render yet, until
+/// the returned value drops.
+#[doc(hidden)]
+pub fn bundle_read_for_test() -> impl Drop {
+    BundleRead::enter()
 }
 
 /// Held by a render from before its bundle check until the render ends.
@@ -5947,6 +5955,14 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
+        // A request that took its read before the rebuild and had not sent
+        // its first render when the first drain ended (it waited for a
+        // runner) renders on the new child. Wait for it before the rebuild
+        // deletes the bundle it reads. A render that the swap cut off does
+        // not count here: it waits for the rebuild before it runs again.
+        if let Some(rebuild) = &rebuild {
+            rebuild.drain(BUNDLE_REBUILD_DRAIN);
+        }
     }
     let Some(app_dir) = app_dir else {
         ping_dev_reload_clients();

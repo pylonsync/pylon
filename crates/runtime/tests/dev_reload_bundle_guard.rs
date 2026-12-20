@@ -7,6 +7,8 @@
 //!   against the old client manifest.
 //! - A render that the swap cut off runs again on the new child after the
 //!   rebuild, with the new manifest.
+//! - A read taken before the rebuild that is still held after the swap
+//!   (a request that has not sent its render) holds the rebuild.
 //!
 //! The runtime is a scripted Bun child (`fake-runtime.js` below). Needs
 //! `bun` on PATH (skipped with a message otherwise).
@@ -72,9 +74,10 @@ fn get_status(port: u16, path: &str) -> u16 {
 ///
 /// - A child writes `ready-<pid>` when it sends its handshake.
 /// - `bundle_client` writes `client-build/manifest.json` with the pid of
-///   the child that built it, and counts the builds in `builds`. It appends
-///   a line to `violations.log` when a render is in flight in any child that
-///   is still running.
+///   the child that built it, and counts the builds in `builds`. When a
+///   `hold-build` file exists, it writes `building` and waits for
+///   `release-build` first. It appends a line to `violations.log` when a
+///   render is in flight in any child that is still running as it builds.
 /// - A render marks itself in flight with a `render-<pid>-<call id>` file.
 ///   With `hold=<name>` in its query it waits until the `release-<name>`
 ///   file exists; the warm-up render (no query) waits for `release-warm`. It
@@ -114,18 +117,24 @@ const waitFor = (file, then) => {
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);
   if (m.type === "bundle_client") {
-    const busy = fs
-      .readdirSync(dir)
-      .filter((f) => f.startsWith("render-") && running(Number(f.split("-")[1])));
-    if (busy.length > 0) {
-      fs.appendFileSync(path.join(dir, "violations.log"), `build ${process.pid} during ${busy.join(",")}\n`);
-    }
-    const outdir = path.join(dir, "client-build");
-    fs.mkdirSync(outdir, { recursive: true });
-    const manifest = path.join(outdir, "manifest.json");
-    fs.writeFileSync(manifest, JSON.stringify({ builtBy: process.pid }));
-    fs.writeFileSync(path.join(dir, "builds"), String(builds() + 1));
-    out({ type: "bundle_client_result", call_id: m.call_id, path: manifest, outdir });
+    const build = () => {
+      const busy = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith("render-") && running(Number(f.split("-")[1])));
+      if (busy.length > 0) {
+        fs.appendFileSync(path.join(dir, "violations.log"), `build ${process.pid} during ${busy.join(",")}\n`);
+      }
+      const outdir = path.join(dir, "client-build");
+      fs.mkdirSync(outdir, { recursive: true });
+      const manifest = path.join(outdir, "manifest.json");
+      fs.writeFileSync(manifest, JSON.stringify({ builtBy: process.pid }));
+      fs.writeFileSync(path.join(dir, "builds"), String(builds() + 1));
+      out({ type: "bundle_client_result", call_id: m.call_id, path: manifest, outdir });
+    };
+    if (fs.existsSync(path.join(dir, "hold-build"))) {
+      fs.writeFileSync(path.join(dir, "building"), "");
+      waitFor(path.join(dir, "release-build"), build);
+    } else build();
   } else if (m.type === "render_route") {
     const query = m.search_params || {};
     const marker = path.join(dir, `render-${process.pid}-${m.call_id}`);
@@ -206,6 +215,14 @@ fn render_pids(body: &str) -> (u64, u64) {
         words[at + 1].parse().unwrap(),
         words[at + 3].parse().unwrap(),
     )
+}
+
+fn process_running(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[test]
@@ -304,19 +321,29 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
         std::fs::read_to_string(dir.join("violations.log")).unwrap_or_default()
     );
 
-    // 3. A render that sends nothing until both drains end. The swap stops
-    // its child. The render runs again on the new child after the rebuild,
-    // and reads the manifest the new child built.
+    // 3. A render that sends nothing until the drain ends. The swap stops
+    // its child. The render waits for the rebuild, which the test holds
+    // open, then runs again on the new child and reads the manifest the new
+    // child built.
     let old_child = child;
     let held = std::thread::spawn(move || get(port, "/?hold=late"));
     wait_for("the late render starts", || renders_in_flight(&dir) == 1);
     let known = pids_with(&dir, "ready");
+    std::fs::write(dir.join("hold-build"), "").unwrap();
     let reload = std::thread::spawn(|| {
         pylon_runtime::frontend::trigger_dev_reload_with(pylon_runtime::frontend::DevReload {
             respawn_runtime: true,
             rebuild_client: true,
         })
     });
+    wait_for("the cut-off render waits for the rebuild", || {
+        pylon_runtime::frontend::renders_waiting_for_bundle_rebuild() == 1
+    });
+    wait_for("the rebuild starts", || dir.join("building").exists());
+    std::fs::remove_file(dir.join("hold-build")).unwrap();
+    std::fs::write(dir.join("release-build"), "").unwrap();
+    // The rebuild did not wait for the cut-off render, which is held.
+    reload.join().unwrap().expect("the reload succeeds");
     let retried_on = || {
         pids_with(&dir, "render")
             .into_iter()
@@ -326,8 +353,6 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
         retried_on().is_some()
     });
     let new_child = retried_on().unwrap();
-    // The rebuild did not wait for the retried render, which is still held.
-    reload.join().unwrap().expect("the reload succeeds");
     std::fs::write(dir.join("release-late"), "").unwrap();
     let (status, body) = held.join().unwrap();
     assert_eq!(status, 200, "the retried render failed: {body}");
@@ -341,4 +366,40 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
         "the client bundle was built during a retried render: {}",
         std::fs::read_to_string(dir.join("violations.log")).unwrap_or_default()
     );
+
+    // 4. A read taken before the reload and held past the first drain, as
+    // by a request that waits for a runner before it sends its render. The
+    // rebuild waits for it after the swap too.
+    let builds = || {
+        std::fs::read_to_string(dir.join("builds"))
+            .map(|b| b.trim().parse::<u64>().unwrap())
+            .unwrap_or(0)
+    };
+    let read = pylon_runtime::frontend::bundle_read_for_test();
+    let built_before = builds();
+    let reload = std::thread::spawn(|| {
+        pylon_runtime::frontend::trigger_dev_reload_with(pylon_runtime::frontend::DevReload {
+            respawn_runtime: true,
+            rebuild_client: true,
+        })
+    });
+    // The first drain ends at its bound, and the swap stops the child that
+    // served step 3.
+    let swap_deadline = Instant::now() + Duration::from_secs(30);
+    while process_running(new_child) {
+        assert!(
+            Instant::now() < swap_deadline,
+            "timed out: the runtime swap ends"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        builds(),
+        built_before,
+        "the client bundle was rebuilt while a read was held after the swap"
+    );
+    drop(read);
+    reload.join().unwrap().expect("the reload succeeds");
+    assert_eq!(builds(), built_before + 1);
 }
