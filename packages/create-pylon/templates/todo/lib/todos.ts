@@ -67,23 +67,41 @@ export interface OutboxWrite {
 }
 
 /** What a failed write tried to do, for the alert that offers Retry. */
-export function describeWrite(write: OutboxWrite, todos: Todo[]): { action: string; title: string | null } {
+export function describeWrite(
+  write: OutboxWrite,
+  todos: Todo[],
+): { action: string; title: string | null; retry: string } {
   const row = todos.find((t) => t.id === write.rowId);
   const sent = typeof write.data?.title === "string" ? (write.data.title as string) : null;
-  if (write.kind === "insert") return { action: "The server did not add the todo", title: sent };
+  if (write.kind === "insert") {
+    return { action: "The server did not add the todo", title: sent, retry: "Retry adds the todo again." };
+  }
   if (write.kind === "delete") {
-    return { action: "The server did not delete the todo", title: row?.title ?? null };
+    return {
+      action: "The server did not delete the todo",
+      title: row?.title ?? null,
+      retry: "Retry deletes the todo again.",
+    };
   }
   if (write.kind === "update" && sent !== null) {
-    return { action: "The server did not rename the todo", title: sent };
+    return {
+      action: "The server did not rename the todo",
+      title: sent,
+      retry: "Retry sends this name again. It replaces a later rename.",
+    };
   }
   if (write.kind === "update" && typeof write.data?.done === "boolean") {
     return {
       action: write.data.done ? "The server did not mark the todo as done" : "The server did not mark the todo as active",
       title: row?.title ?? null,
+      retry: "Retry sends this change again. It replaces a later change to done or active.",
     };
   }
-  return { action: "The server did not change the todo", title: row?.title ?? null };
+  return {
+    action: "The server did not change the todo",
+    title: row?.title ?? null,
+    retry: "Retry sends this change again. It replaces later changes to the same fields.",
+  };
 }
 
 /**

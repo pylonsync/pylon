@@ -14,8 +14,8 @@ import { describeWrite, pendingNotice, SLOW_MS, type OutboxWrite, type Todo } fr
  * than SLOW_MS, counted from when its id first shows in `pending` (a Retry
  * is a new id). A write that the server refuses moves to `failed`. Each
  * failed write shows what it tried to do, the todo, and Retry and Discard.
- * It stays until the user picks one. Retry sends the write again, so it
- * replaces later changes to the same field.
+ * It stays until the user picks one. Retry sends the write again, so an
+ * update replaces later changes to the same field.
  */
 export function OutboxNotice({
   pending,
@@ -68,7 +68,7 @@ export function OutboxNotice({
         </Alert>
       ) : null}
       {failed.map((write) => {
-        const { action, title } = describeWrite(write, todos);
+        const { action, title, retry } = describeWrite(write, todos);
         return (
           <Alert key={write.id} variant="destructive">
             <CircleAlert />
@@ -76,7 +76,7 @@ export function OutboxNotice({
             <AlertDescription className="[overflow-wrap:anywhere]">
               {title ? <span className="line-clamp-2">“{title}”</span> : null}
               <span className="block">{write.error ?? "No reason was given."}</span>
-              <span className="block">Retry sends it again and replaces later changes to this todo.</span>
+              <span className="block">{retry}</span>
             </AlertDescription>
             {/* Below the text, not in AlertAction: AlertAction keeps room
                 for one button, and the title runs under two. */}

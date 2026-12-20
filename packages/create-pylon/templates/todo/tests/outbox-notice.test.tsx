@@ -48,12 +48,24 @@ test("each failed write keeps Retry and Discard, also two writes of one todo", (
   const retry = screen.getAllByRole("button", { name: "Retry" });
   const discard = screen.getAllByRole("button", { name: "Discard" });
   expect(retry).toHaveLength(2);
-  expect(screen.getAllByText("Retry sends it again and replaces later changes to this todo.")).toHaveLength(2);
+  expect(screen.getAllByText("Retry sends this name again. It replaces a later rename.")).toHaveLength(2);
   expect(discard).toHaveLength(2);
   fireEvent.click(retry[1]!);
   fireEvent.click(discard[0]!);
   expect(retried).toEqual(["new"]);
   expect(discarded).toEqual(["old"]);
+});
+
+test("the Retry text names what Retry replaces for each kind of write", () => {
+  const failed: OutboxWrite[] = [
+    { id: "w1", kind: "update", rowId: "a", data: { done: true }, error: "Denied" },
+    { id: "w2", kind: "insert", rowId: "b", data: { title: "New" }, error: "Denied" },
+    { id: "w3", kind: "delete", rowId: "c", error: "Denied" },
+  ];
+  render(<OutboxNotice {...props} pending={[]} failed={failed} offline={false} />);
+  expect(screen.getByText("Retry sends this change again. It replaces a later change to done or active.")).toBeTruthy();
+  expect(screen.getByText("Retry adds the todo again.")).toBeTruthy();
+  expect(screen.getByText("Retry deletes the todo again.")).toBeTruthy();
 });
 
 test("a write online gets no notice until it waits SLOW_MS", () => {

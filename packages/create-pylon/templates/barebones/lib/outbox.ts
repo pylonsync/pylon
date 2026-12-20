@@ -19,21 +19,38 @@ export function queuedBy(before: ReadonlySet<string>, pending: OutboxWrite[], ro
   return pending.find((write) => write.kind === "update" && write.rowId === rowId && !before.has(write.id))?.id;
 }
 
-/** Longest text `sentText` shows. */
+/** Longest text `sentText` shows in full. */
 const PREVIEW_LENGTH = 60;
 
 /**
- * The text a refused change sends, as "Title: …" or "Text: …", so two
- * refused changes to one note can be told apart. Null for a write that sends
- * no text (a new note, a delete, a pin).
+ * The text a refused change sends, so two refused changes to one note can be
+ * told apart: "Title: …" or "Text: …" for an update, and the text of a note
+ * that a restore creates again. A longer text shows its length, its start and
+ * its end. Null for a write that sends no text (a new empty note, a delete, a
+ * pin).
  */
 export function sentText(write: OutboxWrite): string | null {
-  if (write.kind !== "update") return null;
-  const field = typeof write.data?.body === "string" ? "body" : typeof write.data?.title === "string" ? "title" : null;
-  if (!field) return null;
-  const text = (write.data![field] as string).replace(/\s+/g, " ").trim();
-  const shown = text.length > PREVIEW_LENGTH ? `${text.slice(0, PREVIEW_LENGTH - 1)}…` : text;
-  return `${field === "body" ? "Text" : "Title"}: “${shown}”`;
+  const body = typeof write.data?.body === "string" ? (write.data.body as string) : null;
+  const title = typeof write.data?.title === "string" ? (write.data.title as string) : null;
+  let label: string;
+  let raw: string;
+  if (write.kind === "insert" && body !== null && body.trim() !== "") {
+    label = "Text";
+    raw = body;
+  } else if (write.kind === "update" && body !== null) {
+    label = "Text";
+    raw = body;
+  } else if (write.kind === "update" && title !== null) {
+    label = "Title";
+    raw = title;
+  } else {
+    return null;
+  }
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (text.length <= PREVIEW_LENGTH) return `${label}: “${text}”`;
+  const head = text.slice(0, PREVIEW_LENGTH / 2).trimEnd();
+  const tail = text.slice(text.length - PREVIEW_LENGTH / 2).trimStart();
+  return `${label}, ${text.length} characters: “${head} … ${tail}”`;
 }
 
 /** A short name for a refused write: what it did, and to which note. */
