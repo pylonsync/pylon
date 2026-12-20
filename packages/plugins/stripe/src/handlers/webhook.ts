@@ -26,6 +26,10 @@ import {
  *   customer.subscription.created   → upsert row, status=active|trialing
  *   customer.subscription.updated   → upsert row, reflect new plan/seats/period
  *   customer.subscription.deleted   → row → status=canceled
+ *   An event older than the row's last event, or a non-canceled event
+ *   for a canceled row, changes nothing and runs no hook. For a second
+ *   event in the same `created` second, the handler reads the
+ *   subscription from Stripe and stores that state.
  *   customer.subscription.trial_will_end → onEvent hook only
  *   invoice.created/finalized/paid/payment_failed/voided → onInvoice hook
  *   anything else                   → cfg.hooks.onEvent
@@ -106,17 +110,52 @@ async function handleSubscriptionEvent(
 		// eventually mark it as failed.
 		return;
 	}
+	let current = sub;
+	let result = await upsertSubscription(ctx, cfg, event, referenceId, current, false);
+	if (result.conflict) {
+		// Another event for this subscription has the same `created` second,
+		// so the order of the two is unknown. Store the state Stripe has now.
+		current = await stripeRequest<StripeSubscription>(
+			{ secretKey: resolveSecretKey(ctx, cfg), apiVersion: cfg.apiVersion },
+			"GET",
+			`/subscriptions/${encodeURIComponent(sub.id)}`,
+		);
+		result = await upsertSubscription(ctx, cfg, event, referenceId, current, true);
+	}
+	const planName = planFromSubscription(cfg.plans, current).plan?.name ?? "pending";
+	// A stale event: the row holds a newer state, so its hook does not run.
+	if (!result.applied) return;
+	if (event.type === "customer.subscription.created" && cfg.hooks?.onSubscriptionActivate) {
+		await cfg.hooks.onSubscriptionActivate(ctx, { referenceId, plan: planName, subscription: current });
+	} else if (event.type === "customer.subscription.updated" && cfg.hooks?.onSubscriptionUpdate) {
+		await cfg.hooks.onSubscriptionUpdate(ctx, { referenceId, plan: planName, subscription: current });
+	} else if (event.type === "customer.subscription.deleted" && cfg.hooks?.onSubscriptionCancel) {
+		await cfg.hooks.onSubscriptionCancel(ctx, { referenceId, subscription: current });
+	}
+}
+
+/** Stores `sub` as the state of the subscription after `event`. */
+async function upsertSubscription(
+	ctx: HandlerCtx,
+	cfg: StripeConfig,
+	event: StripeEvent,
+	referenceId: string,
+	sub: StripeSubscription,
+	current: boolean,
+): Promise<{ applied: boolean; conflict: boolean }> {
 	const { plan, annual } = planFromSubscription(cfg.plans, sub);
-	const planName = plan?.name ?? "pending";
 	const now = new Date().toISOString();
-	await ctx.runMutation("_pylonStripeUpsertSubscription", {
+	return ctx.runMutation<{ applied: boolean; conflict: boolean }>("_pylonStripeUpsertSubscription", {
 		referenceId,
 		stripeCustomerId: sub.customer,
 		stripeSubscriptionId: sub.id,
-		plan: planName,
+		plan: plan?.name ?? "pending",
 		status: sub.status,
 		seats: sub.items.data[0]?.quantity ?? 1,
 		annual,
+		eventCreated: event.created,
+		eventId: event.id,
+		current,
 		currentPeriodEnd: periodEndFromSubscription(sub),
 		cancelAtPeriodEnd: !!sub.cancel_at_period_end,
 		canceledAt: sub.canceled_at
@@ -127,13 +166,6 @@ async function handleSubscriptionEvent(
 		createdAt: now,
 		updatedAt: now,
 	});
-	if (event.type === "customer.subscription.created" && cfg.hooks?.onSubscriptionActivate) {
-		await cfg.hooks.onSubscriptionActivate(ctx, { referenceId, plan: planName, subscription: sub });
-	} else if (event.type === "customer.subscription.updated" && cfg.hooks?.onSubscriptionUpdate) {
-		await cfg.hooks.onSubscriptionUpdate(ctx, { referenceId, plan: planName, subscription: sub });
-	} else if (event.type === "customer.subscription.deleted" && cfg.hooks?.onSubscriptionCancel) {
-		await cfg.hooks.onSubscriptionCancel(ctx, { referenceId, subscription: sub });
-	}
 }
 
 async function handleInvoiceEvent(
@@ -142,11 +174,11 @@ async function handleInvoiceEvent(
 	event: StripeEvent,
 	inv: StripeInvoice,
 ): Promise<void> {
-	const onInvoice = cfg.hooks?.onInvoice;
-	if (!onInvoice) return;
+	const hooks = cfg.hooks;
+	if (!hooks?.onInvoice) return;
 	const referenceId = await referenceFromCustomerId(ctx, cfg, inv.customer);
 	if (!referenceId) return;
-	await onInvoice(ctx, { referenceId, eventType: event.type, invoice: inv });
+	await hooks.onInvoice(ctx, { referenceId, eventType: event.type, invoice: inv });
 }
 
 /**

@@ -122,7 +122,7 @@ async function deliver(customerMetadata: Record<string, string> | null, orgs: st
 		async runMutation(name: string, args: Record<string, unknown>) {
 			expect(validateArgs(args, internals[name]!.args).errors).toEqual([]);
 			upserts.push(args);
-			return null;
+			return { applied: true, conflict: false };
 		},
 	};
 	await (stripeWebhookHandler(webhookCfg) as unknown as Handler).handler(ctx, {});
@@ -176,7 +176,7 @@ async function deliverEvent(
 		},
 		async runMutation(_name: string, args: Record<string, unknown>) {
 			upserts.push(args);
-			return null;
+			return { applied: true, conflict: false };
 		},
 	};
 	await (stripeWebhookHandler(webhookCfg) as unknown as Handler).handler(ctx, {});
@@ -239,9 +239,168 @@ test("the billing interval comes from the price's recurring interval", async () 
 		{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_year" }) },
 		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
 	);
-	expect([yearly, monthly, noRecurring].map((d) => [d.upserts[0]?.plan, d.upserts[0]?.annual])).toEqual([
+	const twelveMonths = await deliverEvent(
+		{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_x", lookup_key: "pro", recurring: { interval: "month", interval_count: 12 } }) },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+	);
+	expect([yearly, monthly, noRecurring, twelveMonths].map((d) => [d.upserts[0]?.plan, d.upserts[0]?.annual])).toEqual([
 		["pro", true],
 		["pro", false],
 		["pro", true],
+		["pro", true],
 	]);
+});
+
+test("a price that bills on another period is neither yearly nor monthly", async () => {
+	const periods = [
+		{ interval: "year", interval_count: 2 },
+		{ interval: "year", interval_count: 3 },
+		{ interval: "month", interval_count: 3 },
+		{ interval: "week", interval_count: 1 },
+		{ interval: "day", interval_count: 1 },
+	];
+	const annual: unknown[] = [];
+	for (const recurring of periods) {
+		const { upserts } = await deliverEvent(
+			{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_year", lookup_key: "pro", recurring }) },
+			{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+		);
+		annual.push(upserts[0]?.annual);
+	}
+	expect(annual).toEqual([null, null, null, null, null]);
+});
+
+test("the invoice hook runs as a method of the hooks object", async () => {
+	class InvoiceHooks {
+		invoices: string[] = [];
+		onInvoice(_ctx: unknown, e: { invoice: { id: string } }) {
+			this.invoices.push(e.invoice.id);
+		}
+	}
+	const hooks = new InvoiceHooks();
+	await deliverEvent(
+		{ type: "invoice.paid", object: { id: "in_1", status: "paid", amount_due: 100, period_start: 0, period_end: 0, customer: "cus_1" } },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+		hooks as unknown as Record<string, (...a: unknown[]) => unknown>,
+	);
+	expect(hooks.invoices).toEqual(["in_1"]);
+});
+
+/**
+ * Delivers signed subscription events, in order, to a webhook whose upserts
+ * run the plugin's upsert mutation against one stored table.
+ */
+async function deliverInOrder(
+	events: Array<{ type: string; created: number; status: string; id?: string }>,
+	stripeStatus?: string,
+) {
+	const secret = "whsec_test";
+	const plans = [{ name: "pro", priceId: "price_month" }];
+	const fired: string[] = [];
+	const hooks = {
+		onSubscriptionActivate: () => void fired.push("activate"),
+		onSubscriptionUpdate: () => void fired.push("update"),
+		onSubscriptionCancel: () => void fired.push("cancel"),
+	};
+	const webhookCfg = { referenceType: "org", plans, hooks, getWebhookSecret: () => secret } as unknown as StripeConfig;
+	const upsert = internalHandlers(webhookCfg)._pylonStripeUpsertSubscription as unknown as Handler;
+	const rows: Array<Record<string, unknown>> = [];
+	const dbCalls: string[] = [];
+	const db = {
+		async advisoryLock(key: string) {
+			dbCalls.push(`lock ${key}`);
+		},
+		async query(_entity: string, filter: Record<string, unknown>) {
+			dbCalls.push("query");
+			return rows.filter((r) => Object.entries(filter).every(([k, v]) => r[k] === v));
+		},
+		async update(_entity: string, id: string, patch: Record<string, unknown>) {
+			Object.assign(rows.find((r) => r.id === id)!, patch);
+		},
+		async insert(_entity: string, row: Record<string, unknown>) {
+			rows.push({ id: `row_${rows.length + 1}`, ...row });
+		},
+	};
+	const fetched: string[] = [];
+	globalThis.fetch = (async (url: string) => {
+		fetched.push(String(url));
+		if (stripeStatus === undefined) throw new Error(`unexpected fetch ${url}`);
+		return new Response(JSON.stringify(subscriptionObject("cus_1", stripeStatus, { id: "price_month" })));
+	}) as unknown as typeof fetch;
+	for (const e of events) {
+		const body = JSON.stringify({
+			id: e.id ?? `evt_${e.created}`,
+			type: e.type,
+			created: e.created,
+			data: { object: subscriptionObject("cus_1", e.status, { id: "price_month" }) },
+		});
+		const ctx = {
+			env: { STRIPE_SECRET_KEY: "sk_test_x" },
+			request: { headers: { "stripe-signature": await signed(secret, body) }, rawBody: body },
+			error: (code: string, message: string) => new Error(`${code}: ${message}`),
+			async runQuery(name: string, args: Record<string, string>) {
+				if (name === "_pylonStripeFindByCustomerId" && args.entity === "Org") return { id: "o1" };
+				throw new Error(`unexpected query ${name}`);
+			},
+			runMutation: (_name: string, args: Record<string, unknown>) => upsert.handler({ db }, args),
+		};
+		await (stripeWebhookHandler(webhookCfg) as unknown as Handler).handler(ctx, {});
+	}
+	return { rows, fired, dbCalls, fetched };
+}
+
+test("a delayed update after the cancel event keeps the subscription canceled", async () => {
+	// Stripe sends the update (created at 200) after the delete (created at 300).
+	const { rows, fired } = await deliverInOrder([
+		{ type: "customer.subscription.created", created: 100, status: "active" },
+		{ type: "customer.subscription.deleted", created: 300, status: "canceled" },
+		{ type: "customer.subscription.updated", created: 200, status: "active" },
+	]);
+	expect(rows.map((r) => [r.status, r.stripeEventCreated])).toEqual([["canceled", 300]]);
+	expect(fired).toEqual(["activate", "cancel"]);
+});
+
+test("a canceled subscription stays canceled for a later event of another status", async () => {
+	const { rows, fired } = await deliverInOrder([
+		{ type: "customer.subscription.created", created: 100, status: "active" },
+		{ type: "customer.subscription.deleted", created: 200, status: "canceled" },
+		{ type: "customer.subscription.updated", created: 300, status: "active" },
+	]);
+	expect(rows.map((r) => r.status)).toEqual(["canceled"]);
+	expect(fired).toEqual(["activate", "cancel"]);
+});
+
+test("an update older than the stored event changes nothing", async () => {
+	const { rows, fired } = await deliverInOrder([
+		{ type: "customer.subscription.created", created: 100, status: "trialing" },
+		{ type: "customer.subscription.updated", created: 300, status: "past_due" },
+		{ type: "customer.subscription.updated", created: 200, status: "active" },
+		{ type: "customer.subscription.updated", created: 300, status: "past_due" },
+	]);
+	expect(rows.map((r) => [r.status, r.stripeEventCreated])).toEqual([["past_due", 300]]);
+	// The repeat delivery of the event at 300 runs its hook again.
+	expect(fired).toEqual(["activate", "update", "update"]);
+});
+
+test("the upsert locks the subscription id before it reads the row", async () => {
+	const { dbCalls } = await deliverInOrder([
+		{ type: "customer.subscription.created", created: 100, status: "active" },
+	]);
+	expect(dbCalls[0]).toMatch(/^lock stripe-subscription:/);
+	expect(dbCalls[1]).toBe("query");
+});
+
+test("a second event in the same second stores the state read from Stripe", async () => {
+	// The update to active arrives before the create event of the same second.
+	const { rows, fired, fetched } = await deliverInOrder(
+		[
+			{ type: "customer.subscription.updated", created: 100, status: "active", id: "evt_b" },
+			{ type: "customer.subscription.created", created: 100, status: "incomplete", id: "evt_a" },
+		],
+		"active",
+	);
+	expect(rows.map((r) => [r.status, r.stripeEventId])).toEqual([["active", "evt_a"]]);
+	expect(fetched).toHaveLength(1);
+	expect(fetched[0]).toContain("/subscriptions/");
+	expect(fired).toEqual(["update", "activate"]);
 });

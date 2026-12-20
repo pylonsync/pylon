@@ -70,7 +70,7 @@ test("a subscription event's upsert passes the upsert mutation's validator", asy
     runMutation: async (name: string, args: Record<string, unknown>) => {
       errors.push(...validateArgs(args, internals[name]!.args).errors);
       upserts.push(args);
-      return null;
+      return { applied: true, conflict: false };
     },
   };
   const handler = stripeWebhookHandler(cfg) as unknown as {

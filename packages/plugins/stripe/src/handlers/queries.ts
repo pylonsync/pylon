@@ -136,8 +136,18 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 
 		// Upsert the subscription row from a webhook event. Looks up
 		// by stripeSubscriptionId (unique) and updates in place when
-		// it exists; otherwise inserts. Idempotent — Stripe retries
-		// webhooks and we want the same end state on repeat delivery.
+		// it exists; otherwise inserts. A repeat delivery gives the same
+		// end state. Stripe does not deliver events in order, so the row
+		// is left as is, and `applied` is false, when:
+		//   - the row is canceled and the event is not. Stripe never
+		//     reactivates a canceled subscription.
+		//   - the event is older than the last event stored on the row.
+		//   - the event has the same `created` second as the stored event
+		//     but another event id. `conflict` is then true, and the
+		//     webhook reads the subscription from Stripe and sends that
+		//     state with `current: true`.
+		// The mutation locks the subscription id before it reads the row,
+		// so two deliveries for one subscription do not interleave.
 		_pylonStripeUpsertSubscription: mutation({
 			args: {
 				referenceId: v.string(),
@@ -146,7 +156,13 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 				plan: v.string(),
 				status: v.string(),
 				seats: v.optional(v.number()),
-				annual: v.optional(v.boolean()),
+				// Null when the price bills on another period.
+				annual: v.optional(v.union(v.boolean(), v.null())),
+				// The Stripe event's `created` time, in Unix seconds.
+				eventCreated: v.optional(v.number()),
+				eventId: v.optional(v.string()),
+				// True when the state was read from Stripe after the event.
+				current: v.optional(v.boolean()),
 				// The webhook sends null when Stripe has no value.
 				currentPeriodEnd: v.optional(v.union(v.string(), v.null())),
 				cancelAtPeriodEnd: v.optional(v.boolean()),
@@ -166,7 +182,10 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 					plan: string;
 					status: string;
 					seats?: number;
-					annual?: boolean;
+					annual?: boolean | null;
+					eventCreated?: number;
+					eventId?: string;
+					current?: boolean;
 					currentPeriodEnd?: string | null;
 					cancelAtPeriodEnd?: boolean;
 					canceledAt?: string | null;
@@ -176,15 +195,43 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 					updatedAt: string;
 				},
 			) {
+				await ctx.db.advisoryLock(`stripe-subscription:${args.stripeSubscriptionId}`);
 				const existing = (await ctx.db.query(subEnt, {
 					stripeSubscriptionId: args.stripeSubscriptionId,
-				})) as Array<{ id: string }>;
-				if (existing[0]) {
-					await ctx.db.update(subEnt, existing[0].id, {
+				})) as Array<{
+					id: string;
+					status?: string;
+					stripeEventCreated?: number | null;
+					stripeEventId?: string | null;
+				}>;
+				const row = existing[0];
+				if (row) {
+					if (row.status === "canceled" && args.status !== "canceled") {
+						return { applied: false, conflict: false };
+					}
+					if (
+						args.eventCreated !== undefined &&
+						typeof row.stripeEventCreated === "number"
+					) {
+						if (args.eventCreated < row.stripeEventCreated) {
+							return { applied: false, conflict: false };
+						}
+						if (
+							args.eventCreated === row.stripeEventCreated &&
+							!args.current &&
+							args.eventId !== undefined &&
+							row.stripeEventId !== args.eventId
+						) {
+							return { applied: false, conflict: true };
+						}
+					}
+					await ctx.db.update(subEnt, row.id, {
 						plan: args.plan,
 						status: args.status,
 						seats: args.seats ?? 1,
-						annual: args.annual ?? false,
+						annual: args.annual ?? null,
+						stripeEventCreated: args.eventCreated ?? row.stripeEventCreated ?? null,
+						stripeEventId: args.eventId ?? row.stripeEventId ?? null,
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,
@@ -200,7 +247,9 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						plan: args.plan,
 						status: args.status,
 						seats: args.seats ?? 1,
-						annual: args.annual ?? false,
+						annual: args.annual ?? null,
+						stripeEventCreated: args.eventCreated ?? null,
+						stripeEventId: args.eventId ?? null,
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,
@@ -210,6 +259,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						updatedAt: args.updatedAt,
 					});
 				}
+				return { applied: true, conflict: false };
 			},
 		}),
 	};

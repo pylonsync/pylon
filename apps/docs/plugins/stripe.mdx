@@ -73,9 +73,11 @@ A reference can have more than one subscription, for example after two first Che
 
 `createBillingPortalSession` takes an optional `subscriptionId`. With it, the portal opens for that subscription's customer. Without it, the portal opens for the customer on the customer-holder row.
 
-Show a control for each subscription and send its id. The webhook stores `annual` on each subscription row from the price's recurring interval, so the control can show the billing interval.
+Show a control for each subscription and send its id. The webhook stores `annual` on each subscription row from the price's recurring interval: `true` for one year, `false` for one month, and `null` for any other period.
 
 The customer-holder row keeps only the last customer of a reference. For a webhook event of a customer that no holder row has, the webhook uses the reference of a stored subscription row of that customer. When there is none, it reads the customer from Stripe: the plugin creates each customer with `metadata.referenceId` and `metadata.referenceType`. In both cases the reference must still exist. Invoice events make no Stripe request when no `onInvoice` hook is set.
+
+Stripe does not deliver events in order. The webhook stores the event's `created` time on the row as `stripeEventCreated`. It ignores a subscription event older than that time, and it ignores any non-canceled event for a canceled subscription. An ignored event runs no hook. Stripe gives `created` in whole seconds. When a second event for the subscription has the same `created` time, the webhook reads the subscription from Stripe and stores that state. The row keeps the last event id as `stripeEventId`, so a repeat delivery of one event does not read from Stripe.
 
 ## Required env
 

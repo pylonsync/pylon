@@ -61,7 +61,11 @@ export function buildStripeManifest(
 		cancelAtPeriodEnd: field.boolean().optional(),
 		canceledAt: field.string().optional(),
 		trialEnd: field.string().optional(),
+		// True: billed every year. False: billed every month. Null: another period.
 		annual: field.boolean().optional(),
+		// The `created` time (Unix seconds) of the last Stripe event stored on the row.
+		stripeEventCreated: field.number().optional(),
+		stripeEventId: field.string().optional(),
 		limits: field.string().optional(),
 		createdAt: field.string(),
 		updatedAt: field.string(),
