@@ -152,6 +152,54 @@ fn the_first_read_of_the_stream_id_is_reported_once() {
     assert!(seen.is_empty(), "{seen:?}");
 }
 
+/// A runtime from before read reports: its ready handshake has no
+/// `reports_stream_id_read`, and it never sends `stream_id_read`, also when
+/// the handler stores the id.
+const OLD_RUNTIME: &str = r#"
+const readline = require("readline");
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+out({ type: "ready", functions: [] });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "call") {
+    out({ type: "return", call_id: m.call_id, value: { id: m.stream_id ?? null } });
+  }
+});
+"#;
+
+#[test]
+fn a_runtime_that_does_not_report_reads_has_every_stream_id_counted_as_read() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pylon-stream-id-old-runtime-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("old-runtime.js");
+    std::fs::write(&script, OLD_RUNTIME).unwrap();
+    let runner = FnRunner::new(16);
+    runner
+        .start("bun", &[script.to_str().unwrap()])
+        .expect("old runtime starts");
+
+    // The host cannot know whether the handler stored the id, so the id
+    // counts as read and the stream is kept.
+    let (value, seen) = call(&runner, "anything", Some("st_old"));
+    assert_eq!(value["id"], "st_old");
+    assert_eq!(seen, ["id"]);
+    // Without a stream id there is nothing to keep.
+    let (_, seen) = call(&runner, "anything", None);
+    assert!(seen.is_empty(), "{seen:?}");
+    runner.kill();
+}
+
 struct NullStore;
 
 impl DataStore for NullStore {

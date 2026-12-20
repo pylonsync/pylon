@@ -2266,7 +2266,9 @@ async function main() {
         ? Math.floor(def.timeout)
         : null,
   }));
-  send({ type: "ready", functions, workflows });
+  // `reports_stream_id_read`: this runtime sends `stream_id_read` when a
+  // handler reads `ctx.stream.id`.
+  send({ type: "ready", functions, workflows, reports_stream_id_read: true });
 
   // Belt-and-suspenders against orphaning: if the host dies in a way that
   // somehow leaves our stdin open, we'll have been REPARENTED — our ppid

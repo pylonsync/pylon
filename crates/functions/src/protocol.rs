@@ -795,6 +795,11 @@ pub struct ReadyMessage {
     pub workflows: Vec<WorkflowInfo>,
     #[serde(default)]
     pub error: Option<String>,
+    /// The runtime sends `stream_id_read` when a handler reads
+    /// `ctx.stream.id`. An older runtime sends no field and no reports, so
+    /// the host treats every stream id it hands that runtime as read.
+    #[serde(default)]
+    pub reports_stream_id_read: bool,
 }
 
 /// One workflow declared by the TS runtime in the ready handshake.

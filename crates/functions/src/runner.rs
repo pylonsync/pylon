@@ -41,11 +41,20 @@ struct ChildConn {
     /// render that failed on a retired child, before it sent anything, runs
     /// again on the new child.
     retired: AtomicBool,
+    /// The child's runtime reports reads of `ctx.stream.id` (its ready
+    /// handshake said so). See [`StreamEvent::IdRead`].
+    reports_stream_id_read: bool,
 }
 
 impl ChildConn {
-    fn new(child: Child, stdin: std::process::ChildStdin, routes: Arc<RouteTable>) -> Self {
+    fn new(
+        child: Child,
+        stdin: std::process::ChildStdin,
+        routes: Arc<RouteTable>,
+        reports_stream_id_read: bool,
+    ) -> Self {
         ChildConn {
+            reports_stream_id_read,
             process: Mutex::new(Some(child)),
             stdin: Arc::new(Mutex::new(Some(stdin))),
             routes,
@@ -262,7 +271,9 @@ pub enum StreamEvent<'a> {
     Chunk(StreamChunk<'a>),
     /// The handler read `ctx.stream.id`, so the id can be stored outside
     /// the call (a run row, a message row). Sent at most once per call,
-    /// before the call's result.
+    /// before the call's result. When the runtime does not report reads,
+    /// it is sent for every call that has a stream id, before the call
+    /// starts.
     IdRead,
 }
 
@@ -1145,7 +1156,7 @@ impl FnRunner {
                     return Err(format!("Runtime startup error: {err}"));
                 }
                 Ok(SpawnedChild {
-                    conn: ChildConn::new(child, stdin, routes),
+                    conn: ChildConn::new(child, stdin, routes, r.reports_stream_id_read),
                     defs: r.functions,
                     // Workflows declared in the app's workflows/ dir ride the
                     // same handshake; the host registers them with the
@@ -2148,6 +2159,13 @@ impl FnRunner {
         }
         if let Some(sid) = stream_id {
             call_msg = call_msg.with_stream_id(sid);
+            // A runtime that does not report reads may store the id without
+            // a report, so the id counts as read.
+            if !route.conn.reports_stream_id_read {
+                if let Some(ref mut cb) = on_stream {
+                    cb(StreamEvent::IdRead);
+                }
+            }
         }
         if let Some(invocation) = agent {
             call_msg = call_msg.with_agent(invocation);
@@ -4739,6 +4757,7 @@ mod tests {
                 functions: vec![],
                 workflows: vec![],
                 error: None,
+                reports_stream_id_read: true,
             }),
         );
         assert!(matches!(ready_rx.try_recv(), Ok(TsMessage::Ready(_))));
@@ -4764,6 +4783,7 @@ mod tests {
                 functions: vec![],
                 workflows: vec![],
                 error: None,
+                reports_stream_id_read: true,
             })
             .call_id(),
             None
