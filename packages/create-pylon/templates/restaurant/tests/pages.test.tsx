@@ -371,3 +371,89 @@ test("the clock does not restart a list load that is still running", async () =>
     globalThis.setInterval = realSetInterval;
   }
 });
+
+// Detail reads for the reservation in the sheet: `reads` holds one settle
+// function per bookingForOwner-style read, so the test decides when and how
+// each read ends.
+function detailFake(rowsRef: { rows: typeof guest[] }) {
+  const reads: Array<{ ok: (value: unknown) => void; fail: (err: Error) => void }> = [];
+  answer = ({ name }) => {
+    const rows = rowsRef.rows;
+    if (name === "reservationSummaryForOwner") return Promise.resolve(summary(2));
+    if (name === "reservationsForOwner") return Promise.resolve({ authorized: true, rows, next: null });
+    if (name === "reservationForOwner") return new Promise((ok, fail) => reads.push({ ok, fail }));
+    return Promise.resolve(null);
+  };
+  return reads;
+}
+
+test("a read of the reservation that started before a confirm does not undo it", async () => {
+  const ref = { rows: [guest] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  await screen.findByRole("dialog");
+  // The reservation leaves the list, and a read of it starts.
+  ref.rows = [];
+  markers = [{ id: "x1", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The owner acts while the read runs. The action succeeds.
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm" }));
+  const actionGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null;
+  await waitFor(() => expect(calls.some((x) => x.name === "confirmReservation")).toBe(true));
+  await waitFor(() => expect(actionGone()).toBe(true));
+  // The read answers with the status from before the action. The sheet keeps the new status.
+  await act(async () => reads[0].ok({ authorized: true, reservation: guest }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(actionGone()).toBe(true);
+  // A new read starts, and its answer shows.
+  await waitFor(() => expect(reads).toHaveLength(2));
+  await act(async () => reads[1].ok({ authorized: true, reservation: { ...guest, status: "confirmed" } }));
+  expect(actionGone()).toBe(true);
+});
+
+test("a failed read of the reservation is ignored once the list has the reservation again", async () => {
+  const ref = { rows: [guest] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  markers = [{ id: "x2", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The next list load has the reservation again. Then the read fails.
+  const lists = calls.filter((x) => x.name === "reservationsForOwner").length;
+  ref.rows = [guest];
+  markers = [{ id: "x3", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "reservationsForOwner").length).toBeGreaterThan(lists));
+  await new Promise((r) => setTimeout(r, 20));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(document.querySelector('[role="dialog"]') === null).toBe(false);
+  expect(toasts).toEqual([]);
+});
+
+test("a failed read of the reservation ends the reads, with no queued read after it", async () => {
+  const ref = { rows: [guest] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  markers = [{ id: "x4", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // A list change while the read runs queues one more read.
+  const lists = calls.filter((x) => x.name === "reservationsForOwner").length;
+  markers = [{ id: "x5", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "reservationsForOwner").length).toBeGreaterThan(lists));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads).toHaveLength(1);
+  expect(toasts).toEqual(["The reservation did not load"]);
+});

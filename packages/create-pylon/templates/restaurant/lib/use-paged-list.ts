@@ -48,8 +48,9 @@ export function usePagedList<T extends { id: string }>(
   // True from a "Show more" click until its rows are in the list. A refresh
   // that starts or runs meanwhile loads that page after it, from its own cursor.
   const moreWanted = useRef(false);
-  // The "Show more" page request, while it runs.
-  const paging = useRef<Promise<void> | null>(null);
+  // The "Show more" page request while it runs, with the load it belongs to.
+  // A page for an older load cannot change the list, so it does not count.
+  const paging = useRef<{ request: Promise<void>; mine: number } | null>(null);
   const loaded = useRef(0);
   const fetchRef = useRef(fetchPage);
   fetchRef.current = fetchPage;
@@ -86,9 +87,9 @@ export function usePagedList<T extends { id: string }>(
         wantMore(false);
       })
       .finally(() => {
-        if (paging.current === request) paging.current = null;
+        if (paging.current?.request === request) paging.current = null;
       });
-    paging.current = request;
+    paging.current = { request, mine };
   }, []);
 
   /**
@@ -153,7 +154,11 @@ export function usePagedList<T extends { id: string }>(
   }, [next, loadMore]);
 
   const refreshIfIdle = useCallback(
-    (): Promise<void> => running.current ?? paging.current ?? refresh(),
+    (): Promise<void> => {
+      if (running.current) return running.current;
+      if (paging.current && paging.current.mine === generation.current) return paging.current.request;
+      return refresh();
+    },
     [refresh],
   );
 

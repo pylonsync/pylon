@@ -101,6 +101,24 @@ describe("usePagedList", () => {
     await q.release();
   });
 
+  test("a Show more page for the last tab does not hold back the clock on the new tab", async () => {
+    const q = fakeQuery(["a", "b", "c", "d"]);
+    const { result, rerender } = renderHook(({ tab }) => usePagedList<Row>(tab, q.fetchPage, 2), {
+      initialProps: { tab: "upcoming" },
+    });
+    await q.release();
+    act(() => result.current.showMore());
+    // The owner opens another tab while the page loads. The new tab loads.
+    rerender({ tab: "past" });
+    await q.release(1);
+    expect(q.waiting).toHaveLength(1);
+    // The old page is still out, but it cannot change the new tab. A tick loads the new tab again.
+    act(() => void result.current.refreshIfIdle());
+    expect(q.waiting).toHaveLength(2);
+    await q.release(1);
+    await q.release(0);
+  });
+
   test("a refresh during Show more loads that page again after it", async () => {
     const q = fakeQuery(["b", "c", "d", "e", "f"]);
     const { result } = renderHook(() => usePagedList<Row>("tab", q.fetchPage, 2));

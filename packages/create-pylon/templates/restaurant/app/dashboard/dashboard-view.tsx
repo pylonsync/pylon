@@ -155,7 +155,7 @@ export function DashboardView({ email }: { email: string }) {
     setOpened(apply);
     setCancelling(apply);
   };
-  useDetailRead<ReservationRow>({
+  const detail = useDetailRead<ReservationRow>({
     ids: [opened?.id, cancelling?.id],
     rows: list.rows,
     read: async (id) => {
@@ -187,6 +187,8 @@ export function DashboardView({ email }: { email: string }) {
     const patch = (row: ReservationRow | null) => (row?.id === id ? { ...row, status } : row);
     setOpened(patch);
     setCancelling(patch);
+    // A read that started before this change can hold the old status.
+    detail.invalidate(id);
   };
 
   // Runs one request for a row, then loads the list again. The reload also
