@@ -98,6 +98,13 @@ export interface PendingMutation {
    *  `delete`. Passed to `onConflict`. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
   prevRow?: Row | null;
+  /** The fields of this update that later writes of the same row set
+   *  (`replacedBy` tells when they set all of them). Persisted with the
+   *  queue, so it holds after the later writes leave the queue. */
+  replacedFields?: string[];
+  /** Op id of the later write that replaces this write (see
+   *  `OutboxItem.replacedBy`). Persisted with the queue. */
+  replacedBy?: string;
 }
 
 /** One write as the outbox shows it. */
@@ -125,6 +132,23 @@ export interface OutboxItem {
   serverRow?: Row | null;
   /** `true` when `CONFLICT` requires a replica resync before retrying. */
   resyncRequired?: boolean;
+  /**
+   * Op id of a later write of the same row that replaces this write. The
+   * server applies queued writes in queue order, so a retry of a replaced
+   * write would undo the later write. Set by the tab that queues the later
+   * write, kept in the stored queue, and kept after the later write is
+   * applied:
+   *
+   * - A later update replaces an earlier update once later updates set
+   *   every field of the earlier one (in one write or in several).
+   * - A later insert or delete of the row replaces every earlier write.
+   * - An update never replaces an insert or a delete.
+   *
+   * "Later" is queue order, not the device clock. A retried write is a new
+   * write: it goes after the queued writes, and it is not replaced by the
+   * writes that replaced the failed one. Never set on uploads.
+   */
+  replacedBy?: string;
 }
 
 /** Writes not yet on the server, and writes the server rejected. */
@@ -145,6 +169,7 @@ export function toOutboxItem(
     data: { ...(m.change.data ?? {}) },
     createdAt: m.createdAt ?? 0,
   };
+  if (m.replacedBy !== undefined) item.replacedBy = m.replacedBy;
   if (m.status === "failed") {
     if (m.error !== undefined) item.error = m.error;
     if (m.errorCode !== undefined) item.errorCode = m.errorCode;
@@ -558,10 +583,13 @@ export class MutationQueue {
           this.storedOutcomes.set(current, m);
         }
         const entry = current ?? m;
+        // Another tab can have recorded a later write that this tab never
+        // saw: the live entry takes the stored replacements too.
+        const joined = current !== undefined && joinReplacements(current, m);
         // A stored copy with no live entry is the one kept, so its
         // creation time is checked; a live entry's was checked when added.
         const cleaned = dropInvalidCreatedAt(m) && !current;
-        if (m.queuedAt !== at || cleaned) this.dirty.set(m.id, ++this.changeCount);
+        if (m.queuedAt !== at || cleaned || joined) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -578,6 +606,11 @@ export class MutationQueue {
       }
       merged.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
+      // Stored writes of an older client, and writes another tab queued
+      // around this tab's writes, get their replacements here.
+      for (const m of replaceInOrder(merged.map(({ entry }) => entry))) {
+        this.dirty.set(m.id, ++this.changeCount);
+      }
       this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
       const last = merged.at(-1);
       this.tail = last ? { at: last.at, id: last.entry.id } : null;
@@ -634,11 +667,12 @@ export class MutationQueue {
     if (ownerPending) entry.ownerPending = true;
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.enqueue(entry);
+    const replaced = this.recordReplacements(entry);
     if (this.persistence && id !== change.op_id) this.local.add(id);
     // Before the stored queue is read, an add needs no record: the read
     // saves the entries storage lacks. The change still counts, so
     // `saved()` waits for the save after the read.
-    if (this.storage === "read") this.flush([entry]);
+    if (this.storage === "read") this.flush([entry, ...replaced]);
     else this.changeCount += 1;
     this.changed();
     return id;
@@ -671,7 +705,12 @@ export class MutationQueue {
       added = true;
     }
     if (added || moved) this.reorder();
-    if (added || moved) this.changed();
+    if (added || moved) {
+      // In memory only: a follower does not save another tab's entries,
+      // and its own entries are saved by the tab that leads.
+      replaceInOrder([...this.queue.values()]);
+      this.changed();
+    }
   }
 
   /** Sort the queue again after entries' queue times changed. */
@@ -700,6 +739,31 @@ export class MutationQueue {
     const entries = [...this.queue.values()];
     entries.splice(index, 0, entry);
     this.queue = new Map(entries.map((m) => [m.id, m]));
+  }
+
+  /**
+   * Record what `entry` replaces in the writes of its row queued before
+   * it, and what the writes queued after it replace in `entry` (a write
+   * forwarded from another tab can go before queued writes). Returns the
+   * changed entries this queue saves; copies of another tab's entries
+   * (`mirror`) change in memory only.
+   */
+  private recordReplacements(entry: PendingMutation): PendingMutation[] {
+    const changed: PendingMutation[] = [];
+    let after = false;
+    for (const m of this.queue.values()) {
+      if (m === entry) {
+        after = true;
+        continue;
+      }
+      if (m.change.entity !== entry.change.entity || m.change.row_id !== entry.change.row_id) continue;
+      if (after) {
+        replaceWith(entry, m);
+      } else if (replaceWith(m, entry) && !this.mirrored.has(m.id)) {
+        changed.push(m);
+      }
+    }
+    return changed;
   }
 
   /** Queue time for an entry added here: later than every queue time
@@ -810,8 +874,9 @@ export class MutationQueue {
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.delete(id);
     this.enqueue(entry);
+    const replaced = this.recordReplacements(entry);
     if (this.persistence) this.local.add(newId);
-    this.flush([entry], [id]);
+    this.flush([entry, ...replaced], [id]);
     this.changed();
     return newId;
   }
@@ -1922,6 +1987,68 @@ function dropInvalidCreatedAt(m: PendingMutation): boolean {
   if (m.createdAt === undefined || validTime(m.createdAt) !== undefined) return false;
   delete m.createdAt;
   return true;
+}
+
+/**
+ * Record that `later`, queued after `earlier` on the same row, replaces
+ * what it sets of `earlier` (see `OutboxItem.replacedBy`). An applied
+ * entry is done and is not changed. Returns whether `earlier` changed.
+ */
+function replaceWith(earlier: PendingMutation, later: PendingMutation): boolean {
+  if (earlier.status === "applied" || earlier.replacedBy !== undefined) return false;
+  const kind = later.change.kind;
+  if (kind === "insert" || kind === "delete") {
+    earlier.replacedBy = later.id;
+    return true;
+  }
+  if (earlier.change.kind !== "update") return false;
+  const own = Object.keys(earlier.change.data ?? {});
+  const set = Object.keys(later.change.data ?? {});
+  const known = earlier.replacedFields ?? [];
+  const added = own.filter((field) => set.includes(field) && !known.includes(field));
+  if (added.length === 0) return false;
+  const fields = [...known, ...added];
+  earlier.replacedFields = fields;
+  if (own.every((field) => fields.includes(field))) earlier.replacedBy = later.id;
+  return true;
+}
+
+/** Add the replacements recorded on `stored` to `live`, the same write. */
+function joinReplacements(live: PendingMutation, stored: PendingMutation): boolean {
+  let changed = false;
+  const extra = (stored.replacedFields ?? []).filter((f) => !(live.replacedFields ?? []).includes(f));
+  if (extra.length > 0) {
+    live.replacedFields = [...(live.replacedFields ?? []), ...extra];
+    changed = true;
+  }
+  if (live.replacedBy === undefined && stored.replacedBy !== undefined) {
+    live.replacedBy = stored.replacedBy;
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Record the replacements between the writes of each row in `entries`,
+ * which are in queue order. Returns the entries that changed.
+ */
+function replaceInOrder(entries: PendingMutation[]): PendingMutation[] {
+  const rows = new Map<string, PendingMutation[]>();
+  for (const m of entries) {
+    const key = `${m.change.entity}\u0000${m.change.row_id}`;
+    const list = rows.get(key);
+    if (list) list.push(m);
+    else rows.set(key, [m]);
+  }
+  const changed = new Set<PendingMutation>();
+  for (const list of rows.values()) {
+    for (let j = 1; j < list.length; j++) {
+      for (let i = 0; i < j; i++) {
+        if (replaceWith(list[i]!, list[j]!)) changed.add(list[i]!);
+      }
+    }
+  }
+  return [...changed];
 }
 
 /** When an entry entered the queue (see `queuedAt`). */

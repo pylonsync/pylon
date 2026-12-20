@@ -93,6 +93,20 @@ for (const w of failed) {
 
 Each item has the op id (`id`), `entity`, `rowId`, `kind`, the fields it sets (`data`), and `createdAt`. The same object is returned until the queue changes. A queue change notifies store subscribers on `OUTBOX_CHANNEL`.
 
+`replacedBy` is the op id of a later write of the same row that replaces the item. The server applies queued writes in queue order, so a retry of a replaced write undoes the later write. Dismiss a failed write that has `replacedBy`:
+
+```typescript
+for (const w of engine.outbox().failed) {
+  if (w.replacedBy) engine.dismissWrite(w.id);
+}
+```
+
+- A later update replaces an earlier update when later updates set every field of the earlier one. One later update or several can set the fields.
+- A later insert or delete of the row replaces every earlier write.
+- An update does not replace an insert or a delete.
+
+The queue order decides which write is later. The device clock does not. The mark is kept in the stored queue, also after the later write is applied, and when another tab starts to send the writes. A retried write goes after the queued writes and does not get the mark of the write it retries. Uploads do not get the mark. In Swift, `PendingMutation.replacedBy` has the same rules.
+
 Retry a failed write, with corrected fields when the server rejected a value. The write is applied locally again and sent under a new op id. The promise settles like `insert`:
 
 ```typescript
