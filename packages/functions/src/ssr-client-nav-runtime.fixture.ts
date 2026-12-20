@@ -894,6 +894,31 @@ async function userChange() {
   await stale;
   await settle();
   out.staleReplace = observe();
+  // An explicit replace to /slow from /slow#part, for another user's page:
+  // the requested URL has no fragment.
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  win.history.replaceState(win.history.state, "", "/slow#part");
+  observe();
+  SERVER_SESSIONS["/slow"] = { userId: "u7", tenantId: null, isAdmin: false, roles: [] };
+  await win.__pylon.navigate("/slow", { replace: true });
+  await settle();
+  out.replaceDropsFragment = observe();
+  // A seeded navigation to /slow?item=1; page code changes the URL to
+  // ?item=2 while the page loads, and the page is another user's.
+  click("tofast");
+  await settle();
+  observe();
+  slowDelayMs = 300;
+  const seeded = win.__pylon.navigate("/slow?item=1", { push: true, seed: { title: "Slow" } });
+  await settle();
+  win.history.replaceState(win.history.state, "", "/slow?item=2");
+  SERVER_SESSIONS["/slow"] = { userId: "u8", tenantId: null, isAdmin: false, roles: [] };
+  await seeded;
+  await settle();
+  slowDelayMs = 0;
+  out.seededUrlChanged = observe();
   return out;
 }
 

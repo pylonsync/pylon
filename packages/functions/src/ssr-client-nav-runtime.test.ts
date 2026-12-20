@@ -104,6 +104,14 @@ describe("instant client navigation", () => {
     expect(report.userChange.backToFragment.fullLoads).toEqual(["reload:/slow#part"]);
   });
 
+  test("an explicit replace to the page on screen drops the old fragment", () => {
+    expect(report.userChange.replaceDropsFragment.fullLoads).toEqual(["reload:/slow"]);
+  });
+
+  test("a seeded navigation loads the requested URL after page code changed the location", () => {
+    expect(report.userChange.seededUrlChanged.fullLoads).toEqual(["reload:/slow?item=1"]);
+  });
+
   test("a navigation that a newer one replaced does not load a page or change history", () => {
     const { staleReplace } = report.userChange;
     expect(staleReplace.fullLoads).toEqual([]);

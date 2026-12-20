@@ -1146,8 +1146,11 @@ async function navigateNow(href, opts) {
   // have left. A newer navigation owns the page and the history: then this
   // does nothing.
   // - The destination's entry exists (a seeded paint wrote it, or Back or
-  //   Forward moved to it): reload that entry. A fragment the navigation
-  //   names goes on the entry first; otherwise the entry keeps its own.
+  //   Forward moved to it), or a replace names the page in the location:
+  //   put the requested URL on the entry, then reload it. Back and Forward
+  //   name no fragment, so the entry keeps its own. Page code may have
+  //   changed the URL of a seeded entry while the page loaded; the
+  //   requested URL goes back on it.
   // - A replace, or a navigation that does not push: replace the entry.
   // - A push to the page in the location: assigning a URL that differs
   //   only in its fragment scrolls and loads nothing, so add the entry and
@@ -1157,11 +1160,12 @@ async function navigateNow(href, opts) {
     navState.settled = true;
     const dest = new URL(href, location.href);
     const atDest = dest.pathname + dest.search === location.pathname + location.search;
-    const replace = (opts && opts.replace) || !push;
+    const explicitReplace = Boolean(opts && opts.replace);
+    const replace = explicitReplace || !push;
     if (didOptimistic || (atDest && replace)) {
-      if (dest.hash && dest.hash !== location.hash) {
-        history.replaceState(history.state, "", dest.href);
-      }
+      const traversal = !push && !explicitReplace && atDest && !dest.hash;
+      const target = traversal ? location.href : dest.href;
+      if (target !== location.href) history.replaceState(history.state, "", target);
       location.reload();
     } else if (replace) {
       location.replace(href);
