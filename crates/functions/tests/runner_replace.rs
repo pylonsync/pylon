@@ -12,6 +12,9 @@
 //! - A nested call runs on its parent's child, and fails when that child
 //!   has stopped.
 //! - A new child that exits during the drain is not published.
+//! - A swap drain waits for admissions ([`FnRunner::admit`]). An admission
+//!   does not count as a call for the health probe, and an admitted call
+//!   whose child a swap stopped before it was sent runs on the new child.
 //!
 //! The crash path (`respawn`) still kills first, so its in-flight calls fail.
 //!
@@ -202,6 +205,28 @@ fn render(runner: &FnRunner, url: &str) -> Result<String, pylon_functions::runne
     )?;
     let bytes = body.lock().unwrap().clone();
     Ok(String::from_utf8(bytes).unwrap())
+}
+
+/// A one-way signal. Once opened it stays open, so a hook that runs again
+/// (a render retried on the new child) does not block.
+#[derive(Clone, Default)]
+struct Latch(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Latch {
+    fn open(&self) {
+        *self.0 .0.lock().unwrap() = true;
+        self.0 .1.notify_all();
+    }
+
+    fn wait(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut open = self.0 .0.lock().unwrap();
+        while !*open {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the latch never opened");
+            open = self.0 .1.wait_timeout(open, left).unwrap().0;
+        }
+    }
 }
 
 /// Wait until the runner has a call in flight.
@@ -402,13 +427,17 @@ fn a_nested_call_does_not_run_on_a_child_published_after_its_parent_started() {
     let dir = scratch_dir("nested-bound");
     let runner = start(&dir);
     let nested_result: Arc<std::sync::Mutex<Option<Result<u64, String>>>> = Default::default();
+    let entered = Latch::default();
+    let replaced = Latch::default();
     {
         let weak = Arc::downgrade(&runner);
         let nested_result = Arc::clone(&nested_result);
+        let (entered, replaced) = (entered.clone(), replaced.clone());
         runner.set_nested_call_hook(Box::new(move |name, fn_type, args, auth, _| {
-            // Wait past the drain bound, as a nested mutation waiting for
-            // the write connection would.
-            std::thread::sleep(Duration::from_millis(600));
+            // Wait until the replace has stopped the parent's child, as a
+            // nested mutation waiting for the write connection would.
+            entered.open();
+            replaced.wait();
             let runner = weak.upgrade().expect("the runner is alive");
             let result = runner.call_inner(&NullStore, name, fn_type, args, auth, None, None);
             *nested_result.lock().unwrap() = Some(
@@ -425,11 +454,11 @@ fn a_nested_call_does_not_run_on_a_child_published_after_its_parent_started() {
         let runner = Arc::clone(&runner);
         std::thread::spawn(move || call(&runner, "outer", serde_json::json!({ "ms": 0 })))
     };
-    wait_until_busy(&runner);
-    std::thread::sleep(Duration::from_millis(50));
+    entered.wait();
     runner
         .replace(Duration::from_millis(100))
         .expect("the replace succeeds");
+    replaced.open();
     let outer = outer.join().unwrap();
     assert!(outer.is_err(), "the outer call was cut off: {outer:?}");
     assert_eq!(
@@ -452,10 +481,16 @@ fn a_render_cut_off_during_a_host_reply_renders_again_on_the_new_child() {
     let dir = scratch_dir("render-host-reply");
     let runner = start(&dir);
     let old_pid = pid(&runner);
+    let entered = Latch::default();
+    let replaced = Latch::default();
     {
         let weak = Arc::downgrade(&runner);
+        let (entered, replaced) = (entered.clone(), replaced.clone());
         runner.set_nested_call_hook(Box::new(move |name, fn_type, args, auth, _| {
-            std::thread::sleep(Duration::from_millis(400));
+            // The first answer waits until the replace has stopped the
+            // render's child. The retried render's answer does not wait.
+            entered.open();
+            replaced.wait();
             let runner = weak.upgrade().expect("the runner is alive");
             runner
                 .call_inner(&NullStore, name, fn_type, args, auth, None, None)
@@ -468,11 +503,11 @@ fn a_render_cut_off_during_a_host_reply_renders_again_on_the_new_child() {
         let runner = Arc::clone(&runner);
         std::thread::spawn(move || render(&runner, "/?nested=1"))
     };
-    wait_until_busy(&runner);
-    std::thread::sleep(Duration::from_millis(50));
+    entered.wait();
     runner
         .replace(Duration::from_millis(100))
         .expect("the replace succeeds");
+    replaced.open();
     let new_pid = pid(&runner);
     assert_ne!(new_pid, old_pid);
     let body = rendering
@@ -705,6 +740,104 @@ fn a_crash_respawn_still_fails_the_calls_in_flight() {
         .unwrap()
         .expect_err("a respawn is not a planned swap, so the render is not retried");
     assert_eq!(err.code, "RUNNER_EXITED");
+    runner.kill();
+}
+
+/// An admission is taken before a mutation waits for the write connection.
+/// It holds no call on the child, so an idle child with an admission held
+/// is healthy, however long ago the child last sent a frame.
+#[test]
+fn an_admission_does_not_make_an_idle_child_look_wedged() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("admit-probe");
+    let runner = start(&dir);
+    pid(&runner);
+    std::thread::sleep(Duration::from_millis(300));
+    let admission = runner.admit();
+    assert_eq!(
+        runner.health_probe(Duration::from_millis(100)),
+        Ok(()),
+        "the admission made the idle child look wedged"
+    );
+    drop(admission);
+    runner.kill();
+}
+
+/// A swap drain waits for an admission, and the admitted call runs on the
+/// child it was admitted on.
+#[test]
+fn a_swap_drain_waits_for_an_admission() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("admit-drain");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+    let admitted = Latch::default();
+    let swapping = Latch::default();
+    let admitted_call = {
+        let runner = Arc::clone(&runner);
+        let (admitted, swapping) = (admitted.clone(), swapping.clone());
+        std::thread::spawn(move || {
+            let _admission = runner.admit();
+            admitted.open();
+            swapping.wait();
+            pid(&runner)
+        })
+    };
+    admitted.wait();
+    let replacing = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || runner.replace(Duration::from_secs(5)))
+    };
+    wait_until_swapping(&runner);
+    swapping.open();
+    assert_eq!(admitted_call.join().unwrap(), old_pid);
+    replacing.join().unwrap().expect("the replace succeeds");
+    assert_ne!(pid(&runner), old_pid);
+    runner.kill();
+}
+
+/// A swap whose drain bound ends stops the old child while an admitted
+/// mutation still waits for the write connection. The mutation has sent
+/// nothing, so it runs on the new child. It does not fail with
+/// RUNNER_EXITED.
+#[test]
+fn an_admitted_call_whose_child_was_replaced_runs_on_the_new_child() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("admit-cut-off");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+    let admitted = Latch::default();
+    let replaced = Latch::default();
+    let admitted_call = {
+        let runner = Arc::clone(&runner);
+        let (admitted, replaced) = (admitted.clone(), replaced.clone());
+        std::thread::spawn(move || {
+            let _admission = runner.admit();
+            admitted.open();
+            replaced.wait();
+            call(&runner, "pid", serde_json::json!({})).map(|v| v.as_u64().unwrap())
+        })
+    };
+    admitted.wait();
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    replaced.open();
+    let new_pid = admitted_call
+        .join()
+        .unwrap()
+        .expect("the admitted call runs on the new child");
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(pid(&runner), new_pid);
     runner.kill();
 }
 

@@ -115,39 +115,51 @@ impl Drop for ChildConn {
     }
 }
 
+/// A call or an admission this thread holds on a runner.
+#[derive(Clone)]
+struct Binding {
+    /// The runner's address.
+    runner: usize,
+    /// The child it uses. `None` for an admission taken while the runner
+    /// was not started.
+    conn: Option<Arc<ChildConn>>,
+    /// A top-level admission that has sent nothing yet (see
+    /// [`FnRunner::admit`]). False for a call, and for an admission taken
+    /// inside a call.
+    unsent_admission: bool,
+}
+
 thread_local! {
-    /// The calls and admissions this thread holds, as (runner address,
-    /// child). A nested call (`ctx.runQuery` from a handler) runs on its
-    /// caller's thread. It does not wait at a closed swap gate, because the
-    /// caller it runs for is one of the calls the swap is draining, and it
-    /// runs on its caller's child, not on a child published after the
-    /// caller started. The child is `None` for an admission taken while the
-    /// runner was not started.
-    static ACTIVE_RUNNERS: std::cell::RefCell<Vec<(usize, Option<Arc<ChildConn>>)>> =
+    /// The calls and admissions this thread holds. A nested call
+    /// (`ctx.runQuery` from a handler) runs on its caller's thread. It does
+    /// not wait at a closed swap gate, because the caller it runs for is
+    /// one of the calls the swap is draining, and it runs on its caller's
+    /// child, not on a child published after the caller started.
+    static ACTIVE_RUNNERS: std::cell::RefCell<Vec<Binding>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The child that the innermost call or admission this thread holds on
-/// runner `runner_id` uses. `None` when the thread holds nothing on it.
-fn bound_child(runner_id: usize) -> Option<Option<Arc<ChildConn>>> {
+/// The innermost call or admission this thread holds on runner
+/// `runner_id`. `None` when the thread holds nothing on it.
+fn bound(runner_id: usize) -> Option<Binding> {
     ACTIVE_RUNNERS.with(|active| {
         active
             .borrow()
             .iter()
             .rev()
-            .find(|(id, _)| *id == runner_id)
-            .map(|(_, conn)| conn.clone())
+            .find(|b| b.runner == runner_id)
+            .cloned()
     })
 }
 
-fn bind_child(runner_id: usize, conn: Option<Arc<ChildConn>>) {
-    ACTIVE_RUNNERS.with(|active| active.borrow_mut().push((runner_id, conn)));
+fn bind(binding: Binding) {
+    ACTIVE_RUNNERS.with(|active| active.borrow_mut().push(binding));
 }
 
-fn unbind_child(runner_id: usize) {
+fn unbind(runner_id: usize) {
     ACTIVE_RUNNERS.with(|active| {
         let mut active = active.borrow_mut();
-        if let Some(i) = active.iter().rposition(|(id, _)| *id == runner_id) {
+        if let Some(i) = active.iter().rposition(|b| b.runner == runner_id) {
             active.remove(i);
         }
     });
@@ -164,8 +176,8 @@ pub struct RunnerAdmission<'a> {
 
 impl Drop for RunnerAdmission<'_> {
     fn drop(&mut self) {
-        self.runner.in_flight.fetch_sub(1, Ordering::SeqCst);
-        unbind_child(self.runner.id());
+        self.runner.admitted.fetch_sub(1, Ordering::SeqCst);
+        unbind(self.runner.id());
     }
 }
 
@@ -192,7 +204,7 @@ impl Drop for CallRoute {
             g.remove(&self.call_id);
         }
         self.gauge.fetch_sub(1, Ordering::SeqCst);
-        unbind_child(self.runner_id);
+        unbind(self.runner_id);
     }
 }
 
@@ -709,6 +721,12 @@ pub struct FnRunner {
     /// (in_flight == 0) is healthy; a busy one is healthy only while messages
     /// keep flowing (`last_msg_at`).
     in_flight: Arc<AtomicUsize>,
+    /// Number of admissions held (see [`FnRunner::admit`]). A swap drain
+    /// waits for them as well as for `in_flight`. Kept apart from
+    /// `in_flight`: an admitted call that has not reached the child yet
+    /// (it waits for a database connection) does not make the child busy
+    /// for the health probe.
+    admitted: AtomicUsize,
     /// Epoch-millis of the last message the reader received from the child.
     /// Shared with the reader thread. With multiplexing there's no held lock to
     /// probe for "wedged", so the health signal is "are messages still flowing
@@ -806,6 +824,7 @@ impl FnRunner {
             swap_generation: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            admitted: AtomicUsize::new(0),
             last_msg_at: Arc::new(AtomicU64::new(0)),
             call_counter: AtomicU64::new(0),
             trace_log: TraceLog::new(trace_capacity),
@@ -1326,10 +1345,11 @@ impl FnRunner {
 
         let gate = SwapGate::close(self);
         let deadline = Instant::now() + drain;
-        while self.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        let busy = || self.in_flight.load(Ordering::SeqCst) + self.admitted.load(Ordering::SeqCst);
+        while busy() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let still_running = self.in_flight.load(Ordering::SeqCst);
+        let still_running = busy();
         // The new child can exit after its handshake while the old one
         // drains. Do not publish a dead child: keep the old one.
         if !spawned.conn.is_alive() {
@@ -3201,12 +3221,12 @@ impl FnRunner {
     /// the gate's lock, so a call is either counted before the gate closes
     /// (the drain waits for it, on the old child) or enters after the swap
     /// (on the new child).
-    fn enter_gate(&self) -> Option<Arc<ChildConn>> {
+    fn enter_gate(&self, count: &AtomicUsize) -> Option<Arc<ChildConn>> {
         let mut swapping = self.swapping.lock().unwrap();
         while *swapping {
             swapping = self.swap_cv.wait(swapping).unwrap();
         }
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        count.fetch_add(1, Ordering::SeqCst);
         self.conn.lock().unwrap().clone()
     }
 
@@ -3220,14 +3240,21 @@ impl FnRunner {
     /// runner, it does not wait.
     pub fn admit(&self) -> RunnerAdmission<'_> {
         let runner_id = self.id();
-        let conn = match bound_child(runner_id) {
-            Some(conn) => {
-                self.in_flight.fetch_add(1, Ordering::SeqCst);
-                conn
+        let binding = match bound(runner_id) {
+            Some(outer) => {
+                self.admitted.fetch_add(1, Ordering::SeqCst);
+                Binding {
+                    unsent_admission: false,
+                    ..outer
+                }
             }
-            None => self.enter_gate(),
+            None => Binding {
+                runner: runner_id,
+                conn: self.enter_gate(&self.admitted),
+                unsent_admission: true,
+            },
         };
-        bind_child(runner_id, conn);
+        bind(binding);
         RunnerAdmission {
             runner: self,
             _not_send: std::marker::PhantomData,
@@ -3248,12 +3275,26 @@ impl FnRunner {
         // registers on that call's child without waiting: it is a nested
         // call of a call the drain is waiting for, or the call an admission
         // was taken for. Any other call waits at the swap gate.
-        let conn = match bound_child(runner_id) {
-            Some(conn) => {
+        let conn = match bound(runner_id) {
+            // The admitted call has sent nothing, and its child stopped
+            // while it waited for its resources (a swap that drained past
+            // its bound, or a crash): it runs on the current child. It does
+            // not wait at the gate: a swap draining now counts the
+            // admission and waits for it.
+            Some(b)
+                if b.unsent_admission
+                    && b.conn
+                        .as_ref()
+                        .is_none_or(|c| c.stopped.load(Ordering::SeqCst)) =>
+            {
                 self.in_flight.fetch_add(1, Ordering::SeqCst);
-                conn
+                self.conn.lock().unwrap().clone()
             }
-            None => self.enter_gate(),
+            Some(b) => {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                b.conn
+            }
+            None => self.enter_gate(&self.in_flight),
         };
         let gauge = Arc::clone(&self.in_flight);
         let Some(conn) = conn else {
@@ -3279,7 +3320,11 @@ impl FnRunner {
             }
             routes.insert(call_id.to_string(), tx);
         }
-        bind_child(runner_id, Some(Arc::clone(&conn)));
+        bind(Binding {
+            runner: runner_id,
+            conn: Some(Arc::clone(&conn)),
+            unsent_admission: false,
+        });
         // Stamp busy_since (NOT last_msg_at). The probe measures silence
         // from max(last_msg_at, busy_since), so a runner that sat idle past
         // the probe window and then takes a call doesn't read as wedged on
