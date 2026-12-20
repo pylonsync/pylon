@@ -18,3 +18,20 @@ export interface MarketCounts {
 
 /** The most listings one call can ask about. */
 export const MAX_LISTING_IDS = 100;
+
+/** `ids` in groups of at most MAX_LISTING_IDS, one group for each call. */
+export function listingIdBatches(ids: string[]): string[][] {
+  const batches: string[][] = [];
+  for (let i = 0; i < ids.length; i += MAX_LISTING_IDS) batches.push(ids.slice(i, i + MAX_LISTING_IDS));
+  return batches.length > 0 ? batches : [[]];
+}
+
+/**
+ * True when a list can show more rows. With the server count, while fewer
+ * rows are loaded. Without it (it has not arrived or failed), while the list
+ * is a full page or more, as more rows can follow.
+ */
+export function hasMoreRows(loaded: number, limit: number, count: number | null): boolean {
+  if (loaded === 0) return false;
+  return count === null ? loaded >= limit : loaded < count;
+}

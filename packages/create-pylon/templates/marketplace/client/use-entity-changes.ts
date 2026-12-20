@@ -5,7 +5,8 @@ import { db } from "@pylonsync/react";
 
 /**
  * A number that changes after any row of `entities` changes in the sync
- * replica. A burst of changes counts once, after 150 ms.
+ * replica. The changes of 150 ms count once, and a steady stream of changes
+ * still changes the number every 150 ms.
  */
 export function useEntityChanges(entities: string[]): number {
   const [version, setVersion] = useState(0);
@@ -13,8 +14,11 @@ export function useEntityChanges(entities: string[]): number {
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const bump = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => setVersion((v) => v + 1), 150);
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        setVersion((v) => v + 1);
+      }, 150);
     };
     const stops = key.split(",").map((entity) =>
       db.sync.store.subscribe((changed?: string) => {

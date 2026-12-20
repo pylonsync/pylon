@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { db, useRouter } from "@pylonsync/react";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -94,13 +94,22 @@ export function SellButton({
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  // Each opening of the sheet takes a number. A listing posted from an
+  // earlier opening closes the sheet only while that opening still shows, so
+  // it cannot close a new draft.
+  const opening = useRef(0);
+  const show = () => {
+    opening.current += 1;
+    setOpen(true);
+  };
   useEffect(() => {
-    if (defaultOpen) setOpen(true);
+    if (defaultOpen) show();
   }, [defaultOpen]);
+  const shownOpening = opening.current;
 
   return (
     <>
-      <Button className={className ?? "h-10 rounded-full pr-4 pl-3"} onClick={() => setOpen(true)}>
+      <Button className={className ?? "h-10 rounded-full pr-4 pl-3"} onClick={show}>
         {children ?? (
           <>
             <Plus aria-hidden="true" />
@@ -108,7 +117,7 @@ export function SellButton({
           </>
         )}
       </Button>
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={(next) => (next ? show() : setOpen(false))}>
         <SheetContent className="w-full sm:max-w-xl lg:max-w-4xl">
           <SheetHeader className="pr-12">
             <SheetTitle className="font-display text-3xl font-normal">Sell an item</SheetTitle>
@@ -123,7 +132,11 @@ export function SellButton({
                 blurb="A listing belongs to an account, so offers reach you. The demo account is filled in."
               >
                 {/* The header's sheet stays mounted across the move to the listing, so it closes here. */}
-                <Form onPosted={() => setOpen(false)} />
+                <Form
+                  onPosted={() => {
+                    if (opening.current === shownOpening) setOpen(false);
+                  }}
+                />
               </AuthGate>
             </MarketProvider>
           </div>

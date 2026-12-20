@@ -3,19 +3,7 @@ import type { ReactNode } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import type { Listing } from "../client/market";
 
-mock.module("@pylonsync/react", () => ({
-  Link: ({ href, children, seed: _seed, ...rest }: Record<string, unknown>) => (
-    <a href={href as string} {...rest}>
-      {children as ReactNode}
-    </a>
-  ),
-  db: { useQuery: () => ({ data: [], loading: false }) },
-  init: () => {},
-  configureClient: () => {},
-  callFn: async () => ({}),
-  setSessionToken: async () => {},
-  storageKey: (key: string) => key,
-}));
+import "./pylon-react-mock";
 const { ListingCard } = await import("../components/market/listing-card");
 
 afterEach(cleanup);

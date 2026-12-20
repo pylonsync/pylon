@@ -14,7 +14,7 @@ import { AuthGate, MarketProvider, useIdentity } from "./MarketProvider";
 import { SellButton } from "./SellSheet";
 import { money, type Listing, type Offer, type Watch } from "./market";
 import { useEntityChanges } from "./use-entity-changes";
-import type { MarketCounts } from "@/lib/market-counts";
+import { hasMoreRows, listingIdBatches, type MarketCounts } from "@/lib/market-counts";
 
 function uniqueById<T extends { id: string }>(rows: T[]): T[] {
   return Array.from(new Map(rows.map((row) => [row.id, row])).values());
@@ -64,19 +64,33 @@ function Dashboard() {
   const linkedIds = [...new Set([...waiting, ...sent, ...watchlist].map((row) => row.listingId))];
   const { data: linkedRows } = db.useQuery<Listing>("Listing", { where: { id: { $in: linkedIds } } });
   const listingById = new Map([...(linkedRows ?? []), ...myListings].map((l) => [l.id, l]));
-  const acceptingLive = accepting ? (waiting.find((o) => o.id === accepting.id) ?? null) : null;
+  // The offer in the accept dialog, read by id, so its own status controls
+  // the dialog wherever it sits in the loaded rows.
+  const { data: acceptingRow } = db.useQueryOne<Offer>("Offer", accepting?.id ?? "");
+  const acceptingLive = accepting && acceptingRow?.id === accepting.id ? acceptingRow : null;
+  // An answered offer closes the dialog and is not opened again.
+  useEffect(() => {
+    if (acceptingLive && acceptingLive.status !== "pending") setAccepting(null);
+  }, [acceptingLive]);
+  const offerCreatedAt = new Map([...waiting, ...sent].map((o) => [o.id, o.createdAt]));
   const isNew = useArrivals(
     [...waiting, ...sent].map((o) => o.id),
     !waitingLoading && !sentLoading,
+    (id) => offerCreatedAt.get(id),
   );
 
   const changes = useEntityChanges(["Listing", "Offer", "Watch"]);
   const shownListingIds = myListings.map((l) => l.id).join(",");
   useEffect(() => {
     let current = true;
-    callFn<MarketCounts>("myMarketCounts", { listingIds: shownListingIds ? shownListingIds.split(",") : [] })
-      .then((next) => {
-        if (current) setCounts(next);
+    // One call for each group of listings. Every call returns the totals; the
+    // pending counts of the groups are merged.
+    const batches = listingIdBatches(shownListingIds ? shownListingIds.split(",") : []);
+    Promise.all(batches.map((listingIds) => callFn<MarketCounts>("myMarketCounts", { listingIds })))
+      .then((answers) => {
+        if (!current) return;
+        const pendingByListing = Object.assign({}, ...answers.map((a) => a.pendingByListing));
+        setCounts({ ...answers[0], pendingByListing });
       })
       .catch((err) => console.warn("myMarketCounts failed", err));
     return () => {
@@ -139,6 +153,12 @@ function Dashboard() {
         value={tab}
         onValueChange={setTab}
         counts={{ waiting: shown.waiting, listings: shown.listings, sent: shown.sent, watching: shown.watching }}
+        hasMore={{
+          waiting: hasMoreRows(waiting.length, limits.waiting, counts?.waiting ?? null),
+          listings: hasMoreRows(myListings.length, limits.listings, counts?.listings ?? null),
+          sent: hasMoreRows(sent.length, limits.sent, counts?.sent ?? null),
+          watching: hasMoreRows(watchlist.length, limits.watching, counts?.watching ?? null),
+        }}
         onShowMore={(list) => setLimits((prev) => ({ ...prev, [list]: prev[list] + PAGE }))}
         waiting={waiting}
         listings={myListings}

@@ -17,6 +17,7 @@ export function MarketTabs({
   value,
   onValueChange,
   counts,
+  hasMore,
   onShowMore,
   waiting,
   listings,
@@ -32,8 +33,10 @@ export function MarketTabs({
 }: {
   value: MarketTab;
   onValueChange: (tab: MarketTab) => void;
-  /** The size of each list, counted on the server. A list shows "Show more" while it has loaded fewer rows. */
+  /** The size of each list, for the tab labels. */
   counts: Record<MarketTab, number>;
+  /** The lists that show "Show more". */
+  hasMore: Record<MarketTab, boolean>;
   onShowMore: (tab: MarketTab) => void;
   waiting: Offer[];
   listings: Listing[];
@@ -54,14 +57,7 @@ export function MarketTabs({
     { value: "sent", label: "Offers sent" },
     { value: "watching", label: "Watching" },
   ];
-  const loaded: Record<MarketTab, number> = {
-    waiting: waiting.length,
-    listings: listings.length,
-    sent: sent.length,
-    watching: watching.length,
-  };
-  const more = (tab: MarketTab) =>
-    loaded[tab] > 0 && loaded[tab] < counts[tab] ? <ShowMore onClick={() => onShowMore(tab)} /> : null;
+  const more = (tab: MarketTab) => (hasMore[tab] ? <ShowMore onClick={() => onShowMore(tab)} /> : null);
   return (
     <Tabs value={value} onValueChange={(next) => onValueChange(next as MarketTab)} className="gap-5">
       <div className="hide-scrollbar -mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">

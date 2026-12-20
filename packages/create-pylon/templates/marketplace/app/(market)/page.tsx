@@ -41,6 +41,12 @@ function Catalog({
   // Both reads start before the first `use` suspends, so they run at once.
   const activeQuery = serverData.query<Listing>("Listing", { status: "active" });
   const pendingQuery = serverData.query<Offer>("Offer", { status: "pending" });
+  // When the first read fails, React stops before it uses the second. This
+  // handler keeps a failure of the second read from going unhandled. The
+  // read itself is unchanged, so `use` still reports that failure. It uses
+  // `then`, because in the browser a read is a settled thenable with no
+  // `catch` method.
+  pendingQuery.then(undefined, () => {});
   const active = use(activeQuery);
   const pending = use(pendingQuery);
 

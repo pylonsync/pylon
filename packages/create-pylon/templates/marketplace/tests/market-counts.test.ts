@@ -5,6 +5,7 @@
 import { expect, test } from "bun:test";
 import myMarketCounts from "../functions/myMarketCounts";
 import { closeListing } from "../lib/listing-lock";
+import { hasMoreRows, listingIdBatches } from "../lib/market-counts";
 import { fakeCtx, fakeDb, run } from "./fake-db";
 
 test("myMarketCounts counts the caller's rows past the server's limit", async () => {
@@ -37,4 +38,18 @@ test("closeListing declines every pending offer past the server's limit", async 
   await closeListing(ctx as never, listingId);
   expect(table("Listing")[0].status).toBe("sold");
   expect(table("Offer").map((o) => o.status).sort()).toEqual(["accepted", ...Array(9).fill("declined")]);
+});
+
+test("hasMoreRows uses the server count, or a full page before the count is known", () => {
+  expect(hasMoreRows(24, 24, 30)).toBe(true);
+  expect(hasMoreRows(30, 48, 30)).toBe(false);
+  expect(hasMoreRows(24, 24, null)).toBe(true);
+  expect(hasMoreRows(10, 24, null)).toBe(false);
+  expect(hasMoreRows(0, 24, 5)).toBe(false);
+});
+
+test("listingIdBatches splits the ids into calls of at most 100", () => {
+  const ids = Array.from({ length: 230 }, (_, i) => `l${i}`);
+  expect(listingIdBatches(ids).map((b) => b.length)).toEqual([100, 100, 30]);
+  expect(listingIdBatches([])).toEqual([[]]);
 });

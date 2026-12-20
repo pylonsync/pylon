@@ -6,19 +6,7 @@ import type { Listing, Offer } from "../client/market";
 // The components take data as props and report changes through callbacks;
 // the client/ containers own `db` and `callFn`. The mock only stands in for
 // the Link component and the client boot that client/market.ts imports.
-mock.module("@pylonsync/react", () => ({
-  Link: ({ href, children, seed: _seed, ...rest }: Record<string, unknown>) => (
-    <a href={href as string} {...rest}>
-      {children as ReactNode}
-    </a>
-  ),
-  db: { useQuery: () => ({ data: [], loading: false }) },
-  init: () => {},
-  configureClient: () => {},
-  callFn: async () => ({}),
-  setSessionToken: async () => {},
-  storageKey: (key: string) => key,
-}));
+import "./pylon-react-mock";
 const { BuyBox } = await import("../components/market/buy-box");
 const { SellerOffers } = await import("../components/market/seller-offers");
 const { OfferHistory } = await import("../components/market/offer-history");
@@ -279,10 +267,12 @@ describe("MarketTabs", async () => {
     sellAction: null,
   };
 
-  test("shows the server counts and Show more while a list has more rows", () => {
+  test("shows the server counts and Show more for a list that has more rows", () => {
     const onShowMore = mock((_: string) => {});
     const counts = { waiting: 30, listings: 0, sent: 0, watching: 0 };
-    render(<MarketTabs {...props} value="waiting" counts={counts} onShowMore={onShowMore} waiting={[offer("a", "pending"), offer("b", "pending")]} />);
+    const hasMore = { waiting: true, listings: false, sent: false, watching: false };
+    const waiting = [offer("a", "pending"), offer("b", "pending")];
+    render(<MarketTabs {...props} value="waiting" counts={counts} hasMore={hasMore} onShowMore={onShowMore} waiting={waiting} />);
     expect(screen.getByRole("tab", { name: /Offers waiting\s*30/ })).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Show more" }));
     expect(onShowMore.mock.calls[0][0]).toBe("waiting");
@@ -293,8 +283,9 @@ describe("MarketTabs", async () => {
         {...props}
         value="waiting"
         counts={{ ...counts, waiting: 2 }}
+        hasMore={{ ...hasMore, waiting: false }}
         onShowMore={onShowMore}
-        waiting={[offer("a", "pending"), offer("b", "pending")]}
+        waiting={waiting}
       />,
     );
     expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
