@@ -310,6 +310,28 @@ describe("ProductForm", () => {
     expect(saved).toEqual([{ sku: "SKU-1", category: "Paper" }]);
   });
 
+  test("a space added to a saved value is not sent", async () => {
+    // A teammate changes the category while this form is open. A trailing
+    // space typed after the saved category must not write it back.
+    const product = { id: "p1", sku: "SKU-1", name: "Lids", category: "Paper" } as Product;
+    const saved: Partial<ProductDraft>[] = [];
+    const view = render(
+      <ProductForm product={product} submitLabel="Save" onSubmit={(d) => void saved.push(d)} onCancel={() => {}} />,
+    );
+    view.rerender(
+      <ProductForm
+        product={{ ...product, category: "Glass" }}
+        submitLabel="Save"
+        onSubmit={(d) => void saved.push(d)}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Category"), { target: { value: "Paper " } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Lids, 12oz" } });
+    await submit(/^save$/i);
+    expect(saved).toEqual([{ name: "Lids, 12oz" }]);
+  });
+
   test("an untouched field with saved spaces is not sent", async () => {
     const saved: Partial<ProductDraft>[] = [];
     const spaced = {

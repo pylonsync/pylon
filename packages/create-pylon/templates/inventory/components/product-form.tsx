@@ -107,8 +107,13 @@ export function ProductForm({
         await onSubmit(draft);
         return;
       }
-      // The changed fields, each sent in its normalized form.
-      const changed = Object.keys(changedFields(opened, typed)) as Array<keyof ProductDraft>;
+      // The changed fields, each sent in its normalized form. A field whose
+      // normalized form is the saved value is left out, so the save does not
+      // write the value the form opened with over a teammate's change.
+      const saved: ProductDraft = { ...opened, category: opened.category || null };
+      const changed = (Object.keys(changedFields(opened, typed)) as Array<keyof ProductDraft>).filter(
+        (key) => draft[key] !== saved[key],
+      );
       await onSubmit(Object.fromEntries(changed.map((key) => [key, draft[key]])) as Partial<ProductDraft>);
     } catch (err) {
       setError(saveError(err));
