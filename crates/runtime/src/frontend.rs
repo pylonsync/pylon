@@ -882,13 +882,19 @@ fn favicon_redirect_location(
 /// in [`favicon_redirect_location`]) when it holds `favicon.ico`, no route
 /// is declared at exactly `/favicon.ico`, and `public/` has no
 /// `favicon.ico`. The request is served from it at once, so a dynamic SSR
-/// route such as `/:slug` does not answer it.
+/// route such as `/:slug` does not answer it. `None` with a dev proxy (the
+/// dev server serves the favicon) and after a failed build (the request
+/// gets the build-failed page, as other built files do).
 fn built_favicon_dir(
     cwd: &Path,
     frontend_dir: Option<&Path>,
     routes: &[pylon_kernel::ManifestRoute],
+    dev_proxy: bool,
+    build: &BuildState,
 ) -> Option<PathBuf> {
-    if resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
+    if dev_proxy
+        || matches!(build, BuildState::Failed(_))
+        || resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
         || routes.iter().any(|r| r.path == "/favicon.ico")
     {
         return None;
@@ -1741,7 +1747,13 @@ pub fn try_handle(
     // falls through to the usual 404.
     if path_only == "/favicon.ico" && matches!(request.method(), Method::Get | Method::Head) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if let Some(dir) = built_favicon_dir(&cwd, cfg.dir.as_deref(), &cfg.ssr_routes) {
+        if let Some(dir) = built_favicon_dir(
+            &cwd,
+            cfg.dir.as_deref(),
+            &cfg.ssr_routes,
+            cfg.dev_proxy.is_some(),
+            &read_build_state(&shared_build_state()),
+        ) {
             return serve_from_disk(&dir, request, &url, cors_origin);
         }
         if let Some(location) = favicon_redirect_location(&cwd, cfg.dir.as_deref(), &cfg.ssr_routes)
@@ -9329,30 +9341,71 @@ mod tests {
         let tmp = favicon_app(&["app/icon.svg", "dist/favicon.ico"]);
         let dist = tmp.path().join("dist");
         assert_eq!(
-            built_favicon_dir(tmp.path(), Some(&dist), &routes),
+            built_favicon_dir(tmp.path(), Some(&dist), &routes, false, &BuildState::Ready),
             Some(dist.clone())
         );
         // Found after startup, as the disk handler finds it.
         let tmp = favicon_app(&["web/dist/index.html", "web/dist/favicon.ico"]);
         assert_eq!(
-            built_favicon_dir(tmp.path(), None, &routes),
+            built_favicon_dir(tmp.path(), None, &routes, false, &BuildState::Ready),
             Some(tmp.path().join("web/dist"))
         );
         // `public/` and an exact route come first; no built favicon, no dir.
         let tmp = favicon_app(&["public/favicon.ico", "dist/favicon.ico"]);
         assert_eq!(
-            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &routes),
+            built_favicon_dir(
+                tmp.path(),
+                Some(&tmp.path().join("dist")),
+                &routes,
+                false,
+                &BuildState::Ready
+            ),
             None
         );
         let tmp = favicon_app(&["dist/favicon.ico"]);
         let exact = vec![route_in("app", "/favicon.ico")];
         assert_eq!(
-            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &exact),
+            built_favicon_dir(
+                tmp.path(),
+                Some(&tmp.path().join("dist")),
+                &exact,
+                false,
+                &BuildState::Ready
+            ),
             None
         );
         let tmp = favicon_app(&["dist/index.html"]);
         assert_eq!(
-            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &routes),
+            built_favicon_dir(
+                tmp.path(),
+                Some(&tmp.path().join("dist")),
+                &routes,
+                false,
+                &BuildState::Ready
+            ),
+            None
+        );
+        // A dev proxy serves the favicon, and a failed build answers with
+        // the build-failed page, so a favicon left by an earlier build is
+        // not served.
+        let tmp = favicon_app(&["dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&dist), &routes, false, &BuildState::Ready),
+            Some(dist.clone())
+        );
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&dist), &routes, true, &BuildState::Ready),
+            None
+        );
+        assert_eq!(
+            built_favicon_dir(
+                tmp.path(),
+                Some(&dist),
+                &routes,
+                false,
+                &BuildState::Failed("x".into())
+            ),
             None
         );
     }
