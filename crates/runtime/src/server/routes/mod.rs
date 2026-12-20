@@ -31,8 +31,13 @@ pub(in crate::server) fn handle_request(
         shard_forwarded_ip,
     );
 
-    // First step for every request: the org-only access gate. Nothing
-    // below it runs for a request the gate answered.
+    // The canonical-host redirect comes first, so the access gate below
+    // starts a sign-in only on the canonical host.
+    let Some(request) = ws_and_health::canonical_redirect(&ctx, &meta, request) else {
+        return;
+    };
+    // Then the org-only access gate. Nothing below it runs for a request
+    // the gate answered.
     let Some(request) = crate::server::cloud_gate::apply(&ctx, &meta, request) else {
         return;
     };

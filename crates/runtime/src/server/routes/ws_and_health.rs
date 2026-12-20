@@ -9,6 +9,63 @@ use crate::http_transport::{Header, Method, Response};
 use crate::server::context::{RequestMeta, ServerContext};
 use crate::server::*;
 
+/// The canonical apex↔www redirect. It runs before the org-only access
+/// gate, so a sign-in starts on the canonical host and its host-only
+/// access cookie is set there.
+pub(super) fn canonical_redirect(
+    ctx: &ServerContext,
+    meta: &RequestMeta,
+    request: crate::http_transport::Request,
+) -> Option<crate::http_transport::Request> {
+    let url = meta.url.as_str();
+    // --- Canonical apex↔www redirect (opt-in: PYLON_CANONICAL_HOST) ---
+    // When a project picks a canonical custom domain (Vercel-style), the
+    // OTHER sibling (apex↔www) 308-redirects to it. Scoped to EXACTLY that
+    // sibling — `<app>.fly.dev`, `<slug>.pyln.dev`, the Fly health-check
+    // host, localhost, and unrelated domains are never touched. WS upgrades
+    // and the /health + /metrics probes are skipped so infra paths keep
+    // answering on any host. 308 preserves method + body + path + query.
+    if let Some(canonical) = canonical_host() {
+        let is_probe = url == "/health"
+            || url == "/health/deep"
+            || url == "/health/ready"
+            || url == "/metrics";
+        let is_ws_upgrade = request.headers().iter().any(|h| {
+            h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket")
+        });
+        if !is_probe && !is_ws_upgrade {
+            // Public host: prefer X-Forwarded-Host (Fly's edge sets it).
+            let mut fwd_host: Option<String> = None;
+            let mut raw_host: Option<String> = None;
+            for h in request.headers().iter() {
+                if h.field.equiv("X-Forwarded-Host") {
+                    fwd_host = Some(h.value.as_str().to_string());
+                } else if h.field.equiv("Host") {
+                    raw_host = Some(h.value.as_str().to_string());
+                }
+            }
+            let host = fwd_host
+                .or(raw_host)
+                .map(|h| h.split(':').next().unwrap_or("").to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(target) = canonical_redirect_target(canonical, &host, url) {
+                let response = with_security_headers(
+                    Response::from_string("")
+                        .with_status_code(308u16)
+                        .with_header(
+                            Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap(),
+                        ),
+                );
+                let _ = request.respond(response);
+                ctx.metrics.record_request(meta.method.as_str(), 308);
+                return None;
+            }
+        }
+    }
+
+    Some(request)
+}
+
 pub(super) fn try_handle(
     ctx: &ServerContext,
     meta: &RequestMeta,
@@ -44,51 +101,6 @@ pub(super) fn try_handle(
     let dispatch_peer_ip = meta.dispatch_peer_ip;
     let dispatch_peer_ip_str = &meta.dispatch_peer_ip_str;
     let shard_forwarded_ip = &meta.shard_forwarded_ip;
-
-    // --- Canonical apex↔www redirect (opt-in: PYLON_CANONICAL_HOST) ---
-    // When a project picks a canonical custom domain (Vercel-style), the
-    // OTHER sibling (apex↔www) 308-redirects to it. Scoped to EXACTLY that
-    // sibling — `<app>.fly.dev`, `<slug>.pyln.dev`, the Fly health-check
-    // host, localhost, and unrelated domains are never touched. WS upgrades
-    // and the /health + /metrics probes are skipped so infra paths keep
-    // answering on any host. 308 preserves method + body + path + query.
-    if let Some(canonical) = canonical_host() {
-        let is_probe = url == "/health"
-            || url == "/health/deep"
-            || url == "/health/ready"
-            || url == "/metrics";
-        let is_ws_upgrade = request.headers().iter().any(|h| {
-            h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket")
-        });
-        if !is_probe && !is_ws_upgrade {
-            // Public host: prefer X-Forwarded-Host (Fly's edge sets it).
-            let mut fwd_host: Option<String> = None;
-            let mut raw_host: Option<String> = None;
-            for h in request.headers().iter() {
-                if h.field.equiv("X-Forwarded-Host") {
-                    fwd_host = Some(h.value.as_str().to_string());
-                } else if h.field.equiv("Host") {
-                    raw_host = Some(h.value.as_str().to_string());
-                }
-            }
-            let host = fwd_host
-                .or(raw_host)
-                .map(|h| h.split(':').next().unwrap_or("").to_ascii_lowercase())
-                .unwrap_or_default();
-            if let Some(target) = canonical_redirect_target(canonical, &host, &url) {
-                let response = with_security_headers(
-                    Response::from_string("")
-                        .with_status_code(308u16)
-                        .with_header(
-                            Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap(),
-                        ),
-                );
-                let _ = request.respond(response);
-                mt.record_request(method.as_str(), 308);
-                return None;
-            }
-        }
-    }
 
     // --- Shard WebSocket on the main HTTP port: /shard ---
     //

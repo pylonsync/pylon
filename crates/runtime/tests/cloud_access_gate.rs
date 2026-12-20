@@ -40,6 +40,8 @@ const CONNECTIONS_TOKEN: &str = "connections-token-for-gate-tests-0123456789";
 const DEV_FILE_TOKEN: &str = "dev-file-token-for-gate-tests";
 const RELAY_SECRET: &str = "relay-secret-for-gate-tests-0123456789abcdef";
 const APP_ORIGIN: &str = "https://acme.stack0.app";
+/// `PYLON_CANONICAL_HOST`. Its `www.` sibling redirects to it.
+const CANONICAL_HOST: &str = "acme-canonical.example.com";
 /// The UDP port WebTransport would bind.
 const WT_PORT: u16 = 30_977;
 const REQUIRED_BODY: &str = r#"{"error":{"code":"CLOUD_ACCESS_REQUIRED","message":"Sign in to Stack0 Cloud with an account in the organization that owns this app."}}"#;
@@ -652,6 +654,7 @@ fn start_gated_with(
         // WebTransport for shards. It starts only with a shard registry,
         // which only `side_listeners_do_not_start` passes.
         std::env::set_var("PYLON_WEBTRANSPORT_PORT", WT_PORT.to_string());
+        std::env::set_var("PYLON_CANONICAL_HOST", CANONICAL_HOST);
     });
     let port = available_port();
     let rt = Arc::new(Runtime::in_memory(manifest()).unwrap());
@@ -1761,6 +1764,38 @@ fn a_member_added_after_the_last_pull_gets_in_at_once() {
     let r = get(port, &callback, &[("Cookie", &state)]);
     assert_eq!(r.status, 403, "{}", r.head);
     assert!(r.set_cookie(ACCESS_COOKIE).is_none());
+}
+
+#[test]
+fn a_sibling_host_goes_to_the_canonical_host_before_sign_in() {
+    let (_stub, _cfg, port) = gated_server_with_members();
+    let sibling = format!("www.{CANONICAL_HOST}");
+    let r = get(
+        port,
+        "/inbox?tab=2",
+        &[("Host", &sibling), ("Accept", "text/html")],
+    );
+    assert_eq!(r.status, 308, "{}", r.head);
+    assert_eq!(
+        r.header("Location"),
+        Some(format!("https://{CANONICAL_HOST}/inbox?tab=2").as_str())
+    );
+    assert!(r.state_cookie().is_none(), "{}", r.head);
+    // The redirect carries no app data.
+    assert!(r.body.is_empty());
+    // On the canonical host the sign-in starts, for that host.
+    let r = get(
+        port,
+        "/inbox?tab=2",
+        &[("Host", CANONICAL_HOST), ("Accept", "text/html")],
+    );
+    assert_eq!(r.status, 302, "{}", r.head);
+    let location = r.header("Location").unwrap();
+    assert!(
+        location.contains(&format!("host={CANONICAL_HOST}&")),
+        "{location}"
+    );
+    assert!(r.state_cookie().is_some());
 }
 
 #[test]

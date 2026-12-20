@@ -89,3 +89,4 @@ Operator tokens also pass. They count only in the `Authorization: Bearer` header
 - The extra listeners for raw WebSocket, server-sent events, shard WebSocket, and WebTransport do not start. Clients use the main port, which the gate checks.
 - A sync relay token is valid for 2 minutes at most, so a removed member cannot keep a relay connection.
 - A page load on the `*.fly.dev` host goes to the public URL of the app first.
+- With a canonical domain, a request on its `www.` or apex sibling goes to the canonical domain before the gate checks it, so the sign-in and the access cookie are on the canonical domain.
