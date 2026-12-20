@@ -217,14 +217,6 @@ fn render_pids(body: &str) -> (u64, u64) {
     )
 }
 
-fn process_running(pid: u64) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 #[test]
 fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
     if !bun_available() {
@@ -383,16 +375,10 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
             rebuild_client: true,
         })
     });
-    // The first drain ends at its bound, and the swap stops the child that
-    // served step 3.
-    let swap_deadline = Instant::now() + Duration::from_secs(30);
-    while process_running(new_child) {
-        assert!(
-            Instant::now() < swap_deadline,
-            "timed out: the runtime swap ends"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // The first drain ends at its bound, and the reload swaps the runtime.
+    wait_for("the runtime swap ends", || {
+        pylon_runtime::frontend::bundle_rebuild_after_swap()
+    });
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         builds(),

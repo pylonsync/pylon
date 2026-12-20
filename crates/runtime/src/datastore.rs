@@ -8651,6 +8651,11 @@ fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
     runner.set_render_retry_hook(Box::new(
         crate::frontend::wait_for_bundle_rebuild_before_retry,
     ));
+    // A render that took its read before a runtime swap and is sent on the
+    // new child also waits for that rebuild.
+    runner.set_render_start_hook(Box::new(
+        crate::frontend::wait_for_bundle_rebuild_on_new_child,
+    ));
 
     let weak = Arc::downgrade(ops);
     let runner_for_hook = Arc::clone(runner);

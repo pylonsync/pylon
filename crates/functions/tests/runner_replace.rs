@@ -641,6 +641,55 @@ fn an_ssr_render_cut_off_by_a_replace_renders_again_on_the_new_child() {
 /// Two replacements at once run one after the other. Otherwise the first to
 /// finish opens the swap gate while the second still drains, and the second
 /// stops a child that took calls after its drain check.
+/// A render's start hook runs before the render is sent, with the epoch of
+/// the child the render runs on. A child that a replace publishes has a
+/// larger epoch than every child before it.
+#[test]
+fn a_render_start_hook_gets_the_epoch_of_the_child_the_render_runs_on() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("render-start-hook");
+    let runner = start(&dir);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let release = Latch::default();
+    {
+        let (seen, release) = (Arc::clone(&seen), release.clone());
+        runner.set_render_start_hook(Box::new(move |epoch| {
+            seen.lock().unwrap().push(epoch);
+            release.wait();
+        }));
+    }
+    let before = pylon_functions::runner::child_epoch();
+    let first = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || render(&runner, "/"))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the start hook never ran");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !first.is_finished(),
+        "the render was sent before its start hook returned"
+    );
+    release.open();
+    let old_body = first.join().unwrap().expect("the first render succeeds");
+    runner
+        .replace(Duration::from_secs(5))
+        .expect("the replace succeeds");
+    let new_body = render(&runner, "/").expect("the render on the new child succeeds");
+    assert_ne!(new_body, old_body, "the second render ran on the old child");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0] <= before, "{seen:?} before {before}");
+    assert!(seen[1] > before, "{seen:?} before {before}");
+    runner.kill();
+}
+
 #[test]
 fn overlapping_replaces_fail_no_calls() {
     if !bun_available() {

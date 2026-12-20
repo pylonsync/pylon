@@ -47,6 +47,19 @@ struct ChildConn {
     /// The functions this child registered in its ready handshake, by name.
     /// Set when the child is published.
     defs: HashMap<String, crate::registry::FnDef>,
+    /// The value of [`child_epoch`] after this child was published. A child
+    /// published later, in any runner of the process, has a larger epoch.
+    epoch: u64,
+}
+
+/// Counts the children published in this process, in every runner.
+static CHILD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch of the child published last in this process. A child that a
+/// later start, respawn or replace publishes has a larger epoch (see
+/// [`FnRunner::set_render_start_hook`]).
+pub fn child_epoch() -> u64 {
+    CHILD_EPOCH.load(Ordering::SeqCst)
 }
 
 impl ChildConn {
@@ -64,6 +77,7 @@ impl ChildConn {
             stopped: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             defs: HashMap::new(),
+            epoch: 0,
         }
     }
 
@@ -431,6 +445,9 @@ pub type NestedCallHook = Box<NestedCallHookFn>;
 /// See [`FnRunner::set_render_retry_hook`].
 pub type RenderRetryHookFn = dyn Fn() + Send + Sync;
 
+/// See [`FnRunner::set_render_start_hook`].
+pub type RenderStartHookFn = dyn Fn(u64) + Send + Sync;
+
 /// Callback for `ctx.files.signedUrl(fileId, {ttlSecs})`. Takes the file id
 /// and an optional TTL, returns the signed download path (or an error pair).
 /// Installed by the runtime, which owns the signing secret; without it,
@@ -794,6 +811,9 @@ pub struct FnRunner {
     /// Runs before a render that a planned replace cut off runs again (see
     /// [`FnRunner::set_render_retry_hook`]).
     render_retry_hook: Mutex<Option<Arc<RenderRetryHookFn>>>,
+    /// Runs when a render has picked its child, before it sends anything
+    /// (see [`FnRunner::set_render_start_hook`]).
+    render_start_hook: Mutex<Option<Arc<RenderStartHookFn>>>,
     file_url_signer: Mutex<Option<FileUrlSigner>>,
     files_op_hook: Mutex<Option<Arc<FilesOpHookFn>>>,
     crdt_op_hook: Mutex<Option<Arc<CrdtOpHookFn>>>,
@@ -881,6 +901,7 @@ impl FnRunner {
             cancel_schedule_hook: Mutex::new(None),
             nested_call_hook: Mutex::new(None),
             render_retry_hook: Mutex::new(None),
+            render_start_hook: Mutex::new(None),
             file_url_signer: Mutex::new(None),
             files_op_hook: Mutex::new(None),
             crdt_op_hook: Mutex::new(None),
@@ -1049,6 +1070,16 @@ impl FnRunner {
     /// that goes with the replace, so the render reads the new manifest.
     pub fn set_render_retry_hook(&self, hook: Box<RenderRetryHookFn>) {
         *self.render_retry_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
+    /// Install the hook that runs when a render has registered on its
+    /// child, before it sends the render. It gets the child's epoch (see
+    /// [`child_epoch`]) and runs on the render's thread. It may block: the
+    /// runtime holds a render that a replace moved to a new child until the
+    /// client bundle rebuild that goes with the replace ends. The render's
+    /// timeout starts after the hook returns.
+    pub fn set_render_start_hook(&self, hook: Box<RenderStartHookFn>) {
+        *self.render_start_hook.lock().unwrap() = Some(Arc::from(hook));
     }
 
     /// Install the signed-file-URL minter backing `ctx.files.signedUrl`.
@@ -1275,7 +1306,10 @@ impl FnRunner {
         self.record_fn_timeouts(&defs);
         let mut conn = conn;
         conn.defs = defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
-        let old = self.conn.lock().unwrap().replace(Arc::new(conn));
+        let mut slot = self.conn.lock().unwrap();
+        conn.epoch = CHILD_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        let old = slot.replace(Arc::new(conn));
+        drop(slot);
         match old_out {
             Some(slot) => *slot = old,
             // `start` on a running runner: stop the child it replaced.
@@ -1658,8 +1692,12 @@ impl FnRunner {
         // THIS render's channel. `_route` unregisters on scope exit.
         let (route, rx) = self.register_call(&call_id)?;
         *child_out = Some(Arc::clone(&route.conn));
-        // The budget starts after registration, which can wait at the swap
-        // gate. Idle timeout, same semantics as the call loop: streamed
+        let hook = self.render_start_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(route.conn.epoch);
+        }
+        // The budget starts after registration and the start hook, which
+        // can wait at the swap gate and for a client bundle rebuild. Idle timeout, same semantics as the call loop: streamed
         // chunks and serverData round-trips restart the budget, the hard
         // deadline caps a chatty runaway.
         let timeout = *self.call_timeout.lock().unwrap();

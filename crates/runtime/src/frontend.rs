@@ -5493,9 +5493,11 @@ const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs
 /// first build's entries. A rebuild waits for the renders in flight (up to
 /// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
 /// A reload that also swaps the runtime waits for the renders again after
-/// the swap. A render that the swap cut off runs again on the new child. It
-/// leaves the renders the rebuild waits for and runs again after the
-/// rebuild, so it reads the new manifest (see
+/// the swap. A render that took its read before the rebuild and runs on a
+/// child published after the rebuild started (it was sent after the swap,
+/// or the swap cut it off and it runs again) leaves the renders the rebuild
+/// waits for. It runs after the rebuild, so it reads the new manifest (see
+/// [`wait_for_bundle_rebuild_on_new_child`] and
 /// [`wait_for_bundle_rebuild_before_retry`]).
 struct BundleUse {
     state: std::sync::Mutex<BundleUseState>,
@@ -5508,6 +5510,11 @@ struct BundleUseState {
     rebuilding: bool,
     /// Renders waiting for a rebuild to end.
     waiting: usize,
+    /// The runner child epoch when the rebuild in progress started (see
+    /// [`pylon_functions::runner::child_epoch`]).
+    rebuild_epoch: u64,
+    /// True after the reload that holds the rebuild has swapped the runtime.
+    swapped: bool,
 }
 
 impl BundleUse {
@@ -5549,19 +5556,48 @@ thread_local! {
 /// it, and it runs with the new manifest.
 pub(crate) fn wait_for_bundle_rebuild_before_retry() {
     if let Some(gate) = READ_ON_THREAD.with(|r| r.get()) {
-        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.rebuilding {
-            return;
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding {
+            wait_out_rebuild(gate, state);
         }
-        state.renders -= 1;
-        state.waiting += 1;
-        gate.changed.notify_all();
-        while state.rebuilding {
-            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        state.waiting -= 1;
-        state.renders += 1;
     }
+}
+
+/// Called when this thread's render has picked its runner child, before it
+/// sends anything (the runner's render start hook). When a rebuild is in
+/// progress and the child was published after the rebuild started, the
+/// render took its read before a runtime swap and now runs the new server
+/// code. It stops counting as in flight, waits for the rebuild to end, and
+/// counts again, so it reads the new manifest.
+pub(crate) fn wait_for_bundle_rebuild_on_new_child(child_epoch: u64) {
+    if let Some(gate) = READ_ON_THREAD.with(|r| r.get()) {
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding && child_epoch > state.rebuild_epoch {
+            wait_out_rebuild(gate, state);
+        }
+    }
+}
+
+/// Move this thread's render from in flight to waiting until the rebuild
+/// ends. The rebuild does not wait for it.
+fn wait_out_rebuild(gate: &BundleUse, mut state: std::sync::MutexGuard<'_, BundleUseState>) {
+    state.renders -= 1;
+    state.waiting += 1;
+    gate.changed.notify_all();
+    while state.rebuilding {
+        state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.waiting -= 1;
+    state.renders += 1;
+}
+
+/// True after a dev reload that holds a client bundle rebuild has swapped
+/// the runtime, until the rebuild ends. For tests that need to act after
+/// the swap.
+#[doc(hidden)]
+pub fn bundle_rebuild_after_swap() -> bool {
+    let state = bundle_use().state.lock().unwrap_or_else(|e| e.into_inner());
+    state.rebuilding && state.swapped
 }
 
 /// The number of renders that wait for a dev rebuild of the client bundle
@@ -5652,10 +5688,18 @@ impl BundleRebuild {
             state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.rebuilding = true;
+        state.swapped = false;
+        state.rebuild_epoch = pylon_functions::runner::child_epoch();
         drop(state);
         let rebuild = BundleRebuild(gate);
         rebuild.drain(drain);
         rebuild
+    }
+
+    /// Record that the reload swapped the runtime.
+    fn mark_swapped(&self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.swapped = true;
     }
 
     /// Wait for the renders in flight to end, up to `drain`. New renders
@@ -5688,6 +5732,7 @@ impl Drop for BundleRebuild {
         let gate = self.0;
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.rebuilding = false;
+        state.swapped = false;
         gate.changed.notify_all();
     }
 }
@@ -5955,12 +6000,12 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
-        // A request that took its read before the rebuild and had not sent
-        // its first render when the first drain ended (it waited for a
-        // runner) renders on the new child. Wait for it before the rebuild
-        // deletes the bundle it reads. A render that the swap cut off does
-        // not count here: it waits for the rebuild before it runs again.
+        // A read taken before the rebuild can still be held after the swap.
+        // A render that sends on the new child, or that the swap cut off,
+        // leaves the renders in flight and waits for the rebuild. Wait for
+        // the other reads before the rebuild deletes the bundle they read.
         if let Some(rebuild) = &rebuild {
+            rebuild.mark_swapped();
             rebuild.drain(BUNDLE_REBUILD_DRAIN);
         }
     }
@@ -6561,6 +6606,56 @@ mod tests {
         );
         drop(render);
         rebuild.join().unwrap();
+    }
+
+    #[test]
+    fn a_render_sent_on_a_child_newer_than_the_rebuild_waits_for_the_rebuild() {
+        use super::{wait_for_bundle_rebuild_on_new_child, BundleRead, BundleRebuild, BundleUse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let rebuilding = || gate.state.lock().unwrap().rebuilding;
+        let rebuild_done = Arc::new(AtomicBool::new(false));
+        // A render took its read before the rebuild. It is sent on a child
+        // published after the rebuild started.
+        let read_taken = Arc::new(AtomicBool::new(false));
+        let render = {
+            let rebuild_done = Arc::clone(&rebuild_done);
+            let read_taken = Arc::clone(&read_taken);
+            std::thread::spawn(move || {
+                let _read = BundleRead::enter_on(gate).on_this_thread();
+                read_taken.store(true, Ordering::SeqCst);
+                while !gate.state.lock().unwrap().rebuilding {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // A child from before the rebuild: the render runs at once.
+                wait_for_bundle_rebuild_on_new_child(0);
+                assert!(!rebuild_done.load(Ordering::SeqCst));
+                assert_eq!(gate.state.lock().unwrap().renders, 1);
+                wait_for_bundle_rebuild_on_new_child(u64::MAX);
+                assert!(
+                    rebuild_done.load(Ordering::SeqCst),
+                    "the render on the new child ran before the rebuild ended"
+                );
+                assert_eq!(gate.state.lock().unwrap().renders, 1);
+            })
+        };
+        while !read_taken.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let rebuild = BundleRebuild::begin_on(gate, Duration::from_secs(10));
+        // The drain ended when the render moved to the new child.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(rebuilding());
+        assert_eq!(gate.state.lock().unwrap().waiting, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        rebuild_done.store(true, Ordering::SeqCst);
+        drop(rebuild);
+        render.join().unwrap();
+        assert_eq!(gate.state.lock().unwrap().renders, 0);
     }
 
     #[test]
