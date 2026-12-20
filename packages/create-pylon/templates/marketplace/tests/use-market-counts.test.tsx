@@ -87,23 +87,38 @@ test("one failed call keeps the counts of the calls that succeeded", async () =>
 
 test("an answer that is not a count is a failed call", async () => {
   const ids = Array.from({ length: 130 }, (_, i) => `l${i}`);
-  let empty: "none" | "second" | "all" = "none";
+  // Answers for the second call (l100 to l129) that are not counts.
+  const bad: Array<(batch: string[]) => unknown> = [
+    () => null,
+    // No pending count for the listings asked about.
+    () => ({ ...totals, pendingByListing: {} }),
+    // A negative total.
+    (batch) => ({ ...answer(batch, () => 1), waiting: -1 }),
+    // A pending count that is not a whole number.
+    (batch) => answer(batch, () => 0.5),
+  ];
+  let load = 1;
+  let allBad = false;
   fake.callFn = async (_name, args) => {
     const batch = idsOf(args);
-    if (empty === "all" || (empty === "second" && batch.includes("l120"))) return null;
-    return answer(batch, (id) => (id === "l5" ? 3 : 1));
+    if (allBad) return null;
+    if (load > 1 && batch.includes("l120")) return bad[load - 2](batch);
+    return { ...answer(batch, (id) => (id === "l5" ? load * 2 : 1)), listings: load };
   };
   const { result, rerender } = renderHook(({ version }) => useMarketCounts(ids, version, "u1"), {
-    initialProps: { version: 0 },
+    initialProps: { version: 1 },
   });
   await waitFor(() => expect(result.current?.pendingByListing.l120).toBe(1));
-  empty = "second";
-  rerender({ version: 1 });
-  await act(() => sleep(20));
-  expect(result.current?.pendingByListing.l5).toBe(3);
-  expect(result.current?.pendingByListing.l120).toBe(1);
-  empty = "all";
-  rerender({ version: 2 });
+  for (load = 2; load <= bad.length + 1; load++) {
+    rerender({ version: load });
+    // The first call's new counts show, and l120 keeps its last count.
+    await waitFor(() => expect(result.current?.listings).toBe(load));
+    expect(result.current?.pendingByListing.l5).toBe(load * 2);
+    expect(result.current?.pendingByListing.l120).toBe(1);
+    expect(result.current?.waiting).toBe(0);
+  }
+  allBad = true;
+  rerender({ version: 99 });
   await waitFor(() => expect(result.current).toBeNull());
 });
 

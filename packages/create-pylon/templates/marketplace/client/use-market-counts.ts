@@ -65,7 +65,9 @@ export function useMarketCounts(listingIds: string[], version: number, userId: s
             again.current = true;
             continue;
           }
-          const answers = settled.map((a) => (a.status === "fulfilled" && isMarketCounts(a.value) ? a.value : null));
+          const answers = settled.map((a, i) =>
+            a.status === "fulfilled" && isMarketCounts(a.value, batches[i]) ? a.value : null,
+          );
           settled.forEach((a, i) => {
             if (answers[i] === null) console.warn("myMarketCounts failed", a.status === "rejected" ? a.reason : a.value);
           });
