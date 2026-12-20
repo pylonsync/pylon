@@ -390,6 +390,16 @@ impl<R: Read> Response<R> {
         self
     }
 
+    /// The same response, with its body read through `f(reader)`.
+    pub fn map_reader<R2: Read>(self, f: impl FnOnce(R) -> R2) -> Response<R2> {
+        Response {
+            status_code: self.status_code,
+            headers: self.headers,
+            reader: f(self.reader),
+            data_length: self.data_length,
+        }
+    }
+
     pub fn with_status_code<S: Into<StatusCode>>(mut self, code: S) -> Self {
         self.status_code = code.into();
         self

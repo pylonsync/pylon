@@ -443,6 +443,49 @@ fn resume_after_completion_replays_everything() {
     assert!(resumed.contains("event: result"), "{resumed}");
 }
 
+/// For a stream an anonymous caller started, the id alone reads it, so the
+/// request log names the route, not the id. Each streamed response logs the
+/// bytes it sent.
+#[test]
+fn the_request_log_hides_stream_ids_and_counts_streamed_bytes() {
+    let port = start_stub_server();
+    let (head, mut conn) = sse_post_until(port, "eventFn", "event: result");
+    let stream_id = stream_id_of(&head);
+    let mut rest = Vec::new();
+    let _ = conn.read_to_end(&mut rest);
+    drop(conn);
+    let resumed = resume_get(port, &stream_id, None);
+    let body_len = resumed
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.len())
+        .expect("a response body");
+    assert!(body_len > 0, "{resumed}");
+
+    let ring = pylon_runtime::log_ring::log_ring().expect("the server starts the request log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = ring.tail_since(None);
+        assert!(
+            rows.iter().all(|r| !r.path.contains(&stream_id)),
+            "a request log row names the stream id"
+        );
+        let resume_logged = rows.iter().any(|r| {
+            r.method == "GET" && r.path == "/api/fn-streams/:id" && r.bytes_out as usize == body_len
+        });
+        let post_logged = rows
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/api/fn/eventFn" && r.bytes_out > 0);
+        if resume_logged && post_logged {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resume logged with {body_len} bytes: {resume_logged}, POST logged with bytes: {post_logged}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn unknown_stream_id_is_404() {
     let port = start_stub_server();

@@ -268,9 +268,15 @@ pub(crate) fn take_response_status() -> Option<u16> {
     RESPONSE_STATUS.with(|cell| cell.take())
 }
 
-/// Remove query strings and fragments, which can contain credentials.
+/// Remove query strings and fragments, which can contain credentials, and
+/// the id of a resumable function stream: for a stream an anonymous caller
+/// started, the id is the only credential that reads it.
 pub(crate) fn request_log_path(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if path.starts_with("/api/fn-streams/") {
+        return "/api/fn-streams/:id";
+    }
+    path
 }
 
 /// Store the request path and start time for the response log.
@@ -674,7 +680,7 @@ mod tests {
     #[test]
     fn a_streaming_response_logs_its_request_from_the_stream_thread() {
         crate::log_ring::init_log_ring();
-        set_current_request("/api/fn-streams/stream-ctx-test", Instant::now());
+        set_current_request("/api/shards/stream-ctx-test/connect", Instant::now());
         let context = take_current_request();
         std::thread::spawn(move || {
             resume_current_request(context);
@@ -685,7 +691,7 @@ mod tests {
         let rows = log_ring().unwrap().tail_since(None);
         assert!(rows
             .iter()
-            .any(|r| r.path == "/api/fn-streams/stream-ctx-test" && r.status == 200));
+            .any(|r| r.path == "/api/shards/stream-ctx-test/connect" && r.status == 200));
     }
 
     #[test]
@@ -698,6 +704,12 @@ mod tests {
             ("/login#access_token=synthetic-secret", "/login"),
             ("/api/items?filter%5Bkey%5D=secret#fragment", "/api/items"),
             ("/api/items", "/api/items"),
+            // The id reads an anonymous caller's stream.
+            ("/api/fn-streams/synthetic-stream-id", "/api/fn-streams/:id"),
+            (
+                "/api/fn-streams/synthetic-stream-id?since=4",
+                "/api/fn-streams/:id",
+            ),
         ] {
             assert_eq!(request_log_path(url), expected);
             set_current_request(url, Instant::now());
