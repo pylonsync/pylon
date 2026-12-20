@@ -13,6 +13,7 @@ import setCustomerId from "../functions/_pylonStripeSetCustomerId";
 import dueWorkspaceCleanups from "../functions/_dueWorkspaceCleanups";
 import recordWorkspaceCleanup from "../functions/_recordWorkspaceCleanup";
 import cleanupDeletedWorkspaces from "../functions/cleanupDeletedWorkspaces";
+import findByCustomerId from "../functions/_pylonStripeFindByCustomerId";
 import {
   CLEANUP_EVERY_MS,
   CLEANUP_WINDOW_MS,
@@ -123,14 +124,16 @@ type FakeSub = { id: string; status: string; cancel_at_period_end?: boolean };
  */
 function fakeStripeCustomers(customers: Record<string, { subs?: FakeSub[]; sessions?: string[] }>) {
   const calls: string[] = [];
-  const state = { down: false };
+  const state = { down: false, checkoutDown: false };
   const account = (id: string) => (customers[id] ??= {});
   globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
     const customer = url.searchParams.get("customer") ?? "";
     calls.push(`${method} ${url.pathname}${customer ? ` ${customer}` : ""}`);
-    if (state.down) return new Response(JSON.stringify({ error: { message: "Stripe is down" } }), { status: 500 });
+    if (state.down || (state.checkoutDown && url.pathname.startsWith("/v1/checkout/"))) {
+      return new Response(JSON.stringify({ error: { message: "Stripe is down" } }), { status: 500 });
+    }
     let body: unknown = {};
     if (method === "GET" && url.pathname === "/v1/subscriptions") {
       body = { data: account(customer).subs ?? [], has_more: false };
@@ -272,6 +275,7 @@ test("deleteWorkspace ends a canceling subscription and open checkouts in Stripe
   ];
   const calls = fakeStripe(subs, ["cs_1"]);
   await run(deleteWorkspace, ctx, { orgId: "o1" });
+  await run(cleanupDeletedWorkspaces, ctx, {});
   expect(calls).toContain("POST /v1/checkout/sessions/cs_1/expire");
   expect(calls).toContain("DELETE /v1/subscriptions/sub_1");
   expect(calls).not.toContain("DELETE /v1/subscriptions/sub_0");
@@ -428,17 +432,15 @@ test("the delete saves a cleanup job, and the cron finishes it after Stripe fail
   const { ctx, db, table } = stripeWorkspace();
   await db.insert("OrgStripeCustomer", { orgId: "o1", customerId: "cus_1" });
   const stripe = fakeStripeCustomers({ cus_1: {} });
-  // Stripe fails after the check that nothing renews.
-  const realCleanup = (ctx as { runMutation: Function }).runMutation;
-  (ctx as { runMutation: Function }).runMutation = async (name: string, args: Record<string, unknown>) => {
-    if (name === "_deleteWorkspaceData") stripe.state.down = true;
-    return realCleanup(name, args);
-  };
   await run(deleteWorkspace, ctx, { orgId: "o1" });
-  (ctx as { runMutation: Function }).runMutation = realCleanup;
   expect(table("Org")).toHaveLength(0);
   const [job] = table("WorkspaceCleanup");
-  expect(job).toMatchObject({ orgId: "o1", attempts: 1 });
+  expect(job).toMatchObject({ orgId: "o1", attempts: 0 });
+
+  // Stripe fails at the first check.
+  stripe.state.down = true;
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(job).toMatchObject({ attempts: 1 });
   expect(String(job.lastError)).toContain("cus_1");
 
   // A Checkout that started before the delete completed after it.
@@ -506,4 +508,73 @@ test("nextCleanupStep checks again in the window, backs off on failure, and ends
   expect(nextCleanupStep({ deletedAt, attempts: 20 }, { ok: false }, after)).toMatchObject({
     nextAttemptAt: new Date(after + 60 * 60_000).toISOString(),
   });
+});
+
+test("the delete makes no Stripe change after the commit; the cron does it", async () => {
+  const { ctx, table } = stripeWorkspace();
+  const stripe = fakeStripeCustomers({
+    cus_1: { subs: [{ id: "sub_1", status: "active", cancel_at_period_end: true }], sessions: ["cs_1"] },
+  });
+  await run(deleteWorkspace, ctx, { orgId: "o1" });
+  expect(table("Org")).toHaveLength(0);
+  expect(changes(stripe.calls)).toEqual([]);
+  const [job] = table("WorkspaceCleanup");
+  expect(Date.parse(String(job.nextAttemptAt))).toBeLessThanOrEqual(Date.now());
+
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(changes(stripe.calls)).toEqual([
+    "POST /v1/checkout/sessions/cs_1/expire",
+    "DELETE /v1/subscriptions/sub_1",
+  ]);
+});
+
+test("without the Stripe key, a delete keeps a cleanup job for the workspace's customers", async () => {
+  const { ctx, db, table } = fakeCtx();
+  await db.insert("OrgStripeCustomer", { orgId: "o1", customerId: "cus_1" });
+  await run(deleteWorkspace, ctx, { orgId: "o1" });
+  expect(table("Org")).toHaveLength(0);
+  expect(table("WorkspaceCleanup")).toHaveLength(1);
+
+  // The cron waits while the key is missing.
+  const [job] = table("WorkspaceCleanup");
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(table("OrgStripeCustomer").map((r) => r.customerId)).toEqual(["cus_1"]);
+  expect(job.attempts).toBe(1);
+
+  // With the key set again, the next check reaches the customer.
+  ctx.env.STRIPE_SECRET_KEY = "sk_test_x";
+  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_1", status: "active" }], sessions: ["cs_1"] } });
+  job.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(changes(stripe.calls)).toEqual(["POST /v1/checkout/sessions/cs_1/expire", "DELETE /v1/subscriptions/sub_1"]);
+});
+
+test("a failed Checkout expire does not stop the cancel of the subscriptions", async () => {
+  const { ctx, db, table } = stripeWorkspace();
+  const stripe = fakeStripeCustomers({ cus_1: { sessions: ["cs_1"] } });
+  await run(deleteWorkspace, ctx, { orgId: "o1" });
+  // A subscription started during the delete; the key cannot read Checkout.
+  stripe.customers.cus_1.subs = [{ id: "sub_new", status: "active" }];
+  stripe.state.checkoutDown = true;
+  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
+  expect(changes(stripe.calls)).toEqual(["DELETE /v1/subscriptions/sub_new"]);
+  // The job stays, so the Checkout pages are tried again.
+  expect(table("WorkspaceCleanup")[0]).toMatchObject({ attempts: 1 });
+  expect(String(table("WorkspaceCleanup")[0].lastError)).toContain("expire Checkout pages");
+  void db;
+});
+
+test("a webhook for an earlier customer of the workspace finds the workspace", async () => {
+  const { ctx, db, table } = fakeCtx();
+  // A second first Checkout replaced cus_1 on the Org row with cus_2.
+  table("Org")[0].stripeCustomerId = "cus_2";
+  await db.insert("OrgStripeCustomer", { orgId: "o1", customerId: "cus_1" });
+  await db.insert("OrgStripeCustomer", { orgId: "o1", customerId: "cus_2" });
+  const find = (stripeCustomerId: string) => run(findByCustomerId, ctx, { entity: "Org", stripeCustomerId });
+  expect((await find("cus_2"))?.id).toBe("o1");
+  expect((await find("cus_1"))?.id).toBe("o1");
+  expect(await find("cus_other")).toBeNull();
+  // After the delete, the customer finds no workspace.
+  table("Org").splice(0, 1);
+  expect(await find("cus_1")).toBeNull();
 });

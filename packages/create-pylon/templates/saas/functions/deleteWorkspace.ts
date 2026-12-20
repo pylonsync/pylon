@@ -1,11 +1,5 @@
 import { action, v } from "@pylonsync/functions";
-import {
-  listSubscriptions,
-  renews,
-  runCleanup,
-  stripeCaller,
-  type StripeCall,
-} from "../lib/workspace-billing";
+import { listSubscriptions, renews, stripeCaller, type StripeCall } from "../lib/workspace-billing";
 
 type Result = { ok: true; projects: number; tasks: number };
 
@@ -22,12 +16,14 @@ type Result = { ok: true; projects: number; tasks: number };
 //    commits, so a failed delete leaves the paid period as it was.
 // 2. _deleteWorkspaceData deletes the rows in one transaction. It fails with
 //    BILLING_CHANGED if the workspace got a customer that step 1 did not
-//    read. It also adds a WorkspaceCleanup job.
-// 3. This action runs the first check of the job: it cancels each
-//    subscription that has not ended and expires the open Checkout pages.
-//    The cleanupDeletedWorkspaces cron runs the next checks, also after a
-//    restart. A Checkout request that started before the delete can create
-//    a page after step 3, so the job checks again for an hour.
+//    read. When the workspace has a Stripe customer, it also adds a
+//    WorkspaceCleanup job that is due at once.
+// 3. The cleanupDeletedWorkspaces cron (every minute) runs the job: it
+//    cancels each subscription that has not ended and expires the open
+//    Checkout pages, also after a restart. A Checkout request that started
+//    before the delete can create a page after the first check, so the job
+//    checks again for an hour. This action does not call Stripe after the
+//    commit, so a slow Stripe answer cannot make a finished delete time out.
 export default action<{ orgId: string }, Result>({
   args: { orgId: v.string() },
   async handler(ctx, args) {
@@ -47,20 +43,10 @@ export default action<{ orgId: string }, Result>({
       }
     }
 
-    const { cleanupId, ...result } = await ctx.runMutation<Result & { cleanupId: string | null }>(
+    const deleted = await ctx.runMutation<Result & { cleanupId: string | null }>(
       "_deleteWorkspaceData",
       call ? { orgId: args.orgId, checkedCustomerIds: stripeCustomerIds } : { orgId: args.orgId },
     );
-
-    if (call && cleanupId) {
-      // The workspace is deleted, so the caller gets a success. A failed
-      // check is logged, and the cron tries again.
-      try {
-        await runCleanup(ctx, call, { id: cleanupId, customerIds: stripeCustomerIds });
-      } catch (err) {
-        console.error(`deleteWorkspace: workspace ${args.orgId} is deleted; the cleanup job checks Stripe later`, err);
-      }
-    }
-    return result;
+    return { ok: deleted.ok, projects: deleted.projects, tasks: deleted.tasks };
   },
 });

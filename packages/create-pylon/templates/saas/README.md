@@ -112,7 +112,8 @@ another workspace or skip the free plan's project cap.
   while a subscription renews. After the delete, a `WorkspaceCleanup` job
   cancels the workspace's Stripe subscriptions and expires its Checkout pages.
   The `cleanupDeletedWorkspaces` cron runs the job every minute for an hour,
-  and retries a failed Stripe call until it succeeds.
+  and retries a failed Stripe call until it succeeds. Without
+  `STRIPE_SECRET_KEY`, the job waits until the key is set.
 
 ## Deploy
 

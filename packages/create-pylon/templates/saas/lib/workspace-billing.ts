@@ -71,13 +71,23 @@ export async function endSubscriptions(call: StripeCall, subs: StripeSub[]): Pro
 }
 
 /**
- * Cancels the customer's subscriptions that have not ended and expires the
- * customer's open Checkout pages. deleteWorkspace and the cleanup job run it
- * for each customer of a deleted workspace.
+ * Expires the customer's open Checkout pages and cancels the customer's
+ * subscriptions that have not ended. The cleanup job runs it for each
+ * customer of a deleted workspace. The two steps run even when the other
+ * fails; the function throws when either failed.
  */
 export async function endCustomerBilling(call: StripeCall, customerId: string): Promise<void> {
-  await expireOpenCheckouts(call, customerId);
-  await endSubscriptions(call, await listSubscriptions(call, customerId));
+  const failures: string[] = [];
+  const attempt = async (step: string, work: () => Promise<unknown>) => {
+    try {
+      await work();
+    } catch (err) {
+      failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  await attempt("expire Checkout pages", () => expireOpenCheckouts(call, customerId));
+  await attempt("cancel subscriptions", async () => endSubscriptions(call, await listSubscriptions(call, customerId)));
+  if (failures.length > 0) throw new Error(failures.join("; "));
 }
 
 /**

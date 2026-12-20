@@ -119,7 +119,13 @@ const OrgStripeCustomer = entity(
     customerId: field.string(),
     createdAt: field.datetime(),
   },
-  { sync: false, indexes: [{ name: "by_org", fields: ["orgId"], unique: false }] },
+  {
+    sync: false,
+    indexes: [
+      { name: "by_org", fields: ["orgId"], unique: false },
+      { name: "by_customer", fields: ["customerId"], unique: false },
+    ],
+  },
 );
 
 // WorkspaceCleanup: one row for each deleted workspace that had a Stripe

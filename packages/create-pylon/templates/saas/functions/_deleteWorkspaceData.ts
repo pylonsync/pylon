@@ -9,14 +9,15 @@ import { lockBilling, recordedCustomerIds, workspaceCustomerIds } from "../lib/w
 //
 // `checkedCustomerIds` holds the Stripe customers whose subscriptions
 // deleteWorkspace read from Stripe. If the workspace has a customer that is
-// not in the list, the delete fails with BILLING_CHANGED. With Stripe
-// configured, the same transaction adds a WorkspaceCleanup row: the cleanup
-// job then cancels the customers' subscriptions and expires their Checkout
-// pages, also after a restart.
+// not in the list, the delete fails with BILLING_CHANGED. When the
+// workspace has a Stripe customer, the same transaction adds a
+// WorkspaceCleanup row: the cleanup job then cancels the customers'
+// subscriptions and expires their Checkout pages, also after a restart.
 //
-// Without `checkedCustomerIds` (Stripe is not configured), the local
+// Without `checkedCustomerIds` (STRIPE_SECRET_KEY is not set), the local
 // subscription rows are the only record, and a renewing one blocks the
-// delete.
+// delete. The cleanup job is still added, and it waits until the key is
+// set.
 export default mutation<
   { orgId: string; checkedCustomerIds?: string[] },
   { ok: true; projects: number; tasks: number; cleanupId: string | null }
@@ -96,7 +97,7 @@ export default mutation<
     // The cleanup job reads the customers from OrgStripeCustomer, so record
     // the ones that are only on the Org row or a subscription row.
     let cleanupId: string | null = null;
-    if (args.checkedCustomerIds && customerIds.length > 0) {
+    if (customerIds.length > 0) {
       const recorded = new Set(await recordedCustomerIds(ctx, args.orgId));
       const now = new Date().toISOString();
       for (const customerId of customerIds) {
