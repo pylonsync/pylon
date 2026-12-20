@@ -8992,6 +8992,7 @@ mod tests {
             sync_omit: false,
             max_length: None,
             unsearchable: false,
+            nullable: false,
         }
     }
 
@@ -9159,7 +9160,6 @@ mod tests {
         let tmp = favicon_app(&["app/icon.svg"]);
         let with_route = vec![route_in("app", "/"), route_in("app", "/favicon.ico")];
         assert_eq!(
-            nullable: false,
             favicon_redirect_location(tmp.path(), None, &with_route),
             None
         );

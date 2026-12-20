@@ -11052,8 +11052,8 @@ mod privileged_user_write_tests {
                     sync_omit: false,
                     max_length: None,
                     unsearchable: false,
-                }],
                     nullable: false,
+                }],
                 ..Default::default()
             }],
             policies: vec![pylon_kernel::ManifestPolicy {
