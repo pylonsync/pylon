@@ -18,3 +18,10 @@ test("PowerShell gets the call operator and doubled apostrophes", () => {
     `& 'C:\\Users\\o''neil\\pylon\\target\\debug\\pylon.exe' ${ARGS}`,
   );
 });
+
+test("PowerShell gets curly single quotes doubled", () => {
+  assert.equal(
+    commandLine("C:\\Users\\O\u2019Neil \u2018x\u201A\u201B\\pylon.exe", ARGS, "win32"),
+    `& 'C:\\Users\\O\u2019\u2019Neil \u2018\u2018x\u201A\u201A\u201B\u201B\\pylon.exe' ${ARGS}`,
+  );
+});
