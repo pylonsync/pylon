@@ -1131,9 +1131,21 @@ async function navigateNow(href, opts) {
       }
     }
   }
+  // A document load of the destination. A seeded paint may already have put
+  // the destination in the location: assigning it again with a fragment
+  // only scrolls, so that case reloads. A replace navigation replaces the
+  // history entry, as it would have rendered.
   const fullLoad = () => {
     navState.settled = true;
-    window.location.href = href;
+    const dest = new URL(href, location.href);
+    if (dest.pathname + dest.search === location.pathname + location.search) {
+      if (dest.hash !== location.hash) history.replaceState(history.state, "", dest.href);
+      location.reload();
+    } else if (opts && opts.replace) {
+      location.replace(href);
+    } else {
+      window.location.href = href;
+    }
   };
 
   // ---- Optimistic first paint --------------------------------------------

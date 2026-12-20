@@ -105,7 +105,8 @@ const fetchHeaders: Record<string, { nav: string | null; prefetch: string | null
 const scrolls: number[] = [];
 /** How long the server takes to answer /slow. */
 let slowDelayMs = 0;
-/** Full page loads (\`location.href = ...\`) the runtime started. */
+/** Full page loads the runtime started: an assigned href, `replace:<url>`
+ *  for location.replace, or `reload:<url>` for location.reload. */
 const fullLoads: string[] = [];
 /** Calls to @pylonsync/react's moveToLatestBuild, and its answer. */
 const moves: any[] = [];
@@ -228,6 +229,9 @@ async function setUp() {
     get: () => hrefDescriptor.get!.call(win.location),
     set: (value: string) => fullLoads.push(value),
   });
+  win.location.replace = (value: string) => fullLoads.push(`replace:${value}`);
+  win.location.reload = () =>
+    fullLoads.push(`reload:${win.location.pathname}${win.location.search}${win.location.hash}`);
   const fakeFetch = async (input: any, init?: any) => {
     const url = typeof input === "string" ? input : input.url;
     fetches.push(url);
@@ -765,6 +769,31 @@ async function userChange() {
   click("toslow");
   await settle();
   out.signedIn = observe();
+  // A seeded navigation to another user's page, with a fragment: the seeded
+  // paint already put /slow#top in the location.
+  click("tofast");
+  await settle();
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  observe();
+  SERVER_SESSIONS["/slow"] = { userId: "u3", tenantId: null, isAdmin: false, roles: [] };
+  await win.__pylon.navigate("/slow#top", { push: true, seed: { title: "Slow" } });
+  await settle();
+  out.seededSamePath = observe();
+  // A replace navigation to another user's page.
+  click("tofast");
+  await settle();
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  click("tofast");
+  await settle();
+  observe();
+  SERVER_SESSIONS["/slow"] = { userId: "u4", tenantId: null, isAdmin: false, roles: [] };
+  await win.__pylon.navigate("/slow", { replace: true });
+  await settle();
+  out.replaced = observe();
   return out;
 }
 

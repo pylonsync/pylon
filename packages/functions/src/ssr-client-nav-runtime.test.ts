@@ -82,6 +82,18 @@ describe("instant client navigation", () => {
     expect(signedIn.serverUserId).toBeNull();
   });
 
+  test("a full load for another user reloads a destination the location already shows", () => {
+    const { seededSamePath } = report.userChange;
+    expect(seededSamePath.fullLoads).toEqual(["reload:/slow#top"]);
+    expect(seededSamePath.serverUserId).toBeNull();
+  });
+
+  test("a replace navigation to another user's page replaces the history entry", () => {
+    const { replaced } = report.userChange;
+    expect(replaced.fullLoads).toEqual(["replace:/slow"]);
+    expect(replaced.serverUserId).toBeNull();
+  });
+
   test('a click on a route with navigation = "client" makes no page fetch', () => {
     const { fast, hydrated } = report;
     expect(fast.heading).toBe("fast /fast");
