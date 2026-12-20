@@ -58,6 +58,9 @@
 //!           (`field.owner()`): the server stamps the caller's id, so a
 //!           guest can only create rows that are their own.
 //!
+//!   PYL012  A policy expression that does not parse. The policy engine
+//!           denies every non-admin caller for it at runtime.
+//!
 //! Runs standalone (`pylon lint`) and also at `pylon dev` startup
 //! (via a small invocation in `commands/dev.rs`) so issues land in
 //! front of the developer the moment they save app.ts.
@@ -222,7 +225,7 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
         }
     }
 
-    // PYL011 — policy expression fails to parse. Run across every policy in
+    // PYL012 — policy expression fails to parse. Run across every policy in
     //          the manifest (including action-only policies where `entity` is
     //          None) because the policy engine fails closed on parse errors.
     for policy in &manifest.policies {
@@ -248,7 +251,7 @@ pub fn lint_manifest(manifest: &AppManifest) -> Vec<Finding> {
             };
             if let Err(err) = pylon_policy::validate_expression(expr) {
                 findings.push(Finding {
-                    rule: "PYL011",
+                    rule: "PYL012",
                     severity: Severity::Warning,
                     entity: policy.entity.clone(),
                     policy: Some(policy_name.to_string()),
@@ -1560,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn pyl011_flags_unparseable_policy_expressions_and_accepts_exists_ne() {
+    fn pyl012_flags_unparseable_policy_expressions_and_accepts_exists_ne() {
         let m = manifest(
             vec![
                 entity_with("User", vec![field("role")]),
@@ -1589,12 +1592,17 @@ mod tests {
             ],
         );
         let findings = lint_manifest(&m);
-        let pyl011: Vec<_> = findings.iter().filter(|f| f.rule == "PYL011").collect();
-        assert_eq!(pyl011.len(), 2, "expected 2 PYL011 findings: {findings:?}");
-        assert!(pyl011.iter().any(
+        let pyl012: Vec<_> = findings.iter().filter(|f| f.rule == "PYL012").collect();
+        assert_eq!(pyl012.len(), 2, "expected 2 PYL012 findings: {findings:?}");
+        // The guest-access rule keeps PYL011 to itself.
+        assert!(
+            findings.iter().all(|f| f.rule != "PYL011"),
+            "a syntax error was reported as PYL011: {findings:?}"
+        );
+        assert!(pyl012.iter().any(
             |f| f.policy.as_deref() == Some("bad_syntax") && f.message.contains("allowUpdate")
         ));
-        assert!(pyl011.iter().any(|f| {
+        assert!(pyl012.iter().any(|f| {
             f.policy.as_deref() == Some("bad_action_policy")
                 && f.entity.is_none()
                 && f.message.contains("runJob")
