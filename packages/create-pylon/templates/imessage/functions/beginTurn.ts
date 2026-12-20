@@ -47,7 +47,14 @@ export default mutation({
       $limit: MAX_TEXTS_PER_TURN,
     });
     if (pending.length === 0) {
-      await ctx.db.update("Conversation", conversation.id, { turnState: "idle", needsAnotherTurn: false });
+      // Clear the turn id too, so a late finishTurn of a turn taken over
+      // above cannot queue a reply.
+      await ctx.db.update("Conversation", conversation.id, {
+        turnState: "idle",
+        turnId: null,
+        turnStartedAt: null,
+        needsAnotherTurn: false,
+      });
       return { state: "idle" as const };
     }
 

@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test";
 import clearDemo from "../functions/clearDemo";
 import finishTurn from "../functions/finishTurn";
+import releaseTurn from "../functions/releaseTurn";
 import sweep from "../functions/sweep";
 import { fakeCtx } from "./fake-ctx";
 
@@ -26,7 +27,7 @@ test("clearDemo removes every sample row past the default limit", async () => {
 });
 
 test("sweep fails every stuck text in an abandoned turn", async () => {
-  const { ctx, table } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
+  const { ctx, table, scheduled } = fakeCtx({}, { defaultLimit: 50, maxLimit: 30 });
   const db = (ctx as any).db;
   const conversationId = await db.insert("Conversation", {
     contactId: "contact_x",
@@ -38,6 +39,7 @@ test("sweep fails every stuck text in an abandoned turn", async () => {
     await db.insert("Message", { conversationId, turnId: "t1", status: "processing", direction: "in" });
   }
   await run(sweep, ctx);
+  for (const job of scheduled) if (job.fn === "releaseTurn") await run(releaseTurn, ctx, job.args);
   expect(table("Message").filter((m) => m.status === "processing")).toHaveLength(0);
   expect(table("Conversation")[0].turnState).toBe("idle");
 });
