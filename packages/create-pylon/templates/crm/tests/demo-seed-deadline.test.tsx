@@ -70,3 +70,19 @@ test("an answer that comes after the deadline does not bring the loading state b
   await act(async () => answer({ seeded: true }));
   expect(result.current.seeding).toBe(false);
 });
+
+test("a first load with rows shows them when the sync does not end before the confirm deadline", async () => {
+  const { result } = renderHook(() =>
+    useDemoSeed({
+      loading: false,
+      empty: false,
+      seed: async () => ({ seeded: true }),
+      catchUp: () => new Promise(() => {}),
+      confirmMs: 30,
+    }),
+  );
+  await wait(5);
+  expect(result.current.seeding).toBe(true);
+  await wait(60);
+  expect(result.current.seeding).toBe(false);
+});

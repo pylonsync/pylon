@@ -215,14 +215,45 @@ test("a failed seed shows the empty workspace", async () => {
   expect(seen.at(-1)!.navCounts["/"]).toBe(0);
 });
 
-test("a workspace with rows does not call the seed", () => {
+test("a workspace with rows does not call the seed, and shows its rows after one sync", async () => {
   reset();
   rows.Company = [{ id: "c1", name: "Acme" }];
   rows.Deal = [{ id: "d1", title: "Fleet rollout", stage: "lead" }];
   renderWorkspace();
   sync({ loading: false });
-  expect(calls).toEqual([]);
+  expect(calls).toEqual(["syncNow"]);
+  expect(seen.at(-1)!.loading).toBe(true);
+  await endSync();
   expect(seen.at(-1)!.loading).toBe(false);
+  expect(seen.at(-1)!.deals.length).toBe(1);
+});
+
+// Another tab started the seed; this tab opens while its rows sync.
+test("a tab that opens on part of another tab's seed stays loading until its sync ends", async () => {
+  reset();
+  const all = seededRows();
+  rows.Company = all.Company!;
+  rows.Deal = all.Deal!.slice(0, 6);
+  renderWorkspace();
+  sync({ loading: false });
+  expect(calls).toEqual(["syncNow"]);
+  expect(seen.at(-1)!.loading).toBe(true);
+  sync({ rows: { Contact: all.Contact!, Deal: all.Deal! } });
+  await endSync();
+  expect(seen.at(-1)!.loading).toBe(false);
+  expect(seen.at(-1)!.deals.length).toBe(all.Deal!.length);
+  // No render showed the six deals as the loaded board.
+  expect(seen.filter((data) => !data.loading && data.deals.length < all.Deal!.length)).toEqual([]);
+});
+
+test("offline, a workspace with rows shows them when the sync fails", async () => {
+  reset();
+  rows.Deal = [{ id: "d1", title: "Fleet rollout", stage: "lead" }];
+  renderWorkspace();
+  sync({ loading: false });
+  await endSync(false);
+  expect(seen.at(-1)!.loading).toBe(false);
+  expect(calls).toEqual(["syncNow"]);
 });
 
 test("rows that sync before the call answers wait for the sync that follows it", async () => {
@@ -237,12 +268,13 @@ test("rows that sync before the call answers wait for the sync that follows it",
   expect(seen.at(-1)!.loading).toBe(false);
 });
 
-test("a workspace with deals and no companies shows its deals and does not call the seed", () => {
+test("a workspace with deals and no companies shows its deals and does not call the seed", async () => {
   reset();
   rows.Deal = [{ id: "d1", title: "Fleet rollout", stage: "lead" }];
   renderWorkspace();
   sync({ loading: false });
-  expect(calls).toEqual([]);
+  await endSync();
+  expect(calls).toEqual(["syncNow"]);
   expect(seen.at(-1)!.loading).toBe(false);
   expect(seen.at(-1)!.deals.length).toBe(1);
 });

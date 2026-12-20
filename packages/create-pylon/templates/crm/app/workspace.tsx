@@ -127,7 +127,8 @@ export function Workspace({
   // opens on an empty board. `seedWorkspace` no-ops when anything exists.
   // Until a sync confirms its rows, the views show their loading state. The
   // seed syncs in more than one batch: waiting for that sync keeps a
-  // half-synced board (empty stage columns) off the screen.
+  // half-synced board (empty stage columns) off the screen, also in a tab
+  // that opens while another tab's seed syncs.
   const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
   const { seeding } = useDemoSeed({
     loading: replicaLoading,
