@@ -2624,10 +2624,12 @@ export function buildHydrationTail(args: {
     ssrData: args.ssrData,
   };
   // A signed-in render's tail already carries `props.auth`, so this adds no
-  // identity the page does not have.
-  if (args.serverSession && !args.bucketAuth) {
-    const session = args.serverSession;
-    hydrationPayload.serverSession = {
+  // identity the page does not have. Null is written too: a navigation sets
+  // the browser's server session from it. A bucketed or offline-shell tail
+  // leaves the field out, and the browser keeps the session it has.
+  if (!args.bucketAuth) {
+    const session = args.serverSession ?? null;
+    hydrationPayload.serverSession = session && {
       userId: session.userId,
       tenantId: session.tenantId,
       isAdmin: session.isAdmin,
@@ -4045,18 +4047,23 @@ export async function handleRenderRoute(
     tree = await buildLayoutTree(cwd, tree, msg.layouts, props, React);
     // A signed-in request renders signed in: `useSession` reads this session
     // until the browser's sync engine has asked the server itself. Reading it
-    // is reading the identity, so it is tracked like `props.auth`, and a
-    // render that reads it is never stored in a shared cache.
-    const serverSession = serverSessionFromAuth(msg.auth);
+    // is reading the identity, so it counts like `props.auth`, and a render
+    // that reads it is never stored in a shared cache. A guest gets null, but
+    // its read counts too: the host caches a guest in the signed-in bucket.
+    // An offline shell is kept on the device for whoever opens it, so it gets
+    // null and its read does not count.
+    const serverSession = offlineShell ? null : serverSessionFromAuth(msg.auth);
+    const hasUser = !offlineShell && typeof msg.auth?.user_id === "string" && msg.auth.user_id !== "";
     tree = withServerSession(
       React.createElement,
       React.createContext,
-      serverSession
-        ? track(serverSession as unknown as Record<string, unknown>, () => {
-            authTouched = true;
-          })
-        : null,
+      serverSession,
       tree,
+      hasUser
+        ? () => {
+            authTouched = true;
+          }
+        : undefined,
     );
     const element = tree;
     // Tracks whether the HTTP head (response_start) has actually gone out. A

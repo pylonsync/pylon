@@ -37,14 +37,27 @@ export interface ServerSession {
  * sync engine has asked the server who the token belongs to, so a signed-in
  * page renders signed in on the server and at hydration. `session` is null for
  * anyone else, which keeps the loading state until the engine answers.
+ *
+ * The context value is `{ session }`. The server passes `onRead` for a request
+ * with a user (signed in or guest): reading the session then marks the render
+ * as one that depends on who asked, also when the session is null.
  */
 export function withServerSession(
   createElement: CreateElement,
   createContext: (value: null) => any,
-  session: unknown,
+  session: ServerSession | null,
   tree: unknown,
+  onRead?: () => void,
 ): any {
   const g = globalThis as any;
   const context = g[SERVER_SESSION_KEY] ?? (g[SERVER_SESSION_KEY] = createContext(null));
-  return createElement(context.Provider, { value: session }, tree);
+  const value = onRead
+    ? {
+        get session() {
+          onRead();
+          return session;
+        },
+      }
+    : { session };
+  return createElement(context.Provider, { value }, tree);
 }

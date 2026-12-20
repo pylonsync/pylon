@@ -50,11 +50,12 @@ export interface RenderedPage {
   data: any;
 }
 
-/** Render `/` of `dir` for `auth`. `devMode` sets PYLON_DEV_MODE. */
+/** Render `/` of `dir` for `auth`. `devMode` sets PYLON_DEV_MODE; `headers`
+ *  are added to the request's. */
 export async function renderInChild(
   dir: string,
   auth: { user_id: string | null; is_guest?: boolean; tenant_id?: string | null; roles?: string[] },
-  options: { devMode?: boolean } = {},
+  options: { devMode?: boolean; headers?: Record<string, string> } = {},
 ): Promise<RenderedPage> {
   const msg = {
     type: "render_route",
@@ -65,7 +66,7 @@ export async function renderInChild(
     url: "/",
     params: {},
     search_params: {},
-    headers: { host: "app.test" },
+    headers: { host: "app.test", ...options.headers },
     cookies: {},
     host: "app.test",
     session_present: auth.user_id != null,

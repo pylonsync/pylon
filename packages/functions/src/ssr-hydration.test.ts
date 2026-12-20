@@ -21,7 +21,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import React, { Suspense, use } from "react";
 import { renderToReadableStream } from "react-dom/server.browser";
-import { withMetaSlot, withServerSession } from "./ssr-page-tree";
+import { type ServerSession, withMetaSlot, withServerSession } from "./ssr-page-tree";
 
 // Mirrors `fulfilledThenable` in ssr-client-bundler.ts's CLIENT_RUNTIME_SOURCE:
 // a React-recognized fulfilled thenable so use() reads `.value` synchronously
@@ -359,7 +359,7 @@ describe("server session hydration", () => {
     function Layout({ children }: { children?: any }) {
       return React.createElement("main", null, children);
     }
-    return (value: unknown) =>
+    return (value: ServerSession | null) =>
       withServerSession(
         React.createElement,
         React.createContext,

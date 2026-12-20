@@ -818,7 +818,7 @@ describe("loading.tsx is wired into the client build", () => {
     expect(runtime).toContain(
       "return withServerSession(createElement, createContext, serverSession, tree);",
     );
-    expect(runtime).toContain("serverSession = data.serverSession || null;");
+    expect(runtime).toContain("setServerSession(data.serverSession || null);");
     expect(fs.readFileSync(path.join(tempDir, ".pylon", "page-tree.ts"), "utf8")).toBe(
       fs.readFileSync(path.join(import.meta.dir, "ssr-page-tree.ts"), "utf8"),
     );

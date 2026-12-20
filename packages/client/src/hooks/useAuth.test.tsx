@@ -31,11 +31,14 @@ function Gate() {
 	return <span data-testid="gate">{isSignedIn ? `app:${userId}` : "sign-in"}</span>;
 }
 
-function useHarness(userId: string | null) {
+function useHarness(userId: string | null, options: { pageSession?: boolean; token?: string } = {}) {
 	env = createTestEnv({ transport: "poll" });
 	if (userId) env.signIn({ userId });
 	init({
 		baseUrl: "http://test.invalid",
+		// The harness server stands in for the page's own server.
+		pageSession: options.pageSession ?? true,
+		...(options.token ? { token: options.token } : {}),
 		appName: "harness",
 		persist: false,
 		multiTab: false,
@@ -115,4 +118,13 @@ test("the engine's answer replaces the server session", async () => {
 		await db.sync.start();
 	});
 	await waitFor(() => expect(screen.getByTestId("gate").textContent).toBe("sign-in"));
+});
+
+test("an engine with its own server or token does not take the page's session", async () => {
+	useHarness("u1", { pageSession: false });
+	expect(renderToString(signedInPage({ userId: "u1" }, <Gate />))).toContain("loading");
+	db.sync.stop();
+	await env!.dispose();
+	useHarness("u1", { token: "own-token" });
+	expect(renderToString(signedInPage({ userId: "u1" }, <Gate />))).toContain("loading");
 });

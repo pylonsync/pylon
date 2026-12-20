@@ -48,6 +48,13 @@ describe("instant client navigation", () => {
     expect(report.hydrated.heading).toBe("home /");
   });
 
+  test("a fetched page's server session replaces the one the page hydrated with", () => {
+    expect(report.hydrated.serverUserId).toBe("u1");
+    // A client-only navigation has no new session.
+    expect(report.fast.serverUserId).toBe("u1");
+    expect(report.slow.serverUserId).toBe("u2");
+  });
+
   test('a click on a route with navigation = "client" makes no page fetch', () => {
     const { fast, hydrated } = report;
     expect(fast.heading).toBe("fast /fast");

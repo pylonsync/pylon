@@ -14,11 +14,13 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   OUTBOX_CHANNEL,
   SyncEngine,
+  createSyncEngine,
   type MutationQueuePersistence,
   type PendingMutation,
   type ReplicaPersistence,
   type Row,
   type SyncCursor,
+  type SyncEngineConfig,
 } from "./index";
 
 class MemoryPersistence implements ReplicaPersistence {
@@ -93,12 +95,13 @@ function offlineFetch(): typeof fetch {
     Promise.reject(new TypeError("network down"))) as unknown as typeof fetch;
 }
 
-function makeEngine(persistence: ReplicaPersistence): SyncEngine {
+function makeEngine(persistence: ReplicaPersistence, extra: Partial<SyncEngineConfig> = {}): SyncEngine {
   return new SyncEngine({
     baseUrl: "http://sync-test.invalid",
     transport: "poll",
     persistence,
     appName: "custom-persistence-test",
+    ...extra,
   });
 }
 
@@ -132,6 +135,69 @@ test("cold OFFLINE start hydrates the store from a custom adapter", async () => 
     "Cached Leg Day",
     "Cached Push Day",
   ]);
+});
+
+// A server-rendered page records the signed-in user it was rendered for
+// (setServerSession in the SSR client runtime). The page can render signed in
+// before the engine asks the server, so the stored rows of another user must
+// not reach the store.
+const SERVER_USER = Symbol.for("@pylonsync/sync.serverUserId");
+
+function cachedWorkouts(identity: string): MemoryPersistence {
+  const mem = new MemoryPersistence();
+  mem.identity = identity;
+  mem.cursor = { last_seq: 42 };
+  mem.entities.set("Workout", new Map([["w1", { id: "w1", title: "Cached", ownerId: identity }]]));
+  return mem;
+}
+
+test("rows stored for another user stay hidden on a page rendered for a signed-in user", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
+    await engine.start();
+    expect(engine.store.list("Workout")).toEqual([]);
+    // The first pull starts from 0, not from the other user's cursor.
+    expect(engine.getCursor()).toEqual({ last_seq: 0 });
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("rows stored for the page's user hydrate as before", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-1";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true });
+    await engine.start();
+    expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+// An engine for another server (its own baseUrl) or with its own token
+// has its own user. The page's user says nothing about its rows.
+test("an engine that does not use the page's session ignores the page's user", async () => {
+  (globalThis as Record<symbol, unknown>)[SERVER_USER] = "user-2";
+  try {
+    globalThis.fetch = offlineFetch();
+    engine = makeEngine(cachedWorkouts("user-1"), { pageSession: true, token: "other-token" });
+    expect(engine.usesPageSession()).toBe(false);
+    await engine.start();
+    expect(engine.store.list("Workout").map((r) => r.id)).toEqual(["w1"]);
+    expect(engine.getCursor()).toEqual({ last_seq: 42 });
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[SERVER_USER];
+  }
+});
+
+test("createSyncEngine uses the page's session only without a baseUrl and a token", () => {
+  expect(createSyncEngine().usesPageSession()).toBe(true);
+  expect(createSyncEngine("").usesPageSession()).toBe(true);
+  expect(createSyncEngine("https://api.other.test").usesPageSession()).toBe(false);
+  expect(createSyncEngine(undefined, { token: "t" }).usesPageSession()).toBe(false);
 });
 
 test("applied changes persist through the adapter", async () => {

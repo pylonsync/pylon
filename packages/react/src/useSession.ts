@@ -58,11 +58,16 @@ interface ServerSession {
   roles: string[];
 }
 
-function serverSessionContext(): React.Context<ServerSession | null> {
+/** The context value: `withServerSession` in @pylonsync/functions. */
+interface ServerSessionValue {
+  readonly session: ServerSession | null;
+}
+
+function serverSessionContext(): React.Context<ServerSessionValue | null> {
   const g = globalThis as Record<symbol, unknown>;
-  const existing = g[SERVER_SESSION_KEY] as React.Context<ServerSession | null> | undefined;
+  const existing = g[SERVER_SESSION_KEY] as React.Context<ServerSessionValue | null> | undefined;
   if (existing) return existing;
-  const created = createContext<ServerSession | null>(null);
+  const created = createContext<ServerSessionValue | null>(null);
   g[SERVER_SESSION_KEY] = created;
   return created;
 }
@@ -70,7 +75,7 @@ function serverSessionContext(): React.Context<ServerSession | null> {
 /** The signed-in session the server rendered this page for, as a
  *  `ResolvedSession`, or null outside a signed-in server-rendered page. */
 function useServerSession(): ResolvedSession | null {
-  const value = useContext(serverSessionContext());
+  const value = useContext(serverSessionContext())?.session ?? null;
   const userId = value?.userId ?? null;
   const tenantId = value?.tenantId ?? null;
   const isAdmin = value?.isAdmin === true;
@@ -92,10 +97,13 @@ function useServerSession(): ResolvedSession | null {
  * `notifySessionChanged()` step after every auth mutation.
  */
 export function useSession(sync: SyncEngine): UseSessionReturn {
-  const serverSession = useServerSession();
+  const pageSession = useServerSession();
   // Until the engine has its own answer, a signed-in page uses the session
   // the server read from the request. Both the server render and the
   // hydration see it, so they agree, and a signed-in reload paints signed in.
+  // Only an engine that uses the page's session gets it: an engine with its
+  // own baseUrl or token has its own user (`SyncEngineConfig.pageSession`).
+  const serverSession = sync.usesPageSession() ? pageSession : null;
   const session = useSyncExternalStore(
     (cb) => sync.store.subscribe(cb),
     () => (sync.sessionResolved() ? sync.resolvedSession() : serverSession ?? sync.resolvedSession()),

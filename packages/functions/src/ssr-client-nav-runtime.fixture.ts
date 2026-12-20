@@ -117,6 +117,14 @@ let win: any;
 let rt: any;
 let dir = "";
 
+/** The server session each page's data carries. The user changes between
+ *  the first page and /slow (another account signed in, in another tab);
+ *  /reports leaves the field out, as a bucketed page does. */
+const SERVER_SESSIONS: Record<string, unknown> = {
+  "/": { userId: "u1", tenantId: null, isAdmin: false, roles: [] },
+  "/slow": { userId: "u2", tenantId: null, isAdmin: false, roles: [] },
+};
+
 function pylonData(component: string, pathname: string, build = serverBuild): string {
   const data = {
     component,
@@ -124,6 +132,7 @@ function pylonData(component: string, pathname: string, build = serverBuild): st
     props: { pathname, url: pathname, params: {}, searchParams: {} },
     ssrData: {},
     offline: { version: build },
+    ...(pathname in SERVER_SESSIONS ? { serverSession: SERVER_SESSIONS[pathname] } : {}),
   };
   return `<script id="__PYLON_DATA__" type="application/json">${JSON.stringify(data)}</script>`;
 }
@@ -288,6 +297,8 @@ interface Observation {
   historyLength: number;
   scrolls: number[];
   title: string;
+  /** The user id the runtime gave the sync engine (see setServerSession). */
+  serverUserId: string | null;
 }
 
 function observe(): Observation {
@@ -298,6 +309,7 @@ function observe(): Observation {
     historyLength: win.history.length,
     scrolls: [...scrolls],
     title: win.document.title,
+    serverUserId: (globalThis as any)[Symbol.for("@pylonsync/sync.serverUserId")] ?? null,
   };
   fetches.length = 0;
   scrolls.length = 0;

@@ -213,6 +213,15 @@ export interface SyncEngineConfig {
   reconnectDelay?: number;
   /** Auth token for requests. */
   token?: string;
+  /**
+   * The engine talks to the server that rendered the page, as the page's
+   * user. A server-rendered page then names that user before the engine's
+   * own `/api/auth/me` answers: `useSession` shows it, and rows stored on
+   * the device for another user stay hidden. `createSyncEngine` sets it
+   * when it gets no `baseUrl` (the page origin) and no `token`. Default:
+   * false. An explicit `token` turns it off.
+   */
+  pageSession?: boolean;
   /** Enable IndexedDB persistence. Data survives page refresh. Default: true in browser. */
   persist?: boolean;
   /**
@@ -455,6 +464,17 @@ function monotonicMs(): number {
   retryClock.last = Math.max(retryClock.last, value);
   retryClock.lastPerf = perf;
   return retryClock.last;
+}
+
+/**
+ * The signed-in user a server-rendered page was rendered for, as the SSR
+ * client runtime records it (`setServerSession` in @pylonsync/functions), or
+ * undefined. Undefined also for an anonymous or guest page: those name no
+ * user to check the stored rows against.
+ */
+function serverUserIdHint(): string | undefined {
+  const value = (globalThis as Record<symbol, unknown>)[Symbol.for("@pylonsync/sync.serverUserId")];
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 export class SyncEngine {
@@ -931,6 +951,14 @@ export class SyncEngine {
     return () => {
       this.binaryHandlers.delete(handler);
     };
+  }
+
+  /**
+   * True when the server session of a server-rendered page is this
+   * engine's session too: see `SyncEngineConfig.pageSession`.
+   */
+  usesPageSession(): boolean {
+    return this.config.pageSession === true && this.config.token === undefined;
   }
 
   /** Read the cached resolved session. Null user = anonymous. */
@@ -1473,8 +1501,18 @@ export class SyncEngine {
         // resolved session in `guardReplicaIdentity` before the first pull
         // so a reload-time account switch drops the prior user's rows.
         this._replicaIdentity = await this.persistence.loadIdentity();
+        // A server-rendered page names the signed-in user, for an engine
+        // that uses the page's session. Rows stored for another user stay
+        // out of the store: the page may already render
+        // signed in, before `guardReplicaIdentity` drops them from disk.
+        // Their cursor stays out too, so the first pull starts from 0.
+        const serverUserId = this.usesPageSession() ? serverUserIdHint() : undefined;
+        const foreign =
+          serverUserId !== undefined &&
+          this._replicaIdentity !== undefined &&
+          this._replicaIdentity !== serverUserId;
         let hydrated = false;
-        for (const [entity, rows] of Object.entries(cached)) {
+        for (const [entity, rows] of foreign ? [] : Object.entries(cached)) {
           for (const row of rows) {
             const id = (row as Record<string, unknown>).id as string;
             if (id) {
@@ -1506,7 +1544,7 @@ export class SyncEngine {
         // Already part of the single loadAll() tx above — assigning
         // here can't race a concurrent save because pull/push haven't
         // started yet (initMultiTab is still ahead).
-        if (cachedCursor) {
+        if (cachedCursor && !foreign) {
           this.cursor = cachedCursor;
         }
 
@@ -6975,12 +7013,14 @@ export function createSyncEngine(
   // `??` would treat an empty string as "set" — but `init({ baseUrl: "" })`
   // is the intuitive "use page origin" incantation and must fall back. Use
   // `||` so undefined/null/"" all route to the auto-detected origin.
+  const explicit = baseUrl && baseUrl.length > 0 ? baseUrl : undefined;
   const resolved =
-    (baseUrl && baseUrl.length > 0 ? baseUrl : undefined) ??
+    explicit ??
     (typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
       : "http://localhost:4321");
   return new SyncEngine({
+    pageSession: explicit === undefined && options?.token === undefined,
     ...(options ?? {}),
     baseUrl: resolved,
   });

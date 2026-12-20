@@ -323,10 +323,17 @@ import { withMetaSlot, withServerSession } from "./page-tree";
 
 const routeCache = Object.create(null);
 // The session the server render gave \`useSession\` (\`serverSession\` in
-// __PYLON_DATA__), or null. Set once, before the first hydration, and kept
-// for later navigations: every tree has the same context value, and the sync
-// engine's own answer replaces it once it arrives.
+// __PYLON_DATA__), or null. Set before the first hydration and again by each
+// navigation whose page carries one; the sync engine's own answer replaces it
+// once it arrives.
 let serverSession = null;
+// The sync engine reads the user id before it shows rows stored on the device,
+// and hides rows stored for another user (see \`serverUserIdHint\` in
+// @pylonsync/sync).
+function setServerSession(next) {
+  serverSession = next;
+  globalThis[Symbol.for("@pylonsync/sync.serverUserId")] = next ? next.userId : null;
+}
 let activeRoot = null;
 // Component path of the route currently mounted (the manifest key). Its cached
 // layout chain is what a pending-navigation skeleton renders inside.
@@ -798,7 +805,7 @@ export function hydrate(component, Page, Layouts, metadata) {
       return;
     }
     pageBuild = (data.offline && data.offline.version) || null;
-    serverSession = data.serverSession || null;
+    setServerSession(data.serverSession || null);
     setNavParams(data);
     currentPageProps = withClientProps(data);
     currentComponent = data.component;
@@ -1264,6 +1271,8 @@ async function navigateNow(href, opts) {
   document.title = doc.title || document.title;
   syncHeadMeta(doc);
   setNavParams(data);
+  // A bucketed page's data leaves the session out: keep the one we have.
+  if ("serverSession" in data) setServerSession(data.serverSession || null);
   // Keep currentSeed set for the rest of this nav: useRouteData renders the seed
   // as CONTENT (not a Suspense fallback) and upgrades it to real data in place,
   // so the seed must stay readable across the optimistic→real render. It's reset

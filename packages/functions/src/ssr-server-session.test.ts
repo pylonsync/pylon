@@ -4,9 +4,10 @@
 // the hydration tail carries the same session for the browser.
 //
 // The session is the request's identity, so reading it counts as reading
-// `props.auth`: such a render is never stored in a shared cache. A render
-// that does not read it, an anonymous render, and a guest render are as
-// before.
+// `props.auth`: such a render is never stored in a shared cache. A guest gets
+// no session, but its read counts too, because the host caches a guest in the
+// signed-in bucket. An offline shell is stored on the device for whoever
+// opens it, so it gets no session and stays a shell.
 //
 // Each render runs in a child process (ssr-render-child.fixture.ts).
 
@@ -62,7 +63,8 @@ test("an anonymous render keeps the loading state and stays cacheable", async ()
   const dir = makeApp(gatePage("export const revalidate = 300;"));
   const anon = await render(dir, null);
   expect(anon.html).toContain("GATE:loading");
-  expect(anon.data.serverSession).toBeUndefined();
+  // Null, not left out: a navigation to this page clears the browser's copy.
+  expect(anon.data.serverSession).toBeNull();
   expect(anon.headers["x-pylon-cacheable"]).toBe("300");
 });
 
@@ -70,7 +72,26 @@ test("a guest render keeps the loading state", async () => {
   const dir = makeApp(gatePage(""));
   const guest = await render(dir, "guest_1", true);
   expect(guest.html).toContain("GATE:loading");
-  expect(guest.data.serverSession).toBeUndefined();
+  expect(guest.data.serverSession).toBeNull();
+});
+
+test("a guest render of a bucketed gate is not stored in the signed-in bucket", async () => {
+  const dir = makeApp(gatePage('export const cache = "auth-bucketed";\nexport const revalidate = 300;'));
+  const guest = await render(dir, "guest_1", true);
+  expect(guest.html).toContain("GATE:loading");
+  expect(guest.headers["x-pylon-bucket"]).toBeUndefined();
+});
+
+test("a signed-in offline shell request renders without the session and stays a shell", async () => {
+  const dir = makeApp(gatePage(""));
+  const shell = await renderInChild(
+    dir,
+    { user_id: "alice", tenant_id: "org1", roles: ["owner"] },
+    { headers: { "x-pylon-offline-shell": "1" } },
+  );
+  expect(shell.html).toContain("GATE:loading");
+  expect(shell.html).not.toContain("alice");
+  expect(shell.headers["x-pylon-offline-shell"]).toBe("1");
 });
 
 test("a bucketed page that reads the session is not stored in the shared bucket", async () => {
