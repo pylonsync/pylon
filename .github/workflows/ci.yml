@@ -119,6 +119,8 @@ jobs:
       # one source, and no env var switches off a verification step.
       - name: Agent docs match the code
         run: node tools/check-agent-docs.mjs
+      - name: Tool script tests
+        run: node --test tools/regenerate-command.test.mjs
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
       # Cargo.lock must already agree with the manifests. Nothing else in CI
       # passes --locked, but every binary build in release.yml does, so a
