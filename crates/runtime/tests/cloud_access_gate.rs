@@ -290,6 +290,11 @@ struct StubState {
     /// Redeem answers with another project id.
     wrong_project: bool,
     member_pulls: usize,
+    /// Member list requests received, failed ones included.
+    member_requests: usize,
+    /// Delays for the next member list answers, in order. The list is read
+    /// when the request arrives, before the delay.
+    member_delays: std::collections::VecDeque<Duration>,
 }
 
 struct Stub {
@@ -387,22 +392,29 @@ fn stub_handle(mut conn: TcpStream, st: &Mutex<StubState>) {
         if !authed {
             return reply(&mut conn, "401 Unauthorized", "", "{}");
         }
-        if s.fail {
-            return reply(&mut conn, "500 Internal Server Error", "", "{}");
-        }
-        s.member_pulls += 1;
-        let user_ids: Vec<&str> = s.members.iter().map(|(u, _)| u.as_str()).collect();
-        let revoked_after: serde_json::Map<String, serde_json::Value> = s
-            .members
-            .iter()
-            .filter_map(|(u, r)| r.map(|r| (u.clone(), r.into())))
-            .collect();
-        return reply(
-            &mut conn,
-            "200 OK",
-            "",
-            &serde_json::json!({ "userIds": user_ids, "revokedAfter": revoked_after }).to_string(),
-        );
+        s.member_requests += 1;
+        let delay = s.member_delays.pop_front().unwrap_or_default();
+        let answer = if s.fail {
+            None
+        } else {
+            s.member_pulls += 1;
+            let user_ids: Vec<&str> = s.members.iter().map(|(u, _)| u.as_str()).collect();
+            let revoked_after: serde_json::Map<String, serde_json::Value> = s
+                .members
+                .iter()
+                .filter_map(|(u, r)| r.map(|r| (u.clone(), r.into())))
+                .collect();
+            Some(
+                serde_json::json!({ "userIds": user_ids, "revokedAfter": revoked_after })
+                    .to_string(),
+            )
+        };
+        drop(s);
+        std::thread::sleep(delay);
+        return match answer {
+            Some(body) => reply(&mut conn, "200 OK", "", &body),
+            None => reply(&mut conn, "500 Internal Server Error", "", "{}"),
+        };
     }
     if target == "/api/fn/redeemAppAccessCode" {
         if !authed {
@@ -1743,8 +1755,6 @@ fn a_member_added_after_the_last_pull_gets_in_at_once() {
     // The user joins the org after the last pull, then signs in.
     stub.set_members(&[("member_1", None), ("newcomer", None)]);
     stub.state.lock().unwrap().signed_in = Some("newcomer".into());
-    // A pull within the floor is not repeated; this one is older.
-    std::thread::sleep(pylon_runtime::cloud_access::SIGN_IN_REFRESH_FLOOR);
     let pulls = stub.pulls();
     let (state, callback) = begin_sign_in(port, &stub, "/inbox");
     let r = get(port, &callback, &[("Cookie", &state)]);
@@ -1759,11 +1769,70 @@ fn a_member_added_after_the_last_pull_gets_in_at_once() {
 
     // A Cloud user who is still not a member gets 403 after the pull.
     stub.state.lock().unwrap().signed_in = Some("stranger".into());
-    std::thread::sleep(pylon_runtime::cloud_access::SIGN_IN_REFRESH_FLOOR);
     let (state, callback) = begin_sign_in(port, &stub, "/");
     let r = get(port, &callback, &[("Cookie", &state)]);
     assert_eq!(r.status, 403, "{}", r.head);
     assert!(r.set_cookie(ACCESS_COOKIE).is_none());
+}
+
+/// An identity for `user` with a cookie issued now.
+fn identity_of(access: &CloudAccess, user: &str) -> pylon_runtime::cloud_access::AccessIdentity {
+    access
+        .verify_cookie(&access.mint_cookie(user, now()), now())
+        .unwrap()
+}
+
+#[test]
+fn a_scheduled_pull_does_not_undo_a_sign_in_refresh() {
+    let stub = Stub::start(&["member_1"]);
+    let access = Arc::new(CloudAccess::new(config(&stub)));
+    // A scheduled pull reads the list, then its answer is slow.
+    stub.state
+        .lock()
+        .unwrap()
+        .member_delays
+        .push_back(Duration::from_millis(1500));
+    let scheduled = {
+        let access = Arc::clone(&access);
+        std::thread::spawn(move || access.tick())
+    };
+    while stub.state.lock().unwrap().member_requests == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The user joins after that read, then signs in.
+    stub.set_members(&[("member_1", None), ("newcomer", None)]);
+    access.refresh_for_sign_in(std::time::Instant::now());
+    assert!(scheduled.join().unwrap());
+    assert_eq!(
+        access.check(&identity_of(&access, "newcomer"), now()),
+        Ok(()),
+        "the older list replaced the newer one"
+    );
+}
+
+#[test]
+fn sign_ins_at_the_same_time_share_one_failed_pull() {
+    let stub = Stub::start(&[]);
+    let access = Arc::new(CloudAccess::new(config(&stub)));
+    {
+        let mut s = stub.state.lock().unwrap();
+        s.fail = true;
+        s.member_delays.extend([Duration::from_millis(500); 3]);
+    }
+    let since = std::time::Instant::now();
+    let sign_ins: Vec<_> = (0..3)
+        .map(|_| {
+            let access = Arc::clone(&access);
+            std::thread::spawn(move || access.refresh_for_sign_in(since))
+        })
+        .collect();
+    for t in sign_ins {
+        t.join().unwrap();
+    }
+    assert_eq!(stub.state.lock().unwrap().member_requests, 1);
+    // A sign-in that redeemed its code after that pull started gets a pull.
+    access.refresh_for_sign_in(std::time::Instant::now());
+    assert_eq!(stub.state.lock().unwrap().member_requests, 2);
 }
 
 #[test]

@@ -74,9 +74,6 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_STALENESS: Duration = Duration::from_secs(10 * 60);
 /// The lifetime of an access cookie.
 pub const COOKIE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
-/// The callback pulls the member list for a user it does not find only
-/// when the last successful pull is at least this old.
-pub const SIGN_IN_REFRESH_FLOOR: Duration = Duration::from_secs(1);
 /// The lifetime of the sign-in state cookie.
 pub const STATE_TTL_SECS: u64 = 10 * 60;
 /// The longest sync-relay token the server mints while the gate is on. A
@@ -279,9 +276,15 @@ pub struct CloudAccess {
     feed: RwLock<Feed>,
     leases: Mutex<LeaseRegistry>,
     stale_logged: AtomicBool,
-    /// Held by [`Self::refresh_for_sign_in`], so sign-ins at the same time
-    /// share one pull.
-    sign_in_refresh: Mutex<()>,
+    /// Held for each pull, scheduled or for a sign-in, so pulls do not
+    /// overlap and an older list never replaces a newer one.
+    pulls: Mutex<PullState>,
+}
+
+#[derive(Default)]
+struct PullState {
+    /// When the last pull started, whether it succeeded or not.
+    last_started: Option<Instant>,
 }
 
 impl CloudAccess {
@@ -322,7 +325,7 @@ impl CloudAccess {
                 prune_at: 64,
             }),
             stale_logged: AtomicBool::new(false),
-            sign_in_refresh: Mutex::new(()),
+            pulls: Mutex::new(PullState::default()),
         }
     }
 
@@ -333,6 +336,13 @@ impl CloudAccess {
     /// One pull, then a sweep of the open connections. False when the pull
     /// failed.
     pub fn tick(&self) -> bool {
+        let mut pulls = self.pulls.lock().unwrap_or_else(|p| p.into_inner());
+        self.pull(&mut pulls)
+    }
+
+    /// [`Self::tick`] with the pull lock held.
+    fn pull(&self, pulls: &mut PullState) -> bool {
+        pulls.last_started = Some(Instant::now());
         let ok = match self.fetch_members() {
             Ok(members) => {
                 self.set_members(members);
@@ -375,24 +385,18 @@ impl CloudAccess {
         parse_member_list(&body)
     }
 
-    /// Pull the member list now, unless a pull succeeded less than
-    /// [`SIGN_IN_REFRESH_FLOOR`] ago. The callback calls this when a user who
-    /// has just signed in to Cloud is not in the list: they may have joined
-    /// the org after the last pull.
-    pub fn refresh_for_sign_in(&self) {
-        let _one_at_a_time = self
-            .sign_in_refresh
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let fresh = self
-            .feed
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .loaded_at
-            .is_some_and(|t| t.elapsed() < SIGN_IN_REFRESH_FLOOR);
-        if !fresh {
-            self.tick();
+    /// Pull the member list, unless a pull started at or after `since`. The
+    /// callback calls this, with `since` set after the code was redeemed,
+    /// when a user who has just signed in to Cloud is not in the list: they
+    /// may have joined the org after the last pull. A pull that started
+    /// after `since` already saw them, or failed; sign-ins waiting on it
+    /// share its result.
+    pub fn refresh_for_sign_in(&self, since: Instant) {
+        let mut pulls = self.pulls.lock().unwrap_or_else(|p| p.into_inner());
+        if pulls.last_started.is_some_and(|t| t >= since) {
+            return;
         }
+        self.pull(&mut pulls);
     }
 
     /// Replace the member list and record the time.

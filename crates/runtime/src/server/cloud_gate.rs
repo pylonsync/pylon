@@ -222,10 +222,11 @@ fn callback(access: &CloudAccess, request: Request, now: i64) -> u16 {
     let identity = access
         .verify_cookie(&cookie, now)
         .expect("a freshly minted cookie verifies");
+    let redeemed_at = std::time::Instant::now();
     let mut checked = access.check(&identity, now);
     if matches!(checked, Err(Denial::NotMember | Denial::Revoked)) {
         // The user may have joined the org after the last pull.
-        access.refresh_for_sign_in();
+        access.refresh_for_sign_in(redeemed_at);
         checked = access.check(&identity, now);
     }
     match checked {
