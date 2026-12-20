@@ -285,4 +285,75 @@ describe("uploads and the session check", () => {
     expect(env.server.files.initCount).toBeGreaterThanOrEqual(2);
     expect(env.server.files.initCount).toBeLessThanOrEqual(3);
   });
+
+  test("the leader saves the tenant it gives a forwarded upload write with the upload", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    const store = new MemoryUploadStore();
+    await useStore(env.engine, store);
+    await env.start();
+    // A follower queued the upload with the saved user before it read the
+    // session: owner known, tenant not.
+    await store.put({
+      localId: "up1",
+      blob: photo(),
+      filename: "roof.jpg",
+      contentType: "image/jpeg",
+      size: 64,
+      visibility: "private",
+      owner: "u1",
+      attach: target,
+      createdAt: Date.now(),
+      status: "pending",
+    });
+    const hooks = (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    }).multiTabHooks();
+    hooks.onMutationsForwarded([
+      {
+        id: "op-up1",
+        change: {
+          entity: "Photo",
+          row_id: "p1",
+          kind: "update",
+          data: { fileId: "local:up1", url: "local:up1" },
+          op_id: "op-up1",
+        },
+        status: "pending",
+        owner: "u1",
+        createdAt: Date.now(),
+        queuedAt: Date.now(),
+      } as PendingMutation,
+    ]);
+    const stored = async () => (await store.list()).find((r) => r.localId === "up1");
+    const end = Date.now() + 2000;
+    while ((await stored())?.tenant === undefined && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect((await stored())?.tenant).toBe("org-a");
+  });
+
+  test("an upload whose tenant claim fails after the save is removed from the store", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const store = new MemoryUploadStore();
+    const put = store.put.bind(store);
+    store.put = async (record) => {
+      await gate;
+      return put(record);
+    };
+    store.claimOwner = async () => {
+      throw new Error("disk full");
+    };
+    const { m } = manager(env, store);
+    await m.attachStore(store);
+    const queued = m.enqueue(photo(), { attach: target });
+    m.stampFirstTenant("org-a");
+    release();
+    await expect(queued).rejects.toThrow("disk full");
+    expect(await store.list()).toEqual([]);
+  });
 });

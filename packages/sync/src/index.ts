@@ -1332,7 +1332,13 @@ export class SyncEngine {
     this.outboxHeld += 1;
     try {
       const opId = add();
-      this.showQueued(this.mutations.get(opId)!);
+      const m = this.mutations.get(opId)!;
+      // A write made for another tenant (an upload's write whose save
+      // spanned a switch) is queued and not shown in this one.
+      const session = this.session.hasObserved() ? this.session.resolved() : null;
+      if (session === null || writeShownTo(m, { userId: session.userId, tenantId: session.tenantId })) {
+        this.showQueued(m);
+      }
       return opId;
     } finally {
       this.outboxHeld -= 1;
@@ -1998,6 +2004,8 @@ export class SyncEngine {
             ? { owner: this.session.resolved().userId, tenant: this.session.resolved().tenantId }
             : null;
         const owners: WriteOwner[] = [];
+        // Writes of a known owner that get the leader's tenant here.
+        const tenantStamped: string[] = [];
         for (const op of ops) {
           const adopted = op.ownerPending === true && known !== null ? known : null;
           if (adopted) owners.push([op.id, adopted.owner, adopted.tenant]);
@@ -2012,6 +2020,7 @@ export class SyncEngine {
             tenant = adopted.tenant;
           } else if (tenant === undefined && op.owner !== undefined && !op.ownerPending && known !== null) {
             tenant = known.tenant;
+            tenantStamped.push(op.id);
           }
           // The follower's `prevRow` goes to its `onConflict`.
           this.mutations.add(
@@ -2027,7 +2036,9 @@ export class SyncEngine {
         }
         // The tab that made them takes the owner before it gets their result.
         this.sendForwardedOwners(owners);
-        this.claimUploadsOf(owners.map(([id]) => id));
+        // Saved with the upload before the write can be pushed and leave
+        // the queue: the upload then has no write to take its tenant from.
+        this.claimUploadsOf([...owners.map(([id]) => id), ...tenantStamped]);
         // The token changed since the session was read: owned writes wait
         // for a refresh that says whose it is, as in `pushable`.
         if (
@@ -5014,7 +5025,7 @@ export class SyncEngine {
           this.uploads.stampFirstTenant(next.tenantId);
           // Writes made before this run knew its session were made in the
           // first one it reads.
-          if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
+          if (!this.isMultiTabLeader) this.claimUploadsOf(this.mutations.stampTenant(next.tenantId));
         }
         // The writes on screen were shown for the page's user, or for the
         // previous session. Show the ones this session sees, and take off
@@ -5046,7 +5057,7 @@ export class SyncEngine {
             this.claimUploadsOf(stamped);
             // Writes made before this run knew its tenant were made in the
             // session read now.
-            this.mutations.stampTenant(next.tenantId);
+            this.claimUploadsOf(this.mutations.stampTenant(next.tenantId));
           }
           this.identityPending = false;
           this.identityRetryAttempts = 0;
@@ -5227,8 +5238,9 @@ export class SyncEngine {
     return write.ownerPending ? undefined : write.tenant;
   }
 
-  /** The writes `opIds` just got their owner. Each pending upload a write
-   *  names with `local:<id>` gets the same owner, in the store. */
+  /** The writes `opIds` just got their owner or tenant. Each upload a
+   *  write names with `local:<id>` gets the same owner (if pending) and
+   *  tenant (if not known), in the store. */
   private claimUploadsOf(opIds: readonly string[]): void {
     for (const id of opIds) {
       const m = this.mutations.get(id);

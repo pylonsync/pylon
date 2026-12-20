@@ -558,7 +558,14 @@ export class UploadManager {
     // came during the save: the upload and its `local:` write were made in
     // that session's tenant.
     if (owner !== undefined && record.tenant === undefined && this.firstTenant !== undefined) {
-      const stored = await this.store.claimOwner(localId, record.owner, this.firstTenant);
+      let stored: QueuedUpload | null;
+      try {
+        stored = await this.store.claimOwner(localId, record.owner, this.firstTenant);
+      } catch (error) {
+        // The caller gets the error: the stored file must not upload later.
+        await this.store.delete(localId).catch(() => {});
+        throw error;
+      }
       if (!stored) throw new Error("queueUpload: the upload was removed while it was saved");
       if (stored.tenant !== undefined) record.tenant = stored.tenant;
     }
@@ -726,7 +733,7 @@ export class UploadManager {
       console.warn("[sync] upload owner save failed:", err);
       return;
     }
-    if (this.adopt(localId, stored)) {
+    if (this.adopt(localId, stored) || this.adoptTenant(localId, stored)) {
       this.changed();
       this.host.broadcast();
       void this.process();
