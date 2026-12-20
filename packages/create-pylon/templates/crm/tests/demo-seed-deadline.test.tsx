@@ -126,3 +126,59 @@ test("a view that mounts again after a failed call does not call or wait again",
   await wait(5);
   expect(calls).toBe(1);
 });
+
+test("a change of scope while a call is in flight calls again for the new scope", async () => {
+  const pending: Array<(answer: { seeded: boolean; holds: SeedHolds }) => void> = [];
+  const seed = () => new Promise<{ seeded: boolean; holds: SeedHolds }>((resolve) => pending.push(resolve));
+  const { result, rerender } = renderHook(
+    ({ scope, holds }: { scope: string; holds: SeedHolds }) =>
+      useDemoSeed({ scope, loading: false, holds, seed, deadlineMs: 10_000, confirmMs: 40 }),
+    { initialProps: { scope: "u1", holds: { companies: 1, contacts: 0, deals: 0 } } },
+  );
+  await wait(5);
+  expect(pending).toHaveLength(1);
+  rerender({ scope: "u2", holds: { companies: 1, contacts: 0, deals: 0 } });
+  await wait(5);
+  expect(pending).toHaveLength(2);
+  // u1's answer comes late and says nothing about u2's replica.
+  await act(async () => pending[0]!({ seeded: false, holds: { companies: 1, contacts: 0, deals: 0 } }));
+  expect(result.current.seeding).toBe(true);
+  await act(async () => pending[1]!({ seeded: false, holds: { companies: 1, contacts: 0, deals: 0 } }));
+  await wait(5);
+  expect(result.current.seeding).toBe(false);
+});
+
+test("a call that fails after its view unmounted does not change another scope's confirmation", async () => {
+  let fail: () => void = () => {};
+  const first = renderHook(() =>
+    useDemoSeed({
+      scope: "u1",
+      loading: false,
+      holds: { companies: 1, contacts: 0, deals: 0 },
+      seed: () => new Promise((_, reject) => (fail = () => reject(new Error("offline")))),
+    }),
+  );
+  await wait(5);
+  first.unmount();
+
+  let calls = 0;
+  const props = {
+    scope: "u2",
+    loading: false,
+    holds: { companies: 1, contacts: 0, deals: 0 },
+    seed: async () => {
+      calls += 1;
+      return { seeded: false, holds: { companies: 1, contacts: 0, deals: 0 } };
+    },
+  };
+  const second = renderHook(() => useDemoSeed(props));
+  await wait(5);
+  expect(second.result.current.seeding).toBe(false);
+  second.unmount();
+  await act(async () => fail());
+
+  const third = renderHook(() => useDemoSeed(props));
+  expect(third.result.current.seeding).toBe(false);
+  await wait(5);
+  expect(calls).toBe(1);
+});

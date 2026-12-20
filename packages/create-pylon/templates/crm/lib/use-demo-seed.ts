@@ -32,6 +32,13 @@ export const SEED_CONFIRM_MS = 3_000;
 
 type Phase = "unstarted" | "calling" | "arriving" | "done";
 
+interface SeedState {
+  scope: string;
+  phase: Phase;
+  target: SeedHolds | null;
+  startedEmpty: boolean;
+}
+
 /** The `scope` whose wait ended on this page, or null. */
 let confirmedScope: string | null = null;
 
@@ -66,69 +73,81 @@ export function useDemoSeed({
 }): { seeding: boolean } {
   // "calling": the request is in flight. "arriving": the server answered,
   // and the replica does not hold every row yet. "done": nothing to wait for.
-  const [phase, setPhase] = useState<Phase>("unstarted");
-  const [target, setTarget] = useState<SeedHolds | null>(null);
-  // The replica was empty when the call started: the seed's rows take
-  // longer to arrive than a check of a replica that holds rows.
-  const [startedEmpty, setStartedEmpty] = useState(false);
-  // The ref stops a second call when an effect runs twice before the state
-  // update lands.
-  const called = useRef(false);
+  // `startedEmpty`: the replica was empty when the call started; the seed's
+  // rows take longer to arrive than a check of a replica that holds rows.
+  // The state belongs to `scope`: another scope starts again.
+  const fresh = (): SeedState => ({ scope, phase: "unstarted", target: null, startedEmpty: false });
+  const [stored, setState] = useState<SeedState>(fresh);
+  const state = stored.scope === scope ? stored : fresh();
+  if (stored.scope !== scope) setState(state);
+  // Read in callbacks: the scope and phase of the latest render, and
+  // whether the hook is still mounted. A result for another scope, or one
+  // that comes after the wait ended, changes nothing.
+  const latest = useRef(state);
+  latest.current = state;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // The scope already called for: stops a second call when an effect runs
+  // twice before the state update lands.
+  const calledFor = useRef<string | null>(null);
   const seedRef = useRef(seed);
   seedRef.current = seed;
+
+  /** End the wait for `forScope` if it is still the current wait. */
+  const finish = (forScope: string, from: Phase[]) => {
+    const now = latest.current;
+    if (!mounted.current || now.scope !== forScope || !from.includes(now.phase)) return;
+    confirmedScope = forScope;
+    setState({ ...now, phase: "done" });
+  };
 
   const empty = isEmpty(holds);
   const confirmed = confirmedScope === scope && !empty;
 
   useEffect(() => {
-    if (loading || called.current) return;
-    called.current = true;
+    if (loading || calledFor.current === scope) return;
+    calledFor.current = scope;
     if (confirmedScope === scope && !empty) {
-      setPhase("done");
+      setState({ scope, phase: "done", target: null, startedEmpty: false });
       return;
     }
-    setStartedEmpty(empty);
-    setPhase("calling");
+    const forScope = scope;
+    setState({ scope, phase: "calling", target: null, startedEmpty: empty });
     seedRef.current().then(
-      // After the deadline, a late answer changes nothing.
       (answer) => {
-        setTarget(answer.holds);
-        setPhase((p) => (p === "calling" ? "arriving" : p));
+        const now = latest.current;
+        if (!mounted.current || now.scope !== forScope || now.phase !== "calling") return;
+        setState({ ...now, phase: "arriving", target: answer.holds });
       },
       // A failed seed leaves what the replica holds, which is usable: every
       // view has an empty state that offers to create the first record.
-      () =>
-        setPhase((p) => {
-          if (p !== "calling") return p;
-          confirmedScope = scope;
-          return "done";
-        }),
+      () => finish(forScope, ["calling"]),
     );
   }, [loading, empty, scope]);
 
-  const arrived = phase === "arriving" && target !== null && holdsAll(holds, target);
+  const arrived = state.phase === "arriving" && state.target !== null && holdsAll(holds, state.target);
   useEffect(() => {
-    if (!arrived) return;
-    confirmedScope = scope;
-    setPhase("done");
+    if (arrived) finish(scope, ["arriving"]);
   }, [arrived, scope]);
 
   // A call that does not answer, or rows that do not sync (the connection
   // dropped), must not keep the page loading.
-  const waiting = phase === "calling" || phase === "arriving";
-  const limit = startedEmpty ? deadlineMs : confirmMs;
+  const waiting = state.phase === "calling" || state.phase === "arriving";
+  const limit = state.startedEmpty ? deadlineMs : confirmMs;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setTimeout(() => {
-      confirmedScope = scope;
-      setPhase("done");
-    }, limit);
+    const timer = setTimeout(() => finish(scope, ["calling", "arriving"]), limit);
     return () => clearTimeout(timer);
   }, [waiting, limit, scope]);
 
   // The render where the replica first loads comes before the effect, so
-  // `phase` is still "unstarted" there. Counting it as seeding keeps that
+  // the phase is still "unstarted" there. Counting it as seeding keeps that
   // render from painting an empty or part-synced board.
-  const seeding = (waiting && !arrived) || (phase === "unstarted" && !loading && !confirmed);
+  const seeding = (waiting && !arrived) || (state.phase === "unstarted" && !loading && !confirmed);
   return { seeding };
 }
