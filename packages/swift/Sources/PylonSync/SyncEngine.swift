@@ -1945,7 +1945,11 @@ public actor SyncEngine {
     /// Pull until a pull that started after `sync-ready` (or after the wait
     /// for it ran out) has succeeded, then apply the held frames.
     private func runConnectionPull(generation: UInt64, waitForReady: Bool) async {
-        if waitForReady {
+        // This runs in a task that `openConnection` starts, so `sync-ready`
+        // can arrive before the wait below is set up. `onSyncReady` then
+        // finds no waiter and records `connectionReadyAt`: do not wait for
+        // a frame that already came.
+        if waitForReady, connectionReadyAt == nil {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 syncReadyWaiter = (generation, continuation)
                 Task { [weak self] in
