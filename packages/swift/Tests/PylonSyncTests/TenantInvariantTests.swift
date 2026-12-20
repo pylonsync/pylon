@@ -81,6 +81,21 @@ final class TenantInvariantTests: XCTestCase {
         }
     }
 
+    /// Persistence whose write queue save can stop at `save`.
+    final class SaveGatePersistence: SyncPersistence, @unchecked Sendable {
+        let save = Gate()
+        func loadAllRows() async throws -> [String: [Row]] { [:] }
+        func loadCursor() async throws -> SyncCursor? { nil }
+        func saveCursor(_ cursor: SyncCursor) async throws {}
+        func persist(_ change: ChangeEvent) async throws {}
+        func persistBatch(_ changes: [ChangeEvent], cursor: SyncCursor?) async throws {}
+        func clearRows() async throws {}
+        func saveIdentity(_ userId: String?) async throws {}
+        func loadIdentity() async throws -> (known: Bool, userId: String?) { (false, nil) }
+        func saveAll(_ mutations: [PendingMutation]) async throws { await save.wait() }
+        func loadAll() async throws -> [PendingMutation] { [] }
+    }
+
     /// How an insert ended: nil while it waits.
     final class Outcome: @unchecked Sendable {
         private let lock = NSLock()
@@ -705,6 +720,41 @@ final class TenantInvariantTests: XCTestCase {
         let queued = await engine.mutations.pending().contains { $0.change.data?["title"] == .string("second") }
         XCTAssertTrue(queued)
         XCTAssertFalse(world.appliedWrites.contains { $0.title == "second" })
+    }
+
+    /// A write still being saved when a push ends is not reported as
+    /// applied by that push: its own push gets the server's rejection.
+    func testAWriteStillBeingSavedWhenAPushEndsGetsItsOwnOutcome() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let persistence = SaveGatePersistence()
+        let engine = await makeEngine(server, world: world, persistence: persistence)
+        await engine.start()
+        await engine.enterBackground()
+        await server.primePush([503])
+        world.delayNextPush(200_000_000)
+        let first = Task { _ = try? await engine.insert("Note", ["title": .string("first")]) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        persistence.save.arm()
+        let outcome = Outcome()
+        let second = Task {
+            do {
+                _ = try await engine.insert("Note", ["title": .string("second")])
+                outcome.set(.success(()))
+            } catch {
+                outcome.set(.failure(error))
+            }
+        }
+        _ = await until { persistence.save.reached }
+        _ = await first.value
+        await server.deny("Note", code: "POLICY_DENIED", message: "denied")
+        persistence.save.release()
+        _ = await second.value
+        guard case .failure(let error)? = outcome.value else {
+            return XCTFail("the second insert was reported applied")
+        }
+        XCTAssertTrue(error is MutationRejectedError)
+        await engine.stop()
     }
 
     /// A push refused in the background marks the session read as owed, so

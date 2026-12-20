@@ -1268,17 +1268,16 @@ public actor SyncEngine {
         // queued. Send any mutation no push has attempted yet. Mutations
         // that failed transiently were attempted and wait for their
         // backoff retry instead. Parity with the TS `push()`.
-        let unsent = await mutations.pending().filter { !attemptedOps.contains($0.id) }
-        guard !unsent.isEmpty else { return }
         // A stopped or backgrounded engine pushes only when asked
         // (`syncNow`): a push that ends after `stop()` starts no other.
-        // The writes stay queued for the next sync; their callers return.
-        if stopped || (suspended && !syncNowInProgress) {
-            await settleQueued(unsent)
-            return
-        }
-        await push()
+        guard !followUpPushSkipped else { return }
+        let unsent = await mutations.pending().contains { !attemptedOps.contains($0.id) }
+        if unsent { await push() }
     }
+
+    /// Whether `push()` skips sending the writes that joined a push after
+    /// it took its batch.
+    private var followUpPushSkipped: Bool { stopped || (suspended && !syncNowInProgress) }
 
     /// Op ids of pending mutations that some push already sent.
     private var attemptedOps: Set<String> = []
@@ -1609,6 +1608,14 @@ public actor SyncEngine {
     /// kept for the wait.
     private func sendAndAwait(_ opId: String) async throws {
         await push()
+        // The write joined a push after it took its batch, and the push
+        // that would send it was skipped. It stays queued for the next
+        // sync and its caller returns. Only this caller releases the
+        // write: a write still being saved has not reached its own push.
+        if followUpPushSkipped, !attemptedOps.contains(opId),
+           await mutations.pending().contains(where: { $0.id == opId }) {
+            await mutations.settleQueued(opId)
+        }
         try await mutations.waitForOutcome(opId)
     }
 
