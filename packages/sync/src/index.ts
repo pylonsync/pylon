@@ -5024,8 +5024,9 @@ export class SyncEngine {
           this.uploads.stampSaving(next.userId, next.tenantId);
           this.uploads.stampFirstTenant(next.tenantId);
           // Writes made before this run knew its session were made in the
-          // first one it reads.
-          if (!this.isMultiTabLeader) this.claimUploadsOf(this.mutations.stampTenant(next.tenantId));
+          // first one it reads. The leader stamps the forwarded copies and
+          // claims the uploads they name (`onMutationsForwarded`).
+          if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
         }
         // The writes on screen were shown for the page's user, or for the
         // previous session. Show the ones this session sees, and take off
@@ -5245,9 +5246,13 @@ export class SyncEngine {
     for (const id of opIds) {
       const m = this.mutations.get(id);
       if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
-      for (const value of Object.values(m.change.data)) {
+      for (const [field, value] of Object.entries(m.change.data)) {
         const localId = uploadIdOfRef(value);
-        if (localId !== null) void this.uploads.claim(localId, m.owner, m.tenant);
+        if (localId === null) continue;
+        // Only the upload's own attachment write claims it: another write
+        // that copied the reference is not the upload's.
+        const attach = { entity: m.change.entity, id: m.change.row_id, field };
+        void this.uploads.claim(localId, m.owner, m.tenant, attach);
       }
     }
   }

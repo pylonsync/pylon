@@ -356,4 +356,45 @@ describe("uploads and the session check", () => {
     await expect(queued).rejects.toThrow("disk full");
     expect(await store.list()).toEqual([]);
   });
+
+  test("a write on another row that copies an upload's reference does not claim the upload", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [
+      { id: "p1", fileId: null, url: null },
+      { id: "p2", fileId: null, url: null },
+    ]);
+    env.signIn({ userId: "u1", tenantId: "org-b" });
+    const store = new MemoryUploadStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put({
+      localId: "up1",
+      blob: photo(),
+      filename: "roof.jpg",
+      contentType: "image/jpeg",
+      size: 64,
+      visibility: "private",
+      owner: "u1",
+      attach: target,
+      createdAt: Date.now(),
+      status: "pending",
+    });
+    const hooks = (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    }).multiTabHooks();
+    // The edit is on p2; the upload attaches to p1.
+    hooks.onMutationsForwarded([
+      {
+        id: "op-copy",
+        change: { entity: "Photo", row_id: "p2", kind: "update", data: { fileId: "local:up1" }, op_id: "op-copy" },
+        status: "pending",
+        owner: "u1",
+        createdAt: Date.now(),
+        queuedAt: Date.now(),
+      } as PendingMutation,
+    ]);
+    await new Promise((r) => setTimeout(r, 200));
+    const record = (await store.list()).find((r) => r.localId === "up1");
+    expect(record?.tenant).toBeUndefined();
+  });
 });

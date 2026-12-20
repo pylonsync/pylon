@@ -90,6 +90,20 @@ function withClaimedOwner(
   return claimed;
 }
 
+/** Whether the write on `attach` (entity, row and field) is the one that
+ *  attaches `record`. */
+function attachedBy(
+  record: QueuedUpload,
+  attach: { entity: string; id: string; field: string },
+): boolean {
+  const a = record.attach;
+  return (
+    a.entity === attach.entity &&
+    a.id === attach.id &&
+    (a.field === attach.field || a.urlField === attach.field)
+  );
+}
+
 /** The prefix of a field value that names a queued upload. */
 export const LOCAL_FILE_PREFIX = "local:";
 
@@ -723,11 +737,23 @@ export class UploadManager {
   }
 
   /** Claim the owner `owner` for the pending upload `localId` (the step
-   *  that stamped its `local:` write). Works from the store, so the upload
-   *  need not be loaded in this tab. */
-  async claim(localId: string, owner: string | null, tenant?: string | null): Promise<void> {
+   *  that stamped its `local:` write), and the tenant `tenant` if its
+   *  tenant is not known. Works from the store, so the upload need not be
+   *  loaded in this tab. With `attach`, only when that write is the
+   *  upload's attachment write. */
+  async claim(
+    localId: string,
+    owner: string | null,
+    tenant?: string | null,
+    attach?: { entity: string; id: string; field: string },
+  ): Promise<void> {
     let stored: QueuedUpload | null;
     try {
+      if (attach) {
+        const record =
+          this.records.get(localId) ?? (await this.store.list()).find((r) => r.localId === localId);
+        if (record && !attachedBy(record, attach)) return;
+      }
       stored = await this.store.claimOwner(localId, owner, tenant);
     } catch (err) {
       console.warn("[sync] upload owner save failed:", err);
