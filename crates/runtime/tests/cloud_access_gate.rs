@@ -1731,6 +1731,39 @@ fn sign_ins_started_at_once_in_two_tabs_both_complete() {
 }
 
 #[test]
+fn a_member_added_after_the_last_pull_gets_in_at_once() {
+    let stub = Stub::start(&["member_1"]);
+    let mut cfg = config(&stub);
+    // No scheduled pull during the test.
+    cfg.refresh_interval = Duration::from_secs(3600);
+    let port = start_gated_with(cfg, true, None);
+    // The user joins the org after the last pull, then signs in.
+    stub.set_members(&[("member_1", None), ("newcomer", None)]);
+    stub.state.lock().unwrap().signed_in = Some("newcomer".into());
+    // A pull within the floor is not repeated; this one is older.
+    std::thread::sleep(pylon_runtime::cloud_access::SIGN_IN_REFRESH_FLOOR);
+    let pulls = stub.pulls();
+    let (state, callback) = begin_sign_in(port, &stub, "/inbox");
+    let r = get(port, &callback, &[("Cookie", &state)]);
+    assert_eq!(r.status, 302, "{} {}", r.head, r.body);
+    assert_eq!(r.header("Location"), Some("/inbox"));
+    let access = r.set_cookie(ACCESS_COOKIE).expect("access cookie");
+    assert_eq!(stub.pulls(), pulls + 1, "one pull for the miss");
+    assert_app_answered(
+        &call_app(port, &format!("{ACCESS_COOKIE}={access}")),
+        "newcomer",
+    );
+
+    // A Cloud user who is still not a member gets 403 after the pull.
+    stub.state.lock().unwrap().signed_in = Some("stranger".into());
+    std::thread::sleep(pylon_runtime::cloud_access::SIGN_IN_REFRESH_FLOOR);
+    let (state, callback) = begin_sign_in(port, &stub, "/");
+    let r = get(port, &callback, &[("Cookie", &state)]);
+    assert_eq!(r.status, 403, "{}", r.head);
+    assert!(r.set_cookie(ACCESS_COOKIE).is_none());
+}
+
+#[test]
 fn callback_never_redirects_off_the_host() {
     let (stub, _cfg, port) = gated_server_with_members();
     let host = format!("127.0.0.1:{port}");

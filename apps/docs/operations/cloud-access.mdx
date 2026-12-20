@@ -23,7 +23,7 @@ App sign-in stays separate. Members still sign in to your app with the app's own
 
 ## Removing a member
 
-The app server pulls the member list from Cloud every 30 seconds. When you remove a member from the organization, the next pull removes their access:
+The app server pulls the member list from Cloud every 30 seconds. When a person signs in and is not in the last list, the app server pulls the list again before it refuses them, so a new member gets in at once. When you remove a member from the organization, the next pull removes their access:
 
 - New requests from that member get `401 CLOUD_ACCESS_REQUIRED`.
 - Their open WebSocket and event-stream connections close.

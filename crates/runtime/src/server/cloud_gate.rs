@@ -5,7 +5,7 @@
 use crate::cloud_access::{
     cookie_pairs, cookie_values, is_navigation, new_nonce, read_state_cookie, request_host,
     safe_next, state_cookie_name, state_cookie_value, state_cookies_to_clear, unix_now,
-    CloudAccess, Gate, OpenRoutes, RedeemError, ACCESS_COOKIE, STATE_TTL_SECS,
+    CloudAccess, Denial, Gate, OpenRoutes, RedeemError, ACCESS_COOKIE, STATE_TTL_SECS,
 };
 use crate::http_transport::{Header, Request, Response};
 
@@ -222,9 +222,15 @@ fn callback(access: &CloudAccess, request: Request, now: i64) -> u16 {
     let identity = access
         .verify_cookie(&cookie, now)
         .expect("a freshly minted cookie verifies");
-    match access.check(&identity, now) {
+    let mut checked = access.check(&identity, now);
+    if matches!(checked, Err(Denial::NotMember | Denial::Revoked)) {
+        // The user may have joined the org after the last pull.
+        access.refresh_for_sign_in();
+        checked = access.check(&identity, now);
+    }
+    match checked {
         Ok(()) => {}
-        Err(crate::cloud_access::Denial::Unavailable) => {
+        Err(Denial::Unavailable) => {
             let resp = page(
                 503,
                 "Access check not available",

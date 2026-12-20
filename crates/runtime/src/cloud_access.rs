@@ -74,6 +74,9 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_STALENESS: Duration = Duration::from_secs(10 * 60);
 /// The lifetime of an access cookie.
 pub const COOKIE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// The callback pulls the member list for a user it does not find only
+/// when the last successful pull is at least this old.
+pub const SIGN_IN_REFRESH_FLOOR: Duration = Duration::from_secs(1);
 /// The lifetime of the sign-in state cookie.
 pub const STATE_TTL_SECS: u64 = 10 * 60;
 /// The longest sync-relay token the server mints while the gate is on. A
@@ -276,6 +279,9 @@ pub struct CloudAccess {
     feed: RwLock<Feed>,
     leases: Mutex<LeaseRegistry>,
     stale_logged: AtomicBool,
+    /// Held by [`Self::refresh_for_sign_in`], so sign-ins at the same time
+    /// share one pull.
+    sign_in_refresh: Mutex<()>,
 }
 
 impl CloudAccess {
@@ -316,6 +322,7 @@ impl CloudAccess {
                 prune_at: 64,
             }),
             stale_logged: AtomicBool::new(false),
+            sign_in_refresh: Mutex::new(()),
         }
     }
 
@@ -366,6 +373,26 @@ impl CloudAccess {
             .into_string()
             .map_err(|e| format!("listProjectAccessMembers answer not read: {e}"))?;
         parse_member_list(&body)
+    }
+
+    /// Pull the member list now, unless a pull succeeded less than
+    /// [`SIGN_IN_REFRESH_FLOOR`] ago. The callback calls this when a user who
+    /// has just signed in to Cloud is not in the list: they may have joined
+    /// the org after the last pull.
+    pub fn refresh_for_sign_in(&self) {
+        let _one_at_a_time = self
+            .sign_in_refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let fresh = self
+            .feed
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .loaded_at
+            .is_some_and(|t| t.elapsed() < SIGN_IN_REFRESH_FLOOR);
+        if !fresh {
+            self.tick();
+        }
     }
 
     /// Replace the member list and record the time.
