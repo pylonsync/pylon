@@ -65,8 +65,10 @@ if (errors.length > 0 || stale.length > 0) {
   if (stale.length > 0) {
     console.error(`check-generated-clients: ${stale.length} file(s) differ from the codegen output:`);
     for (const f of stale) console.error(`  ${f}`);
+    // The same binary as the check, so the files match what it compares.
+    const quoted = `'${pylon.replaceAll("'", "'\\''")}'`;
     console.error(
-      "Regenerate each one in its directory: pylon codegen client pylon.manifest.json --out pylon.client.ts",
+      `Regenerate each one in its directory: ${quoted} codegen client pylon.manifest.json --out pylon.client.ts`,
     );
   }
   process.exit(1);
