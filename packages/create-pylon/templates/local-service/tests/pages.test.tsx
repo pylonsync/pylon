@@ -217,7 +217,7 @@ test("loads the counts and the open tab again on the clock, with no live change"
   }
 });
 
-test("an older read of the booking in the sheet does not replace a newer one", async () => {
+test("list changes during a read of the booking in the sheet do not drop its answer", async () => {
   let rows = [pending];
   const reads: Array<(value: unknown) => void> = [];
   answer = ({ name }) => {
@@ -229,21 +229,57 @@ test("an older read of the booking in the sheet does not replace a newer one", a
   const view = render(<DashboardView email="owner@example.com" />);
   fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
   await screen.findByRole("dialog");
-
-  // The booking leaves the list, and two live updates read it twice.
+  const lists = () => calls.filter((c) => c.name === "bookingsForOwner").length;
+  // The booking leaves the list, and the sheet reads it by id.
   rows = [];
   slots = [{ id: "s1", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
   view.rerender(<DashboardView email="owner@example.com" />);
   await waitFor(() => expect(reads).toHaveLength(1));
-  slots = [];
+  // Three more list changes arrive while the read runs. They do not start more reads.
+  const listsBefore = lists();
+  slots = [{ id: "s2", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
   view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 0));
+  slots = [{ id: "s3", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 1));
+  slots = [{ id: "s4", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 2));
+  expect(reads).toHaveLength(1);
+  // The read answers with the cancelled booking. The sheet shows it.
+  await act(async () => reads[0]({ authorized: true, booking: { ...pending, status: "cancelled" } }));
+  const actionGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null;
+  await waitFor(() => expect(actionGone()).toBe(true));
+  // The changes during the read start one more read, and no other.
   await waitFor(() => expect(reads).toHaveLength(2));
-  // The newer read answers first with the cancelled booking, then the older one with the old status.
   await act(async () => reads[1]({ authorized: true, booking: { ...pending, status: "cancelled" } }));
-  await waitFor(() => expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null).toBe(true));
-  await act(async () => reads[0]({ authorized: true, booking: pending }));
   await new Promise((r) => setTimeout(r, 20));
-  expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null).toBe(true);
+  expect(reads).toHaveLength(2);
+  expect(actionGone()).toBe(true);
+});
+test("the sheet and the cancel dialog share one read of the booking, and a failed read closes both", async () => {
+  let rows = [pending];
+  answer = async ({ name }) => {
+    if (name === "bookingSummaryForOwner") return summary(0);
+    if (name === "bookingsForOwner") return { authorized: true, tab: "upcoming", rows, next: null };
+    if (name === "bookingForOwner") throw new Error("The network is down.");
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  const sheet = await screen.findByRole("dialog");
+  fireEvent.click(within(sheet).getByRole("button", { name: "Cancel booking" }));
+  await screen.findByRole("alertdialog");
+  // The booking leaves the list while the sheet and the cancel dialog show it.
+  rows = [];
+  slots = [{ id: "s5", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(document.querySelector('[role="alertdialog"]') === null).toBe(true));
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.filter((c) => c.name === "bookingForOwner")).toHaveLength(1);
+  expect(toasts).toEqual(["The booking did not load"]);
 });
 
 test("a refused or failed read of the booking in the sheet closes the sheet", async () => {

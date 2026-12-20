@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster, toast } from "@/components/ui/toast";
 import { reportFailure } from "@/lib/report-failure";
+import { useDetailRead } from "@/lib/use-detail-read";
 import { LiveDot } from "@/components/marketing";
 import { DashboardHeader } from "@/components/dashboard/dashboard-header";
 import { StatCards } from "@/components/dashboard/stat-cards";
@@ -125,42 +126,35 @@ export function DashboardView({ email }: { email: string }) {
   }, [clock]);
 
   const live = (row: BookingRow | null) => (row ? (list.rows?.find((b) => b.id === row.id) ?? row) : null);
-  // When the booking in the sheet or the cancel dialog is not in the loaded
-  // rows, read it by id, so a change from another tab shows there too. A
-  // booking that no longer exists closes them. Only the newest read counts.
-  // A refused read closes them and loads the dashboard again, which shows
-  // the refusal. A failed read closes them and shows the error, so no action
-  // runs on a booking that was not read.
-  const openedId = opened?.id;
-  const cancellingId = cancelling?.id;
-  const detailGeneration = useRef(0);
-  useEffect(() => {
-    if (!list.rows) return;
-    const mine = ++detailGeneration.current;
-    for (const [id, set] of [
-      [openedId, setOpened],
-      [cancellingId, setCancelling],
-    ] as const) {
-      if (!id || list.rows.some((b) => b.id === id)) continue;
-      const close = () => set((cur) => (cur?.id === id ? null : cur));
-      void callFn<BookingResult>("bookingForOwner", { bookingId: id })
-        .then((answer) => {
-          if (mine !== detailGeneration.current) return;
-          if (!answer.authorized) {
-            close();
-            void reload();
-            return;
-          }
-          set((cur) => (cur?.id === id ? answer.booking : cur));
-        })
-        .catch((err) => {
-          if (mine !== detailGeneration.current) return;
-          close();
-          toast("The booking did not load", { description: err instanceof Error ? err.message : undefined });
-        });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [list.rows, openedId, cancellingId]);
+  // When the booking in the sheet or the cancel dialog is not in the
+  // loaded rows, read it by id (lib/use-detail-read.ts), so a change from
+  // another tab shows there too. The sheet and the dialog share one read, and
+  // its answer applies to both. A booking that no longer exists closes them.
+  // A refused read closes them and loads the dashboard again, which shows the
+  // refusal. A failed read closes them and shows the error, so no action runs
+  // on a booking that was not read.
+  const both = (id: string, next: BookingRow | null) => {
+    const apply = (cur: BookingRow | null) => (cur?.id === id ? next : cur);
+    setOpened(apply);
+    setCancelling(apply);
+  };
+  useDetailRead<BookingRow>({
+    ids: [opened?.id, cancelling?.id],
+    rows: list.rows,
+    read: async (id) => {
+      const answer = await callFn<BookingResult>("bookingForOwner", { bookingId: id });
+      return answer.authorized ? { authorized: true, row: answer.booking } : { authorized: false };
+    },
+    onRow: both,
+    onRefused: (id) => {
+      both(id, null);
+      void reload();
+    },
+    onFailed: (id, err) => {
+      both(id, null);
+      toast("The booking did not load", { description: err instanceof Error ? err.message : undefined });
+    },
+  });
   const open = live(opened);
   const cancelTarget = live(cancelling);
   // A booking that can no longer change leaves the cancel dialog, so it is

@@ -177,20 +177,23 @@ describe("pageByKey", () => {
     expect(second.next).toBeNull();
   });
 
-  test("a datetime cursor that is not a date returns no rows", async () => {
+  test("a datetime cursor that is not a date returns no rows, with or without a range on the key", async () => {
     const { db } = fakeDb(100);
     const base = Date.UTC(2026, 0, 1);
-    for (let i = 0; i < 3; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
-    const page = await pageByKey<{ id: string; at: string }>(db, {
-      entity: "Row",
-      filter: { at: { $gte: iso(base) } },
-      key: "at",
-      keyType: "datetime",
-      dir: "asc",
-      size: 5,
-      after: { at: "not a date", id: "" },
-    });
-    expect(page).toEqual({ rows: [], next: null });
+    for (let i = 0; i < 3; i++) await db.insert("Row", { at: iso(base + i * HOUR), status: "cancelled" });
+    for (const filter of [{ at: { $gte: iso(base) } }, { status: "cancelled" }]) {
+      const page = await pageByKey<{ id: string; at: string }>(db, {
+        entity: "Row",
+        filter,
+        key: "at",
+        keyType: "datetime",
+        // Descending, so a cursor read as a string comes after every row.
+        dir: "desc",
+        size: 5,
+        after: { at: "not a date", id: "" },
+      });
+      expect(page).toEqual({ rows: [], next: null });
+    }
   });
 
   test("the fake db refuses a $order object with two fields, like the server", async () => {
