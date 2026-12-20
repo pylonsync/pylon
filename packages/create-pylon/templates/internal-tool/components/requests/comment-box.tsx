@@ -17,9 +17,11 @@ export function CommentBox({ onComment }: { onComment: (text: string) => Promise
     if (!text.trim() || busy) return;
     setBusy(true);
     setError(null);
+    const sent = text;
     try {
-      await onComment(text.trim());
-      setText("");
+      await onComment(sent.trim());
+      // Text typed while the comment was on its way stays in the box.
+      setText((current) => (current === sent ? "" : current));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The comment was not added. Try again.");
     } finally {

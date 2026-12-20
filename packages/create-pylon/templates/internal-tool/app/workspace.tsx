@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { callFn, db, useRouter } from "@pylonsync/react";
+import { callFn, db, getSync, useRouter } from "@pylonsync/react";
 import { useAuth } from "@pylonsync/client";
 import { Inbox } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
@@ -27,6 +27,7 @@ interface UserRow {
   id: string;
   email: string;
   displayName?: string | null;
+  emailVerified?: string | null;
 }
 interface SettingsRow {
   id: string;
@@ -42,6 +43,11 @@ export interface Teammate {
   name: string;
   role: Role;
   joinedAt: string | null;
+  /**
+   * True when the account has a verified email. Only such an account can be
+   * an admin (functions/setRole.ts). A demo teammate has none.
+   */
+  verified: boolean;
 }
 
 /** An invite that nobody has used yet: a Member row with no account. */
@@ -69,6 +75,9 @@ export interface WorkspaceData {
   loading: boolean;
 }
 
+/** The entities the policies show to team members only (app.ts). */
+const TEAM_ENTITIES = ["User", "Member", "Settings", "Request", "Activity", "Invite"] as const;
+
 type Access =
   | { state: "checking" }
   | { state: "member"; role: Role }
@@ -85,6 +94,11 @@ type Access =
  * First it calls `joinTeam`, which puts an invited or listed account on the
  * team. An account that is not on the team sees the "not on this team"
  * screen. The policies show it no rows in any case.
+ *
+ * When `joinTeam` adds the account, the replica fetches the team's rows
+ * before the workspace shows. The first sync ran before the join, when the
+ * policies showed the account none of them, and a later pull sends only
+ * rows that change after it.
  */
 export function Workspace({
   pathname,
@@ -101,8 +115,9 @@ export function Workspace({
     if (!userId) return;
     let live = true;
     setAccess({ state: "checking" });
-    callFn<{ member: boolean; role: string | null; email: string }>("joinTeam", {})
-      .then((result) => {
+    callFn<{ member: boolean; role: string | null; email: string; joined: boolean }>("joinTeam", {})
+      .then(async (result) => {
+        if (result.joined) await getSync().reconcile([...TEAM_ENTITIES]);
         if (!live) return;
         setAccess(
           result.member && isRole(result.role)
@@ -234,6 +249,7 @@ function TeamWorkspace({
       name: nameOf(m.userId) || m.email,
       role: isRole(m.role) ? m.role : "member",
       joinedAt: m.joinedAt ?? m.invitedAt ?? null,
+      verified: !!userById.get(m.userId)?.emailVerified,
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const invites: OpenInvite[] = members

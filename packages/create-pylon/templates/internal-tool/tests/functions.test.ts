@@ -89,7 +89,7 @@ describe("createRequest", () => {
 describe("decideRequest", () => {
   test("an admin approves a pending request; the decision and the activity are stored", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "admin1" });
-    await run(decideRequest, ctx, { requestId: "r1", decision: "approved" });
+    await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: null });
     expect(t.Request.find((r) => r.id === "r1")).toMatchObject({
       status: "approved",
       decidedById: "admin1",
@@ -100,7 +100,7 @@ describe("decideRequest", () => {
 
   test("takes the request lock before it reads the request", async () => {
     const { ctx, calls } = fakeCtx(tables(), { userId: "admin1" });
-    await run(decideRequest, ctx, { requestId: "r1", decision: "approved" });
+    await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: null });
     const lock = calls.indexOf("lock:request:r1");
     expect(lock).toBeGreaterThan(-1);
     expect(calls.indexOf("get:Request")).toBeGreaterThan(lock);
@@ -110,7 +110,7 @@ describe("decideRequest", () => {
   test("refuses a request that is not pending, and changes nothing", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "admin1" });
     await expect(
-      run(decideRequest, ctx, { requestId: "r2", decision: "rejected", note: "No" }),
+      run(decideRequest, ctx, { requestId: "r2", decision: "rejected", note: "No", seenUpdatedAt: null }),
     ).rejects.toMatchObject({ code: "NOT_PENDING" });
     expect(t.Request.find((r) => r.id === "r2")?.status).toBe("approved");
     expect(t.Activity).toEqual([]);
@@ -118,17 +118,32 @@ describe("decideRequest", () => {
 
   test("the second of two decisions on one request is refused", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "admin1" });
-    await run(decideRequest, ctx, { requestId: "r1", decision: "approved" });
+    await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: null });
     await expect(
-      run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "Too much" }),
+      run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "Too much", seenUpdatedAt: null }),
     ).rejects.toMatchObject({ code: "NOT_PENDING" });
+    expect(t.Request.find((r) => r.id === "r1")?.status).toBe("approved");
+  });
+
+  test("a decision on a request that changed after the admin read it is refused", async () => {
+    const { ctx, tables: t } = fakeCtx(tables(), { userId: "mem1" });
+    await run(editRequest, ctx, { requestId: "r1", amountCents: 329000 });
+    const edited = t.Request.find((r) => r.id === "r1")?.updatedAt;
+    expect(typeof edited).toBe("string");
+    ctx.auth.userId = "admin1";
+    await expect(
+      run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: null }),
+    ).rejects.toMatchObject({ code: "CHANGED" });
+    expect(t.Request.find((r) => r.id === "r1")?.status).toBe("pending");
+    // After reading the request again, the admin decides on what it says now.
+    await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: edited });
     expect(t.Request.find((r) => r.id === "r1")?.status).toBe("approved");
   });
 
   test("a member cannot decide, not even their own request", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "mem1" });
     await expect(
-      run(decideRequest, ctx, { requestId: "r1", decision: "approved" }),
+      run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: null }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(t.Request.find((r) => r.id === "r1")?.status).toBe("pending");
   });
@@ -136,9 +151,9 @@ describe("decideRequest", () => {
   test("a rejection needs a note", async () => {
     const { ctx, tables: t } = fakeCtx(tables(), { userId: "admin1" });
     await expect(
-      run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "  " }),
+      run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "  ", seenUpdatedAt: null }),
     ).rejects.toMatchObject({ code: "INVALID_ARGS" });
-    await run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "Use the spare one." });
+    await run(decideRequest, ctx, { requestId: "r1", decision: "rejected", note: "Use the spare one.", seenUpdatedAt: null });
     expect(t.Request.find((r) => r.id === "r1")).toMatchObject({
       status: "rejected",
       decisionNote: "Use the spare one.",
@@ -148,7 +163,7 @@ describe("decideRequest", () => {
   test("an unknown decision is refused", async () => {
     const { ctx } = fakeCtx(tables(), { userId: "admin1" });
     await expect(
-      run(decideRequest, ctx, { requestId: "r1", decision: "pending" }),
+      run(decideRequest, ctx, { requestId: "r1", decision: "pending", seenUpdatedAt: null }),
     ).rejects.toMatchObject({ code: "INVALID_ARGS" });
   });
 });
@@ -243,7 +258,7 @@ describe("seedWorkspace", () => {
     expect(await run(seedWorkspace, asMember.ctx)).toEqual({ seeded: false });
     expect(asMember.tables.Request).toEqual([]);
 
-    const { ctx, tables: t } = fakeCtx(structuredClone(empty), { userId: "admin1" });
+    const { ctx, tables: t, calls } = fakeCtx(structuredClone(empty), { userId: "admin1" });
     expect(await run(seedWorkspace, ctx)).toEqual({ seeded: true });
     const count = t.Request.length;
     expect(count).toBeGreaterThanOrEqual(20);
@@ -253,6 +268,10 @@ describe("seedWorkspace", () => {
     const demo = t.Member.filter((m) => String(m.email).endsWith("@demo.invalid"));
     expect(demo.length).toBe(4);
     expect(demo.every((m) => m.role === "member" && m.userId)).toBe(true);
+    // The Settings row is written under the lock updateSettings takes.
+    const settingsLock = calls.indexOf("lock:settings");
+    expect(settingsLock).toBeGreaterThan(-1);
+    expect(calls.indexOf("query:Settings")).toBeGreaterThan(settingsLock);
     // Every decided request has its decision in the activity.
     const decided = t.Request.filter((r) => r.status !== "pending");
     for (const r of decided) {

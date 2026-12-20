@@ -57,6 +57,12 @@ export async function requireAdmin(ctx: Ctx, action: string): Promise<Caller> {
  */
 export const ROLES_LOCK = "team:roles";
 
+/**
+ * The lock every write of the Settings row takes. With it, two first writes
+ * (a rename and the seed, say) cannot both find no row and insert two.
+ */
+export const SETTINGS_LOCK = "settings";
+
 /** The number of admins on the team. Run it under ROLES_LOCK. */
 export async function adminCount(ctx: Ctx): Promise<number> {
   return ctx.db.unsafe.count("Member", { role: "admin" });

@@ -8,13 +8,22 @@ import { LIMITS } from "../lib/requests";
  *
  * The request lock makes two decisions on one request run one after the
  * other; the second finds the request decided and is refused.
+ *
+ * `seenUpdatedAt` is the `updatedAt` of the request the admin read. An edit
+ * changes it, so a decision on a request that changed since then is refused
+ * with CHANGED, and the admin reads the request again.
  */
 export default mutation<
-  { requestId: string; decision: "approved" | "rejected"; note?: string },
+  { requestId: string; decision: "approved" | "rejected"; note?: string; seenUpdatedAt: string | null },
   { ok: true; status: "approved" | "rejected" }
 >({
   auth: "user",
-  args: { requestId: v.id("Request"), decision: v.string(), note: v.optional(v.string()) },
+  args: {
+    requestId: v.id("Request"),
+    decision: v.string(),
+    note: v.optional(v.string()),
+    seenUpdatedAt: v.union(v.string(), v.null()),
+  },
   async handler(ctx, args) {
     if (args.decision !== "approved" && args.decision !== "rejected") {
       throw ctx.error("INVALID_ARGS", `Unknown decision "${args.decision}".`);
@@ -33,6 +42,9 @@ export default mutation<
     if (!request) throw ctx.error("NOT_FOUND", "This request no longer exists.");
     if (request.status !== "pending") {
       throw ctx.error("NOT_PENDING", `This request is already ${request.status}.`);
+    }
+    if ((request.updatedAt ?? null) !== args.seenUpdatedAt) {
+      throw ctx.error("CHANGED", "The requester changed this request. Read it again, then decide.");
     }
 
     const now = new Date().toISOString();

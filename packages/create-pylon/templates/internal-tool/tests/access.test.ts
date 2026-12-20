@@ -58,8 +58,10 @@ describe("joinTeam", () => {
       }),
       { userId: "new1" },
     );
-    expect(await run(joinTeam, ctx)).toMatchObject({ member: true, role: "member" });
+    expect(await run(joinTeam, ctx)).toMatchObject({ member: true, role: "member", joined: true });
     expect(tables.Member.find((m) => m.id === "m-pat")?.userId).toBe("new1");
+    // A later sign-in finds the account on the team and adds nothing.
+    expect(await run(joinTeam, ctx)).toMatchObject({ member: true, role: "member", joined: false });
   });
 
   test("an account whose email is not proven cannot take an invite", async () => {
@@ -197,6 +199,24 @@ describe("roles", () => {
     ctx.auth.userId = "mem1";
     await expect(run(setRole, ctx, { userId: "admin1", role: "member" })).rejects.toMatchObject({
       code: "FORBIDDEN",
+    });
+  });
+
+  test("a demo teammate (no verified email) cannot become an admin", async () => {
+    const { ctx, tables } = fakeCtx(
+      team({
+        User: [{ id: "demo1", email: "ana@demo.invalid", displayName: "Ana Demo" }],
+        Member: [{ id: "m-demo1", email: "ana@demo.invalid", userId: "demo1", role: "member" }],
+      }),
+      { userId: "admin1" },
+    );
+    await expect(run(setRole, ctx, { userId: "demo1", role: "admin" })).rejects.toMatchObject({
+      code: "UNVERIFIED",
+    });
+    expect(tables.Member.find((m) => m.id === "m-demo1")?.role).toBe("member");
+    // So the owner stays the only admin and cannot step down.
+    await expect(run(setRole, ctx, { userId: "admin1", role: "member" })).rejects.toMatchObject({
+      code: "LAST_ADMIN",
     });
   });
 

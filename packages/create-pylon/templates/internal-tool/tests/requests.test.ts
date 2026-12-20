@@ -112,6 +112,13 @@ describe("amounts", () => {
     expect(parseAmount("1250")).toBe(125000);
     expect(parseAmount("$1,250.5")).toBe(125050);
     expect(parseAmount(" 0.99 ")).toBe(99);
+    expect(parseAmount("12,345,678.90")).toBe(1234567890);
+  });
+
+  test("refuse a comma that does not separate groups of three digits", () => {
+    for (const bad of ["12,50", "1,,2", "1,2345", ",125", "125,", "1,250,5"]) {
+      expect(parseAmount(bad), bad).toBeNull();
+    }
   });
 
   test("refuse text that is not an amount instead of reading a different number", () => {

@@ -1,5 +1,5 @@
 import { mutation } from "@pylonsync/functions";
-import { requireMember } from "../lib/access";
+import { SETTINGS_LOCK, requireMember } from "../lib/access";
 import { ensureDemoUser } from "../lib/demo-team";
 import { BRAND } from "../lib/brand";
 import { SEED_TEAM, shapeSeed } from "../lib/seed";
@@ -52,6 +52,7 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
       }
     }
 
+    await ctx.db.advisoryLock(SETTINGS_LOCK);
     if ((await ctx.db.unsafe.query("Settings", { $limit: 1 })).length === 0) {
       await ctx.db.unsafe.insert("Settings", {
         workspaceName: BRAND.name,

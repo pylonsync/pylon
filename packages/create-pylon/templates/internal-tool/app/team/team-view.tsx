@@ -50,8 +50,10 @@ function Team({ data }: { data: WorkspaceData }) {
     role: m.role,
     joinedAt: m.joinedAt,
     isYou: m.userId === data.me.userId,
-    // The server refuses to demote the last admin. The menu mirrors it.
-    canChangeRole: data.isAdmin && !(m.role === "admin" && admins <= 1),
+    // The server refuses to demote the last admin, and to make an account
+    // without a verified email an admin. The menu mirrors both.
+    canChangeRole:
+      data.isAdmin && !(m.role === "admin" && admins <= 1) && (m.role === "admin" || m.verified),
     canRemove:
       data.isAdmin &&
       m.userId !== data.me.userId &&

@@ -11,11 +11,16 @@ import { isEmail, normalizeEmail, roleWithoutInvite, type Role } from "../lib/te
  * TEAM_DOMAINS (as a member). Anyone else stays outside: the policies show
  * them no rows, and the app shows "You are not on this team".
  */
-/** The caller's own email comes back so the "not on this team" screen can name it. */
+/**
+ * The caller's own email comes back so the "not on this team" screen can name
+ * it. `joined` is true when this call put the caller on the team: rows they
+ * could not read before are now theirs to read, and the app fetches them.
+ */
 interface JoinResult {
   member: boolean;
   role: Role | null;
   email: string;
+  joined: boolean;
 }
 
 export default mutation<Record<string, never>, JoinResult>({
@@ -26,10 +31,10 @@ export default mutation<Record<string, never>, JoinResult>({
     // User row from them. The server-trust reads below are the check.
     const user = await ctx.db.unsafe.get("User", ctx.auth.userId);
     const email = normalizeEmail(String(user?.email ?? ""));
-    const outside: JoinResult = { member: false, role: null, email };
+    const outside: JoinResult = { member: false, role: null, email, joined: false };
 
     const already = await memberRow(ctx, ctx.auth.userId);
-    if (already) return { member: true, role: already.role as Role, email };
+    if (already) return { member: true, role: already.role as Role, email, joined: false };
 
     // Only a proven email may take an invite. An account made before
     // sign-up was limited may hold an email it never proved.
@@ -39,7 +44,7 @@ export default mutation<Record<string, never>, JoinResult>({
     // its withdrawal cannot cross a join.
     await ctx.db.advisoryLock(`invite:${email}`);
     const again = await memberRow(ctx, ctx.auth.userId);
-    if (again) return { member: true, role: again.role as Role, email };
+    if (again) return { member: true, role: again.role as Role, email, joined: false };
 
     const now = new Date().toISOString();
     const [row] = await ctx.db.unsafe.query("Member", { email, $limit: 1 });
@@ -50,12 +55,12 @@ export default mutation<Record<string, never>, JoinResult>({
         return outside;
       }
       await ctx.db.unsafe.update("Member", row.id as string, { userId: ctx.auth.userId, joinedAt: now });
-      return { member: true, role: row.role as Role, email };
+      return { member: true, role: row.role as Role, email, joined: true };
     }
 
     const role = roleWithoutInvite(email);
     if (!role) return outside;
     await ctx.db.unsafe.insert("Member", { email, userId: ctx.auth.userId, role, invitedAt: now, joinedAt: now });
-    return { member: true, role, email };
+    return { member: true, role, email, joined: true };
   },
 });

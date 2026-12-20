@@ -26,6 +26,7 @@ import {
   tabCounts,
   withRequestParam,
   type RequestDraft,
+  type RequestRow,
   type SortId,
 } from "@/lib/requests";
 import { Workspace, type WorkspaceData } from "./workspace";
@@ -40,7 +41,8 @@ export function RequestsView() {
   );
 }
 
-function Requests({ data }: { data: WorkspaceData }) {
+// Exported for tests/requests-view.test.tsx, which renders it with plain data.
+export function Requests({ data }: { data: WorkspaceData }) {
   const router = useRouter();
   const params = useSearchParams();
   const [tab, setTab] = useState("pending");
@@ -49,10 +51,12 @@ function Requests({ data }: { data: WorkspaceData }) {
   const [sort, setSort] = useState<SortId>("newest");
   const [page, setPage] = useState(1);
   const [creating, setCreating] = useState(false);
-  // The ids of the request in the edit and reject dialogs. They stay set
-  // while the list re-renders, so a sync does not close a dialog.
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  // The request in the edit and reject dialogs, with what it said when the
+  // dialog opened. They stay set while the list re-renders, so a sync does
+  // not close a dialog. The edit sends only the fields that differ from
+  // `opened`; the rejection names the revision (`seen`) that was read.
+  const [editingOpen, setEditingOpen] = useState<{ id: string; opened: RequestDraft } | null>(null);
+  const [rejectingOpen, setRejectingOpen] = useState<{ id: string; seen: string | null } | null>(null);
   // True when this page added `?request=` to the history, so closing the
   // sheet goes back one entry and Back does not open it again.
   const pushedSheet = useRef(false);
@@ -106,8 +110,8 @@ function Requests({ data }: { data: WorkspaceData }) {
     [data.activities, open],
   );
 
-  const editing = data.requests.find((r) => r.id === editingId) ?? null;
-  const rejecting = data.requests.find((r) => r.id === rejectingId) ?? null;
+  const editing = data.requests.find((r) => r.id === editingOpen?.id) ?? null;
+  const rejecting = data.requests.find((r) => r.id === rejectingOpen?.id) ?? null;
   // The edit and reject dialogs close when the request leaves the state
   // they need: an admin decided it, or the caller lost the right.
   const canEdit = (r: typeof open) => !!r && r.status === "pending" && r.requesterId === data.me.userId;
@@ -122,28 +126,29 @@ function Requests({ data }: { data: WorkspaceData }) {
   }
 
   async function saveEdit(draft: RequestDraft) {
-    if (!editing) return;
-    const changes = changedFields(draftOf(editing), draft);
+    if (!editing || !editingOpen) return;
+    const changes = changedFields(editingOpen.opened, draft);
     if (Object.keys(changes).length > 0) {
       await callFn("editRequest", { requestId: editing.id, ...changes });
       toast("Request saved", { description: draft.title });
     }
-    setEditingId((id) => (id === editing.id ? null : id));
+    setEditingOpen((current) => (current?.id === editing.id ? null : current));
   }
 
-  async function approve(id: string, title: string) {
+  async function approve(request: RequestRow) {
+    const { id, title } = request;
     await reportFailure("The request was not approved", () =>
-      callFn("decideRequest", { requestId: id, decision: "approved" }),
+      callFn("decideRequest", { requestId: id, decision: "approved", seenUpdatedAt: request.updatedAt ?? null }),
     );
     toast("Request approved", { description: title });
   }
 
   async function reject(note: string) {
-    if (!rejecting) return;
+    if (!rejecting || !rejectingOpen) return;
     const { id, title } = rejecting;
-    await callFn("decideRequest", { requestId: id, decision: "rejected", note });
+    await callFn("decideRequest", { requestId: id, decision: "rejected", note, seenUpdatedAt: rejectingOpen.seen });
     toast("Request rejected", { description: title });
-    setRejectingId((current) => (current === id ? null : current));
+    setRejectingOpen((current) => (current?.id === id ? null : current));
   }
 
   const newButton = (
@@ -194,9 +199,9 @@ function Requests({ data }: { data: WorkspaceData }) {
         onOpenChange={(next) => {
           if (!next) closeSheet();
         }}
-        onApprove={() => (open ? approve(open.id, open.title) : Promise.resolve())}
-        onReject={() => open && setRejectingId(open.id)}
-        onEdit={() => open && setEditingId(open.id)}
+        onApprove={() => (open ? approve(open) : Promise.resolve())}
+        onReject={() => open && setRejectingOpen({ id: open.id, seen: open.updatedAt ?? null })}
+        onEdit={() => open && setEditingOpen({ id: open.id, opened: draftOf(open) })}
         onComment={async (text) => {
           if (open) await callFn("addComment", { requestId: open.id, text });
         }}
@@ -206,16 +211,16 @@ function Requests({ data }: { data: WorkspaceData }) {
       <RequestDialog
         mode="edit"
         open={canEdit(editing)}
-        initial={editing ? draftOf(editing) : undefined}
+        initial={editingOpen?.opened}
         onOpenChange={(next) => {
-          if (!next) setEditingId(null);
+          if (!next) setEditingOpen(null);
         }}
         onSubmit={saveEdit}
       />
       <RejectDialog
         title={canDecide(rejecting) && rejecting ? rejecting.title : null}
         onOpenChange={(next) => {
-          if (!next) setRejectingId(null);
+          if (!next) setRejectingOpen(null);
         }}
         onReject={reject}
       />

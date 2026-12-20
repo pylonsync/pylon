@@ -183,9 +183,11 @@ const policies = [
   }),
 ];
 
-if (OWNERS.length === 0 && TEAM_DOMAINS.length === 0) {
+// The first admin comes from OWNERS. A TEAM_DOMAINS sign-up joins as a
+// member, so without an owner nobody could approve a request or invite.
+if (OWNERS.length === 0) {
   throw new Error(
-    "Nobody can sign up: add your email to OWNERS in lib/team.ts, then invite your team from the Team page.",
+    "The team has no admin: add your email to OWNERS in lib/team.ts, then invite your team from the Team page.",
   );
 }
 

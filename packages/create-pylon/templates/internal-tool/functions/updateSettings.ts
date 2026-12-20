@@ -1,5 +1,5 @@
 import { mutation, v } from "@pylonsync/functions";
-import { requireAdmin } from "../lib/access";
+import { SETTINGS_LOCK, requireAdmin } from "../lib/access";
 import { LIMITS } from "../lib/requests";
 
 /** Rename the workspace. Only an admin can. There is one Settings row. */
@@ -14,7 +14,7 @@ export default mutation<{ workspaceName: string }, { ok: true }>({
       throw ctx.error("INVALID_ARGS", `Keep the name to ${LIMITS.workspaceName} characters.`);
     }
     // One writer at a time, so two first saves cannot make two rows.
-    await ctx.db.advisoryLock("settings");
+    await ctx.db.advisoryLock(SETTINGS_LOCK);
     const now = new Date().toISOString();
     const [row] = await ctx.db.unsafe.query("Settings", { $limit: 1 });
     // Settings denies client writes. The admin check is the gate.

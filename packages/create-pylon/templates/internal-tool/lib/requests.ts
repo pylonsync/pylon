@@ -164,13 +164,15 @@ export function formatAmount(cents: number | null | undefined): string {
 }
 
 /**
- * Cents from what a person types: "1250", "$1,250.50", "1250.5". Null for
- * text that is not an amount, or for a negative amount or more than two
- * decimals.
+ * Cents from what a person types: "1250", "$1,250.50", "1250.5". A comma
+ * only separates groups of three digits. Null for text that is not an
+ * amount: "12,50" (a decimal comma), "1,,2", a negative amount, or more than
+ * two decimals.
  */
 export function parseAmount(input: string): number | null {
-  const text = input.trim().replace(/^\$/, "").replace(/,/g, "");
-  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+  const trimmed = input.trim().replace(/^\$/, "");
+  if (!/^(\d{1,3}(,\d{3})+|\d+)(\.\d{1,2})?$/.test(trimmed)) return null;
+  const text = trimmed.replace(/,/g, "");
   const [whole, fraction = ""] = text.split(".");
   const cents = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
   return Number.isSafeInteger(cents) ? cents : null;
