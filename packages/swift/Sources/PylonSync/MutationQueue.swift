@@ -146,6 +146,10 @@ public actor MutationQueue {
     /// meanwhile returns once the read and the save after it finish.
     private var hydrationPending = false
     private var hydrationWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Counts `holdSavesForStorage` calls. A `hydrate()` finishes only the
+    /// hold it started: a later attach starts a new one, and the earlier
+    /// call must not release the writes that wait on it.
+    private var hydrationGeneration = 0
     /// The running save loop. Saves run one at a time; changes made during
     /// one go in the next.
     private var saving: Task<Void, Never>?
@@ -241,6 +245,7 @@ public actor MutationQueue {
     public func holdSavesForStorage() {
         if storage != .reading { storage = .unread }
         hydrationPending = true
+        hydrationGeneration += 1
     }
 
     /// No storage came after `holdSavesForStorage()`: writes waiting on the
@@ -269,8 +274,9 @@ public actor MutationQueue {
     public func hydrate() async {
         guard let persistence else { return }
         holdSavesForStorage()
+        let generation = hydrationGeneration
         storage = .reading
-        defer { finishHydration() }
+        defer { finishHydration(generation) }
         // A restart reads what this queue's earlier saves wrote.
         await awaitSaves()
         let loaded: [PendingMutation]
@@ -286,7 +292,7 @@ public actor MutationQueue {
             // Wiped before or during the read: nothing stored is kept.
             storage = .read
             scheduleSave()
-            finishHydration()
+            finishHydration(generation)
             await awaitSaves()
             return
         }
@@ -375,18 +381,26 @@ public actor MutationQueue {
         storage = .read
         scheduleSave()
         // Writes waiting on the read now wait for their own save attempt.
-        finishHydration()
+        finishHydration(generation)
         await awaitSaves()
     }
 
-    /// Wait for the save loop and every save started at once, also the
-    /// ones that start while this waits.
+    /// Wait for the save loop and the saves started at once that run now.
+    /// Saves that start while this waits are not waited for: with writes
+    /// arriving all the time, there would always be one more.
     private func awaitSaves() async {
-        await saving?.value
-        while let save = savesAtOnce.values.first {
+        let loop = saving
+        let bound = nextSaveKey
+        await loop?.value
+        while let save = savesAtOnce.first(where: { $0.key < bound })?.value {
             await save.value
-            await saving?.value
         }
+    }
+
+    /// Ends the hold `generation` started, unless a later hold replaced it.
+    private func finishHydration(_ generation: Int) {
+        guard generation == hydrationGeneration else { return }
+        finishHydration()
     }
 
     private func finishHydration() {

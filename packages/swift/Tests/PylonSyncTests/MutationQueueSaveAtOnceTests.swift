@@ -184,6 +184,64 @@ final class MutationQueueSaveAtOnceTests: XCTestCase {
         XCTAssertTrue(done.isSet)
     }
 
+    /// A read whose save is still running when a new backend attaches does
+    /// not release the writes that wait for the new backend's read.
+    func testAnEarlierReadDoesNotReleaseWritesWaitingForALaterRead() async throws {
+        let first = HeldStore()
+        let second = HeldStore()
+        let queue = MutationQueue()
+        _ = await queue.add(change("a"))
+        await queue.attachPersistence(first)
+        let read = Task { await queue.hydrate() }
+        try await waitUntil("the first read's save starts") { first.calls.count == 1 }
+        // A new backend attaches before the first read returns. A write
+        // made now waits for the new backend's read and save.
+        await queue.attachPersistence(second)
+        let added = Flag()
+        let write = Task {
+            _ = await queue.add(self.change("b"))
+            added.set()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        first.finish(0)
+        await read.value
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(added.isSet, "the write returned before the new backend read or saved anything")
+        XCTAssertEqual(second.calls.count, 0)
+        let secondRead = Task { await queue.hydrate() }
+        try await waitUntil("the new backend's save starts") { second.calls.count >= 1 }
+        for i in second.calls.indices { second.finish(i) }
+        await secondRead.value
+        await write.value
+        XCTAssertTrue(added.isSet)
+    }
+
+    /// A read waits for the save it starts, not for saves of writes that
+    /// arrive after it.
+    func testAReadReturnsWhileLaterWritesKeepSaving() async throws {
+        let store = HeldStore()
+        let queue = MutationQueue()
+        _ = await queue.add(change("a"))
+        await queue.attachPersistence(store)
+        let done = Flag()
+        let read = Task {
+            await queue.hydrate()
+            done.set()
+        }
+        try await waitUntil("the read's save starts") { store.calls.count == 1 }
+        // A new write starts its own save before each earlier one ends.
+        var writes: [Task<Void, Never>] = []
+        for i in 0..<5 {
+            writes.append(Task { _ = await queue.add(self.change("w\(i)")) })
+            try await waitUntil("save \(i + 1) starts") { store.calls.count == i + 2 }
+            store.finish(i)
+        }
+        try await waitUntil("the read returns while later saves run") { done.isSet }
+        store.finish(5)
+        await read.value
+        for w in writes { await w.value }
+    }
+
     final class Flag: @unchecked Sendable {
         private let lock = NSLock()
         private var value = false

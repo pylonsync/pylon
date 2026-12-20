@@ -358,15 +358,18 @@ final class AppLifecycleTests: XCTestCase {
     }
 
     /// A write queue backend whose first write fails and whose second
-    /// write blocks its caller until `release()`. The queue calls it from
-    /// inside its actor, so the queue stays busy meanwhile.
+    /// write blocks its caller for `hold` seconds. The queue calls it from
+    /// inside its actor, so the queue stays busy meanwhile. A GCD timer,
+    /// not a Swift task, ends the block, so it ends also when every
+    /// cooperative thread waits; the wait itself is bounded.
     final class BlockingQueueStore: OrderedMutationQueuePersistence, @unchecked Sendable {
         private let lock = NSLock()
         private var calls = 0
         private var _blocked = false
         private let gate = DispatchSemaphore(value: 0)
+        private let hold: TimeInterval
+        init(hold: TimeInterval) { self.hold = hold }
         var blocked: Bool { lock.lock(); defer { lock.unlock() }; return _blocked }
-        func release() { gate.signal() }
         func saveAll(_ mutations: [PendingMutation]) async throws {}
         func loadAll() async throws -> [PendingMutation] { [] }
         func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {}
@@ -381,7 +384,10 @@ final class AppLifecycleTests: XCTestCase {
             if call == 2 { _blocked = true }
             lock.unlock()
             if call == 1 { done(URLError(.cannotWriteToFile)); return }
-            if call == 2 { gate.wait() }
+            if call == 2 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + hold) { [gate] in gate.signal() }
+                _ = gate.wait(timeout: .now() + hold + 5)
+            }
             done(nil)
         }
     }
@@ -391,18 +397,20 @@ final class AppLifecycleTests: XCTestCase {
         let sockets = Sockets()
         let engine = await makeEngine(server, sockets)
         await engine.start()
-        let store = BlockingQueueStore()
+        let store = BlockingQueueStore(hold: 0.3)
         await engine.mutations.attachPersistence(store)
         await engine.mutations.hydrate()
         // The first save fails, so the background step saves again.
         _ = await engine.mutations.add(ClientChange(entity: "Todo", row_id: "t1", kind: .delete))
         let background = Task { await engine.enterBackground() }
-        while !store.blocked { try await Task.sleep(nanoseconds: 5_000_000) }
+        let deadline = Date().addingTimeInterval(5)
+        while !store.blocked {
+            guard Date() < deadline else { return XCTFail("the background save never started") }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
         // The foreground step runs while the background step waits for the
-        // write queue.
+        // write queue, which stays blocked for 0.3 s.
         let foreground = Task { await engine.enterForeground() }
-        try await Task.sleep(nanoseconds: 100_000_000)
-        store.release()
         await background.value
         await foreground.value
         let connected = await engine.connected
