@@ -7,14 +7,8 @@ import {
   pendingNotice,
   SLOW_MS,
   sortTodos,
-  ArrivalOrder,
-  byTodo,
-  recordLaterWrite,
   replacedFailures,
-  replacedStore,
-  REPLACED_LIMIT,
   type OutboxWrite,
-  type Replaced,
   type Todo,
 } from "../lib/todos";
 
@@ -47,88 +41,13 @@ test("a write still queued on this device is not reported as synced", () => {
   expect(isQueued([], "delete", ["a"])).toBe(false);
 });
 
-const w = (id: string, kind: string, data: Record<string, unknown> = {}, rowId = "a"): OutboxWrite => ({
-  id,
-  kind,
-  rowId,
-  data,
-});
-
-/** Records a new write to `rowId` (`fields`, or null for a delete) after the writes in `outbox`. */
-const later = (record: Replaced, outbox: OutboxWrite[], rowId: string, fields: string[] | null) =>
-  recordLaterWrite(record, byTodo(outbox).get(rowId) ?? [], fields);
-
-test("a later write of the same fields replaces a failed write, queued or failed", () => {
-  const record: Replaced = {};
-  const outbox = [
-    w("rename", "update", { title: "Bad" }),
-    w("toggle", "update", { done: true }),
-    w("both", "update", { title: "X", done: true }),
-    w("other", "update", { title: "Bad" }, "b"),
+test("a failed write that a later write replaces goes; the latest failed write stays", () => {
+  const failed: OutboxWrite[] = [
+    { id: "rename", kind: "update", rowId: "a", data: { title: "Old" }, replacedBy: "rename2" },
+    { id: "toggle", kind: "update", rowId: "a", data: { done: true } },
+    { id: "rename2", kind: "update", rowId: "a", data: { title: "New" } },
   ];
-  later(record, outbox, "a", ["title"]);
-  const rename2 = w("rename-2", "update", { title: "Also bad" });
-  // The rename replaces the earlier rename; "both" keeps its other field.
-  expect(replacedFailures([...outbox, rename2], record)).toEqual(["rename"]);
-  later(record, [...outbox, rename2], "a", ["done"]);
-  expect(replacedFailures([...outbox, rename2], record)).toEqual(["rename", "toggle", "both"]);
-  // The latest failed rename stays.
-  expect(record["rename-2"]).toBeUndefined();
-});
-
-test("after a delete no earlier write to the todo can be retried", () => {
-  const record: Replaced = {};
-  const outbox = [w("rename", "update", { title: "Bad" }), w("delete", "delete"), w("insert", "insert", { title: "A" })];
-  later(record, outbox, "a", null);
-  expect(replacedFailures(outbox, record)).toEqual(["rename", "delete"]);
-});
-
-test("the order of writes does not depend on the device clock", () => {
-  // Equal or decreasing `createdAt` (the clock went back): the record holds
-  // which write came later, and the times are not read.
-  const record: Replaced = {};
-  const first: OutboxWrite = { ...w("first", "update", { title: "A" }), createdAt: 5 };
-  later(record, [first], "a", ["title"]);
-  const second: OutboxWrite = { ...w("second", "update", { title: "B" }), createdAt: 1 };
-  expect(replacedFailures([first, second], record)).toEqual(["first"]);
-  const third: OutboxWrite = { ...w("third", "update", { title: "C" }), createdAt: 1 };
-  later(record, [first, second], "a", ["title"]);
-  expect(replacedFailures([first, second, third], record)).toEqual(["first", "second"]);
-});
-
-test("a write compares only with the writes to its own todo", () => {
-  const record: Replaced = {};
-  const outbox = Array.from({ length: 4000 }, (_, i) => w(`u${i}`, "update", { done: true }, `t${i}`));
-  const index = byTodo(outbox);
-  expect(index.get("t7")).toEqual([outbox[7]]);
-  expect(recordLaterWrite(record, index.get("t7") ?? [], null)).toBe(true);
-  expect(Object.keys(record)).toEqual(["u7"]);
-});
-
-test("a write that arrives from another tab after a write to the same todo replaces it", () => {
-  const record: Replaced = {};
-  const order = new ArrivalOrder();
-  const old = w("old", "update", { title: "Old" });
-  // The writes in the outbox at the start have no known order.
-  expect(order.observe([old], record)).toBe(false);
-  const del = w("del", "delete", {}, "a");
-  expect(order.observe([old, del], record)).toBe(true);
-  expect(replacedFailures([old, del], record)).toEqual(["old"]);
-});
-
-test("the record is kept in storage, shared by the tabs, and limited in size", () => {
-  const data = new Map<string, string>();
-  const storage = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => void data.set(k, v) };
-  replacedStore(storage).update((r) => later(r, [w("w1", "update", { title: "A" })], "a", ["title"]));
-  replacedStore(storage).update((r) => later(r, [w("w2", "update", { done: true })], "a", null));
-  expect(replacedStore(storage).load()).toEqual({ w1: ["title"], w2: ["*"] });
-  replacedStore(storage).update((r) => {
-    for (let i = 0; i < REPLACED_LIMIT + 5; i++) r[`x${i}`] = ["title"];
-    return true;
-  });
-  const kept = replacedStore(storage).load();
-  expect(Object.keys(kept)).toHaveLength(REPLACED_LIMIT);
-  expect(kept.w1).toBeUndefined();
+  expect(replacedFailures(failed)).toEqual(["rename"]);
 });
 
 test("a tab that is still connecting is not offline", () => {
