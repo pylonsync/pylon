@@ -53,7 +53,7 @@ impl pylon_router::FnOps for StubFnOps {
     fn get_fn(&self, name: &str) -> Option<FnDef> {
         match name {
             "slowFn" | "eventFn" | "quietFn" | "quietErrFn" | "quietTimeoutFn" | "quietSlowFn"
-            | "quietPanicFn" => Some(def(name)),
+            | "quietPanicFn" | "unreadFn" => Some(def(name)),
             _ => None,
         }
     }
@@ -74,56 +74,56 @@ impl pylon_router::FnOps for StubFnOps {
         (serde_json::Value, pylon_functions::trace::FnTrace),
         pylon_functions::runner::FnCallError,
     > {
-        use pylon_functions::runner::StreamChunk;
+        use pylon_functions::runner::{StreamChunk, StreamEvent};
         match fn_name {
             // Streams one chunk, pauses long enough for the client to
             // disconnect, streams two more, returns.
             "slowFn" => {
                 let cb = on_stream.as_mut().expect("SSE call passes on_stream");
-                cb(StreamChunk {
+                cb(StreamEvent::Chunk(StreamChunk {
                     data: "alpha",
                     event: None,
-                });
+                }));
                 std::thread::sleep(Duration::from_millis(400));
-                cb(StreamChunk {
+                cb(StreamEvent::Chunk(StreamChunk {
                     data: "beta",
                     event: None,
-                });
-                cb(StreamChunk {
+                }));
+                cb(StreamEvent::Chunk(StreamChunk {
                     data: "line1\nline2",
                     event: None,
-                });
+                }));
                 Ok((serde_json::json!({"done": true}), stub_trace(fn_name)))
             }
             // Exercises writeEvent's typed frames.
             "eventFn" => {
                 let cb = on_stream.as_mut().expect("SSE call passes on_stream");
-                cb(StreamChunk {
+                cb(StreamEvent::Chunk(StreamChunk {
                     data: "{\"n\":1}",
                     event: Some("tick"),
-                });
-                cb(StreamChunk {
+                }));
+                cb(StreamEvent::Chunk(StreamChunk {
                     data: "plain",
                     event: None,
-                });
+                }));
                 Ok((serde_json::json!(null), stub_trace(fn_name)))
             }
             // The quiet fns end without a single write. Each records the
             // `ctx.stream.id` it was given, as a handler that stores it
             // on a row would.
             "quietFn" => {
-                record_stream_id(fn_name, stream_id);
+                record_stream_id(fn_name, stream_id, &mut on_stream);
                 Ok((serde_json::json!({"quiet": true}), stub_trace(fn_name)))
             }
             "quietErrFn" => {
-                record_stream_id(fn_name, stream_id);
+                record_stream_id(fn_name, stream_id, &mut on_stream);
                 Err(pylon_functions::runner::FnCallError {
                     code: "NO_PROVIDER".into(),
                     message: "no model provider is configured".into(),
                 })
             }
             "quietTimeoutFn" => {
-                record_stream_id(fn_name, stream_id);
+                record_stream_id(fn_name, stream_id, &mut on_stream);
                 Err(pylon_functions::runner::FnCallError {
                     code: "FN_TIMEOUT".into(),
                     message: "function timed out".into(),
@@ -131,13 +131,20 @@ impl pylon_router::FnOps for StubFnOps {
             }
             // Ends after the client has already hung up.
             "quietSlowFn" => {
-                record_stream_id(fn_name, stream_id);
+                record_stream_id(fn_name, stream_id, &mut on_stream);
                 std::thread::sleep(Duration::from_millis(400));
                 Ok((serde_json::json!({"late": true}), stub_trace(fn_name)))
             }
             "quietPanicFn" => {
-                record_stream_id(fn_name, stream_id);
+                record_stream_id(fn_name, stream_id, &mut on_stream);
                 panic!("handler crashed before its first write");
+            }
+            // Ends without a write and without reading `ctx.stream.id`, as
+            // a plain JSON handler called by a client that accepts SSE
+            // (an MCP client) does. The test keeps the id the host made.
+            "unreadFn" => {
+                keep_unread_stream_id(fn_name, stream_id);
+                Ok((serde_json::json!({"unread": true}), stub_trace(fn_name)))
             }
             other => panic!("unexpected fn {other}"),
         }
@@ -175,7 +182,19 @@ impl pylon_router::FnOps for StubFnOps {
 /// calls its own fn, so parallel tests do not share an entry).
 static STREAM_IDS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
 
-fn record_stream_id(fn_name: &str, stream_id: Option<String>) {
+/// Read `ctx.stream.id` the way the runner reports it, then keep it.
+fn record_stream_id(
+    fn_name: &str,
+    stream_id: Option<String>,
+    on_stream: &mut Option<pylon_functions::runner::StreamCallback>,
+) {
+    let cb = on_stream.as_mut().expect("SSE call passes on_stream");
+    cb(pylon_functions::runner::StreamEvent::IdRead);
+    keep_unread_stream_id(fn_name, stream_id);
+}
+
+/// Keep the id the host made for the call, without the handler reading it.
+fn keep_unread_stream_id(fn_name: &str, stream_id: Option<String>) {
     let id = stream_id.expect("an SSE call hands the handler its stream id");
     STREAM_IDS
         .lock()
@@ -472,6 +491,25 @@ fn a_call_that_returns_without_writing_stays_resumable() {
     assert!(resumed.starts_with("HTTP/1.1 200"), "{resumed}");
     assert!(resumed.contains("event: result"), "{resumed}");
     assert!(resumed.contains("\"quiet\":true"), "{resumed}");
+}
+
+/// A call that ends without a write and without reading `ctx.stream.id`
+/// leaves no stream behind: no client can know the id, and a retained
+/// entry would hold one of the hub's stream slots until it is evicted.
+#[test]
+fn a_call_that_never_read_its_stream_id_keeps_no_stream() {
+    let port = start_stub_server();
+    let response = sse_post_to_end(port, "unreadFn");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"unread\":true"), "{response}");
+    assert!(
+        !response.contains("X-Pylon-Stream-Id"),
+        "a JSON answer does not name the stream: {response}"
+    );
+
+    let resumed = resume_get(port, &recorded_stream_id("unreadFn"), None);
+    assert!(resumed.starts_with("HTTP/1.1 404"), "{resumed}");
+    assert!(resumed.contains("STREAM_NOT_FOUND"), "{resumed}");
 }
 
 #[test]

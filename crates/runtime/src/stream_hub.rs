@@ -258,6 +258,17 @@ impl StreamHub {
         self.streams.lock().unwrap().get(stream_id).cloned()
     }
 
+    /// Drop a stream now and free its bytes. Used for a call that ended
+    /// without a write and without reading its stream id: nothing can
+    /// resume it.
+    pub fn remove(&self, stream_id: &str) {
+        use std::sync::atomic::Ordering;
+        if let Some(e) = self.streams.lock().unwrap().remove(stream_id) {
+            let bytes = e.state.lock().unwrap().bytes;
+            self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
     /// Evict whole terminal streams (oldest-completed first, outside
     /// the grace window) until the global byte budget is met. Called
     /// after appends when the fleet total crosses the budget; never
@@ -642,6 +653,19 @@ mod tests {
         assert!(h.create("next".into(), "f", None, None).is_some());
         assert!(h.get("quiet").is_none());
         assert_eq!(h.total_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn remove_frees_the_slot_and_the_bytes() {
+        use std::sync::atomic::Ordering;
+        let h = StreamHub::with_caps(1024 * 1024, 3600, 1);
+        let e = h.create("s1".into(), "f", None, None).unwrap();
+        h.complete(&e, "{\"ok\":true}");
+        assert!(h.create("s2".into(), "f", None, None).is_none());
+        h.remove("s1");
+        assert!(h.get("s1").is_none());
+        assert_eq!(h.total_bytes.load(Ordering::Relaxed), 0);
+        assert!(h.create("s2".into(), "f", None, None).is_some());
     }
 
     #[test]

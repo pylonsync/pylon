@@ -185,11 +185,21 @@ pub struct StreamChunk<'a> {
     pub event: Option<&'a str>,
 }
 
-/// Callback invoked for each stream chunk during function execution.
-/// The server layer converts these into SSE events on the HTTP response
-/// (framing `event:` when present — pre-widening, `writeEvent`'s event
-/// type was silently dropped here).
-pub type StreamCallback = Box<dyn FnMut(StreamChunk<'_>) + Send>;
+/// What a call reports about its `ctx.stream` while it runs.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamEvent<'a> {
+    /// A chunk from `ctx.stream.write` or `ctx.stream.writeEvent`.
+    Chunk(StreamChunk<'a>),
+    /// The handler read `ctx.stream.id`, so the id can be stored outside
+    /// the call (a run row, a message row). Sent at most once per call,
+    /// before the call's result.
+    IdRead,
+}
+
+/// Callback invoked for each stream event during function execution.
+/// The server layer converts chunks into SSE events on the HTTP response
+/// (framing `event:` when present).
+pub type StreamCallback = Box<dyn FnMut(StreamEvent<'_>) + Send>;
 
 /// Byte-flavored stream callback for SSR. Receives base64-decoded
 /// chunks of the rendered response body. Kept separate from
@@ -2186,10 +2196,16 @@ impl FnRunner {
                 TsMessage::Stream(chunk) if chunk.call_id == call_id => {
                     trace.record_stream_chunk(chunk.data.len());
                     if let Some(ref mut cb) = on_stream {
-                        cb(StreamChunk {
+                        cb(StreamEvent::Chunk(StreamChunk {
                             data: &chunk.data,
                             event: chunk.event.as_deref(),
-                        });
+                        }));
+                    }
+                }
+
+                TsMessage::StreamIdRead(read) if read.call_id == call_id => {
+                    if let Some(ref mut cb) = on_stream {
+                        cb(StreamEvent::IdRead);
                     }
                 }
 

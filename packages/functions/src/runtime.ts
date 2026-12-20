@@ -1135,10 +1135,20 @@ function buildWriterOps(callId: string, unsafeOp: boolean): Omit<DbWriter, "unsa
 }
 
 function buildStream(callId: string, streamId?: string): Stream {
+  let idReported = false;
   return {
     // Host-assigned resumable-stream id (SSE fn path only). Persist it
-    // to let other devices attach via GET /api/fn-streams/<id>.
-    id: streamId,
+    // to let other devices attach via GET /api/fn-streams/<id>. The first
+    // read tells the host, which then keeps the stream after a call that
+    // never wrote to it; a call that neither wrote nor read the id leaves
+    // no stream behind.
+    get id() {
+      if (streamId !== undefined && !idReported) {
+        idReported = true;
+        send({ type: "stream_id_read", call_id: callId });
+      }
+      return streamId;
+    },
     write(data: string) {
       // Stream messages are fire-and-forget; they don't get a `result` reply.
       send({ type: "stream", call_id: callId, data });

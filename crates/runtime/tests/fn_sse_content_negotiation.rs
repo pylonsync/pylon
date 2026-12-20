@@ -90,14 +90,18 @@ impl pylon_router::FnOps for StubFnOps {
             )),
             "streamingFn" => {
                 if let Some(cb) = on_stream.as_mut() {
-                    cb(pylon_functions::runner::StreamChunk {
-                        data: "chunk-one",
-                        event: None,
-                    });
-                    cb(pylon_functions::runner::StreamChunk {
-                        data: "chunk-two",
-                        event: None,
-                    });
+                    cb(pylon_functions::runner::StreamEvent::Chunk(
+                        pylon_functions::runner::StreamChunk {
+                            data: "chunk-one",
+                            event: None,
+                        },
+                    ));
+                    cb(pylon_functions::runner::StreamEvent::Chunk(
+                        pylon_functions::runner::StreamChunk {
+                            data: "chunk-two",
+                            event: None,
+                        },
+                    ));
                 }
                 Ok((serde_json::json!({"done": true}), stub_trace(fn_name)))
             }

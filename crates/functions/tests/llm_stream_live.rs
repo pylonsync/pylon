@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pylon_functions::protocol::{AuthInfo, FnType};
-use pylon_functions::runner::{FnRunner, StreamChunk};
+use pylon_functions::runner::{FnRunner, StreamEvent};
 use pylon_http::{DataError, DataStore};
 
 fn bun_available() -> bool {
@@ -148,10 +148,12 @@ fn stream_frames_reach_the_client_while_the_provider_generates() {
             FnType::Action,
             serde_json::json!({}),
             auth(),
-            Some(Box::new(move |chunk: StreamChunk<'_>| {
-                sink.lock()
-                    .unwrap()
-                    .push((chunk.data.to_string(), Instant::now()));
+            Some(Box::new(move |event: StreamEvent<'_>| {
+                if let StreamEvent::Chunk(chunk) = event {
+                    sink.lock()
+                        .unwrap()
+                        .push((chunk.data.to_string(), Instant::now()));
+                }
             })),
             None,
             None,

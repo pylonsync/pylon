@@ -431,6 +431,11 @@ pub enum TsMessage {
     #[serde(rename = "stream")]
     Stream(StreamChunkMessage),
 
+    /// The handler read `ctx.stream.id`. Sent once per call, the first
+    /// time the id is read.
+    #[serde(rename = "stream_id_read")]
+    StreamIdRead(StreamIdReadMessage),
+
     /// Schedule a function for later execution.
     #[serde(rename = "schedule")]
     Schedule(ScheduleMessage),
@@ -636,6 +641,7 @@ impl TsMessage {
             TsMessage::Ready(_) => None,
             TsMessage::Db(m) => Some(&m.call_id),
             TsMessage::Stream(m) => Some(&m.call_id),
+            TsMessage::StreamIdRead(m) => Some(&m.call_id),
             TsMessage::Schedule(m) => Some(&m.call_id),
             TsMessage::ElevateAuth(m) => Some(&m.call_id),
             TsMessage::CancelSchedule(m) => Some(&m.call_id),
@@ -923,6 +929,12 @@ pub struct StreamChunkMessage {
     /// Optional event type for SSE (defaults to "message").
     #[serde(default)]
     pub event: Option<String>,
+}
+
+/// The handler read `ctx.stream.id`. See `TsMessage::StreamIdRead`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamIdReadMessage {
+    pub call_id: String,
 }
 
 /// Schedule a function for future execution.
@@ -1626,6 +1638,15 @@ mod tests {
             }
             _ => panic!("expected Db message"),
         }
+    }
+
+    #[test]
+    fn ts_message_deserializes_stream_id_read() {
+        // Exactly what runtime.ts sends the first time ctx.stream.id is read.
+        let json = r#"{"type":"stream_id_read","call_id":"c1"}"#;
+        let msg = serde_json::from_str::<TsMessage>(json).unwrap();
+        assert_eq!(msg.call_id(), Some("c1"));
+        assert!(matches!(msg, TsMessage::StreamIdRead(_)));
     }
 
     #[test]
