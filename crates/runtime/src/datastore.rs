@@ -8237,7 +8237,6 @@ pub(crate) fn cron_lease_entity() -> pylon_kernel::ManifestEntity {
         unsearchable: false,
     };
     pylon_kernel::ManifestEntity {
-        nullable: false,
         name: "_CronLease".into(),
         fields: vec![
             field("leaseKey", "string", true),

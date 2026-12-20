@@ -9099,7 +9099,6 @@ mod tests {
             assert!(is_spa_eligible(p), "{p} must be SPA-eligible");
         }
     }
-}
 
     /// An app tree under a temp dir: `app/page`, plus the given files.
     fn favicon_app(files: &[&str]) -> TempDir {
@@ -9190,3 +9189,4 @@ mod tests {
             assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
         }
     }
+}
