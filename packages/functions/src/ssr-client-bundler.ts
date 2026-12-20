@@ -995,6 +995,12 @@ function replaceEntry(component, target) {
   history.replaceState({ component, key: entryKey }, "", target);
 }
 
+// Sets the current entry's component and keeps its URL and the rest of its
+// state (an entry that page code made with history.pushState holds its own).
+function setEntryComponent(component) {
+  history.replaceState(Object.assign({}, history.state, { component, key: entryKey }), "");
+}
+
 // Where a navigation leaves the page scrolled, decided before the URL
 // changes. Back and Forward restore the entry's saved position. Otherwise
 // scroll: true or a new path scrolls to the top, and scroll: false or a
@@ -1043,8 +1049,9 @@ let renderedPath = "";
 // data), "seeded" (a seeded paint whose server data is still loading) or
 // "placeholder" (the route's loading state).
 let pageArea = "page";
-// The navigation that is loading: the path and query it loads, and its
-// scroll hold. null when none is.
+// The navigation that is loading: the path and query it loads, its scroll
+// hold, its options (opts, set once navigateNow planned its scroll) and
+// whether it painted a seeded page (seeded). null when none is.
 let activeNav = null;
 
 function renderedPathname() {
@@ -1054,10 +1061,10 @@ function renderedPathname() {
 // Holds the outgoing scroll position for the whole navigation (see
 // scrollHold), then lets scroll events record again.
 async function navigate(href, opts) {
+  const url = new URL(href, location.href);
   const seq = ++scrollHoldSeq;
   scrollHold = { seq, key: entryKey, y: window.scrollY };
-  const url = new URL(href, location.href);
-  const nav = { target: url.pathname + url.search, holdSeq: seq };
+  const nav = { target: url.pathname + url.search, holdSeq: seq, opts: null, seeded: false };
   activeNav = nav;
   try {
     return await navigateNow(href, Object.assign({}, opts, { scrollHoldSeq: seq }));
@@ -1083,6 +1090,10 @@ async function navigateNow(href, opts) {
   const samePath = url.pathname === renderedPathname();
   opts = Object.assign({}, opts, { scrollPlan: planScroll(url, opts) });
   const target = url.pathname + url.search;
+  // A Back or Forward to another entry of this page while the page loads
+  // changes the options (see the popstate handler).
+  const nav = activeNav && activeNav.holdSeq === opts.scrollHoldSeq ? activeNav : null;
+  if (nav) nav.opts = opts;
 
   // Claim an epoch for this navigation. A later navigate() bumps navEpoch, so
   // every await below can bail once it's been superseded by a newer nav —
@@ -1188,6 +1199,7 @@ async function navigateNow(href, opts) {
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
         pageArea = "seeded";
+        if (nav) nav.seeded = true;
         applyScroll(opts, myEpoch);
         // The destination is on screen under its own entry: scrolls from
         // here on are its position.
@@ -1354,9 +1366,18 @@ async function navigateNow(href, opts) {
   if (didOptimistic) {
     // URL + scroll already handled during the optimistic paint; only keep the
     // history entry's component in sync with the authoritative SSR component.
-    // A jump to an anchor on the page while it loaded added a fragment: keep it.
+    // A jump to another entry of the page while it loaded (an anchor, or an
+    // entry that page code added) keeps that entry's URL and state.
     const here = location.pathname + location.search;
-    replaceEntry(data.component, here === target ? here + location.hash : target);
+    if (here === target) setEntryComponent(data.component);
+    else replaceEntry(data.component, target);
+  } else if (opts.traversed) {
+    // Back or Forward moved to another entry of this page while it loaded:
+    // that entry stays as it is, and gets its own position.
+    setEntryComponent(data.component);
+    window.dispatchEvent(new Event("pylon:navigation"));
+    renderedPath = location.pathname + location.search;
+    applyScroll(opts, myEpoch);
   } else {
     if (opts && opts.replace) {
       replaceEntry(data.component, target);
@@ -1541,16 +1562,26 @@ function installNavHandlers() {
       // Same page, another entry (a hash, or a repeated URL): no render,
       // only the entry's position, or its anchor when none is saved.
       const loadingThis = activeNav && activeNav.target === next;
+      if (pageArea === "placeholder" && loadingThis && activeNav.opts) {
+        // The navigation that painted this page's loading placeholder
+        // continues, and on commit it keeps this entry and restores its
+        // position.
+        activeNav.opts.traversed = true;
+        activeNav.opts.scrollPlan = planScroll(new URL(location.href), { restoreScroll: true });
+        return;
+      }
       if (pageArea === "placeholder" || (pageArea === "seeded" && !loadingThis)) {
         // The page area shows a loading state, not the page: load the page.
         navigate(next, { push: false, restoreScroll: true });
         return;
       }
       // A seeded paint of this page waits for its server data: the
-      // navigation that loads it continues. A navigation to another page
-      // (Back, then Forward before it painted) would render that page under
-      // this URL: stop it, and let scrolls record for this entry.
-      if (!loadingThis) {
+      // navigation that painted it continues. Any other navigation stops: one
+      // to another page (Back, then Forward before it painted) would render
+      // that page under this URL, and one of this page (a refresh, a push)
+      // would replace this entry's URL or add an entry. Scrolls record for
+      // this entry again.
+      if (!(loadingThis && activeNav.seeded)) {
         navEpoch++;
         if (activeNav) {
           releaseScrollHold(activeNav.holdSeq);

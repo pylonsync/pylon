@@ -234,6 +234,10 @@ describe("history and scroll", () => {
     const seen = report.scrollReview.placeholderThenBack;
     expect(seen.placeholderPainted).toBeGreaterThan(0);
     expect([seen.url, seen.heading]).toEqual(["/slow", "slow /slow"]);
+    // The navigation that painted the placeholder loads the page, and
+    // restores the position of the entry Back selected.
+    expect(seen.fetches).toEqual(["/slow"]);
+    expect(seen.scroll).toBe(250);
   });
 
   test("a jump to an anchor while a seeded page loads keeps the load and the fragment", () => {
@@ -242,6 +246,22 @@ describe("history and scroll", () => {
 
   test("Forward before a slow page painted lets the restored page record its scroll", () => {
     expect(report.scrollReview.forwardScroll).toBe(321);
+  });
+
+  test("a jump to an anchor stops a navigation without a seed to the same page", () => {
+    expect(report.scrollReview.unseededThenAnchor).toEqual({ url: "/slow#part", added: 1 });
+  });
+
+  test("an entry that page code added while a seeded page loads keeps its state", () => {
+    expect(report.scrollReview.seededState).toEqual({
+      url: "/slow#new",
+      tabName: "new",
+      component: "app/slow/page",
+    });
+  });
+
+  test("a URL that does not parse leaves scroll positions recording", () => {
+    expect(report.scrollReview.badUrl).toEqual({ threw: true, recorded: 777 });
   });
 });
 

@@ -686,15 +686,19 @@ async function scrollReview(): Promise<Record<string, any>> {
 
   // 5. Back to a slow page's anchor entry paints its loading placeholder.
   //    Back again, to the entry of the same page without the anchor,
-  //    before the page loads: the page still loads.
+  //    before the page loads: the page still loads, with one fetch, and
+  //    gets the position of the entry Back selected.
   click("toslow");
   await settle();
+  scrollTo(250);
   win.history.pushState(null, "", "/slow#tab");
   win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  scrollTo(120);
   click("tofast");
   await settle();
   (globalThis as any).__loadingRendered = 0;
   slowDelayMs = 400;
+  observe();
   await traverse("back");
   await wait(200);
   const placeholderPainted = (globalThis as any).__loadingRendered;
@@ -702,10 +706,13 @@ async function scrollReview(): Promise<Record<string, any>> {
   await wait(600);
   await settle();
   slowDelayMs = 0;
+  const afterBack = observe();
   out.placeholderThenBack = {
     placeholderPainted,
     url: win.location.pathname + win.location.hash,
     heading: heading() ?? null,
+    fetches: afterBack.pageFetches,
+    scroll: afterBack.scrolls.at(-1) ?? null,
   };
 
   // 6. A jump to an anchor while a seeded page loads: the page still gets
@@ -742,6 +749,60 @@ async function scrollReview(): Promise<Record<string, any>> {
   await wait(500);
   await settle();
   slowDelayMs = 0;
+
+  // 8. A navigation without a seed to the page on screen (a refresh), then
+  //    a jump to an anchor before it loads: the navigation stops, so the
+  //    URL keeps the fragment and no entry is added.
+  click("toslow");
+  await settle();
+  slowDelayMs = 300;
+  const lengthBefore = win.history.length;
+  const refresh = win.__pylon.navigate("/slow", { push: true });
+  await settle();
+  win.history.pushState(null, "", "/slow#part");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  await refresh;
+  await wait(100);
+  await settle();
+  slowDelayMs = 0;
+  out.unseededThenAnchor = {
+    url: win.location.pathname + win.location.hash,
+    added: win.history.length - lengthBefore,
+  };
+
+  // 9. Page code adds an entry of the seeded page with its own state while
+  //    the page loads: the state stays when the load ends.
+  click("tofast");
+  await settle();
+  slowDelayMs = 300;
+  const seededTab = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  await settle();
+  win.history.pushState({ tabName: "new" }, "", "/slow#new");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: win.history.state }));
+  await seededTab;
+  await settle();
+  slowDelayMs = 0;
+  out.seededState = {
+    url: win.location.pathname + win.location.hash,
+    tabName: win.history.state?.tabName ?? null,
+    component: win.history.state?.component ?? null,
+  };
+
+  // 10. A URL that does not parse leaves scrolls recording.
+  let parseError: string | null = null;
+  try {
+    await win.__pylon.navigate("https://[");
+  } catch (e) {
+    parseError = String(e);
+  }
+  scrollTo(777);
+  win.dispatchEvent(new win.Event("pagehide"));
+  const badUrlKey = win.history.state?.key;
+  const afterBadUrl = JSON.parse(win.sessionStorage.getItem("pylon:scroll") ?? "[]");
+  out.badUrl = {
+    threw: parseError !== null,
+    recorded: afterBadUrl.find((pair: [string, number]) => pair[0] === badUrlKey)?.[1] ?? null,
+  };
   return out;
 }
 
