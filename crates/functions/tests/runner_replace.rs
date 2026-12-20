@@ -1,0 +1,507 @@
+//! A planned runner replacement (`pylon dev`'s reload) does not fail the
+//! requests that are running when it happens:
+//!
+//! - A call in flight on the old child finishes there before it stops.
+//! - A call that arrives during the swap waits, then runs on the new child.
+//! - A nested call of a draining call still runs on the old child.
+//! - A call still running when the drain bound ends fails with
+//!   RUNNER_EXITED and runs once only. A function call is never retried.
+//! - An SSR render cut off that way runs again once on the new child.
+//!
+//! The crash path (`respawn`) still kills first, so its in-flight calls fail.
+//!
+//! The child is a scripted runtime (`fake-runtime.js` below) that speaks the
+//! runner protocol, run with Bun. Skipped (with a message) when `bun` is not
+//! on PATH.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pylon_functions::protocol::{AuthInfo, FnType};
+use pylon_functions::runner::FnRunner;
+use pylon_http::{DataError, DataStore};
+
+/// Answers `call` and `render_route` frames:
+/// - `pid` returns the child's pid.
+/// - `slow` waits `args.ms`, appends a line to `args.log`, returns the pid.
+/// - `outer` waits `args.ms`, then calls `pid` through `run_fn` and returns
+///   `{ outer, nested }` pids.
+/// - A render waits for the `delay` in its URL query, then answers
+///   `pid <pid>`.
+const FAKE_RUNTIME: &str = r#"
+const fs = require("fs");
+const readline = require("readline");
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const pending = new Map();
+out({ type: "ready", functions: [] });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "result" && pending.has(m.call_id)) {
+    const done = pending.get(m.call_id);
+    pending.delete(m.call_id);
+    done(m.data);
+    return;
+  }
+  if (m.type === "call") {
+    const args = m.args || {};
+    if (m.fn_name === "pid") {
+      out({ type: "return", call_id: m.call_id, value: process.pid });
+    } else if (m.fn_name === "slow") {
+      setTimeout(() => {
+        fs.appendFileSync(args.log, "ran\n");
+        out({ type: "return", call_id: m.call_id, value: process.pid });
+      }, args.ms);
+    } else if (m.fn_name === "outer") {
+      setTimeout(() => {
+        pending.set(m.call_id, (nested) =>
+          out({ type: "return", call_id: m.call_id, value: { outer: process.pid, nested } }),
+        );
+        out({ type: "run_fn", call_id: m.call_id, fn_name: "pid", fn_type: "query", args: {} });
+      }, args.ms);
+    }
+  } else if (m.type === "render_route") {
+    const delay = Number(new URL(m.url, "http://x").searchParams.get("delay") || 0);
+    setTimeout(() => {
+      out({ type: "response_start", call_id: m.call_id, status: 200, headers: { "content-type": "text/html" } });
+      out({ type: "render_chunk", call_id: m.call_id, data: Buffer.from("pid " + process.pid).toString("base64") });
+      out({ type: "render_done", call_id: m.call_id });
+    }, delay);
+  }
+});
+"#;
+
+fn bun_available() -> bool {
+    std::process::Command::new("bun")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pylon-runner-replace-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fake-runtime.js"), FAKE_RUNTIME).unwrap();
+    dir
+}
+
+fn start(dir: &Path) -> Arc<FnRunner> {
+    let runner = Arc::new(FnRunner::new(16));
+    let script = dir.join("fake-runtime.js");
+    runner
+        .start("bun", &[script.to_str().unwrap()])
+        .expect("the scripted runtime starts");
+    runner.set_call_timeout(Duration::from_secs(10));
+    runner
+}
+
+fn auth() -> AuthInfo {
+    AuthInfo {
+        user_id: Some("u1".into()),
+        is_admin: false,
+        tenant_id: None,
+        roles: vec![],
+        is_guest: false,
+    }
+}
+
+fn call(
+    runner: &FnRunner,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, pylon_functions::runner::FnCallError> {
+    runner
+        .call(
+            &NullStore,
+            name,
+            FnType::Action,
+            args,
+            auth(),
+            None,
+            None,
+            None,
+        )
+        .map(|(value, _)| value)
+}
+
+fn pid(runner: &FnRunner) -> u64 {
+    call(runner, "pid", serde_json::json!({}))
+        .unwrap()
+        .as_u64()
+        .unwrap()
+}
+
+fn render(runner: &FnRunner, url: &str) -> Result<String, pylon_functions::runner::FnCallError> {
+    let body = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&body);
+    runner.render_route(
+        "app/page",
+        vec![],
+        "/",
+        url,
+        "localhost",
+        serde_json::json!({}),
+        serde_json::json!({}),
+        Default::default(),
+        Default::default(),
+        auth(),
+        false,
+        None,
+        false,
+        &NullStore,
+        None,
+        Box::new(move |bytes| sink.lock().unwrap().extend_from_slice(bytes)),
+    )?;
+    let bytes = body.lock().unwrap().clone();
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+/// Wait until the runner has a call in flight.
+fn wait_until_busy(runner: &FnRunner) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runner.in_flight() == 0 {
+        assert!(Instant::now() < deadline, "the call never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_call_in_flight_finishes_on_the_old_child_during_a_replace() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("drain");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+    let log = dir.join("slow.log");
+
+    let in_flight = {
+        let runner = Arc::clone(&runner);
+        let log = log.clone();
+        std::thread::spawn(move || {
+            call(
+                &runner,
+                "slow",
+                serde_json::json!({ "ms": 800, "log": log }),
+            )
+        })
+    };
+    wait_until_busy(&runner);
+
+    // A call that arrives while the swap drains waits, then runs on the
+    // new child.
+    let replacing = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || runner.replace(Duration::from_secs(5)))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let arriving = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || pid(&runner))
+    };
+
+    let finished = in_flight.join().unwrap();
+    assert_eq!(
+        finished.expect("the in-flight call finishes").as_u64(),
+        Some(old_pid),
+        "the in-flight call ran on the old child"
+    );
+    replacing.join().unwrap().expect("the replace succeeds");
+    let new_pid = pid(&runner);
+    assert_ne!(new_pid, old_pid, "the replace started a new child");
+    assert_eq!(arriving.join().unwrap(), new_pid);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n");
+    runner.kill();
+}
+
+#[test]
+fn a_nested_call_of_a_draining_call_runs_on_the_old_child() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("nested");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+
+    let outer = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || call(&runner, "outer", serde_json::json!({ "ms": 400 })))
+    };
+    wait_until_busy(&runner);
+    let started = Instant::now();
+    runner
+        .replace(Duration::from_secs(5))
+        .expect("the replace succeeds");
+    let value = outer
+        .join()
+        .unwrap()
+        .expect("the outer call and its nested call finish");
+    assert_eq!(value["outer"].as_u64(), Some(old_pid));
+    assert_eq!(value["nested"].as_u64(), Some(old_pid));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the nested call did not wait at the swap gate"
+    );
+    assert_ne!(pid(&runner), old_pid);
+    runner.kill();
+}
+
+#[test]
+fn a_call_cut_off_by_the_drain_bound_fails_and_runs_once() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("cutoff");
+    let runner = start(&dir);
+    let log = dir.join("slow.log");
+
+    let in_flight = {
+        let runner = Arc::clone(&runner);
+        let log = log.clone();
+        std::thread::spawn(move || {
+            call(
+                &runner,
+                "slow",
+                serde_json::json!({ "ms": 1500, "log": log }),
+            )
+        })
+    };
+    wait_until_busy(&runner);
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    let err = in_flight
+        .join()
+        .unwrap()
+        .expect_err("a call still running after the drain bound fails");
+    assert_eq!(err.code, "RUNNER_EXITED");
+    // Long enough for a second run to have written its line.
+    std::thread::sleep(Duration::from_millis(2000));
+    assert!(
+        !log.exists(),
+        "the cut-off call must not run again: {:?}",
+        std::fs::read_to_string(&log).ok()
+    );
+    runner.kill();
+}
+
+#[test]
+fn an_ssr_render_cut_off_by_a_replace_renders_again_on_the_new_child() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("render");
+    let runner = start(&dir);
+    let old_pid = pid(&runner);
+
+    let rendering = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || render(&runner, "/?delay=1000"))
+    };
+    wait_until_busy(&runner);
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    let new_pid = pid(&runner);
+    assert_ne!(new_pid, old_pid);
+    let body = rendering
+        .join()
+        .unwrap()
+        .expect("the render runs again on the new child");
+    assert_eq!(body, format!("pid {new_pid}"));
+    runner.kill();
+}
+
+/// Two replacements at once run one after the other. Otherwise the first to
+/// finish opens the swap gate while the second still drains, and the second
+/// stops a child that took calls after its drain check.
+#[test]
+fn overlapping_replaces_fail_no_calls() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("overlap");
+    let runner = start(&dir);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callers: Vec<_> = (0..4)
+        .map(|_| {
+            let runner = Arc::clone(&runner);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut failures = Vec::new();
+                let mut calls = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    calls += 1;
+                    if let Err(e) = call(&runner, "pid", serde_json::json!({})) {
+                        failures.push(e.code);
+                    }
+                }
+                (calls, failures)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..3 {
+        let replaces: Vec<_> = (0..3)
+            .map(|_| {
+                let runner = Arc::clone(&runner);
+                std::thread::spawn(move || runner.replace(Duration::from_secs(5)))
+            })
+            .collect();
+        for r in replaces {
+            r.join().unwrap().expect("the replace succeeds");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for caller in callers {
+        let (calls, failures) = caller.join().unwrap();
+        assert!(calls > 0);
+        assert!(failures.is_empty(), "calls failed: {failures:?}");
+    }
+    assert_eq!(runner.swap_generation(), 9);
+    runner.kill();
+}
+
+/// While one runner drains for a replace, the pool sends new calls to the
+/// other runners, so they do not wait for the drain.
+#[test]
+fn the_pool_skips_a_runner_that_is_swapping() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("pool");
+    let a = start(&dir);
+    let b = start(&dir);
+    let pool = pylon_functions::pool::FnRunnerPool::new(vec![Arc::clone(&a), Arc::clone(&b)]);
+    let log = dir.join("slow.log");
+    let in_flight = {
+        let a = Arc::clone(&a);
+        std::thread::spawn(move || call(&a, "slow", serde_json::json!({ "ms": 1500, "log": log })))
+    };
+    wait_until_busy(&a);
+    let replacing = {
+        let a = Arc::clone(&a);
+        std::thread::spawn(move || a.replace(Duration::from_secs(5)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !a.is_swapping() {
+        assert!(
+            Instant::now() < deadline,
+            "the replace never started draining"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..6 {
+        assert!(
+            Arc::ptr_eq(&pool.pick(), &b),
+            "pick() chose the runner that is swapping"
+        );
+    }
+    in_flight
+        .join()
+        .unwrap()
+        .expect("the in-flight call finishes");
+    replacing.join().unwrap().expect("the replace succeeds");
+    assert!(!a.is_swapping());
+    let picks: Vec<_> = (0..2).map(|_| pool.pick()).collect();
+    assert!(
+        picks.iter().any(|r| Arc::ptr_eq(r, &a)),
+        "pick() uses the runner again after its swap"
+    );
+    a.kill();
+    b.kill();
+}
+
+#[test]
+fn a_crash_respawn_still_fails_the_calls_in_flight() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("respawn");
+    let runner = start(&dir);
+    let rendering = {
+        let runner = Arc::clone(&runner);
+        std::thread::spawn(move || render(&runner, "/?delay=1000"))
+    };
+    wait_until_busy(&runner);
+    runner.respawn().expect("the respawn succeeds");
+    let err = rendering
+        .join()
+        .unwrap()
+        .expect_err("a respawn is not a planned swap, so the render is not retried");
+    assert_eq!(err.code, "RUNNER_EXITED");
+    runner.kill();
+}
+
+/// The scripted runtime never touches `ctx.db`.
+struct NullStore;
+
+impl DataStore for NullStore {
+    fn manifest(&self) -> &pylon_kernel::AppManifest {
+        static M: std::sync::OnceLock<pylon_kernel::AppManifest> = std::sync::OnceLock::new();
+        M.get_or_init(pylon_kernel::AppManifest::default)
+    }
+    fn insert(&self, _: &str, _: &serde_json::Value) -> Result<String, DataError> {
+        unreachable!()
+    }
+    fn get_by_id(&self, _: &str, _: &str) -> Result<Option<serde_json::Value>, DataError> {
+        Ok(None)
+    }
+    fn list(&self, _: &str) -> Result<Vec<serde_json::Value>, DataError> {
+        Ok(vec![])
+    }
+    fn list_after(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        Ok(vec![])
+    }
+    fn update(&self, _: &str, _: &str, _: &serde_json::Value) -> Result<bool, DataError> {
+        unreachable!()
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<bool, DataError> {
+        unreachable!()
+    }
+    fn lookup(&self, _: &str, _: &str, _: &str) -> Result<Option<serde_json::Value>, DataError> {
+        Ok(None)
+    }
+    fn link(&self, _: &str, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+        unreachable!()
+    }
+    fn unlink(&self, _: &str, _: &str, _: &str) -> Result<bool, DataError> {
+        unreachable!()
+    }
+    fn query_filtered(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> Result<Vec<serde_json::Value>, DataError> {
+        Ok(vec![])
+    }
+    fn query_graph(&self, _: &serde_json::Value) -> Result<serde_json::Value, DataError> {
+        Ok(serde_json::json!({}))
+    }
+    fn transact(
+        &self,
+        _: &[serde_json::Value],
+    ) -> Result<(bool, Vec<serde_json::Value>), DataError> {
+        unreachable!()
+    }
+}

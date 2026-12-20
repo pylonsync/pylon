@@ -6007,7 +6007,7 @@ impl pylon_router::FnOps for FnOpsImpl {
         // definition set is the one to keep.
         let mut latest: Option<Vec<FnDef>> = None;
         for runner in self.pool.runners() {
-            latest = Some(runner.respawn()?);
+            latest = Some(runner.replace(pylon_functions::runner::DEFAULT_REPLACE_DRAIN)?);
         }
         let defs = latest.unwrap_or_default();
         let count = defs.len();

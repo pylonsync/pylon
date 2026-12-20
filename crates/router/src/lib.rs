@@ -585,8 +585,8 @@ pub trait FnOps: Send + Sync {
     /// List all registered functions.
     fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef>;
 
-    /// Respawn every function runner so it re-imports the app's modules,
-    /// and replace the registry with what the fresh runners report.
+    /// Replace every function runner's child so it re-imports the app's
+    /// modules, and replace the registry with what the fresh runners report.
     /// `pylon dev` calls this when a source file changes and the manifest
     /// did not, so an edit to a function or a page component takes effect
     /// without restarting the process. Returns the function count.

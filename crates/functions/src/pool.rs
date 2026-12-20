@@ -116,17 +116,31 @@ impl FnRunnerPool {
     /// than an infinite loop here. /health/deep stays the
     /// authoritative "any-alive" signal — the proxy will route
     /// elsewhere if all runners are dead.
+    ///
+    /// A runner in a planned swap ([`FnRunner::replace`], a dev reload)
+    /// holds new calls until its old child's calls finish, which can take
+    /// seconds. pick() skips it while another live runner is free, and
+    /// uses it only when every live runner is swapping.
     pub fn pick(&self) -> Arc<FnRunner> {
         // Wrapping arithmetic on a counter that increments forever
         // doesn't underflow into 0 — `%` handles that. usize::MAX is
         // 18 quintillion on 64-bit; even at 1M calls/sec it'd take
         // ~580k years to overflow.
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.runners.len();
+        let mut swapping = None;
         for offset in 0..self.runners.len() {
             let i = (start + offset) % self.runners.len();
-            if self.runners[i].is_alive() {
-                return Arc::clone(&self.runners[i]);
+            let runner = &self.runners[i];
+            if !runner.is_alive() {
+                continue;
             }
+            if !runner.is_swapping() {
+                return Arc::clone(runner);
+            }
+            swapping.get_or_insert(i);
+        }
+        if let Some(i) = swapping {
+            return Arc::clone(&self.runners[i]);
         }
         // All runners are dead. Return the originally-picked slot
         // so the caller's downstream protocol call surfaces the
