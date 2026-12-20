@@ -3,20 +3,22 @@ import PylonClient
 @testable import PylonSync
 
 /// The tenant rules of the write queue, checked as rules over many orders
-/// of events, and one test per reported case.
+/// of events, and one test per case. Parity with the TS
+/// `tenant-invariants.test.ts`.
 ///
 /// - I1: a write made while the app was shown tenant A is never applied
 ///   by the server under tenant B.
 /// - I2: every write made under the final tenant reaches the server once.
-/// - I3: a caller is told "queued" (the insert returns) only for a write
-///   that is still to be sent; a write the tenant change drops fails with
-///   `DISCARDED`.
+/// - I3: a write made under another tenant stays queued, is not reported as
+///   failed, and reaches the server once, under its own tenant, after a
+///   switch back to it.
 /// - I4: no automatic push runs after `stop()` or `enterBackground()`.
 ///
-/// The fake server moves its session to a requested tenant when the
-/// engine reads `/api/auth/me` after `notifySessionChanged`. A server
-/// that moves before the app reports the change is outside what the
-/// engine can see.
+/// The fake server checks each push's `expect` against its own session, as
+/// the real one does (409 SESSION_CHANGED). Its session moves to a
+/// requested tenant when the engine reads `/api/auth/me` after
+/// `notifySessionChanged`, or at once when a test moves it without telling
+/// the engine (a switch from another tab or device).
 final class TenantInvariantTests: XCTestCase {
     typealias Server = SyncEngineParityP1Tests.Server
 
@@ -56,10 +58,13 @@ final class TenantInvariantTests: XCTestCase {
         }
     }
 
-    /// Persistence that can stop in `saveIdentity` and in `clearRows`.
+    /// Persistence that can stop in `saveIdentity` and in `clearRows`, and
+    /// keeps the stored write queue in memory (a reload reads it back).
     final class StagePersistence: SyncPersistence, @unchecked Sendable {
         let identity = Gate()
         let clear = Gate()
+        private let lock = NSLock()
+        private var stored: [PendingMutation] = []
         func loadAllRows() async throws -> [String: [Row]] { [:] }
         func loadCursor() async throws -> SyncCursor? { nil }
         func saveCursor(_ cursor: SyncCursor) async throws {}
@@ -68,8 +73,20 @@ final class TenantInvariantTests: XCTestCase {
         func clearRows() async throws { await clear.wait() }
         func saveIdentity(_ userId: String?) async throws { await identity.wait() }
         func loadIdentity() async throws -> (known: Bool, userId: String?) { (false, nil) }
-        func saveAll(_ mutations: [PendingMutation]) async throws {}
-        func loadAll() async throws -> [PendingMutation] { [] }
+        func saveAll(_ mutations: [PendingMutation]) async throws {
+            lock.lock(); stored = mutations; lock.unlock()
+        }
+        func loadAll() async throws -> [PendingMutation] {
+            lock.lock(); defer { lock.unlock() }; return stored
+        }
+    }
+
+    /// How an insert ended: nil while it waits.
+    final class Outcome: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<Void, Error>?
+        func set(_ r: Result<Void, Error>) { lock.lock(); result = r; lock.unlock() }
+        var value: Result<Void, Error>? { lock.lock(); defer { lock.unlock() }; return result }
     }
 
     /// The server's tenant, the switch the next session read applies, and
@@ -80,6 +97,8 @@ final class TenantInvariantTests: XCTestCase {
         private var requested: String?
         private var applied: [(title: String, tenant: String)] = []
         private var pushes = 0
+        private var refusals = 0
+        private var refuseEvery = false
         let meAnswer = Gate()
         init(tenant: String) { self.tenant = tenant }
         private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
@@ -92,6 +111,21 @@ final class TenantInvariantTests: XCTestCase {
             }
         }
         func currentTenant() -> String { locked { tenant } }
+        /// Moves the session without telling the engine (another tab).
+        func moveTo(_ to: String) { locked { tenant = to } }
+        /// Refuse every push that names a session, whatever it names (a
+        /// server and a session read that disagree).
+        func refuseAll() { locked { refuseEvery = true } }
+        /// The session check: true when the push is refused.
+        func refuses(_ expect: SessionExpect?) -> Bool {
+            locked {
+                guard let expect else { return false }
+                let refused = refuseEvery || expect.user_id != "u1" || expect.tenant_id != tenant
+                if refused { refusals += 1 }
+                return refused
+            }
+        }
+        var refusedCount: Int { locked { refusals } }
         func recordPush(_ titles: [String]) {
             locked {
                 pushes += 1
@@ -123,6 +157,12 @@ final class TenantInvariantTests: XCTestCase {
             if path == "/api/sync/push" {
                 let delay = world.takePushDelay()
                 if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                if let body = req.httpBody,
+                   let push = try? JSONDecoder().decode(PushRequest.self, from: body),
+                   world.refuses(push.expect) {
+                    return (409, Data(#"{"error":{"code":"SESSION_CHANGED","message":"The session changed."}}"#.utf8))
+                }
+                await server.setMe(userId: "u1", tenantId: world.currentTenant())
                 let answer = try await server.handle(req)
                 if answer.0 == 200, let body = req.httpBody,
                    let push = try? JSONDecoder().decode(PushRequest.self, from: body) {
@@ -198,7 +238,20 @@ final class TenantInvariantTests: XCTestCase {
         let engine = await makeEngine(server, world: world, persistence: persistence)
         await engine.start()
         var made: [Made] = []
-        var tasks: [(Made, Task<Void, Error>)] = []
+        /// Each write's outcome, recorded in `Made.result` when it settles.
+        func insert(_ title: String) -> Outcome {
+            let outcome = Outcome()
+            Task {
+                do {
+                    _ = try await engine.insert("Note", ["title": .string(title)])
+                    outcome.set(.success(()))
+                } catch {
+                    outcome.set(.failure(error))
+                }
+            }
+            return outcome
+        }
+        var outcomes: [(Made, Outcome)] = []
 
         // A write for org A that waits in the queue (the server is
         // unavailable for its first push). Its insert returns.
@@ -232,13 +285,13 @@ final class TenantInvariantTests: XCTestCase {
             }
             if action == .write || action == .writeAndPush {
                 let before = await engine.currentResolvedSession().tenantId
-                let task = Task { _ = try await engine.insert("Note", ["title": .string("w1")]) }
+                let outcome = insert("w1")
                 _ = await until(1) { await self.queued(engine, "w1") }
                 let after = await engine.currentResolvedSession().tenantId
                 let one = Made(title: "w1", madeUnder: before == after ? before : nil,
                                releasedBeforeSwitch: false)
                 made.append(one)
-                tasks.append((one, task))
+                outcomes.append((one, outcome))
             }
             if action == .push || action == .writeAndPush {
                 Task { await engine.push() }
@@ -269,47 +322,65 @@ final class TenantInvariantTests: XCTestCase {
         let after = await engine.currentResolvedSession().tenantId
         let w2 = Made(title: "w2", madeUnder: after, releasedBeforeSwitch: false)
         made.append(w2)
-        tasks.append((w2, Task { _ = try await engine.insert("Note", ["title": .string("w2")]) }))
+        outcomes.append((w2, insert("w2")))
         await engine.push()
-        for (m, t) in tasks {
-            let done = await until(2) { await self.queued(engine, m.title) == false }
-            if done {
-                do { try await t.value; m.result = .success(()) } catch { m.result = .failure(error) }
-            }
+        // Pushes refused twice in a row wait out a backoff (1 s) before the
+        // final tenant's writes go.
+        _ = await until(3) {
+            outcomes.allSatisfy { $0.1.value != nil }
+                && made.filter { $0.madeUnder == after }.allSatisfy { m in
+                    world.appliedWrites.contains { $0.title == m.title }
+                }
         }
-        await engine.stop()
 
         let finalTenant = world.currentTenant()
-        let applied = world.appliedWrites
+        // I1 and I2, before any switch back.
         for m in made {
-            let hits = applied.filter { $0.title == m.title }
-            // I1
+            let hits = world.appliedWrites.filter { $0.title == m.title }
             if let under = m.madeUnder {
                 for h in hits where h.tenant != under {
                     broken.append("\(label): I1 \(m.title) made under \(under) applied under \(h.tenant)")
                 }
             }
-            // I2
             if m.madeUnder == finalTenant, hits.count != 1 {
                 broken.append("\(label): I2 \(m.title) made under \(finalTenant) applied \(hits.count) times")
             }
-            if hits.count > 1 {
-                broken.append("\(label): \(m.title) applied \(hits.count) times")
-            }
-            // I3
-            if !m.releasedBeforeSwitch {
-                switch m.result {
-                case .success?:
-                    if hits.isEmpty { broken.append("\(label): I3 \(m.title) reported sent but never applied") }
-                case .failure(let e)?:
-                    let code = (e as? MutationRejectedError)?.code
-                    if code != "DISCARDED" { broken.append("\(label): I3 \(m.title) failed with \(e)") }
-                    if !hits.isEmpty { broken.append("\(label): I3 \(m.title) failed but was applied") }
-                case nil:
-                    if hits.isEmpty, m.madeUnder == finalTenant {
-                        broken.append("\(label): I3 \(m.title) never settled")
-                    }
+        }
+        // I3: switch back to each other tenant a write was made under; its
+        // writes go then, once, under that tenant.
+        let others = Set(made.compactMap(\.madeUnder)).subtracting([finalTenant]).sorted()
+        for tenant in others {
+            world.requestSwitch(tenant)
+            await engine.notifySessionChanged()
+            await engine.push()
+            _ = await until(2) {
+                made.filter { $0.madeUnder == tenant }.allSatisfy { m in
+                    world.appliedWrites.contains { $0.title == m.title }
                 }
+            }
+        }
+        _ = await until(1) { outcomes.allSatisfy { $0.1.value != nil } }
+        for (m, outcome) in outcomes { m.result = outcome.value }
+        await engine.stop()
+
+        let applied = world.appliedWrites
+        for m in made {
+            let hits = applied.filter { $0.title == m.title }
+            if let under = m.madeUnder {
+                for h in hits where h.tenant != under {
+                    broken.append("\(label): I1 \(m.title) made under \(under) applied under \(h.tenant)")
+                }
+                if hits.count != 1 {
+                    broken.append("\(label): I3 \(m.title) made under \(under) applied \(hits.count) times")
+                }
+            }
+            switch m.result {
+            case .failure(let e)?:
+                broken.append("\(label): I3 \(m.title) failed with \(e)")
+            case nil where !m.releasedBeforeSwitch:
+                broken.append("\(label): I3 \(m.title) never settled")
+            default:
+                break
             }
         }
         return broken
@@ -364,8 +435,15 @@ final class TenantInvariantTests: XCTestCase {
         XCTAssertEqual(sent, 20, "still queued: \(left); applied: \(world.appliedWrites.map(\.title))")
     }
 
+    /// Pushes until every write titled `titles` reached the server, or 2 s.
+    private func sendAll(_ engine: SyncEngine, _ world: World, _ titles: [String]) async {
+        await engine.push()
+        _ = await until(2) { titles.allSatisfy { t in world.appliedWrites.contains { $0.title == t } } }
+    }
+
     /// Same user, org A to org B: the identity save waits. A push then must
-    /// not send org A's write (it would reach org B).
+    /// not send org A's write to org B. It is held and goes after a switch
+    /// back to org A.
     func testAPushWhileTheIdentityIsSavedSendsNoWriteOfThePreviousTenant() async throws {
         let server = Server()
         let world = World(tenant: "org-a")
@@ -386,10 +464,16 @@ final class TenantInvariantTests: XCTestCase {
 
         XCTAssertFalse(world.appliedWrites.contains { $0.title == "for org a" },
                        "a write made for org A must not reach org B")
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        await sendAll(engine, world, ["for org a"])
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.map(\.tenant), ["org-a"])
     }
 
-    /// A batch taken while the tenant reset runs is read again when the
-    /// reset ends, so the wiped writes in it are not sent.
+    /// A batch taken while the tenant reset runs is checked against the
+    /// session it was taken in. None of org A's writes reach org B; all of
+    /// them go once after a switch back.
     func testAPushBatchTakenDuringTheResetIsNotSentAfterTheReset() async throws {
         let server = Server()
         let world = World(tenant: "org-a")
@@ -397,12 +481,12 @@ final class TenantInvariantTests: XCTestCase {
         let engine = await makeEngine(server, world: world, persistence: persistence)
         await server.primePush([503])
         _ = try await engine.insert("Note", ["title": .string("a0")])
-        // Many queued org A writes: the push checks them one by one.
+        // Many queued org A writes.
         for i in 1..<400 {
             await engine.mutations.add(
                 ClientChange(entity: "Note", row_id: "r\(i)", kind: .insert,
                              data: ["title": .string("a\(i)")]),
-                owner: "u1", ownerKnown: true)
+                owner: "u1", ownerKnown: true, tenant: "org-a", tenantKnown: true)
         }
 
         persistence.clear.arm()
@@ -416,13 +500,19 @@ final class TenantInvariantTests: XCTestCase {
         await reset.value
         try await Task.sleep(nanoseconds: 200_000_000)
 
-        let leaked = world.appliedWrites.filter { $0.title.hasPrefix("a") }
-        XCTAssertEqual(leaked.count, 0, "org A writes sent after the reset: \(leaked.count)")
+        let leaked = world.appliedWrites.filter { $0.tenant != "org-a" }
+        XCTAssertEqual(leaked.count, 0, "org A writes sent to another org: \(leaked.count)")
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        await sendAll(engine, world, (0..<400).map { "a\($0)" })
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.count, 400)
+        XCTAssertEqual(Set(world.appliedWrites.map(\.title)).count, 400)
     }
 
     /// A second change (org B to org C) is reported while the org B reset
-    /// runs, and its read waits. The end of the org B reset must not send
-    /// the org B write: the server is on org C already.
+    /// runs, and its read waits. The org B write made then must not reach
+    /// org C. It is held and goes after a switch back to org B.
     func testWritesStayHeldWhileANewerChangeWaitsForItsAnswer() async throws {
         let server = Server()
         let world = World(tenant: "org-a")
@@ -444,23 +534,26 @@ final class TenantInvariantTests: XCTestCase {
         persistence.clear.release()
         await first.value
         try await Task.sleep(nanoseconds: 300_000_000)
-
-        XCTAssertFalse(world.appliedWrites.contains { $0.title == "for org b" },
-                       "an org B write must not reach org C")
         world.meAnswer.release()
         await second.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertFalse(world.appliedWrites.contains { $0.title == "for org b" && $0.tenant != "org-b" },
+                       "an org B write must not reach org C")
         let outcome = await Result { try await write.value }
-        if case .failure(let e) = outcome {
-            XCTAssertEqual((e as? MutationRejectedError)?.code, "DISCARDED")
-        } else {
-            XCTFail("the org C change drops the org B write")
-        }
+        if case .failure(let e) = outcome { XCTFail("the held write failed: \(e)") }
+        world.requestSwitch("org-b")
+        await engine.notifySessionChanged()
+        await sendAll(engine, world, ["for org b"])
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.filter { $0.title == "for org b" }.map(\.tenant), ["org-b"])
     }
 
     /// A write made while a tenant change is decided, before the new
-    /// session is shown, is dropped by that change. Its caller gets
-    /// `DISCARDED`, not a queued result.
-    func testAWriteTheTenantChangeDropsIsNotReportedAsQueued() async throws {
+    /// session is shown, is made in the tenant shown. Its insert returns
+    /// (the write is queued), org B does not get it, and it goes after a
+    /// switch back to org A.
+    func testAWriteMadeWhileTheTenantChangeIsDecidedIsHeldNotDropped() async throws {
         let server = Server()
         let world = World(tenant: "org-a")
         let persistence = StagePersistence()
@@ -478,13 +571,94 @@ final class TenantInvariantTests: XCTestCase {
         await reset.value
 
         let outcome = await Result { try await write.value }
-        switch outcome {
-        case .success:
-            XCTFail("the insert reported the write as queued, and the change dropped it")
-        case .failure(let e):
-            XCTAssertEqual((e as? MutationRejectedError)?.code, "DISCARDED")
-        }
+        if case .failure(let e) = outcome { XCTFail("the write was reported failed: \(e)") }
+        try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertFalse(world.appliedWrites.contains { $0.title == "made under a" })
+        let shownInB = await engine.store.list("Note").contains { $0["title"] == .string("made under a") }
+        XCTAssertFalse(shownInB, "org B does not show the org A write")
+
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        let shownInA = await engine.store.list("Note").contains { $0["title"] == .string("made under a") }
+        XCTAssertTrue(shownInA, "org A shows it again")
+        await sendAll(engine, world, ["made under a"])
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.map(\.tenant), ["org-a"])
+    }
+
+    /// Another tab or device switches the session to org B and no change
+    /// reaches this engine. The server refuses the org A write
+    /// (`SESSION_CHANGED`); the engine reads the session and holds it.
+    func testAWriteMadeBeforeAnUnreportedSwitchIsRefusedAndHeld() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let engine = await makeEngine(server, world: world, persistence: StagePersistence())
+        await server.primePush([503])
+        _ = try await engine.insert("Note", ["title": .string("made in a")])
+        world.moveTo("org-b")
+        await engine.push()
+        _ = await until { await engine.currentResolvedSession().tenantId == "org-b" }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertGreaterThanOrEqual(world.refusedCount, 1)
+        XCTAssertTrue(world.appliedWrites.isEmpty)
+        let held = await engine.mutations.pending().count
+        XCTAssertEqual(held, 1)
+
+        _ = try await engine.insert("Note", ["title": .string("made in b")])
+        await sendAll(engine, world, ["made in b"])
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        await sendAll(engine, world, ["made in a"])
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.map(\.title), ["made in b", "made in a"])
+        XCTAssertEqual(world.appliedWrites.map(\.tenant), ["org-b", "org-a"])
+    }
+
+    /// A server that refuses every push is asked again with backoff: the
+    /// first refusal reads the session and pushes at once; the next waits.
+    func testAServerThatKeepsRefusingIsAskedAgainWithBackoff() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let engine = await makeEngine(server, world: world, persistence: StagePersistence())
+        await engine.start()
+        world.refuseAll()
+        Task { _ = try? await engine.insert("Note", ["title": .string("x")]) }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        await engine.stop()
+        XCTAssertGreaterThanOrEqual(world.refusedCount, 2)
+        XCTAssertLessThanOrEqual(world.refusedCount, 3)
+        XCTAssertTrue(world.appliedWrites.isEmpty)
+    }
+
+    /// After a restart in org B, an org A write read from the stored queue
+    /// is held and not shown; it shows and goes after a switch back.
+    func testAWriteHeldForOrgAIsNotShownAfterARestartInOrgB() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let persistence = StagePersistence()
+        let first = await makeEngine(server, world: world, persistence: persistence)
+        await first.start()
+        await server.primePush([503])
+        _ = try await first.insert("Note", ["title": .string("draft in a")])
+        await first.stop()
+        world.moveTo("org-b")
+
+        let engine = await makeEngine(server, world: world, persistence: persistence)
+        await engine.start()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let held = await engine.mutations.pending().count
+        XCTAssertEqual(held, 1)
+        let shownInB = await engine.store.list("Note").contains { $0["title"] == .string("draft in a") }
+        XCTAssertFalse(shownInB)
+        XCTAssertTrue(world.appliedWrites.isEmpty)
+
+        world.requestSwitch("org-a")
+        await engine.notifySessionChanged()
+        let shownInA = await engine.store.list("Note").contains { $0["title"] == .string("draft in a") }
+        XCTAssertTrue(shownInA)
+        await sendAll(engine, world, ["draft in a"])
+        await engine.stop()
+        XCTAssertEqual(world.appliedWrites.map(\.tenant), ["org-a"])
     }
 
     /// The push that follows a tenant reset is automatic: it does not run

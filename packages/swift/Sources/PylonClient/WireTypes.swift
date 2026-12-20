@@ -93,12 +93,42 @@ public struct ClientChange: Sendable, Codable, Hashable {
 public struct PushRequest: Sendable, Codable {
     public var changes: [ClientChange]
     public var client_id: String
+    /// The session the writes were checked against. The server refuses the
+    /// whole batch with `409 SESSION_CHANGED` when the request's session is
+    /// another one. `nil`: no check.
+    public var expect: SessionExpect?
 
-    public init(changes: [ClientChange], client_id: String) {
+    public init(changes: [ClientChange], client_id: String, expect: SessionExpect? = nil) {
         self.changes = changes
         self.client_id = client_id
+        self.expect = expect
     }
 }
+
+/// The user and tenant a client expects a request to act as. Parity with
+/// the server's `pylon_sync::SessionExpect`.
+public struct SessionExpect: Sendable, Codable, Hashable {
+    /// `nil`: no user signed in.
+    public var user_id: String?
+    /// `nil`: no tenant selected.
+    public var tenant_id: String?
+
+    public init(user_id: String?, tenant_id: String?) {
+        self.user_id = user_id
+        self.tenant_id = tenant_id
+    }
+
+    // Both keys are always sent: `null` names "no user" / "no tenant".
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(user_id, forKey: .user_id)
+        try c.encode(tenant_id, forKey: .tenant_id)
+    }
+}
+
+/// The error code the server answers with (status 409) when a request's
+/// `expect` names another session than the request's.
+public let sessionChangedCode = "SESSION_CHANGED"
 
 /// A per-op push error. The server emits this as an OBJECT `{code, message}`
 /// (current) — older builds used a bare string. Decode BOTH: with a plain

@@ -43,6 +43,15 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// Made before this run knew who is signed in: held until the first
     /// resolved session stamps `owner`. Parity with TS `ownerPending`.
     public var ownerPending: Bool?
+    /// Tenant of the session the write was made in (`nil` with
+    /// `tenantKnown == true` = no tenant). Push sends it only in that
+    /// tenant, and the server checks the same rule (`PushRequest.expect`).
+    /// `tenantKnown` is nil/false when the tenant was not known when the
+    /// write was made (before this run read the session, or queued by an
+    /// older client); the first session this run reads stamps it
+    /// (`stampTenant`). Parity with TS `PendingMutation.tenant`.
+    public var tenant: String?
+    public var tenantKnown: Bool?
     /// When the entry entered the queue (ms since the epoch; distinct, and
     /// later than every time the queue gave out or read). The stored queue
     /// reads back in this order. Missing on entries queued by an older client; reading
@@ -116,9 +125,6 @@ public protocol OrderedMutationQueuePersistence: IncrementalMutationQueuePersist
 /// user. Applied mutations are pruned by `clear()`.
 public actor MutationQueue {
     private var queue: [PendingMutation] = []
-    /// The `writeGeneration` each mutation was added with (see `add`).
-    /// Kept in memory only: a mutation read from storage has none.
-    private var writeGenerations: [String: UInt64] = [:]
     private var persistence: MutationQueuePersistence?
     private enum StorageState { case unread, reading, read }
     /// The backend's stored queue: unread until `hydrate()` has read it,
@@ -424,8 +430,8 @@ public actor MutationQueue {
     /// is called, so the caller can push before it waits. Every tracked id
     /// must be waited on once.
     ///
-    /// `writeGeneration`: the caller's number for the tenant the write was
-    /// made for. `wipe(madeBefore:)` keeps the mutations of a later one.
+    /// `tenant`/`tenantKnown`: the tenant of the session the write is made
+    /// in (`PendingMutation.tenant`).
     @discardableResult
     public func add(
         _ change: ClientChange,
@@ -434,7 +440,8 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
-        writeGeneration: UInt64? = nil,
+        tenant: String? = nil,
+        tenantKnown: Bool = false,
         onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
@@ -448,8 +455,11 @@ public actor MutationQueue {
         } else if ownerPending {
             entry.ownerPending = true
         }
+        if tenantKnown {
+            entry.tenant = tenant
+            entry.tenantKnown = true
+        }
         queue.append(entry)
-        if let writeGeneration { writeGenerations[id] = writeGeneration }
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
@@ -538,7 +548,6 @@ public actor MutationQueue {
         let applied = queue.filter { $0.status == .applied }.map(\.id)
         guard !applied.isEmpty else { return }
         queue.removeAll { $0.status == .applied }
-        for id in applied { writeGenerations[id] = nil }
         await flush(upserts: [], removedIds: applied)
     }
 
@@ -550,26 +559,10 @@ public actor MutationQueue {
         await drop(queue)
     }
 
-    /// Drop the queued mutations added with a `writeGeneration` lower than
-    /// `generation`, and those added without one (read from storage).
-    /// Used on a tenant change: the writes made for the new tenant stay.
-    public func wipe(madeBefore generation: UInt64) async {
-        await drop(queue.filter { writeGenerations[$0.id].map { $0 < generation } ?? true })
-    }
-
-    /// The `writeGeneration` each of `ids` was added with; 0 for one read
-    /// from storage or added without one.
-    public func writeGenerations(of ids: [String]) -> [String: UInt64] {
-        var out: [String: UInt64] = [:]
-        for id in ids { out[id] = writeGenerations[id] ?? 0 }
-        return out
-    }
-
     private func drop(_ dropped: [PendingMutation]) async {
         let ids = Set(dropped.map(\.id))
         queue.removeAll { ids.contains($0.id) }
         for m in dropped {
-            writeGenerations[m.id] = nil
             mark(m.id, nil)
         }
         wipeRequest += 1
@@ -590,14 +583,30 @@ public actor MutationQueue {
         }
     }
 
-    /// Stamp every write whose owner was pending with the user the first
-    /// resolved session names.
-    public func stampPendingOwner(_ owner: String?) async {
+    /// Stamp every write whose owner was pending with the user and tenant
+    /// the first resolved session names.
+    public func stampPendingOwner(_ owner: String?, tenant: String?) async {
         var changed: [PendingMutation] = []
         for i in queue.indices where queue[i].ownerPending == true {
             queue[i].owner = owner
             queue[i].ownerKnown = true
             queue[i].ownerPending = nil
+            queue[i].tenant = tenant
+            queue[i].tenantKnown = true
+            changed.append(queue[i])
+        }
+        if !changed.isEmpty { await flush(upserts: changed) }
+    }
+
+    /// Give `tenant` to every write of a known owner whose tenant was not
+    /// known (made before this run read the session, or queued by an
+    /// older client). Called with the first session this run reads.
+    /// Parity with TS `MutationQueue.stampTenant`.
+    public func stampTenant(_ tenant: String?) async {
+        var changed: [PendingMutation] = []
+        for i in queue.indices where queue[i].ownerKnown == true && queue[i].tenantKnown != true {
+            queue[i].tenant = tenant
+            queue[i].tenantKnown = true
             changed.append(queue[i])
         }
         if !changed.isEmpty { await flush(upserts: changed) }
@@ -609,7 +618,6 @@ public actor MutationQueue {
     public func discard(_ id: String) async {
         let m = queue.first(where: { $0.id == id })
         queue.removeAll { $0.id == id }
-        writeGenerations[id] = nil
         await flush(upserts: [], removedIds: [id])
         let err = MutationRejectedError(
             code: "DISCARDED",
@@ -624,7 +632,6 @@ public actor MutationQueue {
 
     public func remove(_ id: String) async {
         queue.removeAll { $0.id == id }
-        writeGenerations[id] = nil
         await flush(upserts: [], removedIds: [id])
     }
 

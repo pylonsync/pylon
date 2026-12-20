@@ -2,9 +2,10 @@ import XCTest
 import PylonClient
 @testable import PylonSync
 
-/// A tenant change wipes the writes made for the previous tenant and keeps
-/// the ones made for the new tenant. No write is sent while the wipe runs.
-/// A retry that `stop()` cancels applies nothing.
+/// A tenant change keeps the queued writes: the previous tenant's are held
+/// (they go after a switch back) and the new tenant's are sent. No write
+/// reaches another tenant than the one it was made in. A retry that
+/// `stop()` cancels applies nothing.
 final class TenantResetWritesTests: XCTestCase {
     typealias Server = SyncEngineParityP1Tests.Server
     typealias GatedPersistence = IdentityResetSafetyTests.GatedPersistence
@@ -99,8 +100,14 @@ final class TenantResetWritesTests: XCTestCase {
 
         let sent = await server.rows["Note"]?[id]
         XCTAssertNil(sent, "a write made for org A must not reach org B")
-        let queued = await engine.mutations.all().contains { $0.change.row_id == id }
-        XCTAssertFalse(queued, "the reset wipes org A's write")
+        let queued = await engine.mutations.pending().contains { $0.change.row_id == id }
+        XCTAssertTrue(queued, "org A's write is held, not dropped")
+
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        await engine.notifySessionChanged()
+        await engine.push()
+        let sentInA = await server.rows["Note"]?[id]
+        XCTAssertNotNil(sentInA, "the write goes after a switch back to org A")
     }
 
     func testAWriteMadeForTheNewTenantDuringTheResetIsKept() async throws {
