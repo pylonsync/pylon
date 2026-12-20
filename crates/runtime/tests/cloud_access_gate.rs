@@ -1850,8 +1850,10 @@ fn a_sibling_host_goes_to_the_canonical_host_before_sign_in() {
         Some(format!("https://{CANONICAL_HOST}/inbox?tab=2").as_str())
     );
     assert!(r.state_cookie().is_none(), "{}", r.head);
-    // The redirect carries no app data.
+    // The redirect carries no app data, and a shared cache does not keep it.
     assert!(r.body.is_empty());
+    let cache = r.header("Cache-Control").unwrap_or("");
+    assert!(cache.starts_with("private"), "{}", r.head);
     // On the canonical host the sign-in starts, for that host.
     let r = get(
         port,
@@ -1865,6 +1867,74 @@ fn a_sibling_host_goes_to_the_canonical_host_before_sign_in() {
         "{location}"
     );
     assert!(r.state_cookie().is_some());
+}
+
+#[test]
+fn the_canonical_redirect_reads_the_host_as_the_gate_does() {
+    let (_stub, _cfg, port) = gated_server_with_members();
+    let sibling = format!("www.{CANONICAL_HOST}");
+    // X-Forwarded-Host is client input: the `Host` header decides.
+    let r = get(
+        port,
+        "/inbox",
+        &[
+            ("Host", &sibling),
+            ("X-Forwarded-Host", CANONICAL_HOST),
+            ("Accept", "text/html"),
+        ],
+    );
+    assert_eq!(r.status, 308, "{}", r.head);
+    let r = get(
+        port,
+        "/inbox",
+        &[
+            ("Host", CANONICAL_HOST),
+            ("X-Forwarded-Host", &sibling),
+            ("Accept", "text/html"),
+        ],
+    );
+    assert_eq!(r.status, 302, "{}", r.head);
+    assert!(r
+        .header("Location")
+        .unwrap()
+        .contains(&format!("host={CANONICAL_HOST}&")));
+}
+
+#[test]
+fn the_gate_answers_preflights_and_callbacks_on_a_sibling_host() {
+    let (stub, _cfg, port) = gated_server_with_members();
+    let sibling = format!("www.{CANONICAL_HOST}");
+    // A browser does not follow a redirected preflight.
+    let r = request(
+        port,
+        "OPTIONS",
+        "/api/fn/plainFn",
+        &[
+            ("Host", &sibling),
+            ("Origin", APP_ORIGIN),
+            ("Access-Control-Request-Method", "POST"),
+        ],
+        "",
+    );
+    assert_eq!(r.status, 204, "{}", r.head);
+    assert_eq!(r.header("Access-Control-Allow-Origin"), Some(APP_ORIGIN));
+    // A sign-in that started on the sibling finishes there: its state
+    // cookie is on the sibling only.
+    let nonce = pylon_runtime::cloud_access::new_nonce();
+    let state = format!(
+        "{}={}",
+        pylon_runtime::cloud_access::state_cookie_name(&nonce).unwrap(),
+        pylon_runtime::cloud_access::state_cookie_value(&nonce, "/inbox", now())
+    );
+    let code = stub.issue_code("member_1", &sibling);
+    let r = get(
+        port,
+        &format!("/_pylon/cloud-access/callback?code={code}&state={nonce}"),
+        &[("Host", &sibling), ("Cookie", &state)],
+    );
+    assert_eq!(r.status, 302, "{} {}", r.head, r.body);
+    assert_eq!(r.header("Location"), Some("/inbox"));
+    assert!(r.set_cookie(ACCESS_COOKIE).is_some());
 }
 
 #[test]

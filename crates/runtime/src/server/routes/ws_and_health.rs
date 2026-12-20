@@ -12,58 +12,71 @@ use crate::server::*;
 /// The canonical apex↔www redirect. It runs before the org-only access
 /// gate, so a sign-in starts on the canonical host and its host-only
 /// access cookie is set there.
+///
+/// When a project picks a canonical custom domain (Vercel-style), the
+/// OTHER sibling (apex↔www) 308-redirects to it. Scoped to EXACTLY that
+/// sibling — `<app>.fly.dev`, `<slug>.pyln.dev`, the Fly health-check
+/// host, localhost, and unrelated domains are never touched. WS upgrades
+/// and the /health + /metrics probes are skipped so infra paths keep
+/// answering on any host. 308 preserves method + body + path + query.
+///
+/// With the org-only access gate on, the redirect reads the host the way
+/// the gate does (the `Host` header only), is private to the browser, and
+/// leaves CORS preflights and the gate's sign-in callback to the gate: a
+/// browser does not follow a redirected preflight, and a callback must
+/// reach the host whose state cookie it carries.
 pub(super) fn canonical_redirect(
     ctx: &ServerContext,
     meta: &RequestMeta,
-    request: crate::http_transport::Request,
+    mut request: crate::http_transport::Request,
 ) -> Option<crate::http_transport::Request> {
+    let Some(canonical) = canonical_host() else {
+        return Some(request);
+    };
     let url = meta.url.as_str();
-    // --- Canonical apex↔www redirect (opt-in: PYLON_CANONICAL_HOST) ---
-    // When a project picks a canonical custom domain (Vercel-style), the
-    // OTHER sibling (apex↔www) 308-redirects to it. Scoped to EXACTLY that
-    // sibling — `<app>.fly.dev`, `<slug>.pyln.dev`, the Fly health-check
-    // host, localhost, and unrelated domains are never touched. WS upgrades
-    // and the /health + /metrics probes are skipped so infra paths keep
-    // answering on any host. 308 preserves method + body + path + query.
-    if let Some(canonical) = canonical_host() {
-        let is_probe = url == "/health"
-            || url == "/health/deep"
-            || url == "/health/ready"
-            || url == "/metrics";
-        let is_ws_upgrade = request.headers().iter().any(|h| {
-            h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket")
-        });
-        if !is_probe && !is_ws_upgrade {
-            // Public host: prefer X-Forwarded-Host (Fly's edge sets it).
-            let mut fwd_host: Option<String> = None;
-            let mut raw_host: Option<String> = None;
-            for h in request.headers().iter() {
-                if h.field.equiv("X-Forwarded-Host") {
-                    fwd_host = Some(h.value.as_str().to_string());
-                } else if h.field.equiv("Host") {
-                    raw_host = Some(h.value.as_str().to_string());
-                }
-            }
-            let host = fwd_host
-                .or(raw_host)
-                .map(|h| h.split(':').next().unwrap_or("").to_ascii_lowercase())
-                .unwrap_or_default();
-            if let Some(target) = canonical_redirect_target(canonical, &host, url) {
-                let response = with_security_headers(
-                    Response::from_string("")
-                        .with_status_code(308u16)
-                        .with_header(
-                            Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap(),
-                        ),
-                );
-                let _ = request.respond(response);
-                ctx.metrics.record_request(meta.method.as_str(), 308);
-                return None;
+    let gated = ctx.cloud_access.is_some();
+    let path = url.split('?').next().unwrap_or(url);
+    let is_probe =
+        url == "/health" || url == "/health/deep" || url == "/health/ready" || url == "/metrics";
+    let is_ws_upgrade = request
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("Upgrade") && h.value.as_str().eq_ignore_ascii_case("websocket"));
+    let left_to_gate = gated
+        && (*request.method() == Method::Options || path == crate::cloud_access::CALLBACK_PATH);
+    if is_probe || is_ws_upgrade || left_to_gate {
+        return Some(request);
+    }
+    let host = if gated {
+        crate::cloud_access::request_host(&request)
+    } else {
+        // Public host: prefer X-Forwarded-Host (Fly's edge sets it).
+        let mut fwd_host: Option<String> = None;
+        let mut raw_host: Option<String> = None;
+        for h in request.headers().iter() {
+            if h.field.equiv("X-Forwarded-Host") {
+                fwd_host = Some(h.value.as_str().to_string());
+            } else if h.field.equiv("Host") {
+                raw_host = Some(h.value.as_str().to_string());
             }
         }
+        fwd_host.or(raw_host).unwrap_or_default()
+    };
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let Some(target) = canonical_redirect_target(canonical, &host, url) else {
+        return Some(request);
+    };
+    if gated {
+        request.set_private_cache();
     }
-
-    Some(request)
+    let response = with_security_headers(
+        Response::from_string("")
+            .with_status_code(308u16)
+            .with_header(Header::from_bytes("Location", target.as_bytes().to_vec()).unwrap()),
+    );
+    let _ = request.respond(response);
+    ctx.metrics.record_request(meta.method.as_str(), 308);
+    None
 }
 
 pub(super) fn try_handle(
