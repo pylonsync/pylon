@@ -92,10 +92,15 @@ test("an answer that is not a count is a failed call", async () => {
     () => null,
     // No pending count for the listings asked about.
     () => ({ ...totals, pendingByListing: {} }),
-    // A negative total.
-    (batch) => ({ ...answer(batch, () => 1), waiting: -1 }),
+    // A negative total. Its pending counts are new, so a used answer shows.
+    (batch) => ({ ...answer(batch, () => 7), waiting: -1 }),
     // A pending count that is not a whole number.
     (batch) => answer(batch, () => 0.5),
+    // A pending count that is not a number, for a listing not asked about.
+    (batch) => {
+      const good = answer(batch, () => 7);
+      return { ...good, pendingByListing: { ...good.pendingByListing, l999: null } };
+    },
   ];
   let load = 1;
   let allBad = false;

@@ -18,8 +18,8 @@ export interface MarketCounts {
 
 /**
  * True when `value` is a myMarketCounts answer to a call for `listingIds`:
- * every count is a whole number of zero or more, and there is a pending count
- * for each listing asked about. Anything else (an empty body reads as null)
+ * every count, also each pending count in the answer, is a whole number of
+ * zero or more, and there is a pending count for each listing asked about. Anything else (an empty body reads as null)
  * counts as a failed call.
  */
 export function isMarketCounts(value: unknown, listingIds: string[]): value is MarketCounts {
@@ -29,7 +29,8 @@ export function isMarketCounts(value: unknown, listingIds: string[]): value is M
   if (![v.listed, v.listings, v.waiting, v.sent, v.watching].every(isCount)) return false;
   const pending = v.pendingByListing;
   if (!pending || typeof pending !== "object" || Array.isArray(pending)) return false;
-  return listingIds.every((id) => isCount((pending as Record<string, unknown>)[id]));
+  if (!Object.values(pending).every(isCount)) return false;
+  return listingIds.every((id) => Object.hasOwn(pending, id));
 }
 
 /** The most listings one call can ask about. */
