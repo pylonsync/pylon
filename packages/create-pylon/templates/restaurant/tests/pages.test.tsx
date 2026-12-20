@@ -209,7 +209,7 @@ test("loads the counts for the new day on the clock, with no change to the marke
   }
 });
 
-test("an older read of the reservation in the sheet does not replace a newer one", async () => {
+test("list changes during a read of the reservation in the sheet do not drop its answer", async () => {
   let rows = [guest];
   const reads: Array<(value: unknown) => void> = [];
   answer = ({ name }) => {
@@ -221,22 +221,57 @@ test("an older read of the reservation in the sheet does not replace a newer one
   const view = render(<DashboardView email="owner@example.com" />);
   fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
   await screen.findByRole("dialog");
-
-  // The reservation leaves the list, and two live updates read it twice.
+  const lists = () => calls.filter((c) => c.name === "reservationsForOwner").length;
+  // The reservation leaves the list, and the sheet reads it by id.
   rows = [];
-  markers = [{ id: "m4", startsAt: guest.startsAt }];
+  markers = [{ id: "m1", startsAt: guest.startsAt }];
   view.rerender(<DashboardView email="owner@example.com" />);
   await waitFor(() => expect(reads).toHaveLength(1));
-  markers = [];
+  // Three more list changes arrive while the read runs. They do not start more reads.
+  const listsBefore = lists();
+  markers = [{ id: "m2", startsAt: guest.startsAt }];
   view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 0));
+  markers = [{ id: "m3", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 1));
+  markers = [{ id: "m4", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore + 2));
+  expect(reads).toHaveLength(1);
+  // The read answers with the cancelled reservation. The sheet shows it.
+  await act(async () => reads[0]({ authorized: true, reservation: { ...guest, status: "cancelled" } }));
+  const actionGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null;
+  await waitFor(() => expect(actionGone()).toBe(true));
+  // The changes during the read start one more read, and no other.
   await waitFor(() => expect(reads).toHaveLength(2));
-  // The newer read answers first with the cancelled reservation, then the older one with the old status.
   await act(async () => reads[1]({ authorized: true, reservation: { ...guest, status: "cancelled" } }));
-  const confirmGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null;
-  await waitFor(() => expect(confirmGone()).toBe(true));
-  await act(async () => reads[0]({ authorized: true, reservation: guest }));
   await new Promise((r) => setTimeout(r, 20));
-  expect(confirmGone()).toBe(true);
+  expect(reads).toHaveLength(2);
+  expect(actionGone()).toBe(true);
+});
+test("the sheet and the cancel dialog share one read of the reservation, and a failed read closes both", async () => {
+  let rows = [guest];
+  answer = async ({ name }) => {
+    if (name === "reservationSummaryForOwner") return summary(2);
+    if (name === "reservationsForOwner") return { authorized: true, rows, next: null };
+    if (name === "reservationForOwner") throw new Error("The network is down.");
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  const sheet = await screen.findByRole("dialog");
+  fireEvent.click(within(sheet).getByRole("button", { name: "Cancel reservation" }));
+  await screen.findByRole("alertdialog");
+  // The reservation leaves the list while the sheet and the cancel dialog show it.
+  rows = [];
+  markers = [{ id: "m5", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(document.querySelector('[role="alertdialog"]') === null).toBe(true));
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.filter((c) => c.name === "reservationForOwner")).toHaveLength(1);
+  expect(toasts).toEqual(["The reservation did not load"]);
 });
 
 test("a refused or failed read of the reservation in the sheet closes the sheet", async () => {

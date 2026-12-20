@@ -141,6 +141,15 @@ describe("a last seating at midnight", () => {
     expect(checkSeating({ ...opts, startMs: at("2026-10-01", "00:30") })).toBe("closed");
     expect(checkSeating({ ...opts, startMs: at("2026-09-30", "23:15") })).toBe("off_grid");
   });
+
+  test("when the next day opens at 00:00, the time before midnight is still off the grid", () => {
+    // Wednesday 23:00 to "24:00", and Thursday opens at 00:00.
+    const shared = { ...late, 4: { open: "00:00", close: "02:00" } };
+    const opts = { hours: shared, timeZone: CHICAGO, slotMinutes: 30 };
+    expect(checkSeating({ ...opts, startMs: at("2026-09-30", "23:45") })).toBe("off_grid");
+    expect(checkSeating({ ...opts, startMs: at("2026-10-01", "00:00") })).toBeNull();
+    expect(checkSeating({ ...opts, startMs: at("2026-10-01", "00:15") })).toBe("off_grid");
+  });
 });
 
 describe("createReservation", () => {

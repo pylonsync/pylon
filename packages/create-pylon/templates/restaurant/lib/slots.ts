@@ -31,7 +31,20 @@ export function seatingsForDay(opts: {
   leadTimeHours: number;
   nowMs: number;
 }): { startsAt: string; past: boolean }[] {
-  const { dayISODate, hours, timeZone, slotMinutes, leadTimeHours, nowMs } = opts;
+  const minStart = opts.nowMs + opts.leadTimeHours * 3_600_000;
+  return seatingInstants(opts, false).map((s) => ({ startsAt: new Date(s).toISOString(), past: s < minStart }));
+}
+
+/**
+ * The seating instants of one day, from `open` up to and including `close`.
+ * With `keepSharedMidnight`, a "24:00" close stays in the list even when the
+ * next day opens at "00:00": the day's hours still end there.
+ */
+function seatingInstants(
+  opts: { dayISODate: string; hours: Record<number, DayHours>; timeZone: string; slotMinutes: number },
+  keepSharedMidnight: boolean,
+): number[] {
+  const { dayISODate, hours, timeZone, slotMinutes } = opts;
   const today = hours[weekdayOfKey(dayISODate)];
   if (!today) return [];
   const openMin = minutesOf(today.open);
@@ -39,14 +52,12 @@ export function seatingsForDay(opts: {
   if (openMin === null || closeMin === null || closeMin < openMin || slotMinutes <= 0) return [];
   const nextOpen = hours[weekdayOfKey(addDays(dayISODate, 1))]?.open;
   const nextHasMidnight = nextOpen !== undefined && minutesOf(nextOpen) === 0;
-  const minStart = nowMs + leadTimeHours * 3_600_000;
 
-  const out: { startsAt: string; past: boolean }[] = [];
+  const out: number[] = [];
   for (let wall = openMin; wall <= closeMin; wall += slotMinutes) {
-    if (wall === 24 * 60 && nextHasMidnight) break;
+    if (wall === 24 * 60 && nextHasMidnight && !keepSharedMidnight) break;
     const s = wall === 24 * 60 ? zonedInstant(addDays(dayISODate, 1), 0, timeZone) : zonedInstant(dayISODate, wall, timeZone);
-    if (s === null) continue;
-    out.push({ startsAt: new Date(s).toISOString(), past: s < minStart });
+    if (s !== null) out.push(s);
   }
   return out;
 }
@@ -67,25 +78,17 @@ export function checkSeating(opts: {
   slotMinutes: number;
 }): SeatingProblem | null {
   const { startMs, hours, timeZone, slotMinutes } = opts;
-  const iso = new Date(startMs).toISOString();
   // A seating belongs to its own day, or to the day before when that day's
   // last seating is "24:00".
   const day = dayKeyOf(startMs, timeZone);
   let problem: SeatingProblem = "closed";
   for (const key of [day, addDays(day, -1)]) {
-    const grid = seatingsForDay({
-      dayISODate: key,
-      hours,
-      timeZone,
-      slotMinutes,
-      leadTimeHours: 0,
-      nowMs: 0,
-    });
+    // The day's own hours, with a shared midnight kept as their end, so the
+    // time just before it is off the grid and not closed.
+    const grid = seatingInstants({ dayISODate: key, hours, timeZone, slotMinutes }, true);
     if (grid.length === 0) continue;
-    if (grid.some((seat) => seat.startsAt === iso)) return null;
-    const first = Date.parse(grid[0].startsAt);
-    const last = Date.parse(grid[grid.length - 1].startsAt);
-    if (startMs >= first && startMs <= last) problem = "off_grid";
+    if (grid.includes(startMs)) return null;
+    if (startMs >= grid[0] && startMs <= grid[grid.length - 1]) problem = "off_grid";
   }
   return problem;
 }
