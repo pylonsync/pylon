@@ -6006,10 +6006,12 @@ impl pylon_router::FnOps for FnOpsImpl {
     }
 
     fn reload_runtime(&self) -> Result<usize, String> {
-        // Same sequence the supervisor runs on a crash (`respawn_runner`):
-        // respawn, then replace the registry so a deleted function stops
-        // being callable. Every runner loads the same modules, so the last
-        // definition set is the one to keep.
+        // A planned restart: each runner starts its new child before the
+        // old one stops, and lets the old child's calls finish first
+        // (`FnRunner::replace`). The supervisor's crash path
+        // (`respawn_runner`) still kills first. Then replace the registry so
+        // a deleted function stops being callable. Every runner loads the
+        // same modules, so the last definition set is the one to keep.
         let mut latest: Option<Vec<FnDef>> = None;
         for runner in self.pool.runners() {
             latest = Some(runner.replace(pylon_functions::runner::DEFAULT_REPLACE_DRAIN)?);

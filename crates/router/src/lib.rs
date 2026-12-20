@@ -589,7 +589,8 @@ pub trait FnOps: Send + Sync {
     /// modules, and replace the registry with what the fresh runners report.
     /// `pylon dev` calls this when a source file changes and the manifest
     /// did not, so an edit to a function or a page component takes effect
-    /// without restarting the process. Returns the function count.
+    /// without restarting the process. Calls in flight finish on the old
+    /// child first (see `FnRunner::replace`). Returns the function count.
     fn reload_runtime(&self) -> Result<usize, String> {
         Err("runtime reload is not supported by this backend".to_string())
     }
