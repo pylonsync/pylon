@@ -7,7 +7,7 @@ import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
 import { OutboxNotice } from "@/components/outbox-notice";
-import { isOffline, isQueued, sortTodos, supersededWrites, writeOutcome, type Todo } from "@/lib/todos";
+import { isOffline, isQueued, replacedFailures, replacedQueued, sortTodos, type Todo } from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -46,41 +46,32 @@ function LiveTodos() {
     }
   }
 
-  // Writes that wait for the server, each with what to do once it applies them.
-  const watched = useRef<Array<{ ids: string[]; applied: () => void }>>([]);
+  // Queued writes that a later write replaces. If the server refuses one of
+  // them, its failure is dismissed (see `replacedQueued`).
+  const replaced = useRef(new Set<string>());
+  const { pending, failed, dismiss } = outbox;
   useEffect(() => {
-    watched.current = watched.current.filter((w) => {
-      const outcome = writeOutcome(w.ids, { pending: outbox.pending, failed: outbox.failed });
-      if (outcome === "applied") w.applied();
-      return outcome === "pending";
-    });
-  }, [outbox.pending, outbox.failed]);
+    // A later write replaces these failures, so their Retry cannot undo it.
+    // When the later write fails too, only it stays.
+    for (const id of replacedFailures({ pending, failed })) dismiss(id);
+    for (const id of replaced.current) {
+      if (failed.some((w) => w.id === id)) dismiss(id);
+      else if (pending.some((w) => w.id === id)) continue;
+      replaced.current.delete(id);
+    }
+  }, [pending, failed, dismiss]);
 
   /**
-   * Runs a write. Once the server applies it, the failed writes it replaces
-   * are dismissed, so their Retry cannot undo it. `db.update` and
-   * `db.delete` also resolve when the write is only queued on this device,
-   * so the dismiss waits for the server. Only failed writes made before this
-   * one are dismissed: a later write can fail after this one is applied.
+   * Runs a write to `rowId` (`fields`, or null for a delete). `start` must
+   * queue the write before it returns, as `db.update` and `db.delete` do.
+   * The queued writes it replaces are recorded, so a later refusal of one of
+   * them does not offer a Retry that would undo this write.
    */
   function write(rowId: string, fields: string[] | null, start: () => Promise<void>): Promise<void> {
-    const box = db.sync.outbox();
-    const before = new Set([...box.pending, ...box.failed].map((w) => w.id));
+    const earlier = db.sync.outbox().pending;
     const done = start();
-    // The write is in the queue now: `db.update` and `db.delete` queue it
-    // before they return.
-    const ids = db.sync
-      .outbox()
-      .pending.filter((w) => w.rowId === rowId && !before.has(w.id))
-      .map((w) => w.id);
-    return done.then(() => {
-      const retire = () => {
-        for (const id of supersededWrites(db.sync.outbox().failed, rowId, fields, before)) outbox.dismiss(id);
-      };
-      const outcome = writeOutcome(ids, db.sync.outbox());
-      if (outcome === "applied") retire();
-      else if (outcome === "pending") watched.current.push({ ids, applied: retire });
-    });
+    for (const id of replacedQueued(earlier, rowId, fields)) replaced.current.add(id);
+    return done;
   }
 
   function toggle(todo: Todo, done: boolean) {

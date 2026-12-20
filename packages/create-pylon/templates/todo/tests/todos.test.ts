@@ -7,8 +7,8 @@ import {
   pendingNotice,
   SLOW_MS,
   sortTodos,
-  supersededWrites,
-  writeOutcome,
+  replacedFailures,
+  replacedQueued,
   type OutboxWrite,
   type Todo,
 } from "../lib/todos";
@@ -42,36 +42,66 @@ test("a write still queued on this device is not reported as synced", () => {
   expect(isQueued([], "delete", ["a"])).toBe(false);
 });
 
-test("a successful write retires the failed writes it overrides", () => {
+const at = (id: string, kind: string, createdAt: number, data: Record<string, unknown> = {}, rowId = "a"): OutboxWrite => ({
+  id,
+  kind,
+  rowId,
+  createdAt,
+  data,
+});
+
+test("a later write of the same fields replaces a failed write, queued or failed", () => {
   const failed = [
-    { id: "rename", kind: "update", rowId: "a", data: { title: "Bad" } },
-    { id: "toggle", kind: "update", rowId: "a", data: { done: true } },
-    { id: "both", kind: "update", rowId: "a", data: { title: "X", done: true } },
-    { id: "other", kind: "update", rowId: "b", data: { title: "Bad" } },
-    { id: "delete", kind: "delete", rowId: "a", data: {} },
+    at("rename", "update", 1, { title: "Bad" }),
+    at("toggle", "update", 2, { done: true }),
+    at("both", "update", 3, { title: "X", done: true }),
+    at("other", "update", 4, { title: "Bad" }, "b"),
+    at("rename-2", "update", 5, { title: "Also bad" }),
   ];
-  const before = new Set(failed.map((w) => w.id));
-  // A rename replaces only the failed renames of the same todo.
-  expect(supersededWrites(failed, "a", ["title"], before)).toEqual(["rename"]);
-  expect(supersededWrites(failed, "a", ["done"], before)).toEqual(["toggle"]);
+  // A later write of the same fields replaces an earlier failed one; the
+  // latest failed write of a field stays.
+  expect(replacedFailures({ pending: [], failed })).toEqual(["rename", "toggle"]);
+  // A queued rename made later replaces the failed renames as soon as it is queued.
+  expect(replacedFailures({ pending: [at("queued", "update", 6, { title: "Good" })], failed })).toEqual([
+    "rename",
+    "toggle",
+    "rename-2",
+  ]);
   // After a delete no write to the todo can be retried.
-  expect(supersededWrites(failed, "a", null, before)).toEqual(["rename", "toggle", "both", "delete"]);
+  expect(replacedFailures({ pending: [at("delete", "delete", 7)], failed })).toEqual([
+    "rename",
+    "toggle",
+    "both",
+    "rename-2",
+  ]);
 });
 
-test("a write retires only the failed writes made before it", () => {
+test("an earlier write does not replace a later failed one", () => {
   // Two quick toggles: the server applies the first and refuses the second.
-  const failed = [{ id: "second", kind: "update", rowId: "a", data: { done: false } }];
-  // The first toggle was made when nothing else was queued.
-  expect(supersededWrites(failed, "a", ["done"], new Set())).toEqual([]);
-  expect(supersededWrites(failed, "a", ["done"], new Set(["second"]))).toEqual(["second"]);
+  const failed = [at("second", "update", 2, { done: false })];
+  expect(replacedFailures({ pending: [at("first", "update", 1, { done: true })], failed })).toEqual([]);
+  // A retried write keeps its first time, so it stays behind a later write.
+  expect(replacedFailures({ pending: [at("retry", "update", 1, { done: true })], failed })).toEqual([]);
 });
 
-test("a write counts as applied only when it left the queue without failing", () => {
-  const write = (id: string): OutboxWrite => ({ id, kind: "delete", rowId: "a" });
-  expect(writeOutcome(["op"], { pending: [write("op")], failed: [] })).toBe("pending");
-  expect(writeOutcome(["op"], { pending: [], failed: [write("op")] })).toBe("failed");
-  expect(writeOutcome(["op"], { pending: [write("other")], failed: [] })).toBe("applied");
-  expect(writeOutcome(["op", "op2"], { pending: [write("op2")], failed: [] })).toBe("pending");
+test("the outbox alone decides, so the rule holds after a reload", () => {
+  const outbox = {
+    pending: [at("queued", "update", 2, { title: "New" })],
+    failed: [at("old", "update", 1, { title: "Old" })],
+  };
+  expect(replacedFailures(outbox)).toEqual(["old"]);
+});
+
+test("a new write records only the earlier queued writes it replaces", () => {
+  const pending = [
+    at("rename", "update", 1, { title: "A" }),
+    at("toggle", "update", 2, { done: true }),
+    at("other", "update", 3, { title: "B" }, "b"),
+    at("insert", "insert", 4, { title: "C", done: false }),
+  ];
+  expect(replacedQueued(pending, "a", ["title"])).toEqual(["rename"]);
+  expect(replacedQueued(pending, "a", null)).toEqual(["rename", "toggle"]);
+  expect(replacedQueued(pending, "c", ["title"])).toEqual([]);
 });
 
 test("a tab that is still connecting is not offline", () => {

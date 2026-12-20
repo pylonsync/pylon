@@ -87,43 +87,57 @@ export function describeWrite(write: OutboxWrite, todos: Todo[]): { action: stri
 }
 
 /**
- * The failed writes that a later write to the same todo replaces: updates
- * that set only `fields`, or, after a delete (`fields` null), every write to
- * the todo. A Retry of one of them would undo the later write.
- *
- * `before` holds the ids of the writes that were queued or failed when the
- * later write was made. Only those can be replaced: a write made after it
- * can fail after it is applied, and that failure stays.
+ * True when `later`, a write to the same todo, replaces the failed write
+ * `earlier`: an update that sets every field `earlier` set, or a delete,
+ * which replaces updates and deletes. `fields` is null for a delete.
  */
-export function supersededWrites(
-  failed: OutboxWrite[],
-  rowId: string,
-  fields: string[] | null,
-  before: ReadonlySet<string>,
-): string[] {
-  return failed
-    .filter((w) => w.rowId === rowId && before.has(w.id))
-    .filter((w) => {
-      if (fields === null) return w.kind === "update" || w.kind === "delete";
-      if (w.kind !== "update") return false;
-      const keys = Object.keys(w.data ?? {});
-      return keys.length > 0 && keys.every((k) => fields.includes(k));
-    })
+function replaces(later: { rowId: string; fields: string[] | null }, earlier: OutboxWrite): boolean {
+  if (later.rowId !== earlier.rowId) return false;
+  if (later.fields === null) return earlier.kind === "update" || earlier.kind === "delete";
+  if (earlier.kind !== "update") return false;
+  const keys = Object.keys(earlier.data ?? {});
+  return keys.length > 0 && keys.every((k) => later.fields!.includes(k));
+}
+
+/** The fields a write sets, or null for a delete. */
+function writeFields(write: OutboxWrite): string[] | null {
+  return write.kind === "delete" ? null : Object.keys(write.data ?? {});
+}
+
+/**
+ * The failed writes that a later write in the outbox replaces. The later
+ * write can be queued or failed. A Retry of a replaced write would undo the
+ * later write: the sync engine sends a retried write after the queued ones.
+ *
+ * "Later" compares `createdAt`. A Retry keeps the time of the first write,
+ * so a retried write keeps its place. The rule reads only the outbox, which
+ * the sync engine keeps on the device, so it gives the same result after a
+ * reload and in every tab.
+ */
+export function replacedFailures(outbox: { pending: OutboxWrite[]; failed: OutboxWrite[] }): string[] {
+  const all = [...outbox.pending, ...outbox.failed];
+  return outbox.failed
+    .filter((w) =>
+      all.some(
+        (later) =>
+          later.id !== w.id &&
+          later.kind !== "insert" &&
+          (later.createdAt ?? 0) > (w.createdAt ?? 0) &&
+          replaces({ rowId: later.rowId, fields: writeFields(later) }, w),
+      ),
+    )
     .map((w) => w.id);
 }
 
 /**
- * What the server did with the writes in `ids`: "failed" when one of them is
- * in the failed list, "pending" while one is still queued, otherwise
- * "applied".
+ * The queued writes that a new write to `rowId` (`fields`, or null for a
+ * delete) replaces. `pending` is the queue as it was before the new write
+ * was made, so only earlier writes count. The server can refuse one of them
+ * after it applied the new write, when the new write is no longer in the
+ * outbox; the caller dismisses such a failure.
  */
-export function writeOutcome(
-  ids: string[],
-  outbox: { pending: OutboxWrite[]; failed: OutboxWrite[] },
-): "applied" | "failed" | "pending" {
-  if (outbox.failed.some((w) => ids.includes(w.id))) return "failed";
-  if (outbox.pending.some((w) => ids.includes(w.id))) return "pending";
-  return "applied";
+export function replacedQueued(pending: OutboxWrite[], rowId: string, fields: string[] | null): string[] {
+  return pending.filter((w) => replaces({ rowId, fields }, w)).map((w) => w.id);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { OutboxNotice } from "../components/outbox-notice";
 import { SLOW_MS, type OutboxWrite, type Todo } from "../lib/todos";
 
@@ -55,4 +55,20 @@ test("a write offline gets the notice at once", () => {
   render(<OutboxNotice {...props} pending={pending} failed={[]} offline />);
   expect(screen.getByText("1 change is not synced")).toBeDefined();
   expect(screen.getByText("The changes sync when the connection comes back.")).toBeDefined();
+});
+
+test("the slow notice shows when its time passes between the render and the timer setup", async () => {
+  // The render reads the clock before SLOW_MS, the effect after it.
+  const start = 1_000_000;
+  let calls = 0;
+  const realNow = Date.now;
+  Date.now = () => (calls++ < 2 ? start : start + SLOW_MS + 1);
+  try {
+    const pending: OutboxWrite[] = [{ id: "op1", kind: "update", rowId: "a", createdAt: start }];
+    render(<OutboxNotice {...props} pending={pending} failed={[]} offline={false} />);
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(screen.getByText("1 change is not synced")).toBeDefined();
+  } finally {
+    Date.now = realNow;
+  }
 });

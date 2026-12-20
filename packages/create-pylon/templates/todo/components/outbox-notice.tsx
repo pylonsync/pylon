@@ -33,17 +33,22 @@ export function OutboxNotice({
   const queuedAt = useQueuedAt(pending);
   const [, setTick] = useState(0);
   const now = Date.now();
-  // Render again when the oldest queued write reaches SLOW_MS.
+  const notice = pendingNotice(pending, now, offline, queuedAt);
+  // Render again when the oldest queued write reaches SLOW_MS, also when
+  // that time passed between this render and the effect.
   const oldest = pending.reduce((min, w) => Math.min(min, queuedAt(w)), Infinity);
+  const slow = notice === "slow";
   useEffect(() => {
-    if (offline || !Number.isFinite(oldest)) return;
+    if (offline || slow || !Number.isFinite(oldest)) return;
     const wait = oldest + SLOW_MS - Date.now();
-    if (wait <= 0) return;
+    if (wait <= 0) {
+      setTick((n) => n + 1);
+      return;
+    }
     const id = window.setTimeout(() => setTick((n) => n + 1), wait);
     return () => window.clearTimeout(id);
-  }, [oldest, offline]);
+  }, [oldest, offline, slow]);
 
-  const notice = pendingNotice(pending, now, offline, queuedAt);
   if (notice === null && failed.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
