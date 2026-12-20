@@ -226,8 +226,7 @@ fn callback(access: &CloudAccess, request: Request, now: i64) -> u16 {
     let mut checked = access.check(&identity, now);
     if matches!(checked, Err(Denial::NotMember | Denial::Revoked)) {
         // The user may have joined the org after the last pull.
-        access.refresh_for_sign_in(redeemed_at);
-        checked = access.check(&identity, now);
+        checked = access.refresh_for_sign_in(&identity, now, redeemed_at);
     }
     match checked {
         Ok(()) => {}

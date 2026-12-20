@@ -385,18 +385,28 @@ impl CloudAccess {
         parse_member_list(&body)
     }
 
-    /// Pull the member list, unless a pull started at or after `since`. The
-    /// callback calls this, with `since` set after the code was redeemed,
-    /// when a user who has just signed in to Cloud is not in the list: they
-    /// may have joined the org after the last pull. A pull that started
-    /// after `since` already saw them, or failed; sign-ins waiting on it
-    /// share its result.
-    pub fn refresh_for_sign_in(&self, since: Instant) {
+    /// Check `identity` again after a pull of the member list. The callback
+    /// calls this, with `since` set after the code was redeemed, when a user
+    /// who has just signed in to Cloud is not in the list: they may have
+    /// joined the org after the last pull.
+    ///
+    /// No pull starts when the list, read under the pull lock, already gives
+    /// access (a pull that finished while this call waited added the user),
+    /// or when a pull started at or after `since` (it saw the user, or it
+    /// failed and sign-ins waiting on it share the result).
+    pub fn refresh_for_sign_in(
+        &self,
+        identity: &AccessIdentity,
+        now: i64,
+        since: Instant,
+    ) -> Result<(), Denial> {
         let mut pulls = self.pulls.lock().unwrap_or_else(|p| p.into_inner());
-        if pulls.last_started.is_some_and(|t| t >= since) {
-            return;
+        let checked = self.check(identity, now);
+        if checked.is_ok() || pulls.last_started.is_some_and(|t| t >= since) {
+            return checked;
         }
         self.pull(&mut pulls);
+        self.check(identity, now)
     }
 
     /// Replace the member list and record the time.

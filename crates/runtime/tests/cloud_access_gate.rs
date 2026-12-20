@@ -1775,6 +1775,19 @@ fn a_member_added_after_the_last_pull_gets_in_at_once() {
     assert!(r.set_cookie(ACCESS_COOKIE).is_none());
 }
 
+/// Wait until the stub has received `n` member list requests.
+fn wait_for_member_requests(stub: &Stub, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stub.state.lock().unwrap().member_requests < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stub got {} member list requests, not {n}",
+            stub.state.lock().unwrap().member_requests
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// An identity for `user` with a cookie issued now.
 fn identity_of(access: &CloudAccess, user: &str) -> pylon_runtime::cloud_access::AccessIdentity {
     access
@@ -1796,12 +1809,14 @@ fn a_scheduled_pull_does_not_undo_a_sign_in_refresh() {
         let access = Arc::clone(&access);
         std::thread::spawn(move || access.tick())
     };
-    while stub.state.lock().unwrap().member_requests == 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_member_requests(&stub, 1);
     // The user joins after that read, then signs in.
     stub.set_members(&[("member_1", None), ("newcomer", None)]);
-    access.refresh_for_sign_in(std::time::Instant::now());
+    let newcomer = identity_of(&access, "newcomer");
+    assert_eq!(
+        access.refresh_for_sign_in(&newcomer, now(), std::time::Instant::now()),
+        Ok(())
+    );
     assert!(scheduled.join().unwrap());
     assert_eq!(
         access.check(&identity_of(&access, "newcomer"), now()),
@@ -1823,7 +1838,8 @@ fn sign_ins_at_the_same_time_share_one_failed_pull() {
     let sign_ins: Vec<_> = (0..3)
         .map(|_| {
             let access = Arc::clone(&access);
-            std::thread::spawn(move || access.refresh_for_sign_in(since))
+            let stranger = identity_of(&access, "stranger");
+            std::thread::spawn(move || access.refresh_for_sign_in(&stranger, now(), since))
         })
         .collect();
     for t in sign_ins {
@@ -1831,8 +1847,37 @@ fn sign_ins_at_the_same_time_share_one_failed_pull() {
     }
     assert_eq!(stub.state.lock().unwrap().member_requests, 1);
     // A sign-in that redeemed its code after that pull started gets a pull.
-    access.refresh_for_sign_in(std::time::Instant::now());
+    let stranger = identity_of(&access, "stranger");
+    let _ = access.refresh_for_sign_in(&stranger, now(), std::time::Instant::now());
     assert_eq!(stub.state.lock().unwrap().member_requests, 2);
+}
+
+#[test]
+fn a_sign_in_that_waited_on_a_pull_that_added_it_does_not_pull_again() {
+    let stub = Stub::start(&["first", "second"]);
+    let access = Arc::new(CloudAccess::new(config(&stub)));
+    // The first sign-in's pull is slow.
+    stub.state
+        .lock()
+        .unwrap()
+        .member_delays
+        .push_back(Duration::from_millis(800));
+    let first = {
+        let access = Arc::clone(&access);
+        let id = identity_of(&access, "first");
+        let since = std::time::Instant::now();
+        std::thread::spawn(move || access.refresh_for_sign_in(&id, now(), since))
+    };
+    wait_for_member_requests(&stub, 1);
+    // The second sign-in redeems its code after that pull started. The
+    // pull it waits on already has it.
+    let second = identity_of(&access, "second");
+    assert_eq!(
+        access.refresh_for_sign_in(&second, now(), std::time::Instant::now()),
+        Ok(())
+    );
+    assert_eq!(first.join().unwrap(), Ok(()));
+    assert_eq!(stub.state.lock().unwrap().member_requests, 1);
 }
 
 #[test]
