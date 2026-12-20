@@ -2004,8 +2004,6 @@ export class SyncEngine {
             ? { owner: this.session.resolved().userId, tenant: this.session.resolved().tenantId }
             : null;
         const owners: WriteOwner[] = [];
-        // Writes of a known owner that get the leader's tenant here.
-        const tenantStamped: string[] = [];
         for (const op of ops) {
           const adopted = op.ownerPending === true && known !== null ? known : null;
           if (adopted) owners.push([op.id, adopted.owner, adopted.tenant]);
@@ -2020,7 +2018,6 @@ export class SyncEngine {
             tenant = adopted.tenant;
           } else if (tenant === undefined && op.owner !== undefined && !op.ownerPending && known !== null) {
             tenant = known.tenant;
-            tenantStamped.push(op.id);
           }
           // The follower's `prevRow` goes to its `onConflict`.
           this.mutations.add(
@@ -2036,9 +2033,12 @@ export class SyncEngine {
         }
         // The tab that made them takes the owner before it gets their result.
         this.sendForwardedOwners(owners);
+        const opIds = ops.map((op) => op.id);
         // Saved with the upload before the write can be pushed and leave
         // the queue: the upload then has no write to take its tenant from.
-        this.claimUploadsOf([...owners.map(([id]) => id), ...tenantStamped]);
+        // This covers writes the follower stamped itself, since only the
+        // leader claims uploads.
+        this.claimUploadsOf(opIds);
         // The token changed since the session was read: owned writes wait
         // for a refresh that says whose it is, as in `pushable`.
         if (
@@ -2050,7 +2050,6 @@ export class SyncEngine {
           this.identityPending = true;
           this.refreshSessionIfStale().catch(() => {});
         }
-        const opIds = ops.map((op) => op.id);
         // The tab that made these writes confirms them once they are
         // saved. A tab that lost the stored queue meanwhile confirms
         // them when it claims the queue back (`takeQueueStorage`).
