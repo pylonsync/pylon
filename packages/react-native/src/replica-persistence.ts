@@ -4,6 +4,7 @@ import type {
   PendingMutation,
   ReplicaPersistence,
   Row,
+  StoredIdentity,
   SyncCursor,
 } from "@pylonsync/sync";
 
@@ -27,6 +28,8 @@ import type {
 
 const CURSOR_KEY = "cursor";
 const IDENTITY_KEY = "identity";
+/** JSON `{ userId, tenantId }`. Older builds stored only IDENTITY_KEY. */
+const SESSION_KEY = "identity-session";
 
 export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
   private prefix: string;
@@ -104,15 +107,28 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
     };
   }
 
-  async loadIdentity(): Promise<string | null | undefined> {
+  async loadIdentity(): Promise<StoredIdentity | string | null | undefined> {
+    const session = await AsyncStorage.getItem(this.key(SESSION_KEY));
+    if (session != null) {
+      try {
+        return JSON.parse(session) as StoredIdentity;
+      } catch {
+        // Fall back to the user-only key below.
+      }
+    }
     const raw = await AsyncStorage.getItem(this.key(IDENTITY_KEY));
     if (raw == null) return undefined; // never recorded
     return raw === "" ? null : raw; // "" encodes anonymous
   }
 
-  async saveIdentity(userId: string | null): Promise<boolean> {
+  async saveIdentity(userId: string | null, tenantId?: string | null): Promise<boolean> {
     try {
       await AsyncStorage.setItem(this.key(IDENTITY_KEY), userId ?? "");
+      if (tenantId === undefined) {
+        await AsyncStorage.removeItem(this.key(SESSION_KEY));
+      } else {
+        await AsyncStorage.setItem(this.key(SESSION_KEY), JSON.stringify({ userId, tenantId }));
+      }
       return true;
     } catch {
       return false;

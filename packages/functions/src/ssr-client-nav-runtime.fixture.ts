@@ -311,7 +311,8 @@ interface Observation {
   historyLength: number;
   scrolls: number[];
   title: string;
-  /** The user id the runtime gave the sync engine (see setServerSession). */
+  /** The user id of the session the runtime gave the sync engine (see
+   *  setServerSession). */
   serverUserId: string | null;
 }
 
@@ -323,7 +324,7 @@ function observe(): Observation {
     historyLength: win.history.length,
     scrolls: [...scrolls],
     title: win.document.title,
-    serverUserId: (globalThis as any)[Symbol.for("@pylonsync/sync.serverUserId")] ?? null,
+    serverUserId: (globalThis as any)[Symbol.for("@pylonsync/sync.serverSession")]?.userId ?? null,
     fullLoads: fullLoads.splice(0),
   };
   fetches.length = 0;

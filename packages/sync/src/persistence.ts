@@ -25,9 +25,11 @@ export interface ReplicaPersistence {
     cursor: SyncCursor | null;
     hadCache: boolean;
   }>;
-  /** `undefined` = never recorded (fresh install); `null` = anonymous. */
-  loadIdentity(): Promise<string | null | undefined>;
-  saveIdentity(userId: string | null): Promise<boolean>;
+  /** The user and tenant the stored rows were read for (`saveIdentity`).
+   *  `undefined` = never recorded (fresh install). A string or `null` (an
+   *  adapter that records no tenant) names the user only. */
+  loadIdentity(): Promise<StoredIdentity | string | null | undefined>;
+  saveIdentity(userId: string | null, tenantId?: string | null): Promise<boolean>;
   saveCursor(cursor: SyncCursor): Promise<boolean>;
   saveRow(entity: string, id: string, data: Row): Promise<boolean>;
   deleteRow(entity: string, id: string): Promise<boolean>;
@@ -45,6 +47,22 @@ export interface ReplicaPersistence {
    * `IndexedDBPersistence` stores them in its own database instead.
    */
   mutationPersistence?(): MutationQueuePersistence;
+}
+
+/** The session the stored replica was read for. `tenantId` is `undefined`
+ *  when it was not recorded (a tag written by an older client). */
+export interface StoredIdentity {
+  userId: string | null;
+  tenantId?: string | null;
+}
+
+/** `loadIdentity`'s answer as a `StoredIdentity`, or `undefined`. */
+export function storedIdentityOf(
+  raw: StoredIdentity | string | null | undefined,
+): StoredIdentity | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw === "string") return { userId: raw };
+  return raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -343,29 +361,31 @@ export class IndexedDBPersistence implements ReplicaPersistence {
     });
   }
 
-  /** Record which identity (resolved `userId`, or `null` when logged out)
-   *  the persisted replica belongs to. Read back on the next cold start to
-   *  detect an account switch across a page reload — the one case the live
-   *  `observeToken` path can't see (a fresh engine has no prior token to
-   *  compare against). Stored in the cursor store so it rides the same DB. */
-  async saveIdentity(userId: string | null): Promise<boolean> {
+  /** Record the user (`null` when signed out) and tenant the persisted
+   *  replica was read for. The next start checks them against the session
+   *  before it shows the stored rows. Stored in the cursor store so it
+   *  rides the same DB. */
+  async saveIdentity(userId: string | null, tenantId?: string | null): Promise<boolean> {
     if (!this.db) return false;
     const tx = this.db.transaction(CURSOR_STORE, "readwrite");
-    tx.objectStore(CURSOR_STORE).put({ key: "identity", userId });
+    tx.objectStore(CURSOR_STORE).put(
+      tenantId === undefined ? { key: "identity", userId } : { key: "identity", userId, tenantId },
+    );
     return this.commit(tx, "saveIdentity");
   }
 
-  /** Load the persisted replica identity. Returns `undefined` when no tag
-   *  was ever written (a pre-tag replica — the caller must not treat that
-   *  as a mismatch), or `string | null` for a recorded identity. */
-  async loadIdentity(): Promise<string | null | undefined> {
+  /** Load the persisted replica identity, or `undefined` when no tag was
+   *  ever written. */
+  async loadIdentity(): Promise<StoredIdentity | undefined> {
     if (!this.db) return undefined;
     const tx = this.db.transaction(CURSOR_STORE, "readonly");
     const store = tx.objectStore(CURSOR_STORE);
     const request = store.get("identity");
     return new Promise((resolve) => {
       request.onsuccess = () => {
-        resolve(request.result ? (request.result.userId ?? null) : undefined);
+        const tag = request.result as { userId?: string | null; tenantId?: string | null } | undefined;
+        if (!tag) return resolve(undefined);
+        resolve("tenantId" in tag ? { userId: tag.userId ?? null, tenantId: tag.tenantId ?? null } : { userId: tag.userId ?? null });
       };
       request.onerror = () => resolve(undefined);
     });

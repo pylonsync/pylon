@@ -151,7 +151,9 @@ The engine pulls from its saved cursor:
 
 The session resolves as soon as `/api/auth/me` answers, before the replica has filled. After a sign-in, the old user's rows are removed first, then `useSession()` reports the new user while the new rows arrive. Read `useSyncProgress()` (`pulling`, `snapshot`, `rows`, `pages`, `synced`) to show progress. `useSyncStatus()` reports the connection.
 
-On a page that the server rendered for a signed-in user, `useSession()` reports that user before `/api/auth/me` answers. Rows and queued writes stored on the device for another user stay hidden, and a write or upload made before the answer belongs to the page's user. This is also true on a new install, and when the stored replica belongs to the page's user but the queue holds another user's writes. A client navigation to a page rendered for another signed-in user is a full page load. This applies only to an engine that uses the page's session: the default `db`, or `init()` and `createSyncEngine()` without a `baseUrl` and a `token`. An engine with its own `baseUrl` waits for its own answer. Set `pageSession: true` on it when its `baseUrl` is the page's own server.
+Rows, the cursor and queued writes stored on the device are shown only for the user and tenant they were stored for. On start the engine keeps them off the screen until it can check them against a session: the session of a server-rendered page, when the page has one, else the first `/api/auth/me` answer. If the session names another user or tenant, the stored rows are dropped and the replica is pulled again. If `/api/auth/me` gets no answer (offline), the engine shows the stored rows as the identity they were stored for, and the first answer checks them again. With `resetOnTenantFlip: false` only the user is checked.
+
+On a page that the server rendered for a signed-in user, `useSession()` reports that user before `/api/auth/me` answers, and a write or upload made before the answer belongs to that session. A client navigation to a page rendered for another signed-in user is a full page load. This applies only to an engine that uses the page's session: the default `db`, or `init()` and `createSyncEngine()` without a `baseUrl` and a `token`. An engine with its own `baseUrl` waits for its own answer. Set `pageSession: true` on it when its `baseUrl` is the page's own server.
 
 The automatic reconcile downloads every replicated row to catch rows that the change log does not carry. It runs on a connect or when the tab becomes visible, but only in these cases:
 
@@ -312,7 +314,7 @@ Both ride the same WebSocket. Subscribers see updates via the store notifier (pr
 The engine writes through to IndexedDB by default in browsers. The schema:
 
 - `entities` store — keyed `entity:row_id`, value `{ entity, id, data }`
-- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's `identity` and the `queueWriter` record (see below)
+- `cursors` store — keyed `cursor`, value `{ last_seq }`; also the replica's `identity` (`{ userId, tenantId }`) and the `queueWriter` record (see below)
 - `pendingMutations` store — keyed `id`, value `{ id, change, status, error? }`
 
 On startup, the engine loads every entity row and the cursor, then catches up via pull. The leader tab reads the writes queued offline and pushes them before its first pull.

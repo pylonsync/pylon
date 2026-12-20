@@ -279,10 +279,12 @@ export function ownerVerdict(
   return "discard";
 }
 
-/** The session a queued write or upload is checked against. */
+/** The session a queued write or upload is checked against. `tenantId`
+ *  is `undefined` only for an identity stored by an older client, which
+ *  recorded no tenant. */
 export interface SessionStamp {
   userId: string | null;
-  tenantId: string | null;
+  tenantId?: string | null;
 }
 
 /**
@@ -934,7 +936,7 @@ export class UploadManager {
   private expect(): { user_id: string | null; tenant_id: string | null } | undefined {
     if (!this.host.currentTenant) return undefined;
     const current = this.currentSession();
-    return current ? { user_id: current.userId, tenant_id: current.tenantId } : undefined;
+    return current ? { user_id: current.userId, tenant_id: current.tenantId ?? null } : undefined;
   }
 
   /** Drop an upload of a user who is not signed in. */
