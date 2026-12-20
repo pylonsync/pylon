@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { requireAdmin } from "../lib/access";
+import { nextActivityAt } from "../lib/activity";
 import { LIMITS } from "../lib/requests";
 
 /**
@@ -48,7 +49,7 @@ export default mutation<
       throw ctx.error("CHANGED", "The requester changed this request. Read it again, then decide.");
     }
 
-    const now = new Date().toISOString();
+    const now = await nextActivityAt(ctx, args.requestId);
     // Request and Activity deny client writes. The checks above are the gate.
     await ctx.db.unsafe.update("Request", args.requestId, {
       status: args.decision,

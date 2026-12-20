@@ -12,6 +12,8 @@ let afterReconcile: Record<string, Array<Record<string, unknown>>> = {};
 let queryRows: Record<string, Array<Record<string, unknown>>> = {};
 /** The reconcile does not end, as with a server that does not answer. */
 let reconcileHangs = false;
+/** The reconcile rejects with this error. */
+let reconcileFails: Error | null = null;
 const real = await import("@pylonsync/react");
 mock.module("@pylonsync/react", () => ({
   ...real,
@@ -23,6 +25,7 @@ mock.module("@pylonsync/react", () => ({
     reconcile: async (entities: string[]) => {
       events.push(`reconcile:${entities.join(",")}`);
       if (reconcileHangs) return new Promise<void>(() => {});
+      if (reconcileFails) throw reconcileFails;
       setTimeout(() => {
         for (const [entity, rows] of Object.entries(afterReconcile)) {
           replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
@@ -53,6 +56,7 @@ afterEach(() => {
   afterReconcile = {};
   queryRows = {};
   reconcileHangs = false;
+  reconcileFails = null;
   shown = null;
   setSystemTime();
 });
@@ -128,6 +132,44 @@ test("a reconcile that does not end counts toward the load timeout", async () =>
   setSystemTime(new Date(Date.now() + 60_000));
   expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
   expect(events).not.toContain("render:workspace");
+});
+
+test("a reconcile that fails shows its error even when the replica holds the account's Member row", async () => {
+  // Another sync delivered the Member row, but the team's other rows did not load.
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  replicaRows = { Member: [MINE] };
+  reconcileFails = new Error("The server refused the fetch.");
+  await mount();
+  expect(await screen.findByText("The server refused the fetch.", {}, { timeout: 3000 })).toBeTruthy();
+  expect(events).not.toContain("render:workspace");
+});
+
+test("after a load that timed out, a retry fetches the team's rows again", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  reconcileHangs = true;
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  setSystemTime(new Date(Date.now() + 60_000));
+  expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
+  setSystemTime();
+
+  // A later sync delivered the Member row only. The retry must not take that
+  // as a complete load.
+  replicaRows = { Member: [MINE] };
+  reconcileHangs = false;
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  events.length = 0;
+  await act(async () => {
+    screen.getByText("Check again").click();
+  });
+  await screen.findByText("workspace", {}, { timeout: 3000 });
+  expect(events.slice(0, 3)).toEqual([
+    "call:joinTeam",
+    "reconcile:User,Member,Settings,Request,Activity",
+    "render:workspace",
+  ]);
 });
 
 test("a teammate whose account row is not loaded is unknown, and the accounts load again", async () => {

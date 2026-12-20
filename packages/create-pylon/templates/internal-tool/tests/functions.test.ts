@@ -140,24 +140,27 @@ describe("decideRequest", () => {
     expect(t.Request.find((r) => r.id === "r1")?.status).toBe("approved");
   });
 
-  test("an edit after the clock went back does not record its activity in the future", async () => {
+  test("after the clock went back, the history still shows activities in the order they happened", async () => {
     setSystemTime(new Date("2026-03-10T12:00:00.000Z"));
     try {
       const rows = tables();
-      // The last edit was stamped by a clock five minutes ahead.
+      // The request was filed by a clock five minutes ahead.
       Object.assign(rows.Request.find((r) => r.id === "r1")!, { updatedAt: "2026-03-10T12:05:00.000Z" });
+      rows.Activity.push({ id: "a0", requestId: "r1", kind: "created", actorName: "Sam Lee", createdAt: "2026-03-10T12:05:00.000Z" });
       const { ctx, tables: t } = fakeCtx(rows, { userId: "mem1" });
       await run(editRequest, ctx, { requestId: "r1", amountCents: 32900 });
       const revision = t.Request.find((r) => r.id === "r1")?.updatedAt as string;
-      expect(revision > "2026-03-10T12:05:00.000Z").toBe(true);
+      setSystemTime(new Date("2026-03-10T12:00:00.500Z"));
+      ctx.auth.userId = "mem2";
+      await run(addComment, ctx, { requestId: "r1", text: "Same model as mine?" });
       setSystemTime(new Date("2026-03-10T12:00:01.000Z"));
       ctx.auth.userId = "admin1";
       await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: revision });
-      const history = t.Activity.filter((a) => a.requestId === "r1").map((a) => [a.kind, a.createdAt]);
-      expect(history).toEqual([
-        ["edited", "2026-03-10T12:00:00.000Z"],
-        ["approved", "2026-03-10T12:00:01.000Z"],
-      ]);
+      // Sorted the way the request's history shows them.
+      const history = t.Activity.filter((a) => a.requestId === "r1")
+        .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))
+        .map((a) => a.kind);
+      expect(history).toEqual(["created", "edited", "commented", "approved"]);
     } finally {
       setSystemTime();
     }

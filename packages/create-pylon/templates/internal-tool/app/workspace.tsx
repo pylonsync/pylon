@@ -94,18 +94,27 @@ interface Replica {
 }
 
 /**
+ * Accounts whose last team load did not finish (it failed or timed out). A
+ * retry reconciles again even when the replica holds the account's Member
+ * row: the other entities can still be missing.
+ */
+const incompleteLoads = new Set<string>();
+
+/**
  * Make the replica hold the team's rows before the workspace shows.
  *
  * The first sync can run before `joinTeam` put the account on the team, when
  * the policies showed it none of the team's rows, and a later pull sends only
- * rows that change after it. So after a join, or when the replica does not
- * hold this account's Member row, ask for a reconcile of the team's entities.
- * In another tab the reconcile runs in the tab that syncs, and the rows reach
- * this tab later, so wait until the account's Member row is in the replica.
+ * rows that change after it. So after a join, when the replica does not hold
+ * this account's Member row, or after a load that did not finish, ask for a
+ * reconcile of the team's entities. In another tab the reconcile runs in the
+ * tab that syncs, and the rows reach this tab later, so wait until the
+ * account's Member row is in the replica.
  */
 async function loadTeamRows(replica: Replica, userId: string, joined: boolean): Promise<void> {
   const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
-  if (!joined && linked()) return;
+  if (!joined && linked() && !incompleteLoads.has(userId)) return;
+  incompleteLoads.add(userId);
   const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
   // The reconcile can wait for queued writes and for slow fetches, so the
   // deadline covers it too.
@@ -119,11 +128,13 @@ async function loadTeamRows(replica: Replica, userId: string, joined: boolean): 
       reconcile.error = error ?? new Error("The team data did not load.");
     },
   );
-  while (!reconcile.done || !linked()) {
+  for (;;) {
     if (reconcile.error) throw reconcile.error;
+    if (reconcile.done && linked()) break;
     if (Date.now() >= deadline) throw new Error("The team data did not load.");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  incompleteLoads.delete(userId);
 }
 
 type Access =

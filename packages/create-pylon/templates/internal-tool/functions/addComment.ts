@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { requireMember } from "../lib/access";
+import { nextActivityAt } from "../lib/activity";
 import { LIMITS } from "../lib/requests";
 
 /** Comment on a request. Any member can, on a request in any status. */
@@ -23,7 +24,7 @@ export default mutation<{ requestId: string; text: string }, { ok: true; id: str
       actorName: caller.name,
       kind: "commented",
       text,
-      createdAt: new Date().toISOString(),
+      createdAt: await nextActivityAt(ctx, args.requestId),
     });
     return { ok: true, id: id as string } as const;
   },

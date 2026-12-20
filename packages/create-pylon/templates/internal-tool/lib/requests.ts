@@ -266,7 +266,8 @@ export function draftProblem(fields: Partial<RequestDraft>): string | null {
  * is `previous`. It is always later than `previous`, also when two edits
  * fall in the same millisecond or the clock went back, so each edit gives
  * the request a new value. decideRequest compares it to refuse a decision
- * on a request that changed.
+ * on a request that changed. `nextActivityAt` uses it the same way for the
+ * times in a request's history.
  */
 export function nextUpdatedAt(previous: string | null | undefined, now: Date): string {
   const before = previous ? Date.parse(previous) : Number.NaN;

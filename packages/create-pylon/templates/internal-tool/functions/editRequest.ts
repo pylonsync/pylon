@@ -1,5 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { requireMember } from "../lib/access";
+import { nextActivityAt } from "../lib/activity";
 import { draftProblem, nextUpdatedAt, type RequestDraft } from "../lib/requests";
 
 const FIELDS = ["title", "details", "amountCents", "category"] as const;
@@ -50,12 +51,8 @@ export default mutation<
     const count = Object.keys(changes).length;
     if (count === 0) return { ok: true, changed: 0 } as const;
 
-    const now = new Date();
     // Under the lock, so each edit gets an `updatedAt` no other edit has.
-    // It can be later than `now`, so the activity uses `now`: the request's
-    // history is sorted by `createdAt`, and the other activities use the
-    // clock.
-    const revision = nextUpdatedAt(request.updatedAt as string | null | undefined, now);
+    const revision = nextUpdatedAt(request.updatedAt as string | null | undefined, new Date());
     // Request and Activity deny client writes. The checks above are the gate.
     await ctx.db.unsafe.update("Request", args.requestId, { ...changes, updatedAt: revision });
     await ctx.db.unsafe.insert("Activity", {
@@ -63,7 +60,7 @@ export default mutation<
       actorId: caller.userId,
       actorName: caller.name,
       kind: "edited",
-      createdAt: now.toISOString(),
+      createdAt: await nextActivityAt(ctx, args.requestId),
     });
     return { ok: true, changed: count } as const;
   },
