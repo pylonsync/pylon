@@ -18,15 +18,32 @@ import { subscriptionEntity } from "./internal";
  * use the generic `ctx.db.query(entity, filter)` API.
  */
 
+/** Rows per read when a query reads every subscription of a reference. */
+const LIST_PAGE = 100;
+
 export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 	const subEnt = subscriptionEntity(cfg);
 
 	return {
+		// Every subscription row of the reference, read in pages by id. The
+		// server can return fewer rows than $limit (PYLON_QUERY_MAX_LIMIT),
+		// so only an empty page ends the loop.
 		_pylonStripeListSubsForReference: query({
 			args: { referenceId: v.string() },
 			internal: true,
 			async handler(ctx, args: { referenceId: string }) {
-				return ctx.db.query(subEnt, { referenceId: args.referenceId });
+				const rows: Array<Record<string, unknown>> = [];
+				for (let after: string | null = null; ; ) {
+					const page = await ctx.db.query(subEnt, {
+						referenceId: args.referenceId,
+						...(after === null ? {} : { id: { $gt: after } }),
+						$order: { id: "asc" },
+						$limit: LIST_PAGE,
+					});
+					if (page.length === 0) return rows;
+					rows.push(...page);
+					after = String(page[page.length - 1]!.id);
+				}
 			},
 		}),
 
@@ -129,6 +146,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 				plan: v.string(),
 				status: v.string(),
 				seats: v.optional(v.number()),
+				annual: v.optional(v.boolean()),
 				// The webhook sends null when Stripe has no value.
 				currentPeriodEnd: v.optional(v.union(v.string(), v.null())),
 				cancelAtPeriodEnd: v.optional(v.boolean()),
@@ -148,6 +166,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 					plan: string;
 					status: string;
 					seats?: number;
+					annual?: boolean;
 					currentPeriodEnd?: string | null;
 					cancelAtPeriodEnd?: boolean;
 					canceledAt?: string | null;
@@ -165,6 +184,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						plan: args.plan,
 						status: args.status,
 						seats: args.seats ?? 1,
+						annual: args.annual ?? false,
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,
@@ -180,6 +200,7 @@ export function internalHandlers(cfg: StripeConfig): Record<string, unknown> {
 						plan: args.plan,
 						status: args.status,
 						seats: args.seats ?? 1,
+						annual: args.annual ?? false,
 						currentPeriodEnd: args.currentPeriodEnd ?? null,
 						cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
 						canceledAt: args.canceledAt ?? null,

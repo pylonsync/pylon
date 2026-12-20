@@ -45,9 +45,11 @@ export function buildStripeManifest(
 ): StripeManifestFragment {
 	const subscriptionEntity = cfg.entities?.subscription ?? "StripeSubscription";
 
-	// Single source of truth for billing state. One row per
-	// referenceId — when a customer upgrades/cancels the row updates
-	// in place. Indexed by stripeSubscriptionId for webhook lookups.
+	// Single source of truth for billing state. One row per Stripe
+	// subscription; a reference usually has one, and two first Checkouts
+	// at the same time give it two. When a customer upgrades or cancels,
+	// the row updates in place. Indexed by stripeSubscriptionId for
+	// webhook lookups.
 	const Subscription = entity(subscriptionEntity, {
 		referenceId: field.string(),
 		stripeCustomerId: field.string(),
@@ -105,17 +107,22 @@ export function buildStripeManifest(
 			action("createBillingPortalSession", {
 				input: [
 					{ name: "referenceId", type: "string", optional: true },
+					{ name: "subscriptionId", type: "string", optional: true },
 					{ name: "returnUrl", type: "string" },
 				],
 			}),
 			action("cancelSubscription", {
 				input: [
 					{ name: "referenceId", type: "string", optional: true },
+					{ name: "subscriptionId", type: "string", optional: true },
 					{ name: "scheduleAtPeriodEnd", type: "bool", optional: true },
 				],
 			}),
 			action("restoreSubscription", {
-				input: [{ name: "referenceId", type: "string", optional: true }],
+				input: [
+					{ name: "referenceId", type: "string", optional: true },
+					{ name: "subscriptionId", type: "string", optional: true },
+				],
 			}),
 			// Public-by-handler: the handler factory declares `auth: "public"`
 			// (Stripe POSTs anonymously; the signature check is the real auth

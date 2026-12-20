@@ -1,5 +1,6 @@
 import { action } from "@pylonsync/functions";
 
+import { stripeRequest } from "../client";
 import { periodEndFromSubscription, planFromSubscription } from "../plans";
 import { verifyStripeSignature } from "../signature";
 import type {
@@ -9,7 +10,7 @@ import type {
 	StripeInvoice,
 	StripeSubscription,
 } from "../types";
-import { resolveWebhookSecret } from "./internal";
+import { resolveSecretKey, resolveWebhookSecret } from "./internal";
 
 /**
  * Factory: returns the unified webhook handler. Verifies signature,
@@ -101,7 +102,7 @@ async function handleSubscriptionEvent(
 		// eventually mark it as failed.
 		return;
 	}
-	const { plan } = planFromSubscription(cfg.plans, sub);
+	const { plan, annual } = planFromSubscription(cfg.plans, sub);
 	const planName = plan?.name ?? "pending";
 	const now = new Date().toISOString();
 	await ctx.runMutation("_pylonStripeUpsertSubscription", {
@@ -111,6 +112,7 @@ async function handleSubscriptionEvent(
 		plan: planName,
 		status: sub.status,
 		seats: sub.items.data[0]?.quantity ?? 1,
+		annual,
 		currentPeriodEnd: periodEndFromSubscription(sub),
 		cancelAtPeriodEnd: !!sub.cancel_at_period_end,
 		canceledAt: sub.canceled_at
@@ -147,6 +149,15 @@ async function handleInvoiceEvent(
 	}
 }
 
+/**
+ * The reference of a Stripe customer. First the customer-holder row with
+ * that customer id. The holder row keeps only the last customer of a
+ * reference, and two first Checkouts at the same time create two
+ * customers, so a customer with no holder row is read from Stripe: the
+ * plugin creates each customer with `metadata.referenceId` and
+ * `metadata.referenceType`. That reference is used when its type is
+ * `cfg.referenceType` and its holder row exists.
+ */
 async function referenceFromCustomerId(
 	ctx: HandlerCtx,
 	cfg: StripeConfig,
@@ -158,5 +169,22 @@ async function referenceFromCustomerId(
 		"_pylonStripeFindByCustomerId",
 		{ entity: holder, stripeCustomerId: customerId },
 	);
-	return row?.id ?? null;
+	if (row) return row.id;
+
+	const customer = await stripeRequest<{
+		deleted?: boolean;
+		metadata?: Record<string, string>;
+	}>(
+		{ secretKey: resolveSecretKey(ctx, cfg), apiVersion: cfg.apiVersion },
+		"GET",
+		`/customers/${encodeURIComponent(customerId)}`,
+	);
+	const referenceId = customer.metadata?.referenceId;
+	if (customer.deleted || !referenceId) return null;
+	if (customer.metadata?.referenceType !== cfg.referenceType) return null;
+	const reference = await ctx.runQuery<{ id: string } | null>(
+		"_pylonStripeGetCustomerHolder",
+		{ entity: holder, id: referenceId },
+	);
+	return reference ? referenceId : null;
 }

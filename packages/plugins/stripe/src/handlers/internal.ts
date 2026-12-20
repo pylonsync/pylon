@@ -91,15 +91,16 @@ export const MUTABLE_STATUSES = ["active", "trialing", "past_due"];
  *
  * With `subscriptionId` (a Stripe subscription id), the row with that id,
  * which must belong to the reference; an id of another reference is
- * NOT_FOUND. Without it, the first row in a mutable status that `prefer`
- * accepts, else the first row in a mutable status. A reference can have
- * more than one subscription (two first Checkouts at the same time), so
- * the UI passes the id of the one it shows.
+ * NOT_FOUND. Without it, the reference's only subscription in a mutable
+ * status. A reference can have more than one subscription (two first
+ * Checkouts at the same time). Then a call without `subscriptionId` fails
+ * with SUBSCRIPTION_REQUIRED, so a retry of the call cannot act on a
+ * different subscription than the first try.
  */
 export async function subscriptionForReference(
 	ctx: HandlerCtx,
 	referenceId: string,
-	opts: { subscriptionId?: string; prefer?: (row: SubscriptionRow) => boolean },
+	opts: { subscriptionId?: string },
 ): Promise<SubscriptionRow | null> {
 	const rows = await ctx.runQuery<SubscriptionRow[]>(
 		"_pylonStripeListSubsForReference",
@@ -110,7 +111,13 @@ export async function subscriptionForReference(
 		return own.find((r) => r.stripeSubscriptionId === opts.subscriptionId) ?? null;
 	}
 	const mutable = own.filter((r) => MUTABLE_STATUSES.includes(r.status));
-	return (opts.prefer && mutable.find(opts.prefer)) || mutable[0] || null;
+	if (mutable.length > 1) {
+		throw ctx.error(
+			"SUBSCRIPTION_REQUIRED",
+			"the reference has more than one subscription; pass subscriptionId",
+		);
+	}
+	return mutable[0] ?? null;
 }
 
 /**

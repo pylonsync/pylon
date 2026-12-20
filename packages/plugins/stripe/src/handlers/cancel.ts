@@ -12,8 +12,9 @@ import {
 /**
  * Factory: returns an action that cancels a subscription of a
  * reference: the one `subscriptionId` names (it must belong to the
- * reference), else the first one that still renews, else the first
- * active one. Two modes:
+ * reference), else the reference's only active one. With more than one
+ * active subscription, a call without `subscriptionId` fails with
+ * SUBSCRIPTION_REQUIRED. Two modes:
  *
  *   - `scheduleAtPeriodEnd: true` (default) — sets
  *     `cancel_at_period_end` so the customer keeps access through
@@ -51,7 +52,6 @@ export function cancelSubscriptionHandler(cfg: StripeConfig) {
 
 			const sub = await subscriptionForReference(ctx, referenceId, {
 				subscriptionId: args.subscriptionId,
-				prefer: (row) => !row.cancelAtPeriodEnd,
 			});
 			if (!sub || !MUTABLE_STATUSES.includes(sub.status)) {
 				throw ctx.error("NOT_FOUND", "no active subscription for reference");

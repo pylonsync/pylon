@@ -7,9 +7,8 @@ import { createBillingPortalSessionHandler } from "./portal";
 import { restoreSubscriptionHandler } from "./restore";
 
 // A reference can have two subscriptions (two first Checkouts at the same
-// time make two customers). cancel, restore and the portal picked the first
-// active row, so an owner could not reach a second subscription that renews,
-// and the portal always opened the last customer on the Org row.
+// time make two customers). cancel, restore and the portal act on the
+// subscription the id names; without an id, the reference must have only one.
 
 const cfg = { referenceType: "org", plans: [] } as unknown as StripeConfig;
 
@@ -48,8 +47,18 @@ afterEach(() => {
 	globalThis.fetch = realFetch;
 });
 
-test("cancel without an id cancels the subscription that still renews", async () => {
+test("cancel and restore without an id fail when the reference has two subscriptions", async () => {
+	// A retry after a lost response must not act on another subscription.
 	const { ctx, calls } = setup(rows);
+	const cancel = cancelSubscriptionHandler(cfg) as unknown as Handler;
+	const restore = restoreSubscriptionHandler(cfg) as unknown as Handler;
+	await expect(cancel.handler(ctx, { referenceId: "o1" })).rejects.toThrow("SUBSCRIPTION_REQUIRED");
+	await expect(restore.handler(ctx, { referenceId: "o1" })).rejects.toThrow("SUBSCRIPTION_REQUIRED");
+	expect(calls).toEqual([]);
+});
+
+test("cancel without an id cancels the reference's only subscription", async () => {
+	const { ctx, calls } = setup([rows[1]!, { ...rows[0]!, status: "canceled" }]);
 	await (cancelSubscriptionHandler(cfg) as unknown as Handler).handler(ctx, { referenceId: "o1" });
 	expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /v1/subscriptions/sub_2"]);
 });

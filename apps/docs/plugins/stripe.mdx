@@ -72,9 +72,11 @@ Create one more wrapper per handler key exposed by `billing.handlers` (`cancelSu
 A reference can have more than one subscription, for example after two first Checkouts at the same time. `cancelSubscription`, `restoreSubscription` and `createBillingPortalSession` take an optional `subscriptionId` (the Stripe subscription id):
 
 - With `subscriptionId`, the action works on that subscription. The id must belong to the reference, or the action fails with `NOT_FOUND`. The portal opens for that subscription's customer.
-- Without it, `cancelSubscription` takes the first subscription that still renews, `restoreSubscription` takes the first one that is scheduled to cancel, and the portal opens for the customer on the customer-holder row.
+- Without it, `cancelSubscription` and `restoreSubscription` work on the reference's only active subscription. When the reference has more than one, they fail with `SUBSCRIPTION_REQUIRED`, so a retry cannot act on a different subscription. The portal opens for the customer on the customer-holder row.
 
-Show a control for each subscription and send its id.
+Show a control for each subscription and send its id. The webhook stores `annual` on each subscription row, so the control can show the billing interval.
+
+The customer-holder row keeps only the last customer of a reference. The plugin creates each customer with `metadata.referenceId` and `metadata.referenceType`. For a webhook event of a customer that no holder row has, the webhook reads the customer from Stripe and uses that reference when it exists.
 
 ## Required env
 
