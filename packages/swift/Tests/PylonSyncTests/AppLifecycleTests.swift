@@ -368,8 +368,15 @@ final class AppLifecycleTests: XCTestCase {
         private var _blocked = false
         private let gate = DispatchSemaphore(value: 0)
         private let hold: TimeInterval
-        init(hold: TimeInterval) { self.hold = hold }
+        private let probe: @Sendable () -> Bool
+        private var _probed: Bool?
+        /// `probe` runs when the second write starts; `probed` is its result.
+        init(hold: TimeInterval, probe: @escaping @Sendable () -> Bool = { false }) {
+            self.hold = hold
+            self.probe = probe
+        }
         var blocked: Bool { lock.lock(); defer { lock.unlock() }; return _blocked }
+        var probed: Bool? { lock.lock(); defer { lock.unlock() }; return _probed }
         func saveAll(_ mutations: [PendingMutation]) async throws {}
         func loadAll() async throws -> [PendingMutation] { [] }
         func saveChanges(upserts: [PendingMutation], removedIds: [String]) async throws {}
@@ -385,6 +392,8 @@ final class AppLifecycleTests: XCTestCase {
             lock.unlock()
             if call == 1 { done(URLError(.cannotWriteToFile)); return }
             if call == 2 {
+                let seen = probe()
+                lock.lock(); _probed = seen; lock.unlock()
                 DispatchQueue.global().asyncAfter(deadline: .now() + hold) { [gate] in gate.signal() }
                 _ = gate.wait(timeout: .now() + hold + 5)
             }
@@ -397,7 +406,8 @@ final class AppLifecycleTests: XCTestCase {
         let sockets = Sockets()
         let engine = await makeEngine(server, sockets)
         await engine.start()
-        let store = BlockingQueueStore(hold: 0.3)
+        guard let socket = sockets.last else { return XCTFail("no socket at start") }
+        let store = BlockingQueueStore(hold: 0.3, probe: { socket.isClosed })
         await engine.mutations.attachPersistence(store)
         await engine.mutations.hydrate()
         // The first save fails, so the background step saves again.
@@ -413,6 +423,9 @@ final class AppLifecycleTests: XCTestCase {
         let foreground = Task { await engine.enterForeground() }
         await background.value
         await foreground.value
+        // The background step closes the socket before it saves, so a
+        // foreground step that runs during the save sees the app as away.
+        XCTAssertEqual(store.probed, true, "the socket was open when the background save started")
         let connected = await engine.connected
         XCTAssertTrue(connected, "the app is back: it stays connected")
         XCTAssertFalse(sockets.last?.isClosed ?? true)

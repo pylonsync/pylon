@@ -202,7 +202,7 @@ final class MutationQueueSaveAtOnceTests: XCTestCase {
             _ = await queue.add(self.change("b"))
             added.set()
         }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil("the write is queued") { await queue.all().contains { $0.change.row_id == "b" } }
         first.finish(0)
         await read.value
         try await Task.sleep(nanoseconds: 50_000_000)
