@@ -647,6 +647,151 @@ impl AbortSignal {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Connection leases
+// ---------------------------------------------------------------------------
+
+/// A revocable right to keep a response or an upgraded connection open.
+///
+/// A gate attaches a lease to a request with [`Request::attach_lease`]. When
+/// the lease is revoked, every streaming body and upgraded connection that
+/// came from that request fails its next poll with `ConnectionAborted`: an
+/// SSE stream ends, the reads and writes of a WebSocket fail, and hyper
+/// closes the connection. A response that already finished is not affected.
+#[derive(Clone)]
+pub struct ConnectionLease(Arc<LeaseState>);
+
+/// A lease reference that does not keep the lease alive. It upgrades while a
+/// request, a streaming body, or an upgraded connection still holds the
+/// lease.
+#[derive(Clone)]
+pub struct WeakConnectionLease(std::sync::Weak<LeaseState>);
+
+struct LeaseState {
+    revoked: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// Completes when its lease is revoked. Each poll site gets its own watch,
+/// because a `Notified` future wakes only the waker of its most recent poll.
+type LeaseWatch = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+impl ConnectionLease {
+    pub fn new() -> Self {
+        Self(Arc::new(LeaseState {
+            revoked: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Revoke the lease. Idempotent.
+    pub fn revoke(&self) {
+        self.0.revoked.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.revoked.load(Ordering::SeqCst)
+    }
+
+    pub fn downgrade(&self) -> WeakConnectionLease {
+        WeakConnectionLease(Arc::downgrade(&self.0))
+    }
+
+    fn watch(&self) -> LeaseWatch {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            loop {
+                let notified = state.notify.notified();
+                tokio::pin!(notified);
+                // Register before the check, so a revoke between the check
+                // and the await still wakes this future.
+                notified.as_mut().enable();
+                if state.revoked.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+    }
+}
+
+impl Default for ConnectionLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WeakConnectionLease {
+    pub fn upgrade(&self) -> Option<ConnectionLease> {
+        self.0.upgrade().map(ConnectionLease)
+    }
+}
+
+/// A lease watch at one poll site, remembering when it fired: a completed
+/// future must not be polled again.
+struct LeaseGuard {
+    watch: Option<LeaseWatch>,
+    revoked: bool,
+}
+
+impl LeaseGuard {
+    fn new(lease: Option<&ConnectionLease>) -> Self {
+        Self {
+            watch: lease.map(ConnectionLease::watch),
+            revoked: false,
+        }
+    }
+
+    /// True once the lease is revoked. Registers `cx` to be woken by the
+    /// revoke.
+    fn revoked(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.revoked {
+            return true;
+        }
+        if let Some(w) = self.watch.as_mut() {
+            if w.as_mut().poll(cx).is_ready() {
+                self.watch = None;
+                self.revoked = true;
+            }
+        }
+        self.revoked
+    }
+}
+
+/// The `Cache-Control` value for a response a gate marked private: the
+/// response's own directives without the ones that let a shared cache store
+/// it (`public`, `s-maxage`, `proxy-revalidate`), plus `private`. The
+/// browser's own cache still follows `max-age` and the rest.
+pub fn private_cache_control(headers: &[Header]) -> String {
+    let mut out = vec!["private".to_string()];
+    for h in headers.iter().filter(|h| h.field.equiv("Cache-Control")) {
+        for directive in h.value.as_str().split(',') {
+            let d = directive.trim();
+            let name = d
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if d.is_empty()
+                || matches!(
+                    name.as_str(),
+                    "public" | "private" | "s-maxage" | "proxy-revalidate"
+                )
+            {
+                continue;
+            }
+            out.push(d.to_string());
+        }
+    }
+    out.join(", ")
+}
+
+fn lease_revoked_error() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "connection lease revoked")
+}
+
 struct PendingAbort {
     err: io::Error,
     target_flush: u64,
@@ -664,6 +809,7 @@ enum TransportBody {
         pending_abort: Option<PendingAbort>,
         delivered_since_pending: bool,
         flush_at_last_frame: u64,
+        lease: LeaseGuard,
     },
 }
 
@@ -689,9 +835,14 @@ impl Body for TransportBody {
                 pending_abort,
                 delivered_since_pending,
                 flush_at_last_frame,
+                lease,
             } => {
                 if *finished {
                     return Poll::Ready(None);
+                }
+                if lease.revoked(cx) {
+                    *finished = true;
+                    return Poll::Ready(Some(Err(lease_revoked_error())));
                 }
                 // If `abort()` was called and its flush budget has already
                 // elapsed (e.g. a stalled peer), abort immediately without
@@ -885,6 +1036,7 @@ impl ResponseStream {
 /// have already been dispatched to `hyper`.
 pub struct PendingUpgrade {
     on_upgrade: hyper::upgrade::OnUpgrade,
+    lease: Option<ConnectionLease>,
 }
 
 impl PendingUpgrade {
@@ -894,12 +1046,24 @@ impl PendingUpgrade {
             .on_upgrade
             .await
             .map_err(|e| io::Error::other(format!("HTTP upgrade failed: {e}")))?;
-        Ok(UpgradedStream(TokioIo::new(upgraded)))
+        Ok(UpgradedStream {
+            io: TokioIo::new(upgraded),
+            read_lease: LeaseGuard::new(self.lease.as_ref()),
+            write_lease: LeaseGuard::new(self.lease.as_ref()),
+        })
     }
 }
 
 /// Async duplex I/O stream yielded by a completed HTTP `101` upgrade.
-pub struct UpgradedStream(TokioIo<hyper::upgrade::Upgraded>);
+///
+/// Reads and writes fail once the request's [`ConnectionLease`] is revoked.
+/// The read and write sides watch the lease separately, so a reader blocked
+/// in `poll_read` wakes even while a writer is active.
+pub struct UpgradedStream {
+    io: TokioIo<hyper::upgrade::Upgraded>,
+    read_lease: LeaseGuard,
+    write_lease: LeaseGuard,
+}
 
 impl AsyncRead for UpgradedStream {
     fn poll_read(
@@ -907,7 +1071,11 @@ impl AsyncRead for UpgradedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        let this = &mut *self;
+        if this.read_lease.revoked(cx) {
+            return Poll::Ready(Err(lease_revoked_error()));
+        }
+        Pin::new(&mut this.io).poll_read(cx, buf)
     }
 }
 
@@ -917,15 +1085,23 @@ impl AsyncWrite for UpgradedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        let this = &mut *self;
+        if this.write_lease.revoked(cx) {
+            return Poll::Ready(Err(lease_revoked_error()));
+        }
+        Pin::new(&mut this.io).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        let this = &mut *self;
+        if this.write_lease.revoked(cx) {
+            return Poll::Ready(Err(lease_revoked_error()));
+        }
+        Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -1133,6 +1309,10 @@ struct RequestInner {
     body_length: Option<usize>,
     body: RequestBody,
     responder: Option<LiveResponder>,
+    /// Set by a gate; see [`ConnectionLease`].
+    lease: Option<ConnectionLease>,
+    /// Set by a gate; see [`Request::set_private_cache`].
+    private_cache: bool,
 }
 
 /// An incoming HTTP request abstracted over the underlying transport.
@@ -1193,7 +1373,22 @@ impl Request {
                 rt,
                 write_tracker,
             }),
+            lease: None,
+            private_cache: false,
         }))
+    }
+
+    /// Attach a [`ConnectionLease`]. Streaming bodies and upgraded
+    /// connections that come from this request end when it is revoked.
+    pub fn attach_lease(&mut self, lease: ConnectionLease) {
+        self.0.lease = Some(lease);
+    }
+
+    /// Mark every response to this request `Cache-Control: private`, so no
+    /// shared cache (a CDN, a proxy) stores it and serves it to a client the
+    /// gate did not check. See [`private_cache_control`].
+    pub fn set_private_cache(&mut self) {
+        self.0.private_cache = true;
     }
 
     pub fn method(&self) -> &Method {
@@ -1255,9 +1450,18 @@ impl Request {
             .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
         let mut builder = http::Response::builder().status(status);
         for h in &response.headers {
+            if inner.private_cache && h.field.equiv("Cache-Control") {
+                continue;
+            }
             if let Some((name, val)) = h.to_http_pair() {
                 builder = builder.header(name, val);
             }
+        }
+        if inner.private_cache {
+            builder = builder.header(
+                http::header::CACHE_CONTROL,
+                private_cache_control(&response.headers),
+            );
         }
 
         let no_body_status =
@@ -1332,6 +1536,7 @@ impl Request {
                         pending_abort: None,
                         delivered_since_pending: false,
                         flush_at_last_frame: 0,
+                        lease: LeaseGuard::new(inner.lease.as_ref()),
                     })
                     .map_err(io::Error::other)?;
                 responder.tx.send(http_resp).map_err(|_| {
@@ -1420,12 +1625,16 @@ impl Request {
                 || h.field.equiv("Transfer-Encoding")
                 || h.field.equiv("Upgrade")
                 || h.field.equiv("Content-Length")
+                || (inner.private_cache && h.field.equiv("Cache-Control"))
             {
                 continue;
             }
             if let Some((name, val)) = h.to_http_pair() {
                 builder = builder.header(name, val);
             }
+        }
+        if inner.private_cache {
+            builder = builder.header(http::header::CACHE_CONTROL, private_cache_control(&headers));
         }
         if let Some(len) = content_length {
             builder = builder.header(http::header::CONTENT_LENGTH, len.to_string());
@@ -1446,6 +1655,7 @@ impl Request {
                 pending_abort: None,
                 delivered_since_pending: false,
                 flush_at_last_frame: 0,
+                lease: LeaseGuard::new(inner.lease.as_ref()),
             })
             .map_err(io::Error::other)?;
         responder
@@ -1491,7 +1701,10 @@ impl Request {
         if responder.tx.send(http_resp).is_err() {
             return Err(self);
         }
-        Ok(PendingUpgrade { on_upgrade })
+        Ok(PendingUpgrade {
+            on_upgrade,
+            lease: self.0.lease.clone(),
+        })
     }
 
     /// Perform an HTTP `101 Switching Protocols` upgrade and split the upgraded
@@ -1621,6 +1834,8 @@ impl From<TestRequest> for Request {
             body_length: Some(body_len),
             body: RequestBody::Memory(Cursor::new(tr.body)),
             responder: None,
+            lease: None,
+            private_cache: false,
         }))
     }
 }
@@ -1971,6 +2186,26 @@ impl<'a> Iterator for IncomingRequests<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn private_cache_control_drops_shared_cache_directives() {
+        let h = |v: &str| Header::from_bytes("Cache-Control", v).unwrap();
+        assert_eq!(private_cache_control(&[]), "private");
+        assert_eq!(
+            private_cache_control(&[h(
+                "public, max-age=60, s-maxage=3600, stale-while-revalidate=30"
+            )]),
+            "private, max-age=60, stale-while-revalidate=30"
+        );
+        assert_eq!(
+            private_cache_control(&[h("no-store"), h("Proxy-Revalidate, PUBLIC")]),
+            "private, no-store"
+        );
+        assert_eq!(
+            private_cache_control(&[h("private, max-age=0")]),
+            "private, max-age=0"
+        );
+    }
+
     use super::*;
 
     #[test]

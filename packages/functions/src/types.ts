@@ -1977,6 +1977,11 @@ export interface FnDefinition<TArgs = unknown, TReturn = unknown> {
    */
   internal?: boolean;
   /**
+   * Actions only: keep `/api/webhooks/<name>` open on a Stack0 Cloud app
+   * with org-only access on. See `webhook` on `action()`.
+   */
+  webhook?: boolean;
+  /**
    * Auth requirement enforced by the runtime before the handler is
    * invoked. Defaults to `"user"` — every function is signed-in only
    * unless explicitly opted out via `auth: "public"`. See [`AuthMode`].

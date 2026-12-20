@@ -132,11 +132,23 @@ interface MutationDefOptional<
   ) => Promise<TReturn>;
 }
 
+interface ActionOnlyDef {
+  /**
+   * Keep `/api/webhooks/<name>` open for this action on a Stack0 Cloud app
+   * with org-only access on. Without it, the org-only gate answers 401
+   * before the action runs, and a service such as GitHub or Twilio cannot
+   * reach it. Only the webhook route opens; `/api/fn/<name>` stays gated.
+   * The action must still verify the caller itself, for example with a
+   * signature check. `auth: "public"` alone does not open the route.
+   */
+  webhook?: boolean;
+}
+
 interface ActionDefRequired<
   TArgs,
   TReturn,
   TSchema extends ValidatorSchema | undefined = ValidatorSchema | undefined,
-> extends CommonDef<TSchema> {
+> extends CommonDef<TSchema>, ActionOnlyDef {
   auth?: "user" | "admin";
   handler: (
     ctx: ActionCtx<"required">,
@@ -148,7 +160,7 @@ interface ActionDefOptional<
   TArgs,
   TReturn,
   TSchema extends ValidatorSchema | undefined = ValidatorSchema | undefined,
-> extends CommonDef<TSchema> {
+> extends CommonDef<TSchema>, ActionOnlyDef {
   auth: "public" | "guest";
   handler: (
     ctx: ActionCtx<"optional">,
@@ -381,5 +393,6 @@ export function action<TArgs, TReturn>(
     internal: def.internal,
     auth: def.auth ?? DEFAULT_AUTH,
     timeout: def.timeout,
+    webhook: def.webhook === true,
   };
 }

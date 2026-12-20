@@ -9,6 +9,7 @@ pub mod cache_handlers;
 pub mod cache_server;
 pub mod change_log_pruner;
 pub mod change_log_store;
+pub mod cloud_access;
 pub mod compress;
 pub mod config;
 pub mod connections;

@@ -1,0 +1,91 @@
+---
+title: "Org-only access"
+description: "Let only the members of your Stack0 Cloud organization open a Cloud app."
+---
+
+Org-only access limits a Cloud app to the members of the organization that owns the project. Use it for internal tools, staging apps, and admin panels. Turn it on in the project settings on [cloud.stack0.dev](https://cloud.stack0.dev).
+
+When it is on, the app server checks each request before it does any other work. A request without a valid access cookie gets no app data.
+
+Only Stack0 Cloud turns this on. `pylon dev` and self-hosted apps are never gated.
+
+## What a visitor sees
+
+1. A visitor opens a page of the app.
+2. The app sends the browser to Stack0 Cloud to sign in.
+3. Cloud checks that the visitor is a member of the organization.
+4. Cloud sends the browser back to the page with a one-time code.
+5. The app server exchanges the code with Cloud and sets an access cookie.
+
+The access cookie is `__Host-pylon_cloud_access`. It is valid for 12 hours, and it is set for the app host only. A visitor who is not a member gets a "No access" page.
+
+App sign-in stays separate. Members still sign in to your app with the app's own auth. The access cookie only lets the request reach the app.
+
+## Removing a member
+
+The app server pulls the member list from Cloud every 30 seconds. When you remove a member from the organization, the next pull removes their access:
+
+- New requests from that member get `401 CLOUD_ACCESS_REQUIRED`.
+- Their open WebSocket and event-stream connections close.
+
+If the app server cannot get the member list for 10 minutes, it denies all requests until the next pull succeeds. Until the first pull succeeds after a boot, app requests return `503 CLOUD_ACCESS_UNAVAILABLE`. While the list is missing or older than 10 minutes, `/health/ready` returns 503.
+
+Every response from a gated app has `Cache-Control: private`. A CDN or other shared cache does not store it.
+
+## API requests
+
+A request that is not a page load, and that has no valid access cookie, gets this response:
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+
+{"error":{"code":"CLOUD_ACCESS_REQUIRED","message":"Sign in to Stack0 Cloud with an account in the organization that owns this app."}}
+```
+
+This applies to all API routes, the sync WebSocket, and the Studio. An app session token does not open the gate.
+
+## Native clients
+
+Native clients (Swift, React Native, C#, the CLI with an app token) cannot sign in through the browser flow. They get `401 CLOUD_ACCESS_REQUIRED` on every request. Do not turn on org-only access for an app that native clients use.
+
+## Webhooks
+
+Webhook providers cannot sign in. To receive a webhook on a gated app, mark the action with `webhook: true`:
+
+```ts
+export default action({
+  auth: "public",
+  webhook: true,
+  async handler(ctx) {
+    // Verify the provider's signature from ctx.request before you trust the body.
+  },
+});
+```
+
+The gate then lets requests to `/api/webhooks/<name>` reach that action, with any method. The same action stays gated on `/api/fn/<name>`. `auth: "public"` alone does not open the gate.
+
+## Routes that stay open
+
+These routes do not need the access cookie:
+
+| Route | Why |
+| --- | --- |
+| `GET /health`, `GET /health/ready` | Health checks. `/health/deep` needs the metrics token. |
+| `/api/webhooks/<name>` | Only for an action with `webhook: true`. |
+| `POST /api/billing/webhook` | Stripe. The handler checks the Stripe signature. |
+| `POST /api/auth/callback/apple` with a form body | Apple sign-in posts its result from a page on Apple's site. The browser does not send the access cookie with that post. The next request needs the cookie. |
+| `POST /_pylon/shards/op` | Signed calls between app machines. |
+| `GET /_pylon/cloud-access/callback` | Cloud sends the browser back here with the one-time code. |
+| `OPTIONS` on any route | CORS preflight. The response has no body. |
+
+Operator tokens also pass. They count only in the `Authorization: Bearer` header, not in a cookie or the query:
+
+- `PYLON_ADMIN_TOKEN` passes on every route.
+- `PYLON_METRICS_TOKEN` passes on `GET /metrics`, `GET /health/deep` and `GET /admin/*`.
+
+## What else changes
+
+- The extra listeners for raw WebSocket, server-sent events, shard WebSocket, and WebTransport do not start. Clients use the main port, which the gate checks.
+- A sync relay token is valid for 2 minutes at most, so a removed member cannot keep a relay connection.
+- A page load on the `*.fly.dev` host goes to the public URL of the app first.

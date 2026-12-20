@@ -94,6 +94,12 @@ pub struct FnDef {
     /// TS runtimes (which don't emit the field) deserializing as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// From the TS def's `webhook: true` (actions only). On a Stack0 Cloud
+    /// app with org-only access on, `/api/webhooks/<name>` stays open for
+    /// this action; every other route needs org access. The action still
+    /// verifies the caller (a signature) itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub webhook: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -217,6 +223,7 @@ mod tests {
             internal: false,
             auth: FnAuthMode::User,
             timeout_secs: None,
+            webhook: false,
         });
         reg.register(FnDef {
             name: "getLots".into(),
@@ -225,6 +232,7 @@ mod tests {
             internal: false,
             auth: FnAuthMode::User,
             timeout_secs: None,
+            webhook: false,
         });
 
         assert_eq!(reg.count(), 2);
@@ -246,6 +254,7 @@ mod tests {
                 internal: false,
                 auth: FnAuthMode::User,
                 timeout_secs: None,
+                webhook: false,
             },
             FnDef {
                 name: "b".into(),
@@ -254,6 +263,7 @@ mod tests {
                 internal: false,
                 auth: FnAuthMode::User,
                 timeout_secs: None,
+                webhook: false,
             },
             FnDef {
                 name: "c".into(),
@@ -262,6 +272,7 @@ mod tests {
                 internal: false,
                 auth: FnAuthMode::User,
                 timeout_secs: None,
+                webhook: false,
             },
             FnDef {
                 name: "d".into(),
@@ -270,6 +281,7 @@ mod tests {
                 internal: false,
                 auth: FnAuthMode::User,
                 timeout_secs: None,
+                webhook: false,
             },
         ]);
 

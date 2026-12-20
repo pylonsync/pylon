@@ -4539,6 +4539,7 @@ mod tests {
             internal: false,
             auth: FnAuthMode::User,
             timeout_secs: t,
+            webhook: false,
         };
         let runner = FnRunner::new(8);
         runner.set_call_timeout(Duration::from_secs(30));
@@ -5985,6 +5986,7 @@ mod tests {
             auth: crate::registry::FnAuthMode::default(),
             internal: false,
             timeout_secs: Some(25),
+            webhook: false,
         }]);
         assert_eq!(
             runner.budgets_for("heavyMutation", FnType::Mutation),

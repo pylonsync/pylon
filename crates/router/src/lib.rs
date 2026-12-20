@@ -6383,6 +6383,7 @@ mod auth_gate_tests {
                     internal,
                     auth,
                     timeout_secs: None,
+                    webhook: false,
                 }
             })
         }

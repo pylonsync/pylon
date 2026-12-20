@@ -56,6 +56,7 @@ fn def(name: &str) -> FnDef {
         internal: false,
         auth: FnAuthMode::Public,
         timeout_secs: None,
+        webhook: false,
     }
 }
 

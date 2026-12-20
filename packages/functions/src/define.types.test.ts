@@ -107,3 +107,29 @@ test("validator schemas remain available at runtime", () => {
   expect(guestAction.auth).toBe("guest");
   expect(explicitMutation.type).toBe("mutation");
 });
+
+test("only an action marked webhook: true is a webhook receiver", () => {
+  const receiver = action({
+    auth: "public",
+    webhook: true,
+    async handler() {
+      return null;
+    },
+  });
+  const plain = action({
+    auth: "public",
+    async handler() {
+      return null;
+    },
+  });
+  expect(receiver.webhook).toBe(true);
+  expect(plain.webhook).toBe(false);
+
+  query({
+    // @ts-expect-error webhook is an action-only option.
+    webhook: true,
+    async handler() {
+      return null;
+    },
+  });
+});

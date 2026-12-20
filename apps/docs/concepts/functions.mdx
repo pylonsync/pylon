@@ -410,6 +410,10 @@ The action's `auth` mode applies. A provider does not sign in, so a
 receiver declares `auth: "public"` and verifies the provider's signature
 itself.
 
+On a Cloud app with [org-only access](/operations/cloud-access), also set
+`webhook: true` on the action. Without it, the gate refuses the provider's
+request.
+
 By default the return value is sent as JSON with status 200. Return
 `ctx.response({ status, contentType, headers, body })` to send a
 different status, content type, or body. Only `/api/webhooks/<action>`

@@ -280,7 +280,6 @@ pub(super) fn handle_studio_and_router(
     let jq = &ctx.job_queue;
     let sc = &ctx.scheduler;
     let we = &ctx.workflow_engine;
-    let fn_ops_ref = &ctx.fn_ops_maybe;
     let shards_ref = &ctx.shard_registry;
     let cookie_config = &ctx.cookie_config;
     let port = ctx.port;
@@ -765,8 +764,9 @@ pub(super) fn handle_studio_and_router(
             // PYLON_EMAIL_* only) so a shared platform auth key can't be
             // reached by app code to send arbitrary mail.
             let email_adapter = EmailAdapter::for_auth();
-            let fn_ops: Option<&dyn pylon_router::FnOps> =
-                fn_ops_ref.as_deref().map(|f| f as &dyn pylon_router::FnOps);
+            // The same registry the org-only access gate reads, so the gate
+            // and the router agree on which actions are `webhook: true`.
+            let fn_ops: Option<&dyn pylon_router::FnOps> = ctx.fn_ops_dyn.as_deref();
             let shard_adapter = shards_ref.as_ref().map(|reg| ShardOpsAdapter {
                 registry: Arc::clone(reg),
             });

@@ -31,6 +31,11 @@ pub(in crate::server) fn handle_request(
         shard_forwarded_ip,
     );
 
+    // First step for every request: the org-only access gate. Nothing
+    // below it runs for a request the gate answered.
+    let Some(request) = crate::server::cloud_gate::apply(&ctx, &meta, request) else {
+        return;
+    };
     let Some(request) = ws_and_health::try_handle(&ctx, &meta, request) else {
         return;
     };

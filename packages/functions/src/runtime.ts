@@ -2255,6 +2255,9 @@ async function main() {
     // it — secure by default. See `packages/functions/src/define.ts`
     // for the developer-facing AuthMode docs.
     auth: def.auth ?? "user",
+    // Actions only: `/api/webhooks/<name>` stays open on a Cloud app with
+    // org-only access on. The Rust side ignores it on queries and mutations.
+    webhook: def.type === "action" && def.webhook === true,
     // Per-function call deadline in seconds. Null → the host uses its
     // global PYLON_FN_CALL_TIMEOUT default. Drives both the call deadline
     // and the wedge backstop for this function's worker.

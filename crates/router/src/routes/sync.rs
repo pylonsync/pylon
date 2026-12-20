@@ -232,6 +232,10 @@ fn handle_relay_token(ctx: &RouterContext) -> (u16, String) {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(pylon_auth::relay_blob::DEFAULT_TTL_SECS);
+    let ttl = match pylon_auth::relay_blob::max_ttl_secs() {
+        Some(cap) => ttl.min(cap),
+        None => ttl,
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

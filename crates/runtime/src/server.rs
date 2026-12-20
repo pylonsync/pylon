@@ -23,6 +23,7 @@ use pylon_plugin::builtin::cache::CachePlugin;
 mod admin_auth;
 mod auth_stores;
 mod client_ip;
+mod cloud_gate;
 mod cluster_wiring;
 mod context;
 mod http_security;
@@ -64,7 +65,7 @@ pub fn start_with_plugins(
     port: u16,
     plugins: Option<Arc<PluginRegistry>>,
 ) -> Result<(), String> {
-    start_server(runtime, port, plugins, None, None)
+    start_server(runtime, port, plugins, None, None, None)
 }
 
 /// Start the dev server with plugins and a shard registry for real-time
@@ -75,7 +76,7 @@ pub fn start_with_shards(
     plugins: Option<Arc<PluginRegistry>>,
     shard_registry: Arc<dyn pylon_realtime::DynShardRegistry>,
 ) -> Result<(), String> {
-    start_server(runtime, port, plugins, Some(shard_registry), None)
+    start_server(runtime, port, plugins, Some(shard_registry), None, None)
 }
 
 /// Test-only entrypoint: start the server with a caller-supplied `FnOps`
@@ -89,7 +90,29 @@ pub fn start_server_for_test_with_fn_ops(
     port: u16,
     fn_ops: Arc<dyn pylon_router::FnOps>,
 ) -> Result<(), String> {
-    start_server(runtime, port, None, None, Some(fn_ops))
+    start_server(runtime, port, None, None, Some(fn_ops), None)
+}
+
+/// Test-only entrypoint: [`start_server_for_test_with_fn_ops`] with the
+/// org-only access gate on, configured by `cloud_access` instead of the
+/// process env. `fn_ops` and `shard_registry` are optional. Blocks until
+/// shutdown.
+#[doc(hidden)]
+pub fn start_server_for_test_with_cloud_access(
+    runtime: Arc<Runtime>,
+    port: u16,
+    fn_ops: Option<Arc<dyn pylon_router::FnOps>>,
+    shard_registry: Option<Arc<dyn pylon_realtime::DynShardRegistry>>,
+    cloud_access: crate::cloud_access::CloudAccessConfig,
+) -> Result<(), String> {
+    start_server(
+        runtime,
+        port,
+        None,
+        shard_registry,
+        fn_ops,
+        Some(cloud_access),
+    )
 }
 
 /// Lift `is_admin` on a resolved auth context via the two admin-designation
@@ -229,6 +252,9 @@ fn start_server(
     // Test-only: when set, this `FnOps` backs the frontend dispatcher (SSR +
     // form handlers) and the Bun runner pool spawn is skipped. `None` in prod.
     fn_ops_override: Option<Arc<dyn pylon_router::FnOps>>,
+    // Test-only: the org-only access gate's configuration in place of the
+    // process env. `None` in prod.
+    cloud_access_override: Option<crate::cloud_access::CloudAccessConfig>,
 ) -> Result<(), String> {
     // Run the tracing-exporter hook BEFORE anything else emits spans. The
     // operator registers it via `pylon_observability::set_tracing_hook`
@@ -260,6 +286,21 @@ fn start_server(
     // WS-CSWSH / redirect / SSR-origin gates trust them without a restart per
     // domain. No-op on self-host (PYLON_CLOUD_URL / PYLON_DOMAINS_TOKEN unset).
     crate::tenant_hosts::init();
+
+    // The org-only access gate (`PYLON_CLOUD_ACCESS=org`, set by Stack0
+    // Cloud). An incomplete configuration stops the boot: the server never
+    // runs without the gate when the setting asks for it.
+    let cloud_access_cfg = match cloud_access_override {
+        Some(cfg) => Some(cfg),
+        None => crate::cloud_access::CloudAccessConfig::from_env()?,
+    };
+    let cloud_access = cloud_access_cfg.map(crate::cloud_access::CloudAccess::start);
+    if cloud_access.is_some() {
+        pylon_auth::relay_blob::set_max_ttl_secs(crate::cloud_access::RELAY_TOKEN_MAX_TTL_SECS);
+        tracing::info!(
+            "[cloud-access] org-only access is on: only members of the project's org can open this app"
+        );
+    }
 
     // In-process request-log ring buffer. Backs the
     // /admin/logs/tail endpoint, which the Pylon Cloud dashboard
@@ -1728,7 +1769,16 @@ fn start_server(
                 }
             });
     }
-    {
+    // The org-only access gate runs on the main port only. With it on, the
+    // side listeners (WebSocket port+1, SSE port+2, shard WebSocket port+3,
+    // WebTransport) do not start: clients use /api/sync/ws and the other
+    // routes on the main port, where the gate runs first.
+    if cloud_access.is_some() {
+        tracing::info!(
+            "[cloud-access] side listeners not started (WebSocket :{ws_port}, SSE :{sse_port}, shard WebSocket :{}, WebTransport)",
+            port + 3
+        );
+    } else {
         let hub = Arc::clone(&ws_hub);
         let auth = Arc::clone(&ws_auth);
         let fetcher = snapshot_fetcher.clone();
@@ -1769,7 +1819,9 @@ fn start_server(
     let sse_disabled = std::env::var("PYLON_SSE_PORT_DISABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if !sse_disabled {
+    if cloud_access.is_some() {
+        // Not started; see the side-listener note above.
+    } else if !sse_disabled {
         let in_prod_for_sse = !crate::dev_access::dev_mode_enabled();
         let acknowledged = std::env::var("PYLON_SSE_PORT_ACKNOWLEDGE_UNAUTH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1804,7 +1856,7 @@ fn start_server(
 
     // Start shard WebSocket server on port+3 when a registry is provided.
     let shard_ws_port = port + 3;
-    if let Some(reg) = shard_registry.clone() {
+    if let Some(reg) = shard_registry.clone().filter(|_| cloud_access.is_none()) {
         let auth = Arc::clone(&ws_auth);
         let scope = listen_scope.clone();
         std::thread::spawn(move || {
@@ -1812,9 +1864,10 @@ fn start_server(
         });
     }
     // Shard connections over WebTransport (UDP), when configured.
-    if let (Some(reg), Some(wt)) = (
+    if let (Some(reg), Some(wt), true) = (
         shard_registry.clone(),
         crate::shard_wt::WebTransportConfig::from_env(),
+        cloud_access.is_none(),
     ) {
         if let Err(e) = crate::shard_wt::start(wt, reg, Arc::clone(&ws_auth)) {
             tracing::warn!("[shard-wt] WebTransport did not start: {e}");
@@ -2059,6 +2112,7 @@ fn start_server(
         stream_limiter,
         stream_hub,
         frontend_config,
+        cloud_access,
         base_allow_credentials: allow_credentials,
         is_dev,
         trust_proxy_hops,

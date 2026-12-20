@@ -4996,6 +4996,7 @@ mod tests {
                 internal: false,
                 auth: pylon_functions::registry::FnAuthMode::Public,
                 timeout_secs: None,
+                webhook: false,
             })
         }
         fn list_fns(&self) -> Vec<pylon_functions::registry::FnDef> {
