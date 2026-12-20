@@ -665,7 +665,10 @@ mod tests {
             )
             .unwrap();
         let sql = store.executor.sql.lock().unwrap().pop().unwrap();
-        assert!(sql.contains(r#" ORDER BY "title" ASC, "id" DESC"#), "{sql}");
+        assert!(
+            sql.contains(r#" ORDER BY "title" ASC NULLS LAST, "id" DESC NULLS FIRST"#),
+            "{sql}"
+        );
     }
 
     #[test]
