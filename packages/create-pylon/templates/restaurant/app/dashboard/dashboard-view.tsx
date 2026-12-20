@@ -22,9 +22,18 @@ import { BOOK_PAGE } from "@/lib/book-query";
 import { dayRange, isPast, openDayKeys } from "@/lib/reservations-view";
 import { usePagedList } from "@/lib/use-paged-list";
 import type { PageCursor } from "@/lib/key-page";
-import type { BookPageResult, BookRow, BookSummaryResult, ReservationRow } from "@/lib/reservation";
+import type {
+  BookPageResult,
+  BookRow,
+  BookSummaryResult,
+  ReservationResult,
+  ReservationRow,
+} from "@/lib/reservation";
 
 type Summary = Extract<BookSummaryResult, { authorized: true }>;
+
+/** How often the open dashboard loads again, so the day and the time-based counts stay current. */
+const CLOCK_MS = 60_000;
 
 // The owner's reservations. The book updates live through the SAME public
 // ReservationSlot markers the picker reads: `db.useQuery` re-renders when a
@@ -37,6 +46,14 @@ export function DashboardView({ email }: { email: string }) {
   // Changes when any table is taken or freed, even when one of each happens
   // between two renders.
   const liveKey = useMemo(() => markers.map((m) => m.id).join(","), [markers]);
+  // Counts once a minute. A reservation leaves Upcoming after its grace
+  // period, and the restaurant's day changes at midnight, with no change to
+  // the markers.
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setClock((n) => n + 1), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const nowMs = Date.now();
   const { hours, timeZone } = siteConfig.reservations;
@@ -66,13 +83,18 @@ export function DashboardView({ email }: { email: string }) {
     BOOK_PAGE,
   );
 
+  // Each summary load takes a number, and only the newest one is shown, so
+  // a slow answer cannot replace newer counts.
+  const summaryGeneration = useRef(0);
   async function loadSummary() {
+    const mine = ++summaryGeneration.current;
     try {
       const now = Date.now();
       const result = await callFn<BookSummaryResult>("reservationSummaryForOwner", {
         days: openDayKeys(hours, timeZone, now).map((key) => dayRange(key, timeZone)),
         today: dayRange(businessDayKey(0, now, timeZone), timeZone),
       });
+      if (mine !== summaryGeneration.current) return;
       if (!result.authorized) {
         setSummaryDenied(true);
         return;
@@ -81,7 +103,7 @@ export function DashboardView({ email }: { email: string }) {
       setSummaryDenied(false);
       setSummaryError(null);
     } catch (err) {
-      setSummaryError(err instanceof Error ? err.message : String(err));
+      if (mine === summaryGeneration.current) setSummaryError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -97,22 +119,42 @@ export function DashboardView({ email }: { email: string }) {
 
   useEffect(() => {
     void loadSummary();
-    // Load the counts again whenever the live marker set changes.
+    // Load the counts again when the live marker set changes, when the
+    // restaurant's day changes, and on the clock.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, todayKey, clock]);
 
   const firstLive = useRef(true);
   useEffect(() => {
-    // The list loads its first page itself. Later marker changes load it again.
+    // The list loads its first page itself. Later marker changes and the clock load it again.
     if (firstLive.current) {
       firstLive.current = false;
       return;
     }
     void list.refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, clock]);
 
   const live = (row: ReservationRow | null) => (row ? (list.rows?.find((r) => r.id === row.id) ?? row) : null);
+  // When the reservation in the sheet or the cancel dialog is not in the
+  // loaded rows, read it by id, so a change from another tab shows there too.
+  // A reservation that no longer exists closes them.
+  const openedId = opened?.id;
+  const cancellingId = cancelling?.id;
+  useEffect(() => {
+    if (!list.rows) return;
+    for (const [id, set] of [
+      [openedId, setOpened],
+      [cancellingId, setCancelling],
+    ] as const) {
+      if (!id || list.rows.some((r) => r.id === id)) continue;
+      void callFn<ReservationResult>("reservationForOwner", { reservationId: id })
+        .then((answer) => {
+          if (answer.authorized) set((cur) => (cur?.id === id ? answer.reservation : cur));
+        })
+        .catch(() => {});
+    }
+  }, [list.rows, openedId, cancellingId]);
   const open = live(opened);
   const changeable = (row: ReservationRow) => row.status !== "cancelled" && !isPast(row, nowMs);
   // The live row, so the dialog closes when the reservation stops being

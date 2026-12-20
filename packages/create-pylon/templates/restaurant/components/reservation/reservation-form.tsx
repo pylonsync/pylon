@@ -27,6 +27,8 @@ export interface ReservationFormState {
   setPending: (pending: boolean) => void;
   error: string | null;
   setError: (error: string | null) => void;
+  /** Empty the fields, for the next reservation. */
+  clear: () => void;
 }
 
 /** The fields, the request state and the error of a reservation form. */
@@ -37,7 +39,14 @@ export function useReservationFormState(): ReservationFormState {
   const [notes, setNotes] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  return { name, setName, email, setEmail, phone, setPhone, notes, setNotes, pending, setPending, error, setError };
+  const clear = () => {
+    setName("");
+    setEmail("");
+    setPhone("");
+    setNotes("");
+    setError(null);
+  };
+  return { name, setName, email, setEmail, phone, setPhone, notes, setNotes, pending, setPending, error, setError, clear };
 }
 
 /**

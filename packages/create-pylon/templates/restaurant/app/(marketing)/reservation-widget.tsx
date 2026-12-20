@@ -149,6 +149,8 @@ function Picker() {
       if (res.ok) {
         setConfirmed({ startsAt: selected, party });
         setSelected(null);
+        // The next reservation can be for someone else, on a shared device.
+        form.clear();
         return null;
       }
       if (res.reason === "full") {

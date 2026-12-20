@@ -80,6 +80,21 @@ describe("reservationsForOwner", () => {
     for (const r of seen) expect(r.tablesTaken).toBe(r.startsAt === iso(at) ? 4 : 6);
   });
 
+  test("a cursor from another day returns no rows", async () => {
+    const { db, ctx } = await ownerSetup(10);
+    const day1 = evening(3);
+    const day2 = evening(4);
+    await addReservation(db, day1.at, "confirmed");
+    await addReservation(db, day1.at + HOUR, "confirmed");
+    await addReservation(db, day2.at, "confirmed");
+    const first = await run(reservationsForOwner, ctx, { day: dayRange(day1.key, TZ), size: 1 });
+    expect(first.next).not.toBeNull();
+    // The first day's cursor, sent with the second day.
+    const crossed = await run(reservationsForOwner, ctx, { day: dayRange(day2.key, TZ), after: first.next, size: 5 });
+    expect(crossed.rows).toEqual([]);
+    expect(crossed.next).toBeNull();
+  });
+
   test("refuses a day range that is not a day", () => {
     const day = dayRange("2026-09-29", TZ);
     expect(parseDay(day)).toEqual(day);

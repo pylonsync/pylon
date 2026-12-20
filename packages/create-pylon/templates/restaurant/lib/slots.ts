@@ -37,8 +37,9 @@ export function seatingsForDay(opts: {
   const minStart = nowMs + leadTimeHours * 3_600_000;
 
   const out: { startsAt: string; past: boolean }[] = [];
-  for (let wall = openMin; wall <= closeMin && wall < 24 * 60; wall += slotMinutes) {
-    const s = zonedInstant(dayISODate, wall, timeZone);
+  for (let wall = openMin; wall <= closeMin; wall += slotMinutes) {
+    // "24:00" is midnight at the end of the day: 00:00 on the next day.
+    const s = wall === 24 * 60 ? zonedInstant(addDays(dayISODate, 1), 0, timeZone) : zonedInstant(dayISODate, wall, timeZone);
     if (s === null) continue;
     out.push({ startsAt: new Date(s).toISOString(), past: s < minStart });
   }
@@ -61,24 +62,30 @@ export function checkSeating(opts: {
   slotMinutes: number;
 }): SeatingProblem | null {
   const { startMs, hours, timeZone, slotMinutes } = opts;
-  const day = dayKeyOf(startMs, timeZone);
-  const today = hours[weekdayOfKey(day)];
-  if (!today) return "closed";
-  const grid = seatingsForDay({
-    dayISODate: day,
-    open: today.open,
-    close: today.close,
-    timeZone,
-    slotMinutes,
-    leadTimeHours: 0,
-    nowMs: 0,
-  });
-  if (grid.length === 0) return "closed";
   const iso = new Date(startMs).toISOString();
-  if (grid.some((seat) => seat.startsAt === iso)) return null;
-  const first = Date.parse(grid[0].startsAt);
-  const last = Date.parse(grid[grid.length - 1].startsAt);
-  return startMs < first || startMs > last ? "closed" : "off_grid";
+  // A seating belongs to its own day, or to the day before when that day's
+  // last seating is "24:00".
+  const day = dayKeyOf(startMs, timeZone);
+  let problem: SeatingProblem = "closed";
+  for (const key of [day, addDays(day, -1)]) {
+    const hoursOfDay = hours[weekdayOfKey(key)];
+    if (!hoursOfDay) continue;
+    const grid = seatingsForDay({
+      dayISODate: key,
+      open: hoursOfDay.open,
+      close: hoursOfDay.close,
+      timeZone,
+      slotMinutes,
+      leadTimeHours: 0,
+      nowMs: 0,
+    });
+    if (grid.length === 0) continue;
+    if (grid.some((seat) => seat.startsAt === iso)) return null;
+    const first = Date.parse(grid[0].startsAt);
+    const last = Date.parse(grid[grid.length - 1].startsAt);
+    if (startMs >= first && startMs <= last) problem = "off_grid";
+  }
+  return problem;
 }
 
 /** The weekday (0=Sun..6=Sat) of a day key. */

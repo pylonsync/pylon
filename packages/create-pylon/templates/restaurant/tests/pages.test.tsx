@@ -2,8 +2,8 @@
 // Bun shares a module mock between test files, so both pages are tested here
 // with one fake: `markers` is the live ReservationSlot set, and `answer`
 // answers each server call.
-import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, mock, setSystemTime, test } from "bun:test";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { BookRow } from "../lib/reservation";
 
 type Call = { name: string; args: Record<string, unknown> };
@@ -47,20 +47,41 @@ test("locks the seating and keeps the details while a reservation request runs",
   const buttons = (group: string) => Array.from(screen.getByRole("group", { name: group }).querySelectorAll("button"));
   // The second open day has every seating free.
   fireEvent.click(buttons("Day")[1]);
-  fireEvent.click(buttons("Seating").filter((b) => !b.disabled)[0]);
+  const free = () => buttons("Seating").filter((b) => !b.disabled);
+  const [first, second] = free();
+  fireEvent.click(first);
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ana" } });
   fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@example.com" } });
+  // Changing the seating before reserving keeps the details.
+  fireEvent.click(second);
+  expect(second.getAttribute("aria-pressed")).toBe("true");
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ana");
+  fireEvent.click(first);
   fireEvent.click(screen.getByRole("button", { name: "Confirm reservation" }));
   await waitFor(() => expect(calls.filter((c) => c.name === "createReservation")).toHaveLength(1));
 
   // Another seating cannot be chosen, and the form keeps its details and its pending state.
-  fireEvent.click(buttons("Seating")[1]);
+  fireEvent.click(second);
+  expect(first.getAttribute("aria-pressed")).toBe("true");
+  expect(second.getAttribute("aria-pressed")).toBe("false");
+  // The day and the party size cannot change either.
+  const pressed = (group: string) => buttons(group).findIndex((b) => b.getAttribute("aria-pressed") === "true");
+  const party = pressed("Party");
+  fireEvent.click(buttons("Day")[2]);
+  fireEvent.click(buttons("Party")[party === 0 ? 1 : 0]);
+  expect(pressed("Day")).toBe(1);
+  expect(pressed("Party")).toBe(party);
+  expect(first.getAttribute("aria-pressed")).toBe("true");
   expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ana");
   fireEvent.submit(screen.getByRole("button", { name: "Reserving…" }).closest("form")!);
   expect(calls.filter((c) => c.name === "createReservation")).toHaveLength(1);
 
   finish({ ok: true });
-  expect(await screen.findByRole("button", { name: "Reserve another table" })).toBeDefined();
+  fireEvent.click(await screen.findByRole("button", { name: "Reserve another table" }));
+  // The next reservation starts with empty details.
+  fireEvent.click(free()[0]);
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("");
+  expect((screen.getByLabelText("Email") as HTMLInputElement).value).toBe("");
 });
 
 const guest: BookRow = {
@@ -94,4 +115,87 @@ test("closes the reservation sheet when a reload is refused", async () => {
   fireEvent.click(within(sheet).getByRole("button", { name: "Confirm" }));
   expect(await screen.findByText("Only the owner can see reservations")).toBeDefined();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+const summary = (weekCovers: number) => ({ authorized: true, tablesByDay: {}, stats: { ...stats, weekCovers } });
+
+test("shows only the newest counts when two loads overlap", async () => {
+  const waiting: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "reservationSummaryForOwner") return new Promise((resolve) => waiting.push(resolve));
+    if (name === "reservationsForOwner") return Promise.resolve({ authorized: true, rows: [guest], next: null });
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  waiting[0](summary(101));
+  expect(await screen.findByText("101")).toBeDefined();
+
+  // Two marker changes start two loads. The older one answers last.
+  markers = [{ id: "m2", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(2));
+  markers = [];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(3));
+  waiting[2](summary(303));
+  expect(await screen.findByText("303")).toBeDefined();
+  waiting[1](summary(202));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByText("202")).toBeNull();
+});
+
+test("reads the reservation in the sheet by id when it leaves the loaded rows", async () => {
+  let rows = [guest];
+  answer = async ({ name }) => {
+    if (name === "reservationSummaryForOwner") return summary(2);
+    if (name === "reservationsForOwner") return { authorized: true, rows, next: null };
+    if (name === "reservationForOwner") return { authorized: true, reservation: { ...guest, status: "cancelled" } };
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Guest One" }));
+  const sheet = await screen.findByRole("dialog");
+  expect(within(sheet).getByRole("button", { name: "Confirm" })).toBeDefined();
+
+  // Another tab cancels the reservation. The live update reloads the day without it.
+  rows = [];
+  markers = [{ id: "m3", startsAt: guest.startsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.some((c) => c.name === "reservationForOwner" && c.args.reservationId === "r1")).toBe(true));
+  await waitFor(() => expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" })).toBeNull());
+});
+
+test("loads the counts for the new day on the clock, with no change to the markers", async () => {
+  // Keep the dashboard's one-minute timer, so the test runs it by hand.
+  const realSetInterval = globalThis.setInterval;
+  let tick: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    if (ms === 60_000) tick = fn;
+    return realSetInterval(() => {}, 1 << 30);
+  }) as typeof setInterval;
+  try {
+    // 23:59 on Wednesday 2026-09-30 in Chicago.
+    setSystemTime(new Date("2026-10-01T04:59:00.000Z"));
+    answer = async ({ name }) => {
+      if (name === "reservationSummaryForOwner") return summary(2);
+      if (name === "reservationsForOwner") return { authorized: true, rows: [guest], next: null };
+      return null;
+    };
+    render(<DashboardView email="owner@example.com" />);
+    await screen.findByRole("button", { name: "Guest One" });
+    const summaries = () => calls.filter((c) => c.name === "reservationSummaryForOwner");
+    const lists = () => calls.filter((c) => c.name === "reservationsForOwner").length;
+    expect((summaries().at(-1)!.args.today as { key: string }).key).toBe("2026-09-30");
+    const listsBefore = lists();
+
+    // Midnight passes. The next tick loads Thursday's counts and the open day again.
+    setSystemTime(new Date("2026-10-01T05:01:00.000Z"));
+    act(() => tick());
+    await waitFor(() => expect((summaries().at(-1)!.args.today as { key: string }).key).toBe("2026-10-01"));
+    await waitFor(() => expect(lists()).toBeGreaterThan(listsBefore));
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    setSystemTime();
+  }
 });

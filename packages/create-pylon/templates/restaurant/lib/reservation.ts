@@ -26,6 +26,10 @@ export interface BookRow extends ReservationRow {
 // The owner queries return a discriminated result rather than throwing on a
 // non-owner: a query has no `ctx.error`, and a bare throw reaches the client as
 // a stripped HANDLER_ERROR. A non-owner gets `{ authorized: false }` and NO data.
+export type ReservationResult =
+  | { authorized: true; reservation: ReservationRow | null }
+  | { authorized: false };
+
 export type BookPageResult =
   | { authorized: true; rows: BookRow[]; next: PageCursor | null }
   | { authorized: false };

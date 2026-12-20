@@ -10,13 +10,17 @@ import { bySeating, dayRange, openDayKeys } from "../lib/reservations-view";
 import { weekdayOf } from "../lib/slots";
 import { siteConfig } from "../lib/site.config";
 import type { BookRow, ReservationRow } from "../lib/reservation";
+import { zonedInstant } from "../lib/zoned-time";
 
 afterEach(cleanup);
 
 // The components take data as props and report changes through callbacks,
 // because the page containers own `db` and `callFn`. No mocking is needed.
 
-const at = (d: number, h: number, m = 0) => new Date(2026, 8, d, h, m).toISOString();
+// A time in September 2026 in the restaurant's time zone, so the tests do
+// not depend on the zone of the machine that runs them.
+const at = (d: number, h: number, m = 0) =>
+  new Date(zonedInstant(`2026-09-${String(d).padStart(2, "0")}`, h * 60 + m, siteConfig.reservations.timeZone)!).toISOString();
 
 describe("SeatingGrid", () => {
   const seatings: Seating[] = [
@@ -105,6 +109,14 @@ describe("reservations view", () => {
     const days = openDayKeys(siteConfig.reservations.hours, "America/Chicago", now, 3);
     expect(days).toHaveLength(3);
     for (const key of days) expect(siteConfig.reservations.hours[weekdayOf(key)]).not.toBeNull();
+  });
+
+  test("a closed day after a last seating at midnight is listed, so that seating shows", () => {
+    // Wednesday's last seating is "24:00", which is 00:00 on Thursday. Thursday is closed.
+    const hours = { ...siteConfig.reservations.hours, 3: { open: "17:00", close: "24:00" }, 4: null };
+    const days = openDayKeys(hours, "America/Chicago", now, 7);
+    expect(days).toContain("2026-10-01");
+    expect(openDayKeys({ ...hours, 3: { open: "17:00", close: "23:30" } }, "America/Chicago", now, 7)).not.toContain("2026-10-01");
   });
 
   test("a day runs from the restaurant's midnight to the next one", () => {
@@ -201,6 +213,21 @@ describe("SeatingList", () => {
 });
 
 describe("CancelReservationDialog", () => {
+  test("a request for one reservation does not lock or close the dialog for another", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    const view = render(<CancelReservationDialog reservation={rows[1]} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel reservation" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    // The list reloads first and the first reservation leaves it. The owner opens another.
+    view.rerender(<CancelReservationDialog reservation={{ ...rows[0], status: "pending" }} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    expect(screen.getByRole("button", { name: "Cancel reservation" }).hasAttribute("disabled")).toBe(false);
+    finish();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
   test("closes when the cancel succeeds and stays open when it fails", async () => {
     const onOpenChange = mock((_: boolean) => {});
     render(<CancelReservationDialog reservation={rows[1]} onOpenChange={onOpenChange} onCancel={async () => {}} />);

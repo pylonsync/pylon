@@ -71,10 +71,10 @@ function sameWall(ms: number, timeZone: string, key: string, minutes: number): b
 export function zonedInstant(key: string, minutes: number, timeZone: string): number | null {
   const [y, m, d] = key.split("-").map(Number);
   const wallAsUtc = Date.UTC(y, m - 1, d, 0, minutes);
-  // The offset can differ on either side of a change, so try both.
-  const a = wallAsUtc - offsetAt(wallAsUtc, timeZone);
-  const b = wallAsUtc - offsetAt(a, timeZone);
-  const hits = [a, b].filter((ms) => sameWall(ms, timeZone, key, minutes));
+  // Try the offsets 12 hours before and after the wall time. A change of
+  // offset near this time is between them, so both sides are tried.
+  const candidates = [-12, 12].map((h) => wallAsUtc - offsetAt(wallAsUtc + h * 3_600_000, timeZone));
+  const hits = candidates.filter((ms) => sameWall(ms, timeZone, key, minutes));
   return hits.length > 0 ? Math.min(...hits) : null;
 }
 

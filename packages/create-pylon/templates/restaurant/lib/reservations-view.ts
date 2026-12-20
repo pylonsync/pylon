@@ -26,12 +26,16 @@ export function dayRange(key: string, timeZone: string): DayRange {
   };
 }
 
-/** The next `count` open days of the restaurant from today. */
+/**
+ * The next `count` days of the restaurant from today that can hold a
+ * reservation: the open days, and a closed day after a day whose last
+ * seating is "24:00", as that seating is at 00:00 on the closed day.
+ */
 export function openDayKeys(hours: Record<number, DayHours>, timeZone: string, nowMs: number, count = 14): string[] {
   const out: string[] = [];
   for (let i = 0; i < 21 && out.length < count; i++) {
     const key = businessDayKey(i, nowMs, timeZone);
-    if (hours[weekdayOf(key)]) out.push(key);
+    if (hours[weekdayOf(key)] || hours[weekdayOf(addDays(key, -1))]?.close === "24:00") out.push(key);
   }
   return out;
 }

@@ -8,9 +8,9 @@ import { isTimeZone, zonedInstant } from "../lib/zoned-time";
 import { fakeCtx, fakeDb, run } from "./fake-db";
 
 const CHICAGO = "America/Chicago";
-const at = (key: string, hhmm: string) => {
+const at = (key: string, hhmm: string, timeZone = CHICAGO) => {
   const [h, m] = hhmm.split(":").map(Number);
-  return zonedInstant(key, h * 60 + m, CHICAGO)!;
+  return zonedInstant(key, h * 60 + m, timeZone)!;
 };
 const iso = (ms: number) => new Date(ms).toISOString();
 const cfg = siteConfig.reservations;
@@ -77,6 +77,42 @@ describe("checkSeating", () => {
   });
 });
 
+describe("zonedInstant", () => {
+  test("a repeated wall time gives the earlier instant in a zone east of UTC", () => {
+    // Berlin leaves summer time on 2027-10-31 at 03:00, so 02:30 happens twice.
+    expect(new Date(zonedInstant("2027-10-31", 150, "Europe/Berlin")!).toISOString()).toBe("2027-10-31T00:30:00.000Z");
+  });
+});
+
+describe("a last seating at midnight", () => {
+  // Wednesday seatings from 23:00 to "24:00", every 30 minutes.
+  const late = { ...cfg.hours, 3: { open: "23:00", close: "24:00" } };
+
+  test("the grid ends with midnight, which is 00:00 on the next day", () => {
+    const seatings = seatingsForDay({
+      dayISODate: "2026-09-30",
+      open: "23:00",
+      close: "24:00",
+      timeZone: CHICAGO,
+      slotMinutes: 30,
+      leadTimeHours: 0,
+      nowMs: 0,
+    });
+    expect(seatings.map((s) => s.startsAt)).toEqual([
+      iso(at("2026-09-30", "23:00")),
+      iso(at("2026-09-30", "23:30")),
+      iso(at("2026-10-01", "00:00")),
+    ]);
+  });
+
+  test("the server accepts midnight as the day before's last seating", () => {
+    const opts = { hours: late, timeZone: CHICAGO, slotMinutes: 30 };
+    expect(checkSeating({ ...opts, startMs: at("2026-10-01", "00:00") })).toBeNull();
+    expect(checkSeating({ ...opts, startMs: at("2026-10-01", "00:30") })).toBe("closed");
+    expect(checkSeating({ ...opts, startMs: at("2026-09-30", "23:15") })).toBe("off_grid");
+  });
+});
+
 describe("createReservation", () => {
   const args = (startsAt: string) => ({
     startsAt,
@@ -86,19 +122,21 @@ describe("createReservation", () => {
   });
   // A Wednesday far enough ahead for the lead time.
   const wednesday = "2099-06-03";
+  // createReservation reads the seatings in the configured time zone.
+  const local = (key: string, hhmm: string) => iso(at(key, hhmm, cfg.timeZone));
 
   test("reserves the last seating", async () => {
     const { db, table } = fakeDb(7);
-    expect(await run(createReservation, fakeCtx(db, "guest"), args(iso(at(wednesday, "21:30"))))).toEqual({ ok: true });
+    expect(await run(createReservation, fakeCtx(db, "guest"), args(local(wednesday, "21:30")))).toEqual({ ok: true });
     expect(table("Reservation")).toHaveLength(1);
   });
 
   test("refuses a time after the last seating, on a closed day, and between seatings", async () => {
     const { db, table } = fakeDb(7);
     const ctx = fakeCtx(db, "guest");
-    expect(await run(createReservation, ctx, args(iso(at(wednesday, "22:00"))))).toEqual({ ok: false, reason: "closed" });
-    expect(await run(createReservation, ctx, args(iso(at("2099-06-01", "18:00"))))).toEqual({ ok: false, reason: "closed" });
-    expect(await run(createReservation, ctx, args(iso(at(wednesday, "18:15"))))).toEqual({ ok: false, reason: "off_grid" });
+    expect(await run(createReservation, ctx, args(local(wednesday, "22:00")))).toEqual({ ok: false, reason: "closed" });
+    expect(await run(createReservation, ctx, args(local("2099-06-01", "18:00")))).toEqual({ ok: false, reason: "closed" });
+    expect(await run(createReservation, ctx, args(local(wednesday, "18:15")))).toEqual({ ok: false, reason: "off_grid" });
     expect(table("Reservation")).toHaveLength(0);
   });
 });

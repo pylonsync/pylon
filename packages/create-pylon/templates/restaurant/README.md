@@ -100,6 +100,7 @@ lib/report-failure.ts           shows a failed dashboard action in a toast
 functions/createReservation.ts  public mutation: capacity re-check + reserve
 functions/reservationsForOwner.ts  owner-only query: one page of a day, with guest PII
 functions/reservationSummaryForOwner.ts  owner-only query: day counts and stat cards
+functions/reservationForOwner.ts  owner-only query: one reservation by id, for the open sheet
 functions/{confirm,cancel}Reservation.ts  owner-only mutations
 app/(marketing)/page.tsx        landing (hero + menu + reviews + location)
 app/(marketing)/reservation-widget.tsx  client island: live table picker + form
