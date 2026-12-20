@@ -45,9 +45,10 @@ export interface Teammate {
   joinedAt: string | null;
   /**
    * True when the account has a verified email. Only such an account can be
-   * an admin (functions/setRole.ts). A demo teammate has none.
+   * an admin (functions/setRole.ts). A demo teammate has none. Null while
+   * the account's User row is not in the replica yet.
    */
-  verified: boolean;
+  verified: boolean | null;
 }
 
 /** An invite that nobody has used yet: a Member row with no account. */
@@ -75,8 +76,40 @@ export interface WorkspaceData {
   loading: boolean;
 }
 
-/** The entities the policies show to team members only (app.ts). */
-const TEAM_ENTITIES = ["User", "Member", "Settings", "Request", "Activity", "Invite"] as const;
+/**
+ * The synced entities the policies show to team members only (app.ts).
+ * Invite does not sync, and only an admin can read it.
+ */
+const TEAM_ENTITIES = ["User", "Member", "Settings", "Request", "Activity"] as const;
+
+/** How long the workspace waits for the replica to hold the team's rows. */
+const TEAM_LOAD_TIMEOUT_MS = 15_000;
+
+interface Replica {
+  reconcile(entities: string[]): Promise<void>;
+  store: { list(entity: string): Array<Record<string, unknown>> };
+}
+
+/**
+ * Make the replica hold the team's rows before the workspace shows.
+ *
+ * The first sync can run before `joinTeam` put the account on the team, when
+ * the policies showed it none of the team's rows, and a later pull sends only
+ * rows that change after it. So after a join, or when the replica does not
+ * hold this account's Member row, ask for a reconcile of the team's entities.
+ * In another tab the reconcile runs in the tab that syncs, and the rows reach
+ * this tab later, so wait until the account's Member row is in the replica.
+ */
+async function loadTeamRows(replica: Replica, userId: string, joined: boolean): Promise<void> {
+  const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
+  if (!joined && linked()) return;
+  await replica.reconcile([...TEAM_ENTITIES]);
+  const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
+  while (!linked()) {
+    if (Date.now() >= deadline) throw new Error("The team data did not load.");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
 
 type Access =
   | { state: "checking" }
@@ -95,10 +128,7 @@ type Access =
  * team. An account that is not on the team sees the "not on this team"
  * screen. The policies show it no rows in any case.
  *
- * When `joinTeam` adds the account, the replica fetches the team's rows
- * before the workspace shows. The first sync ran before the join, when the
- * policies showed the account none of them, and a later pull sends only
- * rows that change after it.
+ * Then the replica loads the team's rows (see `loadTeamRows`).
  */
 export function Workspace({
   pathname,
@@ -117,7 +147,7 @@ export function Workspace({
     setAccess({ state: "checking" });
     callFn<{ member: boolean; role: string | null; email: string; joined: boolean }>("joinTeam", {})
       .then(async (result) => {
-        if (result.joined) await getSync().reconcile([...TEAM_ENTITIES]);
+        if (result.member) await loadTeamRows(getSync(), userId, result.joined);
         if (!live) return;
         setAccess(
           result.member && isRole(result.role)
@@ -242,16 +272,34 @@ function TeamWorkspace({
 
   const team: Teammate[] = members
     .filter((m): m is MemberRow & { userId: string } => !!m.userId)
-    .map((m) => ({
-      id: m.id,
-      userId: m.userId,
-      email: m.email,
-      name: nameOf(m.userId) || m.email,
-      role: isRole(m.role) ? m.role : "member",
-      joinedAt: m.joinedAt ?? m.invitedAt ?? null,
-      verified: !!userById.get(m.userId)?.emailVerified,
-    }))
+    .map((m) => {
+      const account = userById.get(m.userId);
+      return {
+        id: m.id,
+        userId: m.userId,
+        email: m.email,
+        name: nameOf(m.userId) || m.email,
+        role: isRole(m.role) ? m.role : "member",
+        joinedAt: m.joinedAt ?? m.invitedAt ?? null,
+        verified: account ? !!account.emailVerified : null,
+      };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
+
+  // A teammate's User row can arrive before `joinTeam` links it to the
+  // Member row, while the read policy still hides it, so the replica never
+  // gets it. Fetch the accounts again when a linked member has none.
+  const missingAccounts = team
+    .filter((m) => m.verified === null)
+    .map((m) => m.userId)
+    .sort()
+    .join(",");
+  const fetchedFor = useRef("");
+  useEffect(() => {
+    if (!missingAccounts || fetchedFor.current === missingAccounts) return;
+    fetchedFor.current = missingAccounts;
+    void getSync().reconcile(["User"]);
+  }, [missingAccounts]);
   const invites: OpenInvite[] = members
     .filter((m) => !m.userId)
     .map((m) => ({

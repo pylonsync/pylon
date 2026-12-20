@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import addComment from "../functions/addComment";
 import createRequest from "../functions/createRequest";
 import decideRequest from "../functions/decideRequest";
@@ -138,6 +138,26 @@ describe("decideRequest", () => {
     // After reading the request again, the admin decides on what it says now.
     await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: edited });
     expect(t.Request.find((r) => r.id === "r1")?.status).toBe("approved");
+  });
+
+  test("two edits in the same millisecond give the request different revisions", async () => {
+    setSystemTime(new Date("2026-03-10T12:00:00.000Z"));
+    try {
+      const { ctx, tables: t } = fakeCtx(tables(), { userId: "mem1" });
+      await run(editRequest, ctx, { requestId: "r1", amountCents: 32900 });
+      const first = t.Request.find((r) => r.id === "r1")?.updatedAt;
+      await run(editRequest, ctx, { requestId: "r1", amountCents: 329000 });
+      const second = t.Request.find((r) => r.id === "r1")?.updatedAt;
+      expect(second).not.toBe(first);
+      ctx.auth.userId = "admin1";
+      // The admin read the request after the first edit only.
+      await expect(
+        run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: first }),
+      ).rejects.toMatchObject({ code: "CHANGED" });
+      expect(t.Request.find((r) => r.id === "r1")?.status).toBe("pending");
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("a member cannot decide, not even their own request", async () => {

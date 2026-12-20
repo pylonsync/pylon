@@ -1,10 +1,15 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, setSystemTime, test } from "bun:test";
 import { act, cleanup, render, screen } from "@testing-library/react";
 
 // The workspace's first step against a stubbed server: `joinTeam` and the
-// replica's reconcile write to `events` in the order they run.
+// replica's reconcile write to `events` in the order they run. `replicaRows`
+// is what the replica holds; a reconcile adds `afterReconcile` to it, as the
+// tab that syncs does once its fetch lands.
 const events: string[] = [];
 let joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+let replicaRows: Record<string, Array<Record<string, unknown>>> = {};
+let afterReconcile: Record<string, Array<Record<string, unknown>>> = {};
+let queryRows: Record<string, Array<Record<string, unknown>>> = {};
 const real = await import("@pylonsync/react");
 mock.module("@pylonsync/react", () => ({
   ...real,
@@ -15,10 +20,16 @@ mock.module("@pylonsync/react", () => ({
   getSync: () => ({
     reconcile: async (entities: string[]) => {
       events.push(`reconcile:${entities.join(",")}`);
+      setTimeout(() => {
+        for (const [entity, rows] of Object.entries(afterReconcile)) {
+          replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
+        }
+      }, 150);
     },
+    store: { list: (entity: string) => replicaRows[entity] ?? [] },
   }),
   useRouter: () => ({ push() {}, replace() {}, back() {} }),
-  db: { useQuery: () => ({ data: [], loading: false }) },
+  db: { useQuery: (entity: string) => ({ data: queryRows[entity] ?? [], loading: false }) },
 }));
 const realClient = await import("@pylonsync/client");
 mock.module("@pylonsync/client", () => ({
@@ -27,38 +38,92 @@ mock.module("@pylonsync/client", () => ({
 }));
 
 const { Workspace } = await import("../app/workspace");
+type Data = Parameters<Parameters<typeof Workspace>[0]["children"]>[0];
+
+const MINE = { id: "m1", email: "pat@team.test", userId: "u1", role: "member" };
+let shown: Data | null = null;
 
 afterEach(() => {
   cleanup();
   events.length = 0;
+  replicaRows = {};
+  afterReconcile = {};
+  queryRows = {};
+  shown = null;
+  setSystemTime();
 });
 
-async function show() {
+async function mount() {
   await act(async () => {
     render(
       <Workspace pathname="/">
-        {() => {
+        {(data) => {
+          shown = data;
           events.push("render:workspace");
           return <p>workspace</p>;
         }}
       </Workspace>,
     );
   });
-  await screen.findByText("workspace");
 }
 
-test("an account that just joined fetches the team's rows before the workspace shows", async () => {
+async function show() {
+  await mount();
+  await screen.findByText("workspace", {}, { timeout: 3000 });
+}
+
+test("an account that just joined loads the team's rows before the workspace shows", async () => {
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  afterReconcile = { Member: [MINE] };
   await show();
   expect(events.slice(0, 3)).toEqual([
     "call:joinTeam",
-    "reconcile:User,Member,Settings,Request,Activity,Invite",
+    "reconcile:User,Member,Settings,Request,Activity",
     "render:workspace",
   ]);
 });
 
 test("an account already on the team does not fetch again", async () => {
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  replicaRows = { Member: [MINE] };
   await show();
   expect(events.some((e) => e.startsWith("reconcile:"))).toBe(false);
+});
+
+test("an account on the team whose replica lacks the team's rows fetches them", async () => {
+  // A join that an earlier visit made, in a tab whose fetch did not land.
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  afterReconcile = { Member: [MINE] };
+  await show();
+  expect(events.slice(0, 3)).toEqual([
+    "call:joinTeam",
+    "reconcile:User,Member,Settings,Request,Activity",
+    "render:workspace",
+  ]);
+});
+
+test("the workspace does not show while the team's rows have not loaded", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  expect(screen.queryByText("workspace")).toBeNull();
+  setSystemTime(new Date(Date.now() + 60_000));
+  expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
+  expect(events).not.toContain("render:workspace");
+});
+
+test("a teammate whose account row is not loaded is unknown, and the accounts load again", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
+  replicaRows = { Member: [MINE] };
+  queryRows = {
+    Member: [MINE, { id: "m2", email: "kai@team.test", userId: "u2", role: "member" }],
+    User: [{ id: "u1", email: "pat@team.test", emailVerified: "2026-03-01T00:00:00.000Z" }],
+  };
+  await show();
+  const kai = shown?.team.find((m) => m.userId === "u2");
+  expect(kai?.verified).toBeNull();
+  expect(shown?.team.find((m) => m.userId === "u1")?.verified).toBe(true);
+  expect(events).toContain("reconcile:User");
 });

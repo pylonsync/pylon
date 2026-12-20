@@ -260,3 +260,16 @@ export function draftProblem(fields: Partial<RequestDraft>): string | null {
   if ("category" in fields && !isCategory(fields.category)) return "Choose a category.";
   return null;
 }
+
+/**
+ * The `updatedAt` for an edit made at `now` to a request whose `updatedAt`
+ * is `previous`. It is always later than `previous`, also when two edits
+ * fall in the same millisecond or the clock went back, so each edit gives
+ * the request a new value. decideRequest compares it to refuse a decision
+ * on a request that changed.
+ */
+export function nextUpdatedAt(previous: string | null | undefined, now: Date): string {
+  const before = previous ? Date.parse(previous) : Number.NaN;
+  const at = Number.isNaN(before) ? now.getTime() : Math.max(now.getTime(), before + 1);
+  return new Date(at).toISOString();
+}

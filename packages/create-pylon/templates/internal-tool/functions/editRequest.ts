@@ -1,6 +1,6 @@
 import { mutation, v } from "@pylonsync/functions";
 import { requireMember } from "../lib/access";
-import { draftProblem, type RequestDraft } from "../lib/requests";
+import { draftProblem, nextUpdatedAt, type RequestDraft } from "../lib/requests";
 
 const FIELDS = ["title", "details", "amountCents", "category"] as const;
 
@@ -50,7 +50,8 @@ export default mutation<
     const count = Object.keys(changes).length;
     if (count === 0) return { ok: true, changed: 0 } as const;
 
-    const now = new Date().toISOString();
+    // Under the lock, so each edit gets an `updatedAt` no other edit has.
+    const now = nextUpdatedAt(request.updatedAt as string | null | undefined, new Date());
     // Request and Activity deny client writes. The checks above are the gate.
     await ctx.db.unsafe.update("Request", args.requestId, { ...changes, updatedAt: now });
     await ctx.db.unsafe.insert("Activity", {

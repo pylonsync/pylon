@@ -9,9 +9,10 @@ import { LIMITS } from "../lib/requests";
  * The request lock makes two decisions on one request run one after the
  * other; the second finds the request decided and is refused.
  *
- * `seenUpdatedAt` is the `updatedAt` of the request the admin read. An edit
- * changes it, so a decision on a request that changed since then is refused
- * with CHANGED, and the admin reads the request again.
+ * `seenUpdatedAt` is the `updatedAt` of the request the admin read. Each
+ * edit sets a new one (see `nextUpdatedAt`), so a decision on a request that
+ * changed since then is refused with CHANGED, and the admin reads the
+ * request again.
  */
 export default mutation<
   { requestId: string; decision: "approved" | "rejected"; note?: string; seenUpdatedAt: string | null },

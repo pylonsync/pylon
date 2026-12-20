@@ -5,6 +5,7 @@ import {
   draftProblem,
   filterRequests,
   formatAmount,
+  nextUpdatedAt,
   openRequest,
   paginate,
   parseAmount,
@@ -199,5 +200,17 @@ describe("the demo queue", () => {
     const requesters = new Set(seed.map((s) => s.requester));
     expect(requesters.size).toBe(SEED_TEAM.length + 1);
     expect(requesters.has(0)).toBe(true);
+  });
+});
+
+describe("nextUpdatedAt", () => {
+  const now = new Date("2026-03-10T12:00:00.000Z");
+  test("is the current time after an older revision", () => {
+    expect(nextUpdatedAt("2026-03-10T11:00:00.000Z", now)).toBe("2026-03-10T12:00:00.000Z");
+    expect(nextUpdatedAt(null, now)).toBe("2026-03-10T12:00:00.000Z");
+  });
+  test("is one millisecond later than a revision at or after the current time", () => {
+    expect(nextUpdatedAt("2026-03-10T12:00:00.000Z", now)).toBe("2026-03-10T12:00:00.001Z");
+    expect(nextUpdatedAt("2026-03-10T12:05:00.000Z", now)).toBe("2026-03-10T12:05:00.001Z");
   });
 });

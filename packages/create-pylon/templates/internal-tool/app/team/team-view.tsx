@@ -51,9 +51,12 @@ function Team({ data }: { data: WorkspaceData }) {
     joinedAt: m.joinedAt,
     isYou: m.userId === data.me.userId,
     // The server refuses to demote the last admin, and to make an account
-    // without a verified email an admin. The menu mirrors both.
+    // without a verified email an admin. The menu mirrors both. While an
+    // account's record is not loaded (`verified` is null), the server checks.
     canChangeRole:
-      data.isAdmin && !(m.role === "admin" && admins <= 1) && (m.role === "admin" || m.verified),
+      data.isAdmin &&
+      !(m.role === "admin" && admins <= 1) &&
+      (m.role === "admin" || m.verified !== false),
     canRemove:
       data.isAdmin &&
       m.userId !== data.me.userId &&
