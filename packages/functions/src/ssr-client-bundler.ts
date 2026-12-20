@@ -1142,18 +1142,32 @@ async function navigateNow(href, opts) {
       }
     }
   }
-  // A document load of the destination. A seeded paint may already have put
-  // the destination in the location: assigning it again with a fragment
-  // only scrolls, so that case reloads. A replace navigation replaces the
-  // history entry, as it would have rendered.
+  // A document load of the destination, with the history a render would
+  // have left. A newer navigation owns the page and the history: then this
+  // does nothing.
+  // - The destination's entry exists (a seeded paint wrote it, or Back or
+  //   Forward moved to it): reload that entry. A fragment the navigation
+  //   names goes on the entry first; otherwise the entry keeps its own.
+  // - A replace, or a navigation that does not push: replace the entry.
+  // - A push to the page in the location: assigning a URL that differs
+  //   only in its fragment scrolls and loads nothing, so add the entry and
+  //   reload it.
   const fullLoad = () => {
+    if (myEpoch !== navEpoch) return;
     navState.settled = true;
     const dest = new URL(href, location.href);
-    if (dest.pathname + dest.search === location.pathname + location.search) {
-      if (dest.hash !== location.hash) history.replaceState(history.state, "", dest.href);
+    const atDest = dest.pathname + dest.search === location.pathname + location.search;
+    const replace = (opts && opts.replace) || !push;
+    if (didOptimistic || (atDest && replace)) {
+      if (dest.hash && dest.hash !== location.hash) {
+        history.replaceState(history.state, "", dest.href);
+      }
       location.reload();
-    } else if (opts && opts.replace) {
+    } else if (replace) {
       location.replace(href);
+    } else if (atDest) {
+      pushEntry(currentComponent, dest.href);
+      location.reload();
     } else {
       window.location.href = href;
     }

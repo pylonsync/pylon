@@ -94,6 +94,22 @@ describe("instant client navigation", () => {
     expect(replaced.serverUserId).toBeNull();
   });
 
+  test("a push to the page on screen for another user adds the entry before it reloads", () => {
+    const { samePathPush, samePathPushAdded } = report.userChange;
+    expect(samePathPush.fullLoads).toEqual(["reload:/slow#part"]);
+    expect(samePathPushAdded.added).toBe(1);
+  });
+
+  test("Back to an entry with a fragment keeps the fragment when the page reloads", () => {
+    expect(report.userChange.backToFragment.fullLoads).toEqual(["reload:/slow#part"]);
+  });
+
+  test("a navigation that a newer one replaced does not load a page or change history", () => {
+    const { staleReplace } = report.userChange;
+    expect(staleReplace.fullLoads).toEqual([]);
+    expect(staleReplace.pathname).toBe("/fast");
+  });
+
   test('a click on a route with navigation = "client" makes no page fetch', () => {
     const { fast, hydrated } = report;
     expect(fast.heading).toBe("fast /fast");

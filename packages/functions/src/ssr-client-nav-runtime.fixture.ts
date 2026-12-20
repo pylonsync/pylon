@@ -249,6 +249,11 @@ async function setUp() {
         { status: 200 },
       );
     }
+    if (pathname === "/missing") {
+      // Answers late: a newer navigation commits first.
+      await new Promise((r) => setTimeout(r, 50));
+      return new Response("not found", { status: 404 });
+    }
     if (pathname === "/reports") {
       return new Response(
         `<!DOCTYPE html><html><head><title>Reports</title></head><body>${pylonData("app/reports/page", pathname)}</body></html>`,
@@ -855,6 +860,40 @@ async function userChange() {
   await win.__pylon.navigate("/slow", { replace: true });
   await settle();
   out.replaced = observe();
+  // A push from /slow to /slow#part, with no seed, for another user's page.
+  click("tofast");
+  await settle();
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  observe();
+  const lengthBefore = win.history.length;
+  SERVER_SESSIONS["/slow"] = { userId: "u5", tenantId: null, isAdmin: false, roles: [] };
+  await win.__pylon.navigate("/slow#part", { push: true });
+  await settle();
+  out.samePathPush = observe();
+  out.samePathPushAdded = { added: win.history.length - lengthBefore } as any;
+  // Back to an entry with a fragment, whose page is now another user's.
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  win.history.replaceState(win.history.state, "", "/slow#part");
+  click("tofast");
+  await settle();
+  observe();
+  SERVER_SESSIONS["/slow"] = { userId: "u6", tenantId: null, isAdmin: false, roles: [] };
+  await traverse("back");
+  await settle();
+  out.backToFragment = observe();
+  // A replace that fails after a newer navigation committed.
+  observe();
+  const stale = win.__pylon.navigate("/missing", { replace: true });
+  // The newer navigation starts while the server has not answered.
+  while (!fetches.includes("/missing")) await new Promise((r) => setTimeout(r, 1));
+  await win.__pylon.navigate("/fast", { push: true });
+  await stale;
+  await settle();
+  out.staleReplace = observe();
   return out;
 }
 
