@@ -1,9 +1,10 @@
-"""Check independent Cargo workspaces with the RustSec policy used in CI."""
+"""Check independent Cargo workspaces with the dependency policies used in CI."""
 
 from pathlib import Path
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -25,3 +26,20 @@ class CargoAdvisoriesTest(unittest.TestCase):
                         cwd=ROOT,
                         check=True,
                     )
+
+
+@unittest.skipUnless(shutil.which("cargo-deny"), "requires cargo-deny")
+class CargoBansTest(unittest.TestCase):
+    def test_search_benchmark_bans(self):
+        benchmark = ROOT / "benchmarks/search"
+        # Cargo can refresh local Pylon versions after a release. Keep the
+        # tracked lock intact for OSV and preserve the relative crate paths.
+        with tempfile.TemporaryDirectory(dir=benchmark.parent) as tmp:
+            for name in ("Cargo.toml", "Cargo.lock", "search.rs"):
+                shutil.copyfile(benchmark / name, Path(tmp) / name)
+            subprocess.run(
+                ["cargo", "deny", "--manifest-path", str(Path(tmp) / "Cargo.toml"),
+                 "--config", "deny.toml", "check", "bans"],
+                cwd=ROOT,
+                check=True,
+            )

@@ -116,4 +116,28 @@ describe("callFn", () => {
     expect(peekActiveEngine()).toBeNull();
     expect(peekActiveEngine()).toBeNull();
   });
+
+  test("passes a timeout to the engine", async () => {
+    const seen: unknown[] = [];
+    setActiveEngine({
+      async fn<T>(_name: string, _args: unknown, options: unknown): Promise<T> {
+        seen.push(options);
+        return {} as T;
+      },
+    } as any);
+    await callFn("planShots", {}, { timeoutMs: 180_000 });
+    expect(seen).toEqual([{ timeoutMs: 180_000 }]);
+  });
+
+  test("a plain fetch stops at the timeout it is given", async () => {
+    globalThis.fetch = ((_input: any, init: any = {}) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      })) as typeof fetch;
+    const started = Date.now();
+    await expect(callFn("slow", {}, { timeoutMs: 50 })).rejects.toBeDefined();
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
 });

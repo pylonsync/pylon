@@ -14,9 +14,9 @@ version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-pylon-kernel = { path = "../core", version = "0.22.93" }  # x-release-please-version
-pylon-http = { path = "../http", version = "0.22.93" }  # x-release-please-version
-pylon-sync = { path = "../sync", version = "0.22.93" }  # x-release-please-version
+pylon-kernel = { path = "../core", version = "0.22.98" }  # x-release-please-version
+pylon-http = { path = "../http", version = "0.22.98" }  # x-release-please-version
+pylon-sync = { path = "../sync", version = "0.22.98" }  # x-release-please-version
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
@@ -27,7 +27,8 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
-chrono = { workspace = true, optional = true }
+# Stack0 reports upload expiry as an RFC 3339 time.
+chrono = { workspace = true }
 tracing = { workspace = true }
 roaring = { workspace = true }
 ureq = { workspace = true }
@@ -39,7 +40,7 @@ rand = { workspace = true }
 
 [features]
 default = []
-postgres-live = ["postgres", "tokio-postgres", "tokio-postgres-rustls", "rustls", "rustls-native-certs", "rustls-pemfile", "bytes", "chrono"]
+postgres-live = ["postgres", "tokio-postgres", "tokio-postgres-rustls", "rustls", "rustls-native-certs", "rustls-pemfile", "bytes"]
 
 [dev-dependencies]
 tempfile = "3"

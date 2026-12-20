@@ -149,7 +149,7 @@ jobs:
           # failing with "missing authentication" even though
           # NODE_AUTH_TOKEN was set. Pin tracks `packageManager`.
           bun-version: "1.4.4"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           package-manager-cache: false
           node-version: 22
@@ -719,7 +719,7 @@ jobs:
           fi
       # Publish to the private source repo (so internal tooling, the
       # release-please flow, and crates/npm jobs all observe the same tag).
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           files: |
             pylon-${{ github.ref_name }}-${{ matrix.target }}.*
@@ -728,7 +728,7 @@ jobs:
       # binaries reachable while the source repo is still private. Append-only
       # against an existing release tag (idempotent across matrix jobs).
       - name: Publish to public release repo
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           repository: pylonsync/pylon-releases
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
@@ -782,7 +782,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version: "1.4.4"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           package-manager-cache: false
           node-version: 22
@@ -950,7 +950,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # The builder image comes from Google's mirror of Docker Hub. Anonymous pulls
+      # from Docker Hub failed three CI runs of 0.22.94 ("too many failed login
+      # attempts for username or IP address" on a shared runner address).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         id: meta
         with:
@@ -1008,7 +1013,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # The builder image comes from Google's mirror of Docker Hub. Anonymous pulls
+      # from Docker Hub failed three CI runs of 0.22.94 ("too many failed login
+      # attempts for username or IP address" on a shared runner address).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         with:
           registry: ghcr.io

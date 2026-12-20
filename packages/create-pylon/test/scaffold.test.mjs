@@ -455,25 +455,10 @@ test("a flag value before the project name is not taken as the name", () => {
 	assert.match(res.stdout, /Creating myapp \(todo\)/);
 });
 
-test("a default scaffold adds no skill and asks nothing about it", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cp-default-noskill-"));
+test("a default scaffold adds the Pylon and design skills with no network, git, or prompt", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cp-default-skill-"));
+	// An empty PATH hides npx and git, so only the bundled files can succeed.
 	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install"], {
-		cwd: dir,
-		env: { PATH: "" },
-		encoding: "utf8",
-		input: "",
-		timeout: 30000,
-	});
-	assert.equal(res.status, 0, res.stderr);
-	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
-	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
-	assert.doesNotMatch(res.stdout, /Pylon skill/);
-});
-
-test("--skill adds the skill with no network, git, or prompt", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cp-skill-"));
-	// An empty PATH hides npx and git, so only the bundled file can succeed.
-	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install", "--skill"], {
 		cwd: dir,
 		env: { PATH: "" },
 		encoding: "utf8",
@@ -519,6 +504,20 @@ test("--skill adds the skill with no network, git, or prompt", () => {
 	);
 });
 
+test("--skill is still accepted as a no-op", () => {
+	const dir = mkdtempSync(join(tmpdir(), "cp-skill-flag-"));
+	const res = spawnSync(process.execPath, [CLI, "myapp", "--bun", "--skip-install", "--skill"], {
+		cwd: dir,
+		env: { PATH: "" },
+		encoding: "utf8",
+		input: "",
+		timeout: 30000,
+	});
+	assert.equal(res.status, 0, res.stderr);
+	assert.ok(existsSync(join(dir, "myapp", ".agents", "skills", "pylon", "SKILL.md")));
+	assert.ok(existsSync(join(dir, "myapp", ".agents", "skills", "emil-design-eng", "SKILL.md")));
+});
+
 test("the published package ships the design skills", () => {
 	const pkg = JSON.parse(readFileSync(resolve(HERE, "..", "package.json"), "utf8"));
 	assert.ok(pkg.files.includes("design-skills"));
@@ -526,10 +525,15 @@ test("the published package ships the design skills", () => {
 
 test("--no-skill adds no skill", () => {
 	const dir = mkdtempSync(join(tmpdir(), "cp-noskill-"));
-	const res = runScaffold({ name: "myapp", template: "barebones", cwd: dir });
+	const res = spawnSync(
+		process.execPath,
+		[CLI, "myapp", "--template", "barebones", "--bun", "--skip-install", "--no-skill"],
+		{ cwd: dir, env: { PATH: "" }, encoding: "utf8", input: "", timeout: 30000 },
+	);
 	assert.equal(res.status, 0, res.stderr);
 	assert.ok(!existsSync(join(dir, "myapp", ".agents")));
 	assert.ok(!existsSync(join(dir, "myapp", ".claude", "skills")));
+	assert.doesNotMatch(res.stdout, /Pylon skill/);
 });
 
 // Templates put no colored text on a tinted background (pastel avatars,
@@ -866,11 +870,14 @@ const FRONTEND_TEMPLATES = readdirSync(TEMPLATES_DIR).filter(
 );
 
 /** Every file under `dir`, as `/`-separated paths relative to it (also on
- *  Windows, so they compare with paths written in docs and code). */
+ *  Windows, so they compare with paths written in docs and code). Symlinks
+ *  are skipped: `.claude/skills/*` link to `.agents/skills/*`, which is
+ *  walked on its own. */
 function filesUnder(dir, base = dir) {
 	if (!existsSync(dir)) return [];
 	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
 		const path = join(dir, entry.name);
+		if (entry.isSymbolicLink()) return [];
 		if (entry.isDirectory()) return entry.name === "node_modules" ? [] : filesUnder(path, base);
 		return [relative(base, path).split(sep).join("/")];
 	});
@@ -970,7 +977,10 @@ for (const name of FRONTEND_TEMPLATES) {
 
 	test(`${name}: no placeholder is left`, () => {
 		assert.ok(existsSync(join(root, "package.json")), "the scaffold step did not run");
-		const left = filesUnder(root).filter((file) => /__[A-Z_]+__/.test(read(file)));
+		// The keys of `SUBS` in bin/create-pylon.js. A wider pattern matches
+		// real names in shipped docs, such as `__PYLON_DATA__` in the skill.
+		const placeholder = /__(APP_NAME(_KEBAB|_SNAKE|_PASCAL)?|PYLON_VERSION|WORKSPACE_DEP|RUN_DEV|OWNER_EMAIL)__/;
+		const left = filesUnder(root).filter((file) => placeholder.test(read(file)));
 		assert.deepEqual(left, []);
 	});
 

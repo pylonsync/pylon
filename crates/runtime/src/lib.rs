@@ -44,6 +44,7 @@ pub mod sealing_bus;
 mod search_reconcile;
 pub mod service_rows;
 pub mod services;
+mod url_fetch;
 
 /// What [`Runtime::prune_crdt_snapshots`] removed, per entity.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -607,6 +608,16 @@ fn validate_connections(manifest: &AppManifest) -> Result<(), RuntimeError> {
     }
 }
 
+/// Rejects LLM settings the server cannot run with: an unknown
+/// `PYLON_LLM_PROVIDER`, or a bad `llm({ providers })` declaration. See
+/// [`llm::check_config`].
+fn validate_llm(manifest: &AppManifest) -> Result<(), RuntimeError> {
+    llm::check_config(&manifest.llm).map_err(|message| RuntimeError {
+        code: "INVALID_LLM_CONFIG".into(),
+        message,
+    })
+}
+
 fn validate_encrypted_fields(manifest: &AppManifest) -> Result<(), RuntimeError> {
     let mut violations: Vec<String> = Vec::new();
     for entity in &manifest.entities {
@@ -674,6 +685,22 @@ pub(crate) fn is_secret_field(
         && (name == "passwordHash"
             || user.hide.iter().any(|h| h == name)
             || (!user.expose.is_empty() && !user.expose.iter().any(|field| field == name)))
+}
+
+/// The fields the automatic FTS5 table `<Entity>_fts` indexes: text
+/// fields that are not secret (see [`is_secret_field`]) and not marked
+/// `unsearchable()`. Empty means the entity has no FTS table.
+pub(crate) fn auto_fts_fields<'a>(
+    manifest: &AppManifest,
+    entity: &'a ManifestEntity,
+) -> Vec<&'a str> {
+    entity
+        .fields
+        .iter()
+        .filter(|f| matches!(f.field_type.as_str(), "string" | "richtext" | "text"))
+        .filter(|f| !f.unsearchable && !is_secret_field(manifest, entity, f))
+        .map(|f| f.name.as_str())
+        .collect()
 }
 
 /// Search text, facet, and sort lists must not name a secret
@@ -1322,6 +1349,7 @@ impl Runtime {
         }
         validate_encrypted_fields(&manifest)?;
         validate_connections(&manifest)?;
+        validate_llm(&manifest)?;
         retention::rules_from_manifest(&manifest)?;
         validate_search_fields(&manifest)?;
         // Encryption-key check happens after key load — see below.
@@ -2081,6 +2109,7 @@ impl Runtime {
         validate_manifest_org_roles(&manifest)?;
         validate_encrypted_fields(&manifest)?;
         validate_connections(&manifest)?;
+        validate_llm(&manifest)?;
         retention::rules_from_manifest(&manifest)?;
         validate_search_fields(&manifest)?;
         // Encryption key + connections requirement check must run
@@ -2153,13 +2182,7 @@ impl Runtime {
             // The FTS table is a contentless external-content table pointed at
             // the entity table, so SQLite keeps it consistent via triggers we
             // install below.
-            let text_fields: Vec<&str> = entity
-                .fields
-                .iter()
-                .filter(|f| matches!(f.field_type.as_str(), "string" | "richtext" | "text"))
-                .filter(|f| !f.unsearchable && !is_secret_field(&manifest, entity, f))
-                .map(|f| f.name.as_str())
-                .collect();
+            let text_fields = auto_fts_fields(&manifest, entity);
             let fts_name = format!("{}_fts", entity.name);
             // Columns of the FTS table as it exists on disk (empty = no
             // table). Migrations only ALTER the entity table, so when the
@@ -3183,6 +3206,8 @@ impl Runtime {
     /// 1. Look up entity metadata (`ENTITY_NOT_FOUND` if `require_entity`
     ///    and unknown; otherwise pass `data` through untouched).
     /// 2. Validate `maxLength` against plaintext values before encryption.
+    /// 1. Validate that every field name exists in the entity schema.
+    /// 2. Validate `maxLength` against plaintext UTF-8 lengths.
     /// 3. Canonicalize `datetime` fields to UTC RFC 3339.
     /// 4. Encrypt `encrypted: true` fields via AEAD.
     /// 5. Validate `vector(dims)` field shapes and finiteness.
@@ -3200,6 +3225,13 @@ impl Runtime {
                 None => return Ok(std::borrow::Cow::Borrowed(data)),
             }
         };
+        if let Some(obj) = data.as_object() {
+            for key in obj.keys() {
+                if key != "id" {
+                    validate_column_name(key, ent)?;
+                }
+            }
+        }
         validate_field_lengths(ent, data)?;
         let mut current = match canonicalize_datetime_fields(ent, data) {
             Some(v) => std::borrow::Cow::Owned(v),
@@ -4986,6 +5018,7 @@ impl Runtime {
             return Ok(rows);
         }
         let ent = self.require_entity(entity)?;
+        self.require_auto_fts(ent, filter)?;
         let conn = self.lock_read_conn()?;
 
         let fields = ent.fields.as_slice();
@@ -5061,6 +5094,7 @@ impl Runtime {
             .map_err(data_err_to_runtime);
         }
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let (sql, values) = build_filtered_sql_with_row_filter(
             entity,
             definition,
@@ -5107,6 +5141,7 @@ impl Runtime {
     ) -> Result<bool, RuntimeError> {
         self.refuse_search_while_index_builds(entity, filter)?;
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let mut limited = match filter.as_object() {
             Some(obj) => obj.clone(),
             None => serde_json::Map::new(),
@@ -5160,6 +5195,27 @@ impl Runtime {
         Ok(())
     }
 
+    /// `$search` on SQLite joins `<Entity>_fts`, which exists only when
+    /// the entity has a field to index. Without one, refuse with
+    /// `SEARCH_NOT_CONFIGURED` instead of failing on the missing table, so
+    /// callers can run the query without `$search`.
+    fn require_auto_fts(
+        &self,
+        ent: &ManifestEntity,
+        filter: &serde_json::Value,
+    ) -> Result<(), RuntimeError> {
+        if filter.get("$search").is_some() && auto_fts_fields(self.manifest(), ent).is_empty() {
+            return Err(RuntimeError {
+                code: "SEARCH_NOT_CONFIGURED".into(),
+                message: format!(
+                    "Entity \"{}\" has no searchable text field: each text field is secret or unsearchable()",
+                    ent.name
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// [`Runtime::count_matching`] on a given SQLite connection, so a count
     /// inside a transaction sees that transaction's writes.
     pub fn count_matching_with_conn(
@@ -5170,6 +5226,7 @@ impl Runtime {
     ) -> Result<u64, RuntimeError> {
         self.refuse_search_while_index_builds(entity, filter)?;
         let definition = self.require_entity(entity)?;
+        self.require_auto_fts(definition, filter)?;
         let (sql, values) = build_filtered_sql(entity, definition, filter, true)?;
         let params: Vec<&dyn rusqlite::types::ToSql> =
             values.iter().map(|value| value.as_ref()).collect();
@@ -5807,6 +5864,48 @@ impl Runtime {
                                     where_clauses.push(format!("{qk} != ?{idx}"));
                                     values.push(json_to_sql_typed(ent, key, op_val));
                                     idx += 1;
+                                }
+                                "$eq" if op_val.is_null() => {
+                                    where_clauses.push(format!("{qk} IS NULL"));
+                                }
+                                "$eq" => {
+                                    where_clauses.push(format!("{qk} = ?{idx}"));
+                                    values.push(json_to_sql_typed(ent, key, op_val));
+                                    idx += 1;
+                                }
+                                "$eqAll" => {
+                                    if let Some(arr) = op_val.as_array() {
+                                        for v in arr {
+                                            if v.is_null() {
+                                                where_clauses.push(format!("{qk} IS NULL"));
+                                            } else {
+                                                where_clauses.push(format!("{qk} = ?{idx}"));
+                                                values.push(json_to_sql_typed(ent, key, v));
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                "$distinct" if op_val.is_null() => {
+                                    where_clauses.push(format!("{qk} IS NOT NULL"));
+                                }
+                                "$distinct" => {
+                                    where_clauses.push(format!("{qk} IS NOT ?{idx}"));
+                                    values.push(json_to_sql_typed(ent, key, op_val));
+                                    idx += 1;
+                                }
+                                "$distinctAll" => {
+                                    if let Some(arr) = op_val.as_array() {
+                                        for v in arr {
+                                            if v.is_null() {
+                                                where_clauses.push(format!("{qk} IS NOT NULL"));
+                                            } else {
+                                                where_clauses.push(format!("{qk} IS NOT ?{idx}"));
+                                                values.push(json_to_sql_typed(ent, key, v));
+                                                idx += 1;
+                                            }
+                                        }
+                                    }
                                 }
                                 "$gt" => {
                                     where_clauses.push(format!("{qk} > ?{idx}"));
@@ -7288,6 +7387,49 @@ fn build_filtered_sql_with_row_filter(
                                 where_clauses.push(format!("{quoted_key} != ?{idx}"));
                                 values.push(json_to_sql_typed(ent, key, op_val));
                                 idx += 1;
+                            }
+                            "$eq" if op_val.is_null() => {
+                                where_clauses.push(format!("{quoted_key} IS NULL"));
+                            }
+                            "$eq" => {
+                                where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                values.push(json_to_sql_typed(ent, key, op_val));
+                                idx += 1;
+                            }
+                            "$eqAll" => {
+                                if let Some(arr) = op_val.as_array() {
+                                    for v in arr {
+                                        if v.is_null() {
+                                            where_clauses.push(format!("{quoted_key} IS NULL"));
+                                        } else {
+                                            where_clauses.push(format!("{quoted_key} = ?{idx}"));
+                                            values.push(json_to_sql_typed(ent, key, v));
+                                            idx += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            "$distinct" if op_val.is_null() => {
+                                where_clauses.push(format!("{quoted_key} IS NOT NULL"));
+                            }
+                            "$distinct" => {
+                                where_clauses.push(format!("{quoted_key} IS NOT ?{idx}"));
+                                values.push(json_to_sql_typed(ent, key, op_val));
+                                idx += 1;
+                            }
+                            "$distinctAll" => {
+                                if let Some(arr) = op_val.as_array() {
+                                    for v in arr {
+                                        if v.is_null() {
+                                            where_clauses.push(format!("{quoted_key} IS NOT NULL"));
+                                        } else {
+                                            where_clauses
+                                                .push(format!("{quoted_key} IS NOT ?{idx}"));
+                                            values.push(json_to_sql_typed(ent, key, v));
+                                            idx += 1;
+                                        }
+                                    }
+                                }
                             }
                             "$gt" => {
                                 where_clauses.push(format!("{quoted_key} > ?{idx}"));
@@ -11892,6 +12034,32 @@ mod search_secret_field_tests {
         assert_eq!(rt.list("Envelope").unwrap().len(), 3);
     }
 
+    /// With no searchable text field left there is no `<Entity>_fts`
+    /// table. `$search` is refused with `SEARCH_NOT_CONFIGURED` (which the
+    /// router answers by running the query without `$search`), not a
+    /// failed join on the missing table.
+    #[test]
+    fn search_without_an_index_is_not_configured() {
+        let rt = Runtime::in_memory(envelope_manifest(true, true)).unwrap();
+        assert!(!fts_table_exists(&rt, "Envelope"));
+        rt.insert(
+            "Envelope",
+            &serde_json::json!({ "subject": "hello", "body": "Y2lwaGVydGV4dA" }),
+        )
+        .unwrap();
+        let search = serde_json::json!({ "$search": "hello" });
+        let refused =
+            |e: RuntimeError| assert_eq!(e.code, "SEARCH_NOT_CONFIGURED", "{}", e.message);
+        refused(rt.query_filtered("Envelope", &search).unwrap_err());
+        refused(rt.count_filtered("Envelope", &search).unwrap_err());
+        refused(rt.count_matching("Envelope", &search).unwrap_err());
+        refused(rt.exists_matching("Envelope", &search).unwrap_err());
+        // Without `$search` the same reads work.
+        let all = serde_json::json!({});
+        assert_eq!(rt.query_filtered("Envelope", &all).unwrap().len(), 1);
+        assert_eq!(rt.count_matching("Envelope", &all).unwrap(), 1);
+    }
+
     #[test]
     fn search_config_naming_an_unsearchable_field_fails_boot() {
         let mut m = envelope_manifest(true, false);
@@ -11978,6 +12146,18 @@ mod write_preprocessing_tests {
             .prepare_write_payload("Missing", &payload, false)
             .unwrap();
         assert_eq!(passthrough.as_ref(), &payload);
+
+        // 1b. Unknown column rejected BEFORE touching storage (SQLite or Postgres),
+        //     so Postgres transactions are never aborted by an unknown field.
+        let unknown_field = serde_json::json!({
+            "label": "ok",
+            "updatedAt": "2026-04-29T16:28:34Z",
+        });
+        let err = rt
+            .prepare_write_payload("Record", &unknown_field, true)
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_COLUMN");
+        assert!(err.message.contains("updatedAt"), "got: {}", err.message);
 
         // 2. Over-length plaintext rejected BEFORE encryption (max_length=10).
         let over_length = serde_json::json!({

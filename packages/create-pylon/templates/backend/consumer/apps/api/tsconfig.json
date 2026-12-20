@@ -12,11 +12,16 @@
     "lib": [
       "ES2022",
       "DOM"
-    ]
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./*"]
+    }
   },
   "include": [
     "app.ts",
     "app/**/*",
+    "components/**/*",
     "functions/**/*",
     "lib/**/*"
   ]

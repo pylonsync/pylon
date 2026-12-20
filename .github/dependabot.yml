@@ -38,6 +38,8 @@ updates:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
     groups:
+      ui-sdk:
+        patterns: ["@ui-sdk/*"]
       bun-minor:
         update-types: [minor, patch]
 

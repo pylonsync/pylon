@@ -32,6 +32,7 @@ export type {
 export type {
   PageProps,
   PageAuth,
+  PageSession,
   ServerData,
   SsrResponse,
   SsrCookieOptions,
@@ -641,7 +642,11 @@ export function getReactStorage(): PylonStorage {
 export async function callFn<T = unknown>(
   name: string,
   args: Record<string, unknown> = {},
-  options: { token?: string } = {}
+  options: {
+    token?: string;
+    /** Replaces the 30-second request timeout. Use it for a long action. */
+    timeoutMs?: number;
+  } = {}
 ): Promise<T> {
   // Route through the engine when the app has one. `SyncEngine.fn`
   // observes the `X-Pylon-Change-Seq` response header and fires a
@@ -660,12 +665,16 @@ export async function callFn<T = unknown>(
   //     two users' data.
   const engine = options.token ? null : peekActiveEngine();
   if (engine) {
-    return engine.fn<T>(name, args);
+    return engine.fn<T>(name, args, { timeoutMs: options.timeoutMs });
   }
   return pylonFetch<T>(
     clientTransport(options.token),
     `/api/fn/${name}`,
-    { method: "POST", json: args },
+    {
+      method: "POST",
+      json: args,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    },
   );
 }
 

@@ -162,6 +162,23 @@ impl HttpEmailTransport {
         (None, s)
     }
 
+    /// The sender of one message: the message's own display name when it
+    /// has one, else the configured one, and the configured address.
+    fn sender<'a>(&'a self, msg: &'a EmailMessage) -> (Option<&'a str>, &'a str) {
+        let (name, email) = self.from_parts();
+        (msg.from_name.as_deref().or(name), email)
+    }
+
+    /// The sender as one `Name <email>` string, for providers that take
+    /// that form. The configured string as it is when the message has no
+    /// display name of its own.
+    fn sender_line(&self, msg: &EmailMessage) -> String {
+        match (&msg.from_name, self.from_parts().1) {
+            (Some(name), email) => format!("{name} <{email}>"),
+            (None, _) => self.from.clone(),
+        }
+    }
+
     /// Build the JSON body for the provider's API.
     ///
     /// Attachment `content_type` values pass through VERBATIM in every
@@ -169,7 +186,7 @@ impl HttpEmailTransport {
     /// are what make Gmail/Outlook render an RSVP-able invite instead
     /// of a plain file download, so no normalization is allowed here.
     pub fn build_body(&self, msg: &EmailMessage) -> String {
-        let (from_name, from_email) = self.from_parts();
+        let (from_name, from_email) = self.sender(msg);
         match self.provider {
             HttpEmailProvider::SendGrid => {
                 let mut from = serde_json::json!({ "email": from_email });
@@ -211,7 +228,7 @@ impl HttpEmailTransport {
             // Resend accepts the `Name <email>` string form directly.
             HttpEmailProvider::Resend => {
                 let mut body = serde_json::json!({
-                    "from": self.from,
+                    "from": self.sender_line(msg),
                     "to": [msg.to],
                     "subject": msg.subject,
                     "text": msg.text
@@ -279,7 +296,7 @@ impl HttpEmailTransport {
                 // are additive.
                 let mut body = serde_json::json!({
                     "to": msg.to,
-                    "from": self.from,
+                    "from": self.sender_line(msg),
                     "subject": msg.subject,
                     "body": msg.text,
                     "text": msg.text
@@ -375,6 +392,42 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(parsed["to"][0] == "user@test.com");
         assert!(parsed["text"] == "123456");
+    }
+
+    #[test]
+    fn a_message_display_name_replaces_the_configured_one() {
+        let msg =
+            plain("user@test.com", "Your code", "123456").with_from_name(Some("ReelBear".into()));
+        for configured in ["Stack0 <hello@mail.test>", "hello@mail.test"] {
+            let transport = |provider| HttpEmailTransport {
+                endpoint: "https://mail.test/send".into(),
+                api_key: "key".into(),
+                from: configured.into(),
+                provider,
+            };
+            let body = |provider| -> serde_json::Value {
+                serde_json::from_str(&transport(provider).build_body(&msg)).unwrap()
+            };
+            for provider in [HttpEmailProvider::Stack0, HttpEmailProvider::SendGrid] {
+                let parsed = body(provider);
+                assert_eq!(parsed["from"]["email"], "hello@mail.test");
+                assert_eq!(parsed["from"]["name"], "ReelBear");
+            }
+            for provider in [HttpEmailProvider::Resend, HttpEmailProvider::Webhook] {
+                assert_eq!(body(provider)["from"], "ReelBear <hello@mail.test>");
+            }
+        }
+        // Without a name of its own, a message keeps the configured sender.
+        let t = HttpEmailTransport {
+            endpoint: "https://mail.test/send".into(),
+            api_key: "key".into(),
+            from: "Stack0 <hello@mail.test>".into(),
+            provider: HttpEmailProvider::Resend,
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&t.build_body(&plain("user@test.com", "Your code", "123456")))
+                .unwrap();
+        assert_eq!(parsed["from"], "Stack0 <hello@mail.test>");
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use pylon_kernel::row_filter::{
-    CompareAs, CompareOp, ExistsValue, RenderedFilter, RowFilter, SqlDialect,
+    CompareAs, CompareOp, ExistsOp, ExistsValue, RenderedFilter, RowFilter, SqlDialect,
 };
 use serde_json::Value;
 
@@ -188,10 +188,14 @@ impl SqlDialect for PgDialect<'_> {
         })
     }
 
-    fn exists(&mut self, other: &str, conditions: &[(String, ExistsValue)]) -> Option<String> {
+    fn exists(
+        &mut self,
+        other: &str,
+        conditions: &[(String, ExistsOp, ExistsValue)],
+    ) -> Option<String> {
         // Every condition is checked before any value is bound: a bound
         // value no condition reads fails the statement.
-        for (field, value) in conditions {
+        for (field, _op, value) in conditions {
             if !is_text(&self.column_type(other, field)?) {
                 return None;
             }
@@ -207,15 +211,30 @@ impl SqlDialect for PgDialect<'_> {
             }
         }
         let mut clauses = Vec::with_capacity(conditions.len());
-        for (field, value) in conditions {
-            let rhs = match value {
-                ExistsValue::Value(value) => {
+        for (field, op, value) in conditions {
+            let fld = quote_ident(field);
+            let clause = match (op, value) {
+                (ExistsOp::Eq, ExistsValue::Value(value)) => {
                     let text = value.as_str().unwrap_or_default().to_string();
-                    format!("{}::text", self.bind(JsonParam::Text(text)))
+                    let rhs = format!("{}::text", self.bind(JsonParam::Text(text)));
+                    format!("x.{fld} = {rhs}")
                 }
-                ExistsValue::Column(column) => format!("t.{}", quote_ident(column)),
+                (ExistsOp::Eq, ExistsValue::Column(column)) => {
+                    format!("x.{fld} = t.{}", quote_ident(column))
+                }
+                (ExistsOp::Ne, ExistsValue::Value(value)) => {
+                    let text = value.as_str().unwrap_or_default().to_string();
+                    let rhs = format!("{}::text", self.bind(JsonParam::Text(text)));
+                    format!("x.{fld} IS DISTINCT FROM {rhs}")
+                }
+                (ExistsOp::Ne, ExistsValue::Column(column)) => {
+                    let col = quote_ident(column);
+                    // Non-literal RHS evaluating to NULL denies in `EvalEnv`,
+                    // so require `t.<col> IS NOT NULL` alongside distinctness.
+                    format!("(t.{col} IS NOT NULL AND x.{fld} IS DISTINCT FROM t.{col})")
+                }
             };
-            clauses.push(format!("x.{} = {rhs}", quote_ident(field)));
+            clauses.push(clause);
         }
         let condition = if clauses.is_empty() {
             "TRUE".to_string()

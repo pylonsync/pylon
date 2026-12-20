@@ -2,10 +2,11 @@
 
 A self-hostable, full-stack framework for web, mobile, and real-time apps.
 
-Pylon is the open-source application framework from [Stack0](https://stack0.dev).
+Pylon is an application framework from [Stack0](https://stack0.dev).
 
 [![CI](https://github.com/pylonsync/pylon/actions/workflows/ci.yml/badge.svg)](https://github.com/pylonsync/pylon/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Server license](https://img.shields.io/badge/server-FSL--1.1--ALv2-blue.svg)](LICENSE.md)
+[![Library license](https://img.shields.io/badge/libraries-MIT-blue.svg)](LICENSE-MIT)
 [![skills.sh](https://skills.sh/b/pylonsync/pylon-skills)](https://skills.sh/pylonsync/pylon-skills)
 
 Like Convex, Firebase, and Supabase, pylon gives you declarative schema,
@@ -13,14 +14,19 @@ real-time sync, server functions, auth, and file storage. It packages them in a
 Rust server you can self-host on a small VPS with SQLite or Postgres.
 
 ```sh
-# Scaffold a full-stack app with auth, a multi-tenant dashboard, and
-# server-rendered React, all on one port. No global install needed.
+# Create a private live list with guest sign-in and server-rendered React.
 npm create @pylonsync/pylon@latest my-app
 cd my-app
 npm run dev
 ```
 
-Open `http://localhost:4321`. The Pylon CLI ships as a dependency, so `npm run
+Open `http://localhost:4321` in two tabs. Add an item in one tab.
+Check that it appears in the other tab.
+
+For an app with accounts, an organization dashboard, and billing, use
+`npm create @pylonsync/pylon@latest my-app -- --template saas` in the first step.
+
+The Pylon CLI ships as a dependency, so `npm run
 dev` runs it. You only need [Bun](https://bun.sh) ≥ 1.0 on your PATH (Pylon runs
 your TypeScript and SSR on it).
 

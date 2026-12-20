@@ -622,13 +622,58 @@ pub fn transact_logged(
 pub struct StoreResolver<'a>(pub &'a dyn DataStore);
 
 impl pylon_policy::PolicyDataResolver for StoreResolver<'_> {
-    fn entity_exists(&self, entity: &str, conditions: &[(Vec<String>, serde_json::Value)]) -> bool {
-        let mut filter = serde_json::Map::with_capacity(conditions.len() + 1);
-        for (path, value) in conditions {
-            if value.is_null() {
-                return false;
+    fn entity_exists(
+        &self,
+        entity: &str,
+        conditions: &[(Vec<String>, pylon_policy::ExistsOp, serde_json::Value)],
+    ) -> bool {
+        use pylon_policy::ExistsOp;
+        let mut eq_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+        let mut ne_map: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+
+        for (path, op, value) in conditions {
+            let col = path.join(".");
+            match op {
+                ExistsOp::Eq => {
+                    if value.is_null() {
+                        return false;
+                    }
+                    eq_map.entry(col).or_default().push(value.clone());
+                }
+                ExistsOp::Ne => {
+                    ne_map.entry(col).or_default().push(value.clone());
+                }
             }
-            filter.insert(path.join("."), value.clone());
+        }
+
+        let mut cols: std::collections::BTreeSet<String> = eq_map.keys().cloned().collect();
+        cols.extend(ne_map.keys().cloned());
+
+        let mut filter = serde_json::Map::with_capacity(cols.len() + 1);
+        for col in cols {
+            let eq_vals = eq_map.remove(&col).unwrap_or_default();
+            let ne_vals = ne_map.remove(&col).unwrap_or_default();
+            if ne_vals.is_empty() && eq_vals.len() == 1 {
+                filter.insert(col, eq_vals.into_iter().next().unwrap());
+                continue;
+            }
+            let mut ops = serde_json::Map::new();
+            if eq_vals.len() == 1 {
+                ops.insert("$eq".to_string(), eq_vals.into_iter().next().unwrap());
+            } else if eq_vals.len() > 1 {
+                ops.insert("$eqAll".to_string(), serde_json::Value::Array(eq_vals));
+            }
+            if ne_vals.len() == 1 {
+                ops.insert("$distinct".to_string(), ne_vals.into_iter().next().unwrap());
+            } else if ne_vals.len() > 1 {
+                ops.insert(
+                    "$distinctAll".to_string(),
+                    serde_json::Value::Array(ne_vals),
+                );
+            }
+            filter.insert(col, serde_json::Value::Object(ops));
         }
         filter.insert("$limit".to_string(), serde_json::json!(1));
         self.0

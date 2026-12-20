@@ -39,6 +39,26 @@ curl -X POST https://your-app/api/auth/email/send-verification \
 
 Pylon looks up the caller's User row, reads `email`, creates a code, and sends an email with subject `"Verify your email address"` through the configured email transport. Body: `"Your email verification code is: <code>\n\nThis code will expire in 10 minutes."`. Override both with `PYLON_EMAIL_TEMPLATE_EMAIL_VERIFY_SUBJECT` and `PYLON_EMAIL_TEMPLATE_EMAIL_VERIFY_BODY`. The response includes `codeLength`.
 
+### One account service for several products
+
+An app that signs people in for more than one product can name the product in this email. Define an email brand with `PYLON_EMAIL_BRAND_<KEY>_APP_NAME`, and send its key as `emailBrand` in the body of `POST /api/auth/password/register` or `POST /api/auth/email/send-verification`. `POST /api/auth/magic/send` takes the same field for the sign-in code email:
+
+```bash
+PYLON_EMAIL_APP_NAME=Acme
+PYLON_EMAIL_BRAND_VIDEO_APP_NAME="Acme Video"
+PYLON_EMAIL_TEMPLATE_EMAIL_VERIFY_SUBJECT="Your {{app_name}} verification code"
+```
+
+```ts
+await fetch("/api/auth/email/send-verification", {
+  method: "POST",
+  body: JSON.stringify({ emailBrand: "video" }),
+});
+```
+
+With the brand, `{{app_name}}` is `Acme Video` and the sender's display name is `Acme Video`. The sender's address does not change. A key is 1 to 32 letters, digits, `-` or `_`; a `-` reads the variable with `_`. A request can only pick a brand that the app defines. Pylon ignores a key with no variable and sends the default email.
+
+
 Response in production:
 
 ```json

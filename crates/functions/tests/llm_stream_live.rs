@@ -547,7 +547,7 @@ export default {
                 enter(user);
                 Ok(serde_json::json!({ "embeddings": [[if user == "u1" { 1 } else { 2 }]] }))
             })),
-            "files" => runner.set_files_op_hook(Box::new(move |op, auth| {
+            "files" => runner.set_files_op_hook(Box::new(move |op, auth, _deadline| {
                 let user = auth.user_id.as_deref().unwrap();
                 let pylon_functions::protocol::FilesOp::Store { name, .. } = op else {
                     panic!("expected a file write");

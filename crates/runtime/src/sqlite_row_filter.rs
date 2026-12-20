@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use pylon_kernel::row_filter::{
-    CompareAs, CompareOp, ExistsValue, RenderedFilter, RowFilter, SqlDialect,
+    CompareAs, CompareOp, ExistsOp, ExistsValue, RenderedFilter, RowFilter, SqlDialect,
 };
 use pylon_kernel::ManifestEntity;
 use rusqlite::types::Value as SqlValue;
@@ -148,9 +148,13 @@ impl SqlDialect for SqliteDialect<'_> {
         ))
     }
 
-    fn exists(&mut self, other: &str, conditions: &[(String, ExistsValue)]) -> Option<String> {
+    fn exists(
+        &mut self,
+        other: &str,
+        conditions: &[(String, ExistsOp, ExistsValue)],
+    ) -> Option<String> {
         // Every condition is checked before any value is bound.
-        for (field, value) in conditions {
+        for (field, _op, value) in conditions {
             if self.kind(other, field)? != Kind::Text {
                 return None;
             }
@@ -166,14 +170,26 @@ impl SqlDialect for SqliteDialect<'_> {
             }
         }
         let mut clauses = Vec::with_capacity(conditions.len());
-        for (field, value) in conditions {
-            let rhs = match value {
-                ExistsValue::Value(value) => {
-                    self.bind(SqlValue::Text(value.as_str().unwrap_or_default().into()))
+        for (field, op, value) in conditions {
+            let fld = quote_ident(field);
+            let clause = match (op, value) {
+                (ExistsOp::Eq, ExistsValue::Value(value)) => {
+                    let rhs = self.bind(SqlValue::Text(value.as_str().unwrap_or_default().into()));
+                    format!("x.{fld} = {rhs}")
                 }
-                ExistsValue::Column(column) => format!("t.{}", quote_ident(column)),
+                (ExistsOp::Eq, ExistsValue::Column(column)) => {
+                    format!("x.{fld} = t.{}", quote_ident(column))
+                }
+                (ExistsOp::Ne, ExistsValue::Value(value)) => {
+                    let rhs = self.bind(SqlValue::Text(value.as_str().unwrap_or_default().into()));
+                    format!("x.{fld} IS NOT {rhs}")
+                }
+                (ExistsOp::Ne, ExistsValue::Column(column)) => {
+                    let col = quote_ident(column);
+                    format!("(typeof(t.{col}) = 'text' AND x.{fld} IS NOT t.{col})")
+                }
             };
-            clauses.push(format!("x.{} = {rhs}", quote_ident(field)));
+            clauses.push(clause);
         }
         let condition = if clauses.is_empty() {
             "1".to_string()

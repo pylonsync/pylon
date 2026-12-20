@@ -24,6 +24,31 @@ pub struct FileOwner {
     pub public: bool,
 }
 
+/// Who may read a stored file. A backend with separate public and private
+/// storage (Stack0) picks where the bytes go from this, so it is given
+/// when the file is created, not only to [`FileStorage::record_owner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// The owner, a signed URL, or an unscoped admin.
+    Private,
+    /// Anyone, signed in or not.
+    Public,
+}
+
+impl Visibility {
+    pub fn from_public(public: bool) -> Self {
+        if public {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        }
+    }
+
+    pub fn is_public(self) -> bool {
+        self == Visibility::Public
+    }
+}
+
 // ---------------------------------------------------------------------------
 // File storage trait
 // ---------------------------------------------------------------------------
@@ -50,6 +75,7 @@ pub trait FileStorage: Send + Sync {
         name: &str,
         content_type: &str,
         size: usize,
+        visibility: Visibility,
     ) -> Result<UploadInit, FileStorageError>;
 
     /// Step 3: confirm the upload completed. Returns the canonical
@@ -69,7 +95,32 @@ pub trait FileStorage: Send + Sync {
         name: &str,
         content: &[u8],
         content_type: &str,
+        visibility: Visibility,
     ) -> Result<StoredFile, FileStorageError>;
+
+    /// [`Self::store`] from a reader that yields exactly `size` bytes. A
+    /// reader that ends early, or has more, is refused with `SIZE_MISMATCH`.
+    ///
+    /// The built-in backends stream the bytes to storage. The default reads
+    /// them into memory first.
+    fn store_reader(
+        &self,
+        name: &str,
+        content: &mut dyn Read,
+        size: u64,
+        content_type: &str,
+        visibility: Visibility,
+    ) -> Result<StoredFile, FileStorageError> {
+        let mut buf = Vec::new();
+        content
+            .take(size.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(read_failed)?;
+        if buf.len() as u64 != size {
+            return Err(size_mismatch(size));
+        }
+        self.store(name, &buf, content_type, visibility)
+    }
 
     /// Retrieve file content by ID. Only used by local backend; Stack0
     /// (and other CDN-fronted backends) prefers serving via
@@ -109,6 +160,23 @@ pub trait FileStorage: Send + Sync {
         Ok(None)
     }
 
+    /// A URL that a service outside the app can fetch the file from, with
+    /// no session and no Pylon in between: the CDN URL of a public file, or
+    /// a presigned URL for a private one. It is a bearer capability.
+    ///
+    /// The URL works for `ttl_secs`, within what the backend allows: at
+    /// most 7 days on S3 and Stack0, and at least 1 hour for a private
+    /// Stack0 file. `Ok(None)`: the file does not exist. A private S3 URL is
+    /// signed without a lookup, so it is returned for any id.
+    ///
+    /// Local disk has no such URL and answers `NO_EXTERNAL_URL`.
+    fn external_url(&self, _id: &str, _ttl_secs: u64) -> Result<Option<String>, FileStorageError> {
+        Err(FileStorageError {
+            code: "NO_EXTERNAL_URL".into(),
+            message: "this file storage has no URL outside the app; use PYLON_FILES_PROVIDER=stack0 or s3".into(),
+        })
+    }
+
     /// Record the owner of a stored file. Called by the confirm path
     /// immediately after `confirm_upload()` so ownership is persisted
     /// next to the bytes. Default impl is a noop for backends that
@@ -134,8 +202,8 @@ pub trait FileStorage: Send + Sync {
     /// makes it unplayable in mobile browsers, which — unlike desktop — will
     /// not sniff the bytes and play anyway.
     ///
-    /// Returns `None` for backends that serve their own bytes (Stack0 sets
-    /// the header at the CDN) or for files stored before the type was kept.
+    /// Returns `None` for backends that do not keep the type, or for files
+    /// stored before the type was kept.
     fn content_type(&self, _id: &str) -> Option<String> {
         None
     }
@@ -161,9 +229,111 @@ pub trait FileStorage: Send + Sync {
     }
 
     /// Whether the router should enforce per-file owner checks against this
-    /// backend. Local disk: yes. Stack0: no (its CDN auth handles access).
+    /// backend. Local disk, Stack0 and a private S3 bucket: yes. A public S3
+    /// bucket: no (every object is on its public URL).
     fn requires_owner_check(&self) -> bool {
         false
+    }
+
+    /// Whether `PUT /api/files/local-put/<id>` writes this backend's
+    /// uploads. Only local disk; the others take bytes at their own URL.
+    fn accepts_local_put(&self) -> bool {
+        false
+    }
+}
+
+/// The error [`FileStorage::store_reader`] returns when the reader's length
+/// is not the declared size.
+pub fn size_mismatch(size: u64) -> FileStorageError {
+    FileStorageError {
+        code: "SIZE_MISMATCH".into(),
+        message: format!("the file is not the declared {size} bytes"),
+    }
+}
+
+/// Copy exactly `size` bytes from `content` to `out`, refusing a reader that
+/// is shorter or longer.
+pub(crate) fn copy_exact(
+    content: &mut dyn Read,
+    out: &mut dyn std::io::Write,
+    size: u64,
+) -> Result<(), FileStorageError> {
+    let mut exact = ExactReader::new(content, size);
+    match std::io::copy(&mut exact, out) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(exact.mismatch().unwrap_or_else(|| FileStorageError {
+            code: "WRITE_FAILED".into(),
+            message: format!("could not store the file: {e}"),
+        })),
+    }
+}
+
+/// A reader that yields exactly `size` bytes of `inner`, then ends. It
+/// fails, and [`ExactReader::mismatch`] says why, when `inner` ends early
+/// or has bytes past `size`. A streaming upload uses it so a short or long
+/// source fails the upload instead of storing the wrong file.
+pub(crate) struct ExactReader<'a> {
+    inner: &'a mut dyn Read,
+    remaining: u64,
+    size: u64,
+    mismatch: Option<FileStorageError>,
+}
+
+impl<'a> ExactReader<'a> {
+    pub(crate) fn new(inner: &'a mut dyn Read, size: u64) -> Self {
+        Self {
+            inner,
+            remaining: size,
+            size,
+            mismatch: None,
+        }
+    }
+
+    /// The reason the stream failed, when the source was the wrong length
+    /// or could not be read.
+    pub(crate) fn mismatch(&mut self) -> Option<FileStorageError> {
+        self.mismatch.take()
+    }
+
+    fn fail(&mut self, err: FileStorageError) -> std::io::Error {
+        let io = std::io::Error::new(std::io::ErrorKind::InvalidData, err.message.clone());
+        self.mismatch = Some(err);
+        io
+    }
+}
+
+impl Read for ExactReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            let mut extra = [0u8; 1];
+            return match self.inner.read(&mut extra) {
+                Ok(0) => Ok(0),
+                Ok(_) => Err(self.fail(size_mismatch(self.size))),
+                Err(e) => Err(self.fail(read_failed(e))),
+            };
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf
+            .len()
+            .min(self.remaining.min(usize::MAX as u64) as usize);
+        match self.inner.read(&mut buf[..want]) {
+            Ok(0) => Err(self.fail(size_mismatch(self.size))),
+            Ok(n) => {
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(e),
+            Err(e) => Err(self.fail(read_failed(e))),
+        }
+    }
+}
+
+fn read_failed(e: std::io::Error) -> FileStorageError {
+    FileStorageError {
+        code: "READ_FAILED".into(),
+        message: format!("could not read the file: {e}"),
     }
 }
 
@@ -195,7 +365,9 @@ pub(crate) fn read_limited(
 ) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let mut buf = Vec::new();
-    reader.take(max as u64 + 1).read_to_end(&mut buf)?;
+    reader
+        .take((max as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
     Ok(if buf.len() > max { None } else { Some(buf) })
 }
 
@@ -313,6 +485,19 @@ pub struct StoredFile {
 pub struct FileStorageError {
     pub code: String,
     pub message: String,
+}
+
+/// The code of an error that says the storage backend could not answer for
+/// now (rate limited, a server error, or no connection), as opposed to an
+/// answer about the file. A caller may try again later.
+pub const STORAGE_UNAVAILABLE: &str = "STORAGE_UNAVAILABLE";
+
+impl FileStorageError {
+    /// True when the backend could not answer for now. See
+    /// [`STORAGE_UNAVAILABLE`].
+    pub fn is_unavailable(&self) -> bool {
+        self.code == STORAGE_UNAVAILABLE
+    }
 }
 
 impl std::fmt::Display for FileStorageError {
@@ -447,7 +632,16 @@ pub fn validate_provider_env() -> Result<(), String> {
             "PYLON_S3_ACCESS_KEY",
             "PYLON_S3_SECRET_KEY",
         ],
-        _ => &[],
+        "local" => &[],
+        // Anything else used to fall through to local disk, so a typo (or a
+        // missing line break in .env) stored every upload on a machine's
+        // disk with no error.
+        other => {
+            return Err(format!(
+                "PYLON_FILES_PROVIDER={other:?} is not a file storage provider. \
+                 Use local, stack0 or s3."
+            ))
+        }
     };
     let missing: Vec<&str> = required
         .iter()
@@ -576,11 +770,14 @@ fn local_mint_id(name: &str) -> String {
 }
 
 impl FileStorage for LocalFileStorage {
+    // Visibility is kept in the owner sidecar (`record_owner`): local disk
+    // has one place for bytes.
     fn init_upload(
         &self,
         name: &str,
         content_type: &str,
         _size: usize,
+        _visibility: Visibility,
     ) -> Result<UploadInit, FileStorageError> {
         // Local backend doesn't pre-allocate disk space — the PUT
         // handler `/api/files/local-put/<id>` validates auth, writes
@@ -628,6 +825,7 @@ impl FileStorage for LocalFileStorage {
         name: &str,
         content: &[u8],
         content_type: &str,
+        _visibility: Visibility,
     ) -> Result<StoredFile, FileStorageError> {
         // Server-side internal path: mint an ID, write bytes, return
         // the same shape `confirm_upload` would have. No PUT-URL
@@ -643,6 +841,35 @@ impl FileStorage for LocalFileStorage {
         Ok(StoredFile {
             url: format!("{}/{}", self.url_prefix, id),
             size: content.len(),
+            id,
+        })
+    }
+
+    fn store_reader(
+        &self,
+        name: &str,
+        content: &mut dyn Read,
+        size: u64,
+        content_type: &str,
+        _visibility: Visibility,
+    ) -> Result<StoredFile, FileStorageError> {
+        let id = local_mint_id(name);
+        let path = self.dir.join(&id);
+        let write_err = |e: std::io::Error| FileStorageError {
+            code: "WRITE_FAILED".into(),
+            message: format!("Failed to write file: {e}"),
+        };
+        let mut file = std::fs::File::create(&path).map_err(write_err)?;
+        if let Err(e) = copy_exact(content, &mut file, size) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        file.sync_all().map_err(write_err)?;
+        self.record_content_type(&id, content_type);
+        Ok(StoredFile {
+            url: format!("{}/{}", self.url_prefix, id),
+            size: size as usize,
             id,
         })
     }
@@ -764,6 +991,10 @@ impl FileStorage for LocalFileStorage {
     fn requires_owner_check(&self) -> bool {
         true
     }
+
+    fn accepts_local_put(&self) -> bool {
+        true
+    }
 }
 
 // S3-compatible storage (AWS S3, R2, Tigris, MinIO, GCS interop) lives in
@@ -775,12 +1006,14 @@ impl FileStorage for LocalFileStorage {
 // Stack0 CDN/storage implementation
 // ---------------------------------------------------------------------------
 
-/// File storage backed by Stack0's CDN.
+/// File storage backed by Stack0.
 ///
-/// Uploads use a 3-step flow: POST `/cdn/upload` to mint a presigned URL,
-/// PUT the bytes to that URL, then POST `/cdn/upload/{assetId}/confirm`.
-/// `store()` returns the public `cdnUrl` so clients can embed it directly
-/// without round-tripping through pylon.
+/// Uploads use a 3-step flow: mint a presigned URL, PUT the bytes to it,
+/// then confirm. A public file goes to the CDN (`/cdn/upload`) and its URL
+/// is the public `cdnUrl`. A private file goes to Stack0's private bucket
+/// (`/cdn/private/upload`); its id starts with `private_`, its URL is
+/// `/api/files/<id>`, and reads redirect to a presigned URL after the
+/// owner check. Owners are kept in each file's Stack0 metadata.
 pub struct Stack0FileStorage {
     api_key: String,
     /// Stack0 project slug — every `/cdn/upload` call must name the
@@ -803,12 +1036,91 @@ pub struct Stack0FileStorage {
     /// Optional folder/prefix for organizing uploads.
     folder: Option<String>,
     agent: ureq::Agent,
+    /// Owners and download URLs already read from Stack0. See [`Stack0Cache`].
+    cache: std::sync::Mutex<Stack0Cache>,
+}
+
+/// Answers from Stack0 that stay true for a time, kept so that a page that
+/// shows many files does not use up Stack0's request limit (200 a minute
+/// per key). Every `GET /api/files/<id>` asks Stack0 for the file's owner,
+/// then for a download URL: without the cache, 100 files on a page use
+/// the limit for a minute.
+///
+/// An owner is recorded once, when the upload is confirmed, and a file id
+/// is public or private for its life, so a cached owner stays true until
+/// the file is deleted. `record_owner` and `delete` on this instance drop
+/// the entry before their request and again after it, so a read that
+/// refills the entry while the request runs does not outlive the change. Another instance that deletes the file leaves this one's
+/// entry for at most [`STACK0_OWNER_CACHE`]; the file's bytes are gone
+/// then, so its URL fails at the CDN. A missing file and an error are not
+/// cached.
+#[derive(Default)]
+struct Stack0Cache {
+    owners: std::collections::HashMap<String, (std::time::Instant, FileOwner)>,
+    urls: std::collections::HashMap<String, (std::time::Instant, String)>,
+}
+
+/// How long a cached owner is used.
+const STACK0_OWNER_CACHE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long a cached download URL is used: half the shortest life Stack0
+/// gives one, so a URL Pylon redirects to is valid for 30 minutes or more.
+const STACK0_URL_CACHE: std::time::Duration =
+    std::time::Duration::from_secs(STACK0_DOWNLOAD_MIN_SECS / 2);
+/// The most entries of each kind. A full map drops its expired entries,
+/// then everything when none had expired.
+const STACK0_CACHE_ENTRIES: usize = 10_000;
+
+fn cached<T: Clone>(
+    map: &std::collections::HashMap<String, (std::time::Instant, T)>,
+    id: &str,
+    ttl: std::time::Duration,
+) -> Option<T> {
+    map.get(id)
+        .filter(|(at, _)| at.elapsed() < ttl)
+        .map(|(_, v)| v.clone())
+}
+
+fn keep<T>(
+    map: &mut std::collections::HashMap<String, (std::time::Instant, T)>,
+    id: &str,
+    value: T,
+    ttl: std::time::Duration,
+) {
+    if map.len() >= STACK0_CACHE_ENTRIES && !map.contains_key(id) {
+        map.retain(|_, (at, _)| at.elapsed() < ttl);
+        if map.len() >= STACK0_CACHE_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(id.to_string(), (std::time::Instant::now(), value));
+}
+
+/// Prefix of the Pylon id of a private Stack0 file. Stack0 keeps public
+/// assets and private files apart, each with UUID ids; the prefix says
+/// which one an id names. Public assets keep their bare UUID, so ids stored
+/// before private files existed still work. A UUID never starts with `p`.
+const STACK0_PRIVATE_PREFIX: &str = "private_";
+
+/// Key in a Stack0 file's metadata where Pylon records its [`FileOwner`].
+const STACK0_OWNER_KEY: &str = "pylonOwner";
+
+/// Shortest and longest lifetime Stack0 gives a private download URL.
+const STACK0_DOWNLOAD_MIN_SECS: u64 = 3600;
+const STACK0_DOWNLOAD_MAX_SECS: u64 = 7 * 24 * 3600;
+
+/// Where a Pylon file id lives on Stack0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stack0Ref<'a> {
+    /// A public CDN asset: `/cdn/assets/{id}`.
+    Asset(&'a str),
+    /// A private file: `/cdn/private/{id}`.
+    Private(&'a str),
 }
 
 impl Stack0FileStorage {
-    /// Validate an asset id. Stack0 ids are UUIDs: letters,
-    /// digits, `-`, `_`, and `.` only. Anything else (`?`, `#`, `/`) would
-    /// change which URL the request reaches, so it is refused.
+    /// Validate a Stack0 id. Stack0 ids are UUIDs: letters, digits, `-`,
+    /// `_`, and `.` only. Anything else (`?`, `#`, `/`) would change which
+    /// URL the request reaches, so it is refused.
     fn validate_asset_id(id: &str) -> Result<(), FileStorageError> {
         let safe = !id.is_empty()
             && id
@@ -822,9 +1134,29 @@ impl Stack0FileStorage {
         Ok(())
     }
 
-    fn asset_url(&self, id: &str) -> Result<String, FileStorageError> {
-        Self::validate_asset_id(id)?;
-        Ok(format!("{}/cdn/assets/{}", self.base_url, id))
+    /// Split a Pylon file id into the Stack0 store and id it names.
+    fn parse_id(id: &str) -> Result<Stack0Ref<'_>, FileStorageError> {
+        let parsed = match id.strip_prefix(STACK0_PRIVATE_PREFIX) {
+            Some(file_id) => Stack0Ref::Private(file_id),
+            None => Stack0Ref::Asset(id),
+        };
+        let (Stack0Ref::Asset(raw) | Stack0Ref::Private(raw)) = parsed;
+        Self::validate_asset_id(raw)?;
+        Ok(parsed)
+    }
+
+    /// The API URL of a file's record.
+    fn record_url(&self, file: Stack0Ref<'_>) -> String {
+        match file {
+            Stack0Ref::Asset(id) => format!("{}/cdn/assets/{}", self.base_url, id),
+            Stack0Ref::Private(id) => format!("{}/cdn/private/{}", self.base_url, id),
+        }
+    }
+
+    /// The URL an app embeds for a private file: Pylon's own route, which
+    /// checks the owner and redirects to a presigned URL.
+    fn private_served_url(id: &str) -> String {
+        format!("/api/files/{STACK0_PRIVATE_PREFIX}{id}")
     }
 
     pub fn new(api_key: impl Into<String>, project_slug: impl Into<String>) -> Self {
@@ -834,7 +1166,19 @@ impl Stack0FileStorage {
             base_url: "https://api.stack0.dev/v1".into(),
             folder: None,
             agent: stack0_agent(),
+            cache: Default::default(),
         }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Stack0Cache> {
+        // The maps hold no invariant a panic could break.
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forget(&self, id: &str) {
+        let mut cache = self.cache();
+        cache.owners.remove(id);
+        cache.urls.remove(id);
     }
 
     pub fn with_folder(mut self, folder: impl Into<String>) -> Self {
@@ -870,8 +1214,9 @@ impl Stack0FileStorage {
         Some(s)
     }
 
-    /// JSON body for the `/cdn/upload` init call. Pulled out so tests can
-    /// pin the wire shape without exercising the network.
+    /// JSON body for the `/cdn/upload` and `/cdn/private/upload` init
+    /// calls. Pulled out so tests can pin the wire shape without exercising
+    /// the network.
     ///
     /// `projectSlug` is REQUIRED by Stack0's API — emitting a body
     /// without it produces a `400 Bad Request` with no explanation
@@ -894,13 +1239,149 @@ impl Stack0FileStorage {
         }
         body
     }
+
+    fn auth(&self) -> String {
+        format!("Bearer {}", self.api_key)
+    }
+
+    fn post(
+        &self,
+        url: &str,
+        body: serde_json::Value,
+        code: &str,
+    ) -> Result<serde_json::Value, FileStorageError> {
+        // `send_json` matters even for an empty body: Stack0 requires
+        // `Content-Type: application/json` on every POST and 415s without
+        // it. Pre-0.3.90 pylon confirmed with a bodiless `.call()`, so
+        // the bytes landed but the asset stayed half-confirmed.
+        self.agent
+            .post(url)
+            .set("Authorization", &self.auth())
+            .send_json(body)
+            .map_err(|e| stack0_err(code, e))?
+            .into_json()
+            .map_err(|e| stack0_err(code, e))
+    }
+
+    /// A file's record, or `None` when Stack0 has no such file. A deleted
+    /// private file keeps its record with `status: "deleted"`, and an
+    /// unknown private id answers `null`: both read as absent.
+    fn record(&self, file: Stack0Ref<'_>) -> Result<Option<serde_json::Value>, FileStorageError> {
+        let resp = match self
+            .agent
+            .get(&self.record_url(file))
+            .set("Authorization", &self.auth())
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            // Stack0 refused or failed for now: not an answer about the file.
+            Err(e @ ureq::Error::Status(429 | 500..=599, _))
+            | Err(e @ ureq::Error::Transport(_)) => return Err(stack0_err(STORAGE_UNAVAILABLE, e)),
+            Err(e) => return Err(stack0_err("STACK0_GET_FAILED", e)),
+        };
+        let record: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| stack0_err("STACK0_GET_PARSE", e))?;
+        if record.is_null() || record["status"] == "deleted" {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    /// A presigned download URL for a private file, valid for `ttl_secs`
+    /// (clamped to what Stack0 allows), or `None` when it does not exist.
+    fn private_download_url(
+        &self,
+        id: &str,
+        ttl_secs: u64,
+    ) -> Result<Option<String>, FileStorageError> {
+        let ttl = ttl_secs.clamp(STACK0_DOWNLOAD_MIN_SECS, STACK0_DOWNLOAD_MAX_SECS);
+        let resp = self
+            .agent
+            .post(&format!("{}/cdn/private/{}/download", self.base_url, id))
+            .set("Authorization", &self.auth())
+            .send_json(serde_json::json!({ "expiresIn": ttl }));
+        let body: serde_json::Value = match resp {
+            Ok(r) => r
+                .into_json()
+                .map_err(|e| stack0_err("STACK0_DOWNLOAD_PARSE", e))?,
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(e @ ureq::Error::Status(429 | 500..=599, _))
+            | Err(e @ ureq::Error::Transport(_)) => return Err(stack0_err(STORAGE_UNAVAILABLE, e)),
+            Err(e) => return Err(stack0_err("STACK0_DOWNLOAD_FAILED", e)),
+        };
+        body["downloadUrl"]
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| stack0_err("STACK0_DOWNLOAD_BAD_RESPONSE", "missing downloadUrl"))
+    }
+
+    /// Where the file's bytes can be fetched now, or `None` when it does
+    /// not exist.
+    fn fetch_url(
+        &self,
+        file: Stack0Ref<'_>,
+        ttl_secs: u64,
+    ) -> Result<Option<String>, FileStorageError> {
+        match file {
+            Stack0Ref::Asset(_) => Ok(self
+                .record(file)?
+                .and_then(|r| r["cdnUrl"].as_str().map(str::to_string))),
+            Stack0Ref::Private(id) => self.private_download_url(id, ttl_secs),
+        }
+    }
+
+    /// PUT `body` to a presigned upload URL.
+    fn put(
+        &self,
+        upload_url: &str,
+        content_type: &str,
+        size: u64,
+        body: &mut dyn Read,
+    ) -> Result<(), FileStorageError> {
+        let mut exact = ExactReader::new(body, size);
+        self.agent
+            .put(upload_url)
+            .set("Content-Type", content_type)
+            .set("Content-Length", &size.to_string())
+            .send(&mut exact)
+            .map_err(|e| match exact.mismatch() {
+                Some(err) => err,
+                None => stack0_err("STACK0_UPLOAD_PUT_FAILED", e),
+            })?;
+        Ok(())
+    }
+
+    /// Init, PUT and confirm in one call, for bytes the server holds.
+    fn upload(
+        &self,
+        name: &str,
+        content: &mut dyn Read,
+        size: u64,
+        content_type: &str,
+        visibility: Visibility,
+    ) -> Result<StoredFile, FileStorageError> {
+        let init = self.init_upload(name, content_type, size as usize, visibility)?;
+        if let Err(e) = self.put(&init.upload_url, content_type, size, content) {
+            // The record would stay pending forever.
+            let _ = self.delete(&init.asset_id);
+            return Err(e);
+        }
+        let mut stored = self.confirm_upload(&init.asset_id)?;
+        // The confirm response may not carry the size.
+        if stored.size == 0 {
+            stored.size = size as usize;
+        }
+        Ok(stored)
+    }
 }
 
 fn stack0_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(30))
-        .timeout_write(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(120))
         .user_agent("pylon-storage/0.1")
         .build()
 }
@@ -912,95 +1393,105 @@ fn stack0_err(code: &str, e: impl std::fmt::Display) -> FileStorageError {
     }
 }
 
+/// Seconds since the epoch of a Stack0 `expiresAt`: a number, or an
+/// RFC 3339 time. An hour from now when it has neither shape.
+fn stack0_expires_at(value: &serde_json::Value) -> i64 {
+    value
+        .as_i64()
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp())
+        })
+        .unwrap_or_else(|| chrono::Utc::now().timestamp() + 3600)
+}
+
 impl FileStorage for Stack0FileStorage {
     fn init_upload(
         &self,
         name: &str,
         content_type: &str,
         size: usize,
+        visibility: Visibility,
     ) -> Result<UploadInit, FileStorageError> {
-        // Step 1 of the canonical 3-step flow. Returns the S3
-        // presigned URL the client PUTs bytes to directly — pylon's
-        // process never touches the body. Pre-0.3.91 pylon proxied
-        // every byte through a multipart handler, which OOM'd on
-        // 30MB uploads.
-        let agent = &self.agent;
-        let init_body = self.build_upload_init_body(name, content_type, size);
-        let init_resp: serde_json::Value = agent
-            .post(&format!("{}/cdn/upload", self.base_url))
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .set("Content-Type", "application/json")
-            .send_string(&init_body.to_string())
-            .map_err(|e| stack0_err("STACK0_UPLOAD_INIT_FAILED", e))?
-            .into_json()
-            .map_err(|e| stack0_err("STACK0_UPLOAD_INIT_PARSE", e))?;
-
-        let upload_url = init_resp["uploadUrl"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_UPLOAD_INIT_BAD_RESPONSE", "missing uploadUrl"))?
-            .to_string();
-        let asset_id = init_resp["assetId"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_UPLOAD_INIT_BAD_RESPONSE", "missing assetId"))?
-            .to_string();
-        let cdn_url = init_resp["cdnUrl"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_UPLOAD_INIT_BAD_RESPONSE", "missing cdnUrl"))?
-            .to_string();
-        let expires_at = init_resp["expiresAt"].as_i64().unwrap_or_else(|| {
-            // Fall back to 1 hour if Stack0 doesn't return one —
-            // matches the S3 presign default.
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-                + 3600
-        });
-
-        Ok(UploadInit {
-            asset_id,
-            upload_url,
-            cdn_url,
-            expires_at,
-        })
+        // Step 1 of the 3-step flow. Returns the S3 presigned URL the
+        // client PUTs bytes to directly; pylon never sees the body.
+        // Public files go to the public CDN; private files to Stack0's
+        // private bucket, readable only through presigned URLs.
+        let body = self.build_upload_init_body(name, content_type, size);
+        let bad = |field: &str| {
+            stack0_err(
+                "STACK0_UPLOAD_INIT_BAD_RESPONSE",
+                format!("missing {field}"),
+            )
+        };
+        match visibility {
+            Visibility::Public => {
+                let resp = self.post(
+                    &format!("{}/cdn/upload", self.base_url),
+                    body,
+                    "STACK0_UPLOAD_INIT_FAILED",
+                )?;
+                Ok(UploadInit {
+                    asset_id: resp["assetId"]
+                        .as_str()
+                        .ok_or_else(|| bad("assetId"))?
+                        .to_string(),
+                    upload_url: resp["uploadUrl"]
+                        .as_str()
+                        .ok_or_else(|| bad("uploadUrl"))?
+                        .to_string(),
+                    cdn_url: resp["cdnUrl"]
+                        .as_str()
+                        .ok_or_else(|| bad("cdnUrl"))?
+                        .to_string(),
+                    expires_at: stack0_expires_at(&resp["expiresAt"]),
+                })
+            }
+            Visibility::Private => {
+                let resp = self.post(
+                    &format!("{}/cdn/private/upload", self.base_url),
+                    body,
+                    "STACK0_UPLOAD_INIT_FAILED",
+                )?;
+                let file_id = resp["fileId"].as_str().ok_or_else(|| bad("fileId"))?;
+                Self::validate_asset_id(file_id)?;
+                Ok(UploadInit {
+                    asset_id: format!("{STACK0_PRIVATE_PREFIX}{file_id}"),
+                    upload_url: resp["uploadUrl"]
+                        .as_str()
+                        .ok_or_else(|| bad("uploadUrl"))?
+                        .to_string(),
+                    cdn_url: Self::private_served_url(file_id),
+                    expires_at: stack0_expires_at(&resp["expiresAt"]),
+                })
+            }
+        }
     }
 
     fn confirm_upload(&self, asset_id: &str) -> Result<StoredFile, FileStorageError> {
-        Self::validate_asset_id(asset_id)?;
-        // Step 3 of the canonical flow. Stack0 marks the asset as
-        // ready and returns the final metadata (size, cdnUrl). The
-        // client has already PUT bytes to the presigned URL between
-        // init and this call.
-        //
-        // `send_json({})` matters: Stack0 requires
-        // `Content-Type: application/json` on the confirm POST and
-        // 415s otherwise. ureq's `.call()` sends no body and no
-        // Content-Type. Pre-0.3.90 pylon used `.call()` here, so the
-        // upload bytes landed on the CDN but the asset stayed in a
-        // half-confirmed state and the store() call returned an
-        // error to the caller.
-        let agent = &self.agent;
-        let resp: serde_json::Value = agent
-            .post(&format!(
-                "{}/cdn/upload/{}/confirm",
-                self.base_url, asset_id
-            ))
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .send_json(serde_json::json!({}))
-            .map_err(|e| stack0_err("STACK0_UPLOAD_CONFIRM_FAILED", e))?
-            .into_json()
-            .map_err(|e| stack0_err("STACK0_UPLOAD_CONFIRM_PARSE", e))?;
-
-        let cdn_url = resp["cdnUrl"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_CONFIRM_BAD_RESPONSE", "missing cdnUrl"))?
-            .to_string();
-        let size = resp["size"].as_u64().unwrap_or(0) as usize;
-
+        // Step 3: Stack0 checks the bytes landed and marks the file ready.
+        let file = Self::parse_id(asset_id)?;
+        let (url, served) = match file {
+            Stack0Ref::Asset(id) => (format!("{}/cdn/upload/{}/confirm", self.base_url, id), None),
+            Stack0Ref::Private(id) => (
+                format!("{}/cdn/private/upload/{}/confirm", self.base_url, id),
+                Some(Self::private_served_url(id)),
+            ),
+        };
+        let resp = self.post(&url, serde_json::json!({}), "STACK0_UPLOAD_CONFIRM_FAILED")?;
+        let url = match served {
+            Some(url) => url,
+            None => resp["cdnUrl"]
+                .as_str()
+                .ok_or_else(|| stack0_err("STACK0_CONFIRM_BAD_RESPONSE", "missing cdnUrl"))?
+                .to_string(),
+        };
         Ok(StoredFile {
             id: asset_id.to_string(),
-            url: cdn_url,
-            size,
+            url,
+            size: resp["size"].as_u64().unwrap_or(0) as usize,
         })
     }
 
@@ -1009,79 +1500,46 @@ impl FileStorage for Stack0FileStorage {
         name: &str,
         content: &[u8],
         content_type: &str,
+        visibility: Visibility,
     ) -> Result<StoredFile, FileStorageError> {
-        // Server-side internal upload path. Bytes are already in
-        // memory, so do the full 3-step dance here instead of
-        // forcing the caller to orchestrate it. Used by jobs /
-        // fixtures / codegen — NOT by the HTTP layer, which routes
-        // through init_upload + confirm_upload with the bytes
-        // going direct to S3.
-        let init = self.init_upload(name, content_type, content.len())?;
-        let agent = &self.agent;
-        agent
-            .put(&init.upload_url)
-            .set("Content-Type", content_type)
-            .send_bytes(content)
-            .map_err(|e| stack0_err("STACK0_UPLOAD_PUT_FAILED", e))?;
-        let mut stored = self.confirm_upload(&init.asset_id)?;
-        // confirm response may not echo size; fall back to caller's known size.
-        if stored.size == 0 {
-            stored.size = content.len();
-        }
-        Ok(stored)
+        // Server-side path (jobs, fixtures, ctx.files.store). The HTTP
+        // layer uses init_upload + confirm_upload with the bytes going
+        // straight to S3.
+        let mut reader = content;
+        self.upload(
+            name,
+            &mut reader,
+            content.len() as u64,
+            content_type,
+            visibility,
+        )
+    }
+
+    fn store_reader(
+        &self,
+        name: &str,
+        content: &mut dyn Read,
+        size: u64,
+        content_type: &str,
+        visibility: Visibility,
+    ) -> Result<StoredFile, FileStorageError> {
+        self.upload(name, content, size, content_type, visibility)
     }
 
     fn get(&self, id: &str) -> Result<Vec<u8>, FileStorageError> {
-        // Server-side retrieval path. The HTTP layer prefers
-        // `direct_url()` → 302 redirect so bytes go direct from
-        // the CDN to the client. This method only runs when an
-        // internal caller (e.g. a background job rehashing the
-        // file) needs the actual bytes.
-        let agent = &self.agent;
-        let meta: serde_json::Value = agent
-            .get(&self.asset_url(id)?)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .call()
-            .map_err(|e| match &e {
-                ureq::Error::Status(404, _) => stack0_err("NOT_FOUND", "Asset not found"),
-                _ => stack0_err("STACK0_GET_FAILED", e),
-            })?
-            .into_json()
-            .map_err(|e| stack0_err("STACK0_GET_PARSE", e))?;
-
-        let cdn_url = meta["cdnUrl"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_GET_BAD_RESPONSE", "missing cdnUrl"))?;
-
-        let mut buf = Vec::new();
-        agent
-            .get(cdn_url)
-            .call()
-            .map_err(|e| stack0_err("STACK0_FETCH_FAILED", e))?
-            .into_reader()
-            .read_to_end(&mut buf)
-            .map_err(|e| stack0_err("STACK0_FETCH_READ", e))?;
-        Ok(buf)
+        // Server-side retrieval. The HTTP layer redirects to `direct_url`
+        // instead, so bytes go from the CDN to the client.
+        self.get_limited(id, usize::MAX)
     }
 
     fn get_limited(&self, id: &str, max: usize) -> Result<Vec<u8>, FileStorageError> {
-        let meta: serde_json::Value = self
-            .agent
-            .get(&self.asset_url(id)?)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .call()
-            .map_err(|e| match &e {
-                ureq::Error::Status(404, _) => stack0_err("NOT_FOUND", "Asset not found"),
-                _ => stack0_err("STACK0_GET_FAILED", e),
-            })?
-            .into_json()
-            .map_err(|e| stack0_err("STACK0_GET_PARSE", e))?;
-        let cdn_url = meta["cdnUrl"]
-            .as_str()
-            .ok_or_else(|| stack0_err("STACK0_GET_BAD_RESPONSE", "missing cdnUrl"))?;
+        let file = Self::parse_id(id)?;
+        let url = self
+            .fetch_url(file, STACK0_DOWNLOAD_MIN_SECS)?
+            .ok_or_else(|| stack0_err("NOT_FOUND", "File not found"))?;
         let reader = self
             .agent
-            .get(cdn_url)
+            .get(&url)
             .call()
             .map_err(|e| stack0_err("STACK0_FETCH_FAILED", e))?
             .into_reader();
@@ -1091,36 +1549,144 @@ impl FileStorage for Stack0FileStorage {
     }
 
     fn delete(&self, id: &str) -> Result<bool, FileStorageError> {
-        let agent = &self.agent;
-        match agent
-            .delete(&self.asset_url(id)?)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .call()
-        {
-            Ok(_) => Ok(true),
-            Err(ureq::Error::Status(404, _)) => Ok(false),
-            Err(e) => Err(stack0_err("STACK0_DELETE_FAILED", e)),
-        }
+        let file = Self::parse_id(id)?;
+        self.forget(id);
+        let result = (|| {
+            let resp = match file {
+                Stack0Ref::Asset(_) => self
+                    .agent
+                    .delete(&self.record_url(file))
+                    .set("Authorization", &self.auth())
+                    .call(),
+                Stack0Ref::Private(file_id) => {
+                    // A deleted private file answers 200 to a second delete:
+                    // check first so `false` still means "was not there".
+                    if self.record(file)?.is_none() {
+                        return Ok(false);
+                    }
+                    self.agent
+                        .delete(&self.record_url(file))
+                        .set("Authorization", &self.auth())
+                        .send_json(serde_json::json!({ "fileId": file_id }))
+                }
+            };
+            match resp {
+                Ok(_) => Ok(true),
+                Err(ureq::Error::Status(404, _)) => Ok(false),
+                Err(e) => Err(stack0_err("STACK0_DELETE_FAILED", e)),
+            }
+        })();
+        // A read during the request may have cached the old owner and URL.
+        self.forget(id);
+        result
     }
 
     fn direct_url(&self, id: &str) -> Result<Option<String>, FileStorageError> {
-        // Look up the asset's cdnUrl so the HTTP layer can 302 to
-        // it. One round-trip to Stack0 — apps that store the cdnUrl
-        // in their DB at confirm time should reference that URL
-        // directly and skip pylon's `GET /api/files/<id>` entirely.
-        let agent = &self.agent;
-        let meta: serde_json::Value = match agent
-            .get(&self.asset_url(id)?)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .call()
-        {
-            Ok(r) => r
-                .into_json()
-                .map_err(|e| stack0_err("STACK0_GET_PARSE", e))?,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(e) => return Err(stack0_err("STACK0_GET_FAILED", e)),
+        // The HTTP layer 302s here after its owner check: the CDN URL of a
+        // public asset, a presigned URL for a private file. Apps that store
+        // a public asset's cdnUrl can link it directly and skip pylon.
+        let file = Self::parse_id(id)?;
+        if let Some(url) = cached(&self.cache().urls, id, STACK0_URL_CACHE) {
+            return Ok(Some(url));
+        }
+        let url = self.fetch_url(file, STACK0_DOWNLOAD_MIN_SECS)?;
+        if let Some(url) = &url {
+            keep(&mut self.cache().urls, id, url.clone(), STACK0_URL_CACHE);
+        }
+        Ok(url)
+    }
+
+    fn external_url(&self, id: &str, ttl_secs: u64) -> Result<Option<String>, FileStorageError> {
+        self.fetch_url(Self::parse_id(id)?, ttl_secs)
+    }
+
+    fn record_owner(&self, id: &str, owner: &FileOwner) -> Result<(), FileStorageError> {
+        // Kept in the file's Stack0 metadata. Pylon creates every file it
+        // records, so the metadata is Pylon's alone; PATCH replaces it.
+        let file = Self::parse_id(id)?;
+        self.forget(id);
+        let owner =
+            serde_json::to_value(owner).map_err(|e| stack0_err("OWNERSHIP_ENCODE_FAILED", e))?;
+        let written = self
+            .agent
+            .request("PATCH", &self.record_url(file))
+            .set("Authorization", &self.auth())
+            .send_json(serde_json::json!({ "metadata": { STACK0_OWNER_KEY: owner } }));
+        // A read during the request may have cached the old owner.
+        self.forget(id);
+        written.map_err(|e| stack0_err("STACK0_OWNER_WRITE_FAILED", e))?;
+        Ok(())
+    }
+
+    /// The type declared at upload, from the Stack0 record. One API call:
+    /// `GET /api/files/<id>` redirects to Stack0 first and never asks.
+    fn content_type(&self, id: &str) -> Option<String> {
+        let record = self.record(Self::parse_id(id).ok()?).ok()??;
+        record["mimeType"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    }
+
+    fn owner_of(&self, id: &str) -> Result<Option<FileOwner>, FileStorageError> {
+        let file = Self::parse_id(id)?;
+        if let Some(owner) = cached(&self.cache().owners, id, STACK0_OWNER_CACHE) {
+            return Ok(Some(owner));
+        }
+        let owner = self.read_owner(file)?;
+        if let Some(owner) = &owner {
+            keep(
+                &mut self.cache().owners,
+                id,
+                owner.clone(),
+                STACK0_OWNER_CACHE,
+            );
+        }
+        Ok(owner)
+    }
+
+    fn requires_owner_check(&self) -> bool {
+        true
+    }
+}
+
+impl Stack0FileStorage {
+    /// The file's owner, read from its Stack0 record.
+    fn read_owner(&self, file: Stack0Ref<'_>) -> Result<Option<FileOwner>, FileStorageError> {
+        let Some(record) = self.record(file)? else {
+            return Ok(None);
         };
-        Ok(meta["cdnUrl"].as_str().map(|s| s.to_string()))
+        let recorded = &record["metadata"][STACK0_OWNER_KEY];
+        let owner = if recorded.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<FileOwner>(recorded.clone())
+                    .map_err(|e| stack0_err("OWNERSHIP_DECODE_FAILED", e))?,
+            )
+        };
+        Ok(match file {
+            // A public asset is on the public CDN whatever its record says.
+            // One stored before Pylon recorded owners has no owner: anyone
+            // reads it, and only an unscoped admin or server code deletes it.
+            Stack0Ref::Asset(_) => Some(match owner {
+                Some(owner) => FileOwner {
+                    public: true,
+                    ..owner
+                },
+                None => FileOwner {
+                    user_id: String::new(),
+                    tenant_id: None,
+                    public: true,
+                },
+            }),
+            // A private file is served only through presigned URLs. One
+            // without a recorded owner was not stored by Pylon: fail closed.
+            Stack0Ref::Private(_) => owner.map(|owner| FileOwner {
+                public: false,
+                ..owner
+            }),
+        })
     }
 }
 
@@ -1193,8 +1759,8 @@ mod tests {
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
             let mut reader = BufReader::new(socket);
+            // The second `direct_url` comes from the cache.
             for path in [
-                "/cdn/assets/asset",
                 "/cdn/assets/asset",
                 "/cdn/assets/asset",
                 "/content",
@@ -1243,6 +1809,197 @@ mod tests {
     }
 
     #[test]
+    fn stack0_owner_lookup_tells_busy_storage_from_a_missing_file() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            for status in [
+                "429 Too Many Requests",
+                "500 Internal Server Error",
+                "404 Not Found",
+            ] {
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                reader.get_mut().flush().unwrap();
+            }
+        });
+        let storage = Stack0FileStorage::new("k", "p").with_base_url(base);
+        for _ in 0..2 {
+            let busy = storage.owner_of("asset").unwrap_err();
+            assert!(busy.is_unavailable(), "{busy}");
+        }
+        assert!(storage.owner_of("asset").unwrap().is_none());
+        server.join().unwrap();
+        // No connection at all: unavailable too.
+        let closed = Stack0FileStorage::new("k", "p").with_base_url("http://127.0.0.1:9");
+        assert!(closed.owner_of("asset").unwrap_err().is_unavailable());
+    }
+
+    #[test]
+    fn stack0_forgets_what_a_read_cached_while_a_delete_or_owner_write_ran() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let storage = Arc::new(Stack0FileStorage::new("k", "p").with_base_url(base));
+        let during = Arc::clone(&storage);
+        let server = std::thread::spawn(move || {
+            // The asset DELETE, then the owner PATCH. Before answering
+            // each, a read on this instance refills the cache.
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut length = 0;
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                {
+                    let mut cache = during.cache();
+                    let owner = FileOwner {
+                        user_id: "old".into(),
+                        tenant_id: None,
+                        public: false,
+                    };
+                    keep(&mut cache.owners, "asset", owner, STACK0_OWNER_CACHE);
+                    keep(
+                        &mut cache.urls,
+                        "asset",
+                        "https://cdn.test/old".into(),
+                        STACK0_URL_CACHE,
+                    );
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let empty = |s: &Stack0FileStorage| {
+            let cache = s.cache();
+            !cache.owners.contains_key("asset") && !cache.urls.contains_key("asset")
+        };
+        assert!(storage.delete("asset").unwrap());
+        assert!(empty(&storage), "delete left the refilled entry");
+        let owner = FileOwner {
+            user_id: "new".into(),
+            tenant_id: None,
+            public: false,
+        };
+        storage.record_owner("asset", &owner).unwrap();
+        assert!(empty(&storage), "record_owner left the refilled entry");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stack0_asks_once_for_an_owner_and_a_url_until_the_file_is_deleted() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            // Owner, URL, then after the delete: the delete's check, the
+            // delete, and the owner again. Each answer closes its connection,
+            // so the count does not depend on the client reusing connections.
+            for _ in 0..5 {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut request = String::new();
+                assert!(reader.read_line(&mut request).unwrap() > 0);
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                let line = request.trim().to_string();
+                let body = if line.starts_with("POST") {
+                    serde_json::json!({ "downloadUrl": "https://cdn.test/f" }).to_string()
+                } else if line.starts_with("DELETE") {
+                    "{}".to_string()
+                } else {
+                    serde_json::json!({
+                        "status": "ready",
+                        "metadata": { "pylonOwner": { "user_id": "u1" } }
+                    })
+                    .to_string()
+                };
+                seen.push(line);
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                reader.get_mut().flush().unwrap();
+            }
+            seen
+        });
+        let storage = Stack0FileStorage::new("k", "p").with_base_url(base);
+        for _ in 0..3 {
+            assert_eq!(
+                storage.owner_of("private_f").unwrap().unwrap().user_id,
+                "u1"
+            );
+            assert_eq!(
+                storage.direct_url("private_f").unwrap().as_deref(),
+                Some("https://cdn.test/f")
+            );
+        }
+        assert!(storage.delete("private_f").unwrap());
+        assert_eq!(
+            storage.owner_of("private_f").unwrap().unwrap().user_id,
+            "u1"
+        );
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            [
+                "GET /cdn/private/f HTTP/1.1",
+                "POST /cdn/private/f/download HTTP/1.1",
+                "GET /cdn/private/f HTTP/1.1",
+                "DELETE /cdn/private/f HTTP/1.1",
+                "GET /cdn/private/f HTTP/1.1",
+            ]
+        );
+    }
+
+    #[test]
     fn stack0_refuses_ids_that_would_change_the_request_url() {
         // Base URL on a closed port: a refused id never reaches it.
         let storage = Stack0FileStorage::new("k", "p").with_base_url("http://127.0.0.1:9");
@@ -1260,9 +2017,17 @@ mod tests {
                 "{id:?}"
             );
         }
-        assert!(storage
-            .asset_url("0b8e5f2a-1c3d-4e5f-9a8b-7c6d5e4f3a2b")
-            .is_ok());
+        assert!(Stack0FileStorage::parse_id("0b8e5f2a-1c3d-4e5f-9a8b-7c6d5e4f3a2b").is_ok());
+        assert!(
+            Stack0FileStorage::parse_id("private_0b8e5f2a-1c3d-4e5f-9a8b-7c6d5e4f3a2b").is_ok()
+        );
+        for id in ["private_", "private_a/b", "private_.."] {
+            assert_eq!(
+                Stack0FileStorage::parse_id(id).unwrap_err().code,
+                "INVALID_ID",
+                "{id:?}"
+            );
+        }
     }
 
     #[test]
@@ -1270,7 +2035,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pylon_get_limited_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
-        let stored = storage.store("a.txt", b"0123456789", "text/plain").unwrap();
+        let stored = storage
+            .store("a.txt", b"0123456789", "text/plain", Visibility::Private)
+            .unwrap();
         assert_eq!(storage.get_limited(&stored.id, 10).unwrap(), b"0123456789");
         assert_eq!(
             storage.get_limited(&stored.id, 9).unwrap_err().code,
@@ -1289,7 +2056,12 @@ mod tests {
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
 
         let stored = storage
-            .store("test.txt", b"hello world", "text/plain")
+            .store(
+                "test.txt",
+                b"hello world",
+                "text/plain",
+                Visibility::Private,
+            )
             .unwrap();
         assert_eq!(stored.size, 11);
         assert!(stored.url.starts_with("/api/files/"));
@@ -1314,7 +2086,12 @@ mod tests {
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
 
         let stored = storage
-            .store("episode.mp3", b"\xff\xfbaudio", "audio/mpeg")
+            .store(
+                "episode.mp3",
+                b"\xff\xfbaudio",
+                "audio/mpeg",
+                Visibility::Private,
+            )
             .unwrap();
         assert_eq!(
             storage.content_type(&stored.id).as_deref(),
@@ -1331,7 +2108,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pylon_files_ct2_{}", std::process::id()));
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
 
-        let init = storage.init_upload("scene.webp", "image/webp", 9).unwrap();
+        let init = storage
+            .init_upload("scene.webp", "image/webp", 9, Visibility::Private)
+            .unwrap();
         assert_eq!(
             storage.content_type(&init.asset_id).as_deref(),
             Some("image/webp")
@@ -1347,7 +2126,9 @@ mod tests {
 
         assert_eq!(storage.content_type("file_never_uploaded"), None);
         // An empty declaration is not a content type.
-        let stored = storage.store("blob.bin", b"x", "").unwrap();
+        let stored = storage
+            .store("blob.bin", b"x", "", Visibility::Private)
+            .unwrap();
         assert_eq!(storage.content_type(&stored.id), None);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1358,7 +2139,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pylon_files_ct4_{}", std::process::id()));
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
 
-        let stored = storage.store("gone.mp3", b"bytes", "audio/mpeg").unwrap();
+        let stored = storage
+            .store("gone.mp3", b"bytes", "audio/mpeg", Visibility::Private)
+            .unwrap();
         assert!(storage.delete(&stored.id).unwrap());
         assert_eq!(storage.content_type(&stored.id), None);
 
@@ -1369,7 +2152,9 @@ mod tests {
     fn local_entity_tag_changes_with_the_bytes_and_ends_with_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let storage = LocalFileStorage::new(dir.path().to_str().unwrap(), "/api/files");
-        let stored = storage.store("a.webp", b"first", "image/webp").unwrap();
+        let stored = storage
+            .store("a.webp", b"first", "image/webp", Visibility::Private)
+            .unwrap();
         let first = storage.entity_tag(&stored.id).unwrap();
         assert!(first.starts_with('"') && first.ends_with('"'), "{first}");
         assert_eq!(storage.entity_tag(&stored.id).unwrap(), first);
@@ -1388,7 +2173,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = LocalFileStorage::new(dir.path().to_str().unwrap(), "/api/files");
         let stored = storage
-            .store("a.bin", b"twelve bytes", "application/octet-stream")
+            .store(
+                "a.bin",
+                b"twelve bytes",
+                "application/octet-stream",
+                Visibility::Private,
+            )
             .unwrap();
         let (mut file, length) = storage.open(&stored.id).unwrap().unwrap();
         assert_eq!(length, 12);
@@ -1502,7 +2292,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pylon_files_owner_{}", std::process::id()));
         let storage = LocalFileStorage::new(dir.to_str().unwrap(), "/api/files");
 
-        let stored = storage.store("a.txt", b"hi", "text/plain").unwrap();
+        let stored = storage
+            .store("a.txt", b"hi", "text/plain", Visibility::Private)
+            .unwrap();
         assert!(storage.requires_owner_check());
         assert!(storage.owner_of(&stored.id).unwrap().is_none());
 
@@ -1674,7 +2466,9 @@ mod tests {
         // Local backend persists a real file when called. Stack0 would
         // hit the network and fail. A round-trip through store→get
         // confirms the local backend got picked.
-        let stored = storage.store("a.txt", b"hello", "text/plain").unwrap();
+        let stored = storage
+            .store("a.txt", b"hello", "text/plain", Visibility::Private)
+            .unwrap();
         let bytes = storage.get(&stored.id).unwrap();
         assert_eq!(bytes, b"hello");
     }
@@ -1700,25 +2494,45 @@ mod tests {
         let storage = select_from_env();
         // If this had picked Stack0 the store call would attempt a
         // network request and fail. Local store always succeeds.
-        let stored = storage.store("a.txt", b"hello", "text/plain").unwrap();
+        let stored = storage
+            .store("a.txt", b"hello", "text/plain", Visibility::Private)
+            .unwrap();
         assert!(storage.get(&stored.id).is_ok());
     }
 
     #[test]
     fn select_from_env_unknown_provider_defaults_to_local() {
-        // Anything that isn't `stack0` falls into the local arm.
-        // Defensive: typos like `PYLON_FILES_PROVIDER=Stack0` (capital S)
-        // shouldn't silently degrade to local; document the contract.
+        // At run time anything unknown falls into the local arm. Boot
+        // refuses it first (validate_provider_env_refuses_unknown_providers),
+        // so a server never runs this way.
         let tmp = tempfile::tempdir().unwrap();
         let g = EnvGuard::new(&["PYLON_FILES_PROVIDER", "PYLON_FILES_DIR"]);
         g.set("PYLON_FILES_PROVIDER", "Stack0"); // mis-cased
         g.set("PYLON_FILES_DIR", tmp.path().to_str().unwrap());
         let storage = select_from_env();
-        let stored = storage.store("a.txt", b"hi", "text/plain").unwrap();
+        let stored = storage
+            .store("a.txt", b"hi", "text/plain", Visibility::Private)
+            .unwrap();
         assert!(storage.get(&stored.id).is_ok());
     }
 
     // ---- validate_provider_env: boot-time validation (v0.3.89) ----
+
+    #[test]
+    fn validate_provider_env_refuses_unknown_providers() {
+        let g = EnvGuard::new(&["PYLON_FILES_PROVIDER"]);
+        // Mis-cased, and a provider glued to the next line of a .env file.
+        for value in ["Stack0", "stack0PYLON_STACK0_PROJECT_SLUG=films", "gcs"] {
+            g.set("PYLON_FILES_PROVIDER", value);
+            let err = validate_provider_env().unwrap_err();
+            assert!(
+                err.contains("not a file storage provider"),
+                "{value}: {err}"
+            );
+        }
+        g.set("PYLON_FILES_PROVIDER", "local");
+        assert!(validate_provider_env().is_ok());
+    }
 
     #[test]
     fn validate_provider_env_local_default_ok() {

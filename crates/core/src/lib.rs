@@ -1244,12 +1244,39 @@ pub struct ManifestLlmConfig {
     /// the manifest list is merged with whatever env carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_models: Vec<String>,
+    /// Named providers declared with `llm({ providers })`. A request
+    /// whose model one of them lists goes to that provider; any other
+    /// model goes to the provider configured from env.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ManifestLlmProvider>,
 }
 
 impl ManifestLlmConfig {
     pub fn is_default(&self) -> bool {
-        self.provider.is_none() && self.default_model.is_none() && self.allowed_models.is_empty()
+        self.provider.is_none()
+            && self.default_model.is_none()
+            && self.allowed_models.is_empty()
+            && self.providers.is_empty()
     }
+}
+
+/// One named LLM provider. The manifest holds where requests go and
+/// which env var holds the key; the key itself stays in env.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestLlmProvider {
+    /// Name used in logs and errors, e.g. `gemini`.
+    pub name: String,
+    /// Wire protocol the endpoint speaks.
+    pub protocol: LlmProviderName,
+    /// URL prefix including the API version, e.g.
+    /// `https://generativelanguage.googleapis.com/v1beta/openai`. The
+    /// runtime appends `/chat/completions` (openai) or `/messages`
+    /// (anthropic).
+    pub base_url: String,
+    /// Name of the env var that holds the API key.
+    pub api_key_env: String,
+    /// Models this provider serves. Exact names.
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1803,6 +1830,11 @@ pub struct EmailMessage {
     pub html: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<EmailAttachment>,
+    /// A display name for the sender, in place of the one in the
+    /// configured `From`. The address stays the configured one. Auth mail
+    /// sets it for an email brand (`pylon_auth::email_templates::brand`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
 }
 
 impl EmailMessage {
@@ -1814,7 +1846,15 @@ impl EmailMessage {
             text: text.to_string(),
             html: None,
             attachments: Vec::new(),
+            from_name: None,
         }
+    }
+
+    /// The same message with another sender display name. `None` keeps the
+    /// configured one.
+    pub fn with_from_name(mut self, name: Option<String>) -> Self {
+        self.from_name = name;
+        self
     }
 }
 

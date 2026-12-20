@@ -285,10 +285,9 @@ const flags = {
 	// The email that may sign up to an invite-only template (teamOnly).
 	ownerEmail: takeValue(args, "--owner-email"),
 	skipInstall: args.includes("--skip-install"),
-	// --skill: install the Pylon skill and the design skills into the new
-	// project. Off by default.
-	// --no-skill is still accepted and changes nothing.
-	skill: args.includes("--skill"),
+	// Install the Pylon skill and the design skills into the new project by
+	// default. --no-skill skips them; --skill is still accepted as a no-op.
+	skill: !args.includes("--no-skill"),
 	help: args.includes("--help") || args.includes("-h"),
 };
 
@@ -388,6 +387,7 @@ function recoverNpmSwallowedFlags(flags, positionals, env) {
 		);
 	}
 	if (env.npm_config_skip_install === "true") flags.skipInstall = true;
+	if (env.npm_config_skill === "" || env.npm_config_skill === "false") flags.skill = false;
 	if (env.npm_config_skill === "true") flags.skill = true;
 	if (env.npm_config_help === "true") flags.help = true;
 }
@@ -413,9 +413,9 @@ ${tmplLines.join("\n")}
                          suggesting \`git config user.email\`
   --bun|--pnpm|--yarn|--npm
   --skip-install         scaffold only, don't run install
-  --skill                add the Pylon skill and the design skills (break-ui, fix-layout-shift,
-                         mobile-native, review-animations, emil-design-eng, ...) for
-                         Claude Code, Codex and Cursor
+  --no-skill             skip adding the Pylon skill and the design skills (break-ui,
+                         fix-layout-shift, mobile-native, review-animations, emil-design-eng,
+                         ...) that are installed by default for Claude Code, Codex and Cursor
 
 Examples:
   npm create @pylonsync/pylon@latest my-app                 # default — the smallest SSR app that runs

@@ -262,6 +262,11 @@ fn try_bind_block(base: u16) -> Option<u16> {
 ///
 /// Blocks until the server is accepting connections (up to 2.5 s).
 fn start_test_server() -> String {
+    start_server_with(Arc::new(Runtime::in_memory(test_manifest()).unwrap()))
+}
+
+/// Start a test server on `runtime` and return its base URL.
+fn start_server_with(runtime: Arc<Runtime>) -> String {
     // All tests share the same admin token so they can exercise admin-only
     // endpoints (batch, transact, import). Setting this once is safe across
     // threads — same value, never mutated — but we funnel through `Once` so
@@ -276,8 +281,6 @@ fn start_test_server() -> String {
     });
 
     let port = available_port();
-    let manifest = test_manifest();
-    let runtime = Arc::new(Runtime::in_memory(manifest).unwrap());
 
     // Once per BINARY, not once per server. `cargo test` runs a binary's tests
     // on several threads by default, so a per-call `set_var` here is a data
@@ -688,6 +691,31 @@ fn health_and_metrics() {
         resp["requests"]["total"].as_u64().unwrap_or(0) > 0,
         "expected non-zero total requests"
     );
+}
+
+/// `?q=` on an entity with no searchable text field returns the rows
+/// unfiltered by search, the same as an entity without a search index.
+#[test]
+fn search_on_an_entity_without_an_index_falls_back() {
+    let mut manifest = test_manifest();
+    let todo = manifest
+        .entities
+        .iter_mut()
+        .find(|e| e.name == "Todo")
+        .unwrap();
+    for field in todo.fields.iter_mut() {
+        field.unsearchable = true;
+    }
+    let base = start_server_with(Arc::new(Runtime::in_memory(manifest).unwrap()));
+    let (status, body) = http_request(
+        "POST",
+        &format!("{base}/api/entities/Todo"),
+        Some(r#"{"title": "Buy milk", "done": false}"#),
+    );
+    assert_eq!(status, 201, "insert: {body}");
+    let (status, body) = http_request("GET", &format!("{base}/api/entities/Todo?q=milk"), None);
+    assert_eq!(status, 200, "search: {body}");
+    assert!(body.contains("Buy milk"), "search: {body}");
 }
 
 #[test]

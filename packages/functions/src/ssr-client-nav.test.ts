@@ -3,7 +3,12 @@
 
 import { describe, expect, test } from "bun:test";
 import { exportsStaticMetadata } from "./ssr-client-bundler";
-import { clientRouteFor, declaresClientNavigation, isOfflinePath } from "./ssr-client-nav";
+import {
+  carriedPageProps,
+  clientRouteFor,
+  declaresClientNavigation,
+  isOfflinePath,
+} from "./ssr-client-nav";
 import { matchRoute } from "./ssr-route-match";
 
 const MANIFEST = {
@@ -81,5 +86,34 @@ describe("exportsStaticMetadata", () => {
     expect(exportsStaticMetadata(`export async function generateMetadata() {}`)).toBe(false);
     expect(exportsStaticMetadata(`const metadata = {};`)).toBe(false);
     expect(exportsStaticMetadata(`// export const metadata = { title: "x" };`)).toBe(false);
+  });
+});
+
+describe("carriedPageProps", () => {
+  test("keeps the session, auth and host of the page before", () => {
+    const prev = {
+      host: "app.example.com",
+      auth: { user_id: null },
+      session: { exists: true },
+      serverData: {},
+    };
+    const props = carriedPageProps(prev, new URL("https://x.dev/leads/7?tab=notes"), { id: "7" });
+    expect(props).toEqual({
+      pathname: "/leads/7",
+      url: "/leads/7",
+      host: "app.example.com",
+      params: { id: "7" },
+      searchParams: { tab: "notes" },
+      auth: { user_id: null },
+      session: { exists: true },
+      headers: {},
+      cookies: {},
+    });
+  });
+
+  test("works with no page before", () => {
+    const props = carriedPageProps(null, new URL("https://x.dev/"), {});
+    expect(props.host).toBe("");
+    expect(props.session).toBeUndefined();
   });
 });

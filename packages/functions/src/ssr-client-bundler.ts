@@ -318,7 +318,7 @@ import { createPylonBoundary, nearestBoundaryComponent } from "./client-boundary
 import { LOADING_MODULES } from "./loading-registry";
 import { createNavPayloadCache } from "./nav-cache";
 import { matchRoute, prefetchTargets } from "./route-match";
-import { clientRouteFor, isOfflinePath } from "./client-nav";
+import { carriedPageProps, clientRouteFor, isOfflinePath } from "./client-nav";
 import { withMetaSlot, withServerSession } from "./page-tree";
 
 const routeCache = Object.create(null);
@@ -1199,8 +1199,10 @@ async function navigateNow(href, opts) {
         const route = await loadRouteEntry(matched.component);
         if (myEpoch !== navEpoch) return;
         setNavParamsRaw(matched.params);
+        // The page before's session and auth, so a page that reads
+        // session.exists renders before the fetch lands.
         currentPageProps = {
-          params: matched.params,
+          ...carriedPageProps(currentPageProps, url, matched.params),
           serverData: makePendingServerData(),
           response: makeNoopResponse(),
         };
@@ -1443,24 +1445,9 @@ async function renderOffline(url, myEpoch, opts, push) {
 // offline route with no network). History, the navigation event and the
 // scroll reset are the same as a fetched navigation's.
 function renderFromClient(url, matched, route, myEpoch, opts, push) {
-  const prev = currentPageProps || {};
-  const searchParams = {};
-  url.searchParams.forEach((v, k) => {
-    searchParams[k] = v;
-  });
   const data = {
     component: matched.component,
-    props: {
-      pathname: url.pathname,
-      url: url.pathname,
-      host: prev.host || "",
-      params: matched.params,
-      searchParams,
-      auth: prev.auth,
-      session: prev.session,
-      headers: {},
-      cookies: {},
-    },
+    props: carriedPageProps(currentPageProps, url, matched.params),
     ssrData: {},
   };
   setNavParams(data);

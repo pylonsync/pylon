@@ -8,6 +8,13 @@
 //! use `{{app_name}}`, from `PYLON_EMAIL_APP_NAME`; the defaults do not
 //! name the framework.
 //!
+//! One Pylon app can be the account service of several products. An
+//! email brand gives such a product its own name in the sign-up mail:
+//! `PYLON_EMAIL_BRAND_<KEY>_APP_NAME=Acme` defines the brand `<key>`, and
+//! a request that names it (`emailBrand` in the body) gets `Acme` as
+//! `{{app_name}}` and as the sender's display name. The request picks
+//! among the brands the operator defined; it never supplies a name.
+//!
 //! **Security posture:**
 //! - `{{var}}` substitution ONLY for the per-template allowlisted
 //!   variable names. Anything else in the template is literal —
@@ -116,10 +123,50 @@ impl EmailTemplate {
     }
 }
 
+/// The longest brand key a request may name.
+const MAX_BRAND_KEY_LEN: usize = 32;
+
+/// The app name of the email brand `key`, from
+/// `PYLON_EMAIL_BRAND_<KEY>_APP_NAME`. `None` when the key is not a short
+/// run of ASCII letters, digits, `-` and `_`, or the operator defined no
+/// such brand. The name is trimmed, cut to 60 characters, and loses the
+/// characters that would break a `From` header.
+pub fn brand(key: &str) -> Option<String> {
+    let valid = !key.is_empty()
+        && key.len() <= MAX_BRAND_KEY_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        return None;
+    }
+    let env_key = format!(
+        "PYLON_EMAIL_BRAND_{}_APP_NAME",
+        key.to_ascii_uppercase().replace('-', "_")
+    );
+    let name: String = std::env::var(env_key)
+        .ok()?
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | ',' | ';' | '@' | '\\'))
+        .take(60)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The email brand a request body names in `emailBrand`, if the operator
+/// defined it.
+pub fn brand_from_body(body: &serde_json::Value) -> Option<String> {
+    body.get("emailBrand")
+        .and_then(|v| v.as_str())
+        .and_then(brand)
+}
+
 /// Render a template into `(subject, body)`. Pulls env overrides
 /// when `PYLON_EMAIL_TEMPLATE_<KIND>_{SUBJECT,BODY}` are set;
 /// falls back to the bundled defaults otherwise.
 pub fn render(template: EmailTemplate, vars: &HashMap<&str, &str>) -> (String, String) {
+    // A caller that resolved an email brand passes its name as `app_name`.
     let app_name = std::env::var("PYLON_EMAIL_APP_NAME").unwrap_or_default();
     let mut vars = vars.clone();
     vars.entry("app_name").or_insert(app_name.as_str());
@@ -380,5 +427,58 @@ mod tests {
         // Empty env value treated as unset.
         assert_eq!(subject, "Sign in to your account");
         std::env::remove_var("PYLON_EMAIL_TEMPLATE_MAGIC_LINK_SUBJECT");
+    }
+
+    #[test]
+    fn brand_is_one_the_operator_defined() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("PYLON_EMAIL_BRAND_REELBEAR_APP_NAME", "ReelBear");
+        std::env::set_var(
+            "PYLON_EMAIL_BRAND_TWO_WORDS_APP_NAME",
+            "  Two \"Words\" <x@evil.test>\r\n ",
+        );
+        assert_eq!(brand("reelbear").as_deref(), Some("ReelBear"));
+        assert_eq!(brand("ReelBear").as_deref(), Some("ReelBear"));
+        // `-` in a key reads the variable with `_`; header characters are dropped.
+        assert_eq!(brand("two-words").as_deref(), Some("Two Words xevil.test"));
+        // Not defined, or not a key: no brand. A request cannot supply a name.
+        assert_eq!(brand("acme"), None);
+        assert_eq!(brand(""), None);
+        assert_eq!(brand("reel bear"), None);
+        assert_eq!(brand("REELBEAR_APP_NAME=x"), None);
+        assert_eq!(brand(&"a".repeat(33)), None);
+        assert_eq!(
+            brand_from_body(&serde_json::json!({ "emailBrand": "reelbear" })).as_deref(),
+            Some("ReelBear")
+        );
+        assert_eq!(
+            brand_from_body(&serde_json::json!({ "emailBrand": 7 })),
+            None
+        );
+        assert_eq!(brand_from_body(&serde_json::json!({})), None);
+        std::env::remove_var("PYLON_EMAIL_BRAND_REELBEAR_APP_NAME");
+        std::env::remove_var("PYLON_EMAIL_BRAND_TWO_WORDS_APP_NAME");
+    }
+
+    #[test]
+    fn a_brand_name_replaces_the_app_name_in_a_template() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("PYLON_EMAIL_APP_NAME", "Stack0");
+        std::env::set_var(
+            "PYLON_EMAIL_TEMPLATE_EMAIL_VERIFY_SUBJECT",
+            "Your {{app_name}} verification code",
+        );
+        let plain = HashMap::from([("code", "123456")]);
+        assert_eq!(
+            render(EmailTemplate::EmailVerify, &plain).0,
+            "Your Stack0 verification code"
+        );
+        let branded = HashMap::from([("code", "123456"), ("app_name", "ReelBear")]);
+        assert_eq!(
+            render(EmailTemplate::EmailVerify, &branded).0,
+            "Your ReelBear verification code"
+        );
+        std::env::remove_var("PYLON_EMAIL_APP_NAME");
+        std::env::remove_var("PYLON_EMAIL_TEMPLATE_EMAIL_VERIFY_SUBJECT");
     }
 }

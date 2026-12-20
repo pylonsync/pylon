@@ -402,8 +402,8 @@ fn an_action_uses_one_instance_per_row() {
     assert_eq!(probe["processEnv"], serde_json::Value::Null, "{probe}");
     assert_eq!(
         probe["handleKeys"],
-        serde_json::json!(["fetch", "key", "name"]),
-        "no URL or token on the handle"
+        serde_json::json!(["fetch", "key", "name", "store"]),
+        "no URL or token on the handle: two methods and two names"
     );
     assert_eq!(probe["badKey"], "INVALID_KEY", "{probe}");
     assert_eq!(probe["unknown"], "SERVICE_NOT_FOUND", "{probe}");
