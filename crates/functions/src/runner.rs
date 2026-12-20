@@ -417,6 +417,9 @@ pub type NestedCallHookFn = dyn Fn(
     + Sync;
 pub type NestedCallHook = Box<NestedCallHookFn>;
 
+/// See [`FnRunner::set_render_retry_hook`].
+pub type RenderRetryHookFn = dyn Fn() + Send + Sync;
+
 /// Callback for `ctx.files.signedUrl(fileId, {ttlSecs})`. Takes the file id
 /// and an optional TTL, returns the signed download path (or an error pair).
 /// Installed by the runtime, which owns the signing secret; without it,
@@ -774,6 +777,9 @@ pub struct FnRunner {
     /// call can nest again (an agent started by `ctx.agents.run` calls
     /// `ctx.runMutation`), and concurrent calls must not serialize here.
     nested_call_hook: Mutex<Option<Arc<NestedCallHookFn>>>,
+    /// Runs before a render that a planned replace cut off runs again (see
+    /// [`FnRunner::set_render_retry_hook`]).
+    render_retry_hook: Mutex<Option<Arc<RenderRetryHookFn>>>,
     file_url_signer: Mutex<Option<FileUrlSigner>>,
     files_op_hook: Mutex<Option<Arc<FilesOpHookFn>>>,
     crdt_op_hook: Mutex<Option<Arc<CrdtOpHookFn>>>,
@@ -860,6 +866,7 @@ impl FnRunner {
             schedule_hook: Mutex::new(None),
             cancel_schedule_hook: Mutex::new(None),
             nested_call_hook: Mutex::new(None),
+            render_retry_hook: Mutex::new(None),
             file_url_signer: Mutex::new(None),
             files_op_hook: Mutex::new(None),
             crdt_op_hook: Mutex::new(None),
@@ -1020,6 +1027,14 @@ impl FnRunner {
     /// the outer action's non-transactional store and writes aren't atomic.
     pub fn set_nested_call_hook(&self, hook: NestedCallHook) {
         *self.nested_call_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
+    /// Install the hook that runs before a render that a planned replace
+    /// cut off runs again on the new child. It runs on the render's thread
+    /// and may block: the runtime waits there for a client bundle rebuild
+    /// that goes with the replace, so the render reads the new manifest.
+    pub fn set_render_retry_hook(&self, hook: Box<RenderRetryHookFn>) {
+        *self.render_retry_hook.lock().unwrap() = Some(Arc::from(hook));
     }
 
     /// Install the signed-file-URL minter backing `ctx.files.signedUrl`.
@@ -1557,6 +1572,10 @@ impl FnRunner {
                 tracing::info!(
                     "[functions] SSR render of {route_path} was cut off by a runner reload; rendering again"
                 );
+                let hook = self.render_retry_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 let (start, chunk) = callbacks();
                 self.render_route_inner(
                     component,

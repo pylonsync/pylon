@@ -5,8 +5,8 @@
 //! - A reload that swaps the runtime and rebuilds the client holds new
 //!   renders from before the swap, so no render runs the new server code
 //!   against the old client manifest.
-//! - A render that the swap cut off runs again on the new child, and the
-//!   rebuild waits for it again after the swap.
+//! - A render that the swap cut off runs again on the new child after the
+//!   rebuild, with the new manifest.
 //!
 //! The runtime is a scripted Bun child (`fake-runtime.js` below). Needs
 //! `bun` on PATH (skipped with a message otherwise).
@@ -274,6 +274,9 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
             rebuild_client: true,
         })
     });
+    wait_for("the rebuild holds new renders", || {
+        pylon_runtime::frontend::bundle_rebuild_in_progress()
+    });
     let arriving = std::thread::spawn(move || get(port, "/?probe=1"));
     wait_for("the arriving render waits for the rebuild", || {
         pylon_runtime::frontend::renders_waiting_for_bundle_rebuild() == 1
@@ -302,8 +305,8 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
     );
 
     // 3. A render that sends nothing until both drains end. The swap stops
-    // its child and the render runs again on the new child, where it is
-    // still held. The rebuild waits for it again.
+    // its child. The render runs again on the new child after the rebuild,
+    // and reads the manifest the new child built.
     let old_child = child;
     let held = std::thread::spawn(move || get(port, "/?hold=late"));
     wait_for("the late render starts", || renders_in_flight(&dir) == 1);
@@ -323,13 +326,16 @@ fn dev_rebuilds_of_the_client_bundle_wait_for_renders_and_hold_new_ones() {
         retried_on().is_some()
     });
     let new_child = retried_on().unwrap();
-    // Without the drain after the swap, the rebuild runs in this window.
-    std::thread::sleep(Duration::from_millis(500));
+    // The rebuild did not wait for the retried render, which is still held.
+    reload.join().unwrap().expect("the reload succeeds");
     std::fs::write(dir.join("release-late"), "").unwrap();
     let (status, body) = held.join().unwrap();
     assert_eq!(status, 200, "the retried render failed: {body}");
-    assert_eq!(render_pids(&body).0, new_child);
-    reload.join().unwrap().expect("the reload succeeds");
+    assert_eq!(
+        render_pids(&body),
+        (new_child, new_child),
+        "the retried render did not read the new client manifest: {body}"
+    );
     assert!(
         !dir.join("violations.log").exists(),
         "the client bundle was built during a retried render: {}",

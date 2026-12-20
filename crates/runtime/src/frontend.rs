@@ -3179,7 +3179,7 @@ fn serve_via_ssr_rpc(
         .stack_size(512 * 1024)
         .spawn(move || {
             let _render_in_flight = render_in_flight;
-            let _bundle_read = bundle_read;
+            let _bundle_read = bundle_read.on_this_thread();
             let on_response_start: pylon_functions::runner::ResponseStartCallback = Box::new(
                 move |status: u16, headers: std::collections::HashMap<String, String>| {
                     if headers.keys().any(|k| {
@@ -5492,8 +5492,10 @@ const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs
 /// during a rebuild either fails or starts a second build that deletes the
 /// first build's entries. A rebuild waits for the renders in flight (up to
 /// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
-/// A rebuild that swaps the runtime waits for the renders again after the
-/// swap, because a render the swap cut off runs again on the new child.
+/// A render that the runtime swap cut off runs again on the new child. It
+/// leaves the renders the rebuild waits for and runs again after the
+/// rebuild, so it reads the new manifest (see
+/// [`wait_for_bundle_rebuild_before_retry`]).
 struct BundleUse {
     state: std::sync::Mutex<BundleUseState>,
     changed: std::sync::Condvar,
@@ -5519,6 +5521,46 @@ impl BundleUse {
 fn bundle_use() -> &'static BundleUse {
     static USE: std::sync::OnceLock<BundleUse> = std::sync::OnceLock::new();
     USE.get_or_init(BundleUse::new)
+}
+
+/// True while a dev rebuild of the client bundle holds new renders. For
+/// tests that need a request to arrive during the rebuild.
+#[doc(hidden)]
+pub fn bundle_rebuild_in_progress() -> bool {
+    bundle_use()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rebuilding
+}
+
+thread_local! {
+    /// The bundle gate of the render this thread runs, while it holds a
+    /// read on it (see [`BundleRead::on_this_thread`]).
+    static READ_ON_THREAD: std::cell::Cell<Option<&'static BundleUse>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Called before a render that a runtime swap cut off runs again (the
+/// runner's render retry hook). When this thread's render holds a read and
+/// a rebuild is in progress, the render stops counting as in flight, waits
+/// for the rebuild to end, and counts again. The rebuild does not wait for
+/// it, and it runs with the new manifest.
+pub(crate) fn wait_for_bundle_rebuild_before_retry() {
+    if let Some(gate) = READ_ON_THREAD.with(|r| r.get()) {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.rebuilding {
+            return;
+        }
+        state.renders -= 1;
+        state.waiting += 1;
+        gate.changed.notify_all();
+        while state.rebuilding {
+            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiting -= 1;
+        state.renders += 1;
+    }
 }
 
 /// The number of renders that wait for a dev rebuild of the client bundle
@@ -5552,6 +5594,29 @@ impl BundleRead {
         }
         state.renders += 1;
         BundleRead(gate)
+    }
+
+    /// Mark this read as the one the render on this thread holds, until the
+    /// returned guard drops. A retried render on this thread then waits for
+    /// a rebuild (see [`wait_for_bundle_rebuild_before_retry`]).
+    pub(crate) fn on_this_thread(self) -> BundleReadOnThread {
+        let previous = READ_ON_THREAD.with(|r| r.replace(Some(self.0)));
+        BundleReadOnThread {
+            _read: self,
+            previous,
+        }
+    }
+}
+
+/// A [`BundleRead`] bound to the thread that runs its render.
+pub(crate) struct BundleReadOnThread {
+    _read: BundleRead,
+    previous: Option<&'static BundleUse>,
+}
+
+impl Drop for BundleReadOnThread {
+    fn drop(&mut self) {
+        READ_ON_THREAD.with(|r| r.set(self.previous));
     }
 }
 
@@ -5882,12 +5947,6 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
-        // A render that the swap cut off before it sent anything runs again
-        // on the new child and keeps its `BundleRead`. Wait for it before the
-        // rebuild deletes the bundle it reads.
-        if let Some(rebuild) = &rebuild {
-            rebuild.drain(BUNDLE_REBUILD_DRAIN);
-        }
     }
     let Some(app_dir) = app_dir else {
         ping_dev_reload_clients();

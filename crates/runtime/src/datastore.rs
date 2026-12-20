@@ -6190,7 +6190,8 @@ impl pylon_router::FnOps for FnOpsImpl {
                             // Held like a request's render, so a dev rebuild
                             // of the client bundle does not delete the
                             // manifest this render reads.
-                            let _bundle_read = crate::frontend::BundleRead::enter();
+                            let _bundle_read =
+                                crate::frontend::BundleRead::enter().on_this_thread();
                             last = runner.render_route(
                                 component,
                                 layouts.clone(),
@@ -8403,6 +8404,12 @@ fn run_crdt_op(
 
 fn install_nested_call_hook(ops: &Arc<FnOpsImpl>, runner: &Arc<FnRunner>) {
     use pylon_functions::protocol::{AuthInfo, FnType};
+
+    // A render that a runtime swap cut off runs again after the client
+    // bundle rebuild that goes with the swap, so it reads the new manifest.
+    runner.set_render_retry_hook(Box::new(
+        crate::frontend::wait_for_bundle_rebuild_before_retry,
+    ));
 
     let weak = Arc::downgrade(ops);
     let runner_for_hook = Arc::clone(runner);
