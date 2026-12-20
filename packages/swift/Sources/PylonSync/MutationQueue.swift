@@ -54,22 +54,21 @@ public struct PendingMutation: Sendable, Codable, Hashable {
     /// The row as the app showed it before the write, for update/delete.
     /// `nil` for inserts and for writes on a row that was not shown.
     public var prevRow: Row?
-    /// The fields of this update that later writes of the same row set
-    /// (`replacedBy` tells when they set all of them). Persisted with the
-    /// queue. Parity with TS `PendingMutation.replacedFields`.
+    /// The order in which the write reached the queue (see
+    /// `MutationQueue.replacements`). Persisted with the queue. Missing on
+    /// entries stored by an older client. Parity with TS
+    /// `PendingMutation.writeOrder`.
+    public var writeOrder: Int?
+    /// The fields of this update that later writes of the same row, made
+    /// by the same owner, set when the server applied them while this write
+    /// was queued. Persisted with the queue, so it holds after the later
+    /// writes leave the queue. Parity with TS `PendingMutation.replacedFields`.
     public var replacedFields: [String]?
-    /// Op id of a later write of the same row that replaces this write.
-    /// The server applies queued writes in queue order, so sending a
-    /// replaced write again would undo the later write. Persisted with the
-    /// queue, and kept after the later write is applied:
-    ///
-    /// - A later update replaces an earlier update once later updates set
-    ///   every field of the earlier one (in one write or in several).
-    /// - A later insert or delete of the row replaces every earlier write.
-    /// - An update never replaces an insert or a delete.
-    ///
-    /// "Later" is queue order, not the device clock. Parity with TS
-    /// `OutboxItem.replacedBy`.
+    /// Op id of the applied later write that completed `replacedFields`, or
+    /// of an applied later insert or delete that replaces all of this write.
+    /// Persisted with the queue. `MutationQueue.replacements()` gives the
+    /// full answer, which also counts later writes still queued. Parity with
+    /// TS `PendingMutation.replacedBy`.
     public var replacedBy: String?
 
     public enum Status: String, Sendable, Codable, Hashable {
@@ -212,6 +211,8 @@ public actor MutationQueue {
     /// replaces what is stored.
     /// The last queue time this queue gave out or read.
     private var lastQueuedAt: Double = 0
+    /// The highest `writeOrder` this queue gave out or read.
+    private var lastWriteOrder = 0
     /// Ids the last read of the stored queue returned.
     private var lastRead: Set<String> = []
 
@@ -390,16 +391,7 @@ public actor MutationQueue {
             above = limit
         }
         lastQueuedAt = max(lastQueuedAt, queue.last?.queuedAt ?? 0)
-        // Stored writes of an older client get their replacements here.
-        var rows: [String: [Int]] = [:]
-        for i in queue.indices { rows["\(queue[i].change.entity)\u{0}\(queue[i].change.row_id)", default: []].append(i) }
-        for indices in rows.values where indices.count > 1 {
-            for j in indices.dropFirst() {
-                for i in indices where i < j {
-                    if Self.replace(&queue[i], with: queue[j]) { mark(queue[i].id, queue[i]) }
-                }
-            }
-        }
+        numberWrites(stored: stored)
 
         // Removals first, then upserts in queue order, so the table's
         // rowids follow the queue.
@@ -469,6 +461,8 @@ public actor MutationQueue {
         changeWithOp.op_id = id
         var entry = PendingMutation(id: id, change: changeWithOp, prevRow: prevRow)
         entry.queuedAt = nextQueuedAt()
+        lastWriteOrder += 1
+        entry.writeOrder = lastWriteOrder
         if ownerKnown {
             entry.owner = owner
             entry.ownerKnown = true
@@ -477,44 +471,151 @@ public actor MutationQueue {
         }
         queue.append(entry)
         if let writeGeneration { writeGenerations[id] = writeGeneration }
-        let replaced = recordReplacements(by: entry)
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
         onQueued?(entry)
-        await flush(upserts: [entry] + replaced)
+        await flush(upserts: [entry])
         return id
     }
 
-    /// Record what `entry`, the last entry, replaces in the earlier writes
-    /// of its row. Returns the changed entries.
-    private func recordReplacements(by entry: PendingMutation) -> [PendingMutation] {
-        var changed: [PendingMutation] = []
-        for i in queue.indices.dropLast()
-        where queue[i].change.entity == entry.change.entity && queue[i].change.row_id == entry.change.row_id {
-            if Self.replace(&queue[i], with: entry) { changed.append(queue[i]) }
+    /// Give write orders to the entries that need one, as TS
+    /// `numberWrites` does: a stored entry without one (an older client's)
+    /// goes before every numbered entry, in queue order, and drops the
+    /// replacement records that client stored; an entry that is not
+    /// stored goes after every stored entry, in queue order.
+    private func numberWrites(stored: Set<String>) {
+        var lowest = 1
+        var high = 0
+        var legacy = 0
+        for m in queue where stored.contains(m.id) {
+            if let order = m.writeOrder {
+                lowest = min(lowest, order)
+                high = max(high, order)
+            } else {
+                legacy += 1
+            }
         }
-        return changed
+        var low = lowest - legacy
+        for i in queue.indices where stored.contains(queue[i].id) && queue[i].writeOrder == nil {
+            queue[i].replacedFields = nil
+            queue[i].replacedBy = nil
+            queue[i].writeOrder = low
+            low += 1
+            mark(queue[i].id, queue[i])
+        }
+        for i in queue.indices where !stored.contains(queue[i].id) {
+            if queue[i].writeOrder.map({ $0 <= high }) ?? true {
+                queue[i].writeOrder = high + 1
+                mark(queue[i].id, queue[i])
+            }
+            high = queue[i].writeOrder!
+        }
+        lastWriteOrder = max(lastWriteOrder, high)
     }
 
-    /// Record that `later`, queued after `earlier` on the same row,
-    /// replaces what it sets of `earlier` (see `replacedBy`). An applied
-    /// entry is done and is not changed. Returns whether `earlier` changed.
-    static func replace(_ earlier: inout PendingMutation, with later: PendingMutation) -> Bool {
-        guard earlier.status != .applied, earlier.replacedBy == nil else { return false }
-        if later.change.kind == .insert || later.change.kind == .delete {
+    /// For each queued write that is not applied and that a later write
+    /// replaces, the op id of that write. Only writes of the same owner
+    /// count, and only while they are queued unapplied or through what
+    /// their apply recorded (`replacedFields`, `replacedBy`):
+    ///
+    /// - A later update replaces an earlier update once later updates set
+    ///   every field the earlier one sends (in one write or in several).
+    /// - A later delete replaces every earlier write of the row.
+    /// - A later insert replaces an earlier insert or delete, not an update.
+    /// - An update never replaces an insert or a delete.
+    ///
+    /// "Later" is write order (`writeOrder`), not the device clock. A write
+    /// that is discarded, dismissed or wiped stops replacing at once. Parity
+    /// with TS `MutationQueue.replacements` and `OutboxItem.replacedBy`.
+    public func replacements() -> [String: String] {
+        var rows: [String: [PendingMutation]] = [:]
+        for m in queue { rows[Self.rowKey(m), default: []].append(m) }
+        var result: [String: String] = [:]
+        for var list in rows.values {
+            if list.count < 2, list.first?.replacedBy == nil { continue }
+            list.sort(by: Self.writeOrderPrecedes)
+            for i in list.indices {
+                if let by = Self.replaced(list, at: i) { result[list[i].id] = by }
+            }
+        }
+        return result
+    }
+
+    static func rowKey(_ m: PendingMutation) -> String {
+        "\(m.change.entity)\u{0}\(m.change.row_id)"
+    }
+
+    /// Write order, then op id.
+    static func writeOrderPrecedes(_ a: PendingMutation, _ b: PendingMutation) -> Bool {
+        let x = a.writeOrder ?? 0
+        let y = b.writeOrder ?? 0
+        return x != y ? x < y : a.id < b.id
+    }
+
+    /// Both writes go to the server as the same user. A write whose owner
+    /// is not known yet goes as nobody known.
+    static func sameOwner(_ a: PendingMutation, _ b: PendingMutation) -> Bool {
+        a.ownerPending != true && b.ownerPending != true
+            && (a.ownerKnown ?? false) == (b.ownerKnown ?? false) && a.owner == b.owner
+    }
+
+    /// The fields an update sends.
+    static func sentFields(_ m: PendingMutation) -> Set<String> {
+        Set((m.change.data ?? [:]).keys)
+    }
+
+    enum Cover { case all, fields(Set<String>) }
+
+    /// What `later`, a later write of the same row, replaces of `earlier`.
+    static func covers(_ earlier: PendingMutation, _ later: PendingMutation) -> Cover? {
+        guard sameOwner(earlier, later) else { return nil }
+        switch later.change.kind {
+        case .delete: return .all
+        case .insert: return earlier.change.kind == .update ? nil : .all
+        case .update: return earlier.change.kind == .update ? .fields(sentFields(later)) : nil
+        }
+    }
+
+    /// INVARIANT: an unapplied write is replaced iff what applied later
+    /// writes covered of it when they were applied, together with what each
+    /// later unapplied write of its row covers, is all of it. Returns the op
+    /// id that completed the cover. `list` is one row's entries in write
+    /// order.
+    static func replaced(_ list: [PendingMutation], at i: Int) -> String? {
+        let earlier = list[i]
+        guard earlier.status != .applied else { return nil }
+        if let by = earlier.replacedBy { return by }
+        let own = earlier.change.kind == .update ? sentFields(earlier) : nil
+        var covered = Set(earlier.replacedFields ?? [])
+        for later in list[(i + 1)...] where later.status != .applied {
+            switch covers(earlier, later) {
+            case nil: continue
+            case .all: return later.id
+            case .fields(let fields):
+                guard let own else { continue }
+                covered.formUnion(fields)
+                if !own.isEmpty, own.isSubset(of: covered) { return later.id }
+            }
+        }
+        return nil
+    }
+
+    /// Record on `earlier` what `later`, a later write of its row that the
+    /// server applied, replaces of it. Returns whether `earlier` changed.
+    static func recordApplied(_ earlier: inout PendingMutation, by later: PendingMutation) -> Bool {
+        guard earlier.replacedBy == nil, let cover = covers(earlier, later) else { return false }
+        guard case .fields(let fields) = cover else {
             earlier.replacedBy = later.id
             return true
         }
-        guard earlier.change.kind == .update else { return false }
-        let own = Set((earlier.change.data ?? [:]).keys)
-        let set = Set((later.change.data ?? [:]).keys)
+        let own = sentFields(earlier)
         let known = Set(earlier.replacedFields ?? [])
-        let added = own.intersection(set).subtracting(known)
+        let added = fields.intersection(own).subtracting(known)
         guard !added.isEmpty else { return false }
-        let fields = known.union(added)
-        earlier.replacedFields = fields.sorted()
-        if own.isSubset(of: fields) { earlier.replacedBy = later.id }
+        let all = known.union(added)
+        earlier.replacedFields = all.sorted()
+        if own.isSubset(of: all) { earlier.replacedBy = later.id }
         return true
     }
 
@@ -550,9 +651,20 @@ public actor MutationQueue {
     }
 
     public func markApplied(_ id: String) async {
-        if let idx = queue.firstIndex(where: { $0.id == id }) {
+        if let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].status != .applied {
             queue[idx].status = .applied
-            await flush(upserts: [queue[idx]])
+            let later = queue[idx]
+            var changed = [later]
+            // What the applied write replaces of the earlier writes of its
+            // row is saved with the apply: it holds after the write leaves
+            // the queue.
+            let key = Self.rowKey(later)
+            for i in queue.indices
+            where i != idx && queue[i].status != .applied && Self.rowKey(queue[i]) == key
+                && Self.writeOrderPrecedes(queue[i], later) {
+                if Self.recordApplied(&queue[i], by: later) { changed.append(queue[i]) }
+            }
+            await flush(upserts: changed)
         }
         resumeWaiters(id, with: .success(()))
     }
