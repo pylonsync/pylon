@@ -240,6 +240,8 @@ A reconcile read that fails with no response, 408, 429 or a 5xx is retried. Each
 
 In a follower tab, `reconcile(entities)` sends the request to the leader tab. The leader fetches the entities, with the retries above, and sends every fetched row to the other tabs. Each tab compares the rows with its own replica, so a follower gets rows that the leader already had. The follower keeps the request until the answer arrives. If the leader closes first, the follower sends the request to the new leader, or fetches the entities itself when it becomes the leader. The promise does not wait for the answer.
 
+In a follower tab, `syncNow()` asks the leader tab to run it. The call resolves with the leader's result after the follower has applied the rows of the leader's pull, so a `true` result means the follower holds every change the server had when that pull started. If the leader closes first, the follower sends the request to the new leader, or runs the call itself when it becomes the leader. `stop()` resolves a call that has no answer with `false`.
+
 The hold keeps at most 10,000 changes or 16 MiB. Past that, and after a text frame the engine cannot read, the engine applies no more live changes until a pull that started after that point succeeds. A pull succeeds only when it reaches the last page; one that stops early (the server reports more pages but its cursor does not move) fails and is retried. A change frame must have a positive `seq`, an `entity`, a `row_id`, and a `kind` of `insert`, `update` or `delete`.
 
 Reconnect uses full-jitter exponential backoff: `random(0, base * 2^attempts)`, capped at 30s. The backoff counter resets only after a connection has been stable for 5s, so an auth-failure-then-disconnect loop can't tight-loop reconnect.

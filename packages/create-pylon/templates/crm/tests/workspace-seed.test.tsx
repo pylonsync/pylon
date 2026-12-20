@@ -9,11 +9,11 @@ import { SEED_COMPANIES, SEED_CONTACTS, SEED_DEALS } from "../lib/seed";
 afterEach(cleanup);
 
 // A first load on a new account: the replica loads empty, the client calls
-// seedWorkspace, the call answers, a pull starts, and the seeded rows sync
+// seedWorkspace, the call answers, a sync starts, and the seeded rows arrive
 // before it ends. Each step happens when the test says so.
 const calls: string[] = [];
 const answers: ((seeded: boolean | Error) => void)[] = [];
-const pulls: (() => void)[] = [];
+const syncs: ((ok: boolean) => void)[] = [];
 const rows: Record<string, unknown[]> = {};
 let replicaLoading = true;
 let rowsChanged = () => {};
@@ -30,9 +30,9 @@ mock.module("@pylonsync/react", () => ({
   db: {
     useQuery: (entity: string) => ({ data: rows[entity] ?? [], loading: replicaLoading }),
     sync: {
-      pull: () => {
-        calls.push("pull");
-        return new Promise<void>((resolve) => pulls.push(resolve));
+      syncNow: () => {
+        calls.push("syncNow");
+        return new Promise<boolean>((resolve) => syncs.push(resolve));
       },
     },
   },
@@ -73,16 +73,18 @@ const answer = (seeded: boolean | Error) =>
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-const endPull = () =>
+/** The sync in flight ends: `ok` is false when it failed, or when it
+ *  reached the server and a write is still waiting. */
+const endSync = (ok = true) =>
   act(async () => {
-    pulls.shift()!();
+    syncs.shift()!(ok);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
 function reset() {
   calls.length = 0;
   answers.length = 0;
-  pulls.length = 0;
+  syncs.length = 0;
   seen = [];
   replicaLoading = true;
   for (const key of Object.keys(rows)) delete rows[key];
@@ -121,36 +123,61 @@ test("a new workspace stays loading until the seeded rows sync", async () => {
   sync({ rows: { Deal: all.Deal! } });
   expect(seen.at(-1)!.loading).toBe(true);
 
-  // The pull has brought every row.
-  await endPull();
-  expect(calls).toEqual(["seedWorkspace", "pull"]);
+  // The sync has brought every row.
+  await endSync();
+  expect(calls).toEqual(["seedWorkspace", "syncNow"]);
   expect(seen.at(-1)!.loading).toBe(false);
   expect(seen.at(-1)!.deals.length).toBe(all.Deal!.length);
   expect(emptyRenders()).toEqual([]);
 });
 
 // With a per-rep read policy (README), the user gets only their own rows.
-test("a user who can read only part of the seed stops loading when the pull ends", async () => {
+test("a user who can read only part of the seed stops loading when the sync ends", async () => {
   reset();
   renderWorkspace();
   sync({ loading: false });
   await answer(true);
   const all = seededRows();
   sync({ rows: { Company: all.Company!.slice(0, 2), Deal: all.Deal!.slice(0, 8) } });
-  await endPull();
+  await endSync();
   expect(seen.at(-1)!.loading).toBe(false);
   expect(seen.at(-1)!.deals.length).toBe(8);
   expect(emptyRenders()).toEqual([]);
 });
 
-test("a second tab, whose pull brings nothing, waits for the first rows", async () => {
+// In a second tab, the leader tab syncs and sends the rows in batches:
+// companies first, then deals.
+test("a second tab stays loading through partial batches until its sync ends", async () => {
   reset();
   renderWorkspace();
   sync({ loading: false });
   await answer(true);
-  await endPull();
+  const all = seededRows();
+  sync({ rows: { Company: all.Company! } });
   expect(seen.at(-1)!.loading).toBe(true);
-  sync({ rows: seededRows() });
+  sync({ rows: { Contact: all.Contact!, Deal: all.Deal!.slice(0, 8) } });
+  expect(seen.at(-1)!.loading).toBe(true);
+  sync({ rows: { Deal: all.Deal! } });
+  await endSync();
+  expect(seen.at(-1)!.loading).toBe(false);
+  expect(seen.at(-1)!.deals.length).toBe(all.Deal!.length);
+  expect(emptyRenders()).toEqual([]);
+});
+
+test("a failed sync keeps the page loading and starts another sync", async () => {
+  reset();
+  renderWorkspace();
+  sync({ loading: false });
+  await answer(true);
+  const all = seededRows();
+  sync({ rows: { Company: all.Company! } });
+  await endSync(false);
+  expect(seen.at(-1)!.loading).toBe(true);
+  // The next sync starts after the retry delay.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 1_100)));
+  expect(calls).toEqual(["seedWorkspace", "syncNow", "syncNow"]);
+  sync({ rows: { Contact: all.Contact!, Deal: all.Deal! } });
+  await endSync();
   expect(seen.at(-1)!.loading).toBe(false);
   expect(emptyRenders()).toEqual([]);
 });
@@ -165,12 +192,18 @@ test("no counts show while the workspace loads", async () => {
   for (const data of loadingRenders) expect(data.navCounts).toEqual({});
 });
 
-test("a workspace another session seeded does not wait", async () => {
+test("a workspace another session seeded waits for a sync too", async () => {
   reset();
   renderWorkspace();
   sync({ loading: false });
   await answer(false);
+  const all = seededRows();
+  sync({ rows: { Company: all.Company! } });
+  expect(seen.at(-1)!.loading).toBe(true);
+  sync({ rows: all });
+  await endSync();
   expect(seen.at(-1)!.loading).toBe(false);
+  expect(emptyRenders()).toEqual([]);
 });
 
 test("a failed seed shows the empty workspace", async () => {
@@ -192,7 +225,7 @@ test("a workspace with rows does not call the seed", () => {
   expect(seen.at(-1)!.loading).toBe(false);
 });
 
-test("rows that sync before the call answers wait for the pull that follows it", async () => {
+test("rows that sync before the call answers wait for the sync that follows it", async () => {
   reset();
   renderWorkspace();
   sync({ loading: false });
@@ -200,7 +233,7 @@ test("rows that sync before the call answers wait for the pull that follows it",
   sync({ rows: seededRows() });
   expect(seen.at(-1)!.loading).toBe(true);
   await answer(true);
-  await endPull();
+  await endSync();
   expect(seen.at(-1)!.loading).toBe(false);
 });
 

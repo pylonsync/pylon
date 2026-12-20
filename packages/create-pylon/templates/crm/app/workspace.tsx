@@ -125,15 +125,15 @@ export function Workspace({
 
   // A brand-new workspace gets a realistic pipeline once, so the app never
   // opens on an empty board. `seedWorkspace` no-ops when anything exists.
-  // Until its rows sync, the views show their loading state. The seed syncs
-  // in more than one batch: waiting for a full pull keeps a half-synced
-  // board (empty stage columns) off the screen.
+  // Until a sync confirms its rows, the views show their loading state. The
+  // seed syncs in more than one batch: waiting for that sync keeps a
+  // half-synced board (empty stage columns) off the screen.
   const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
   const { seeding } = useDemoSeed({
     loading: replicaLoading,
     empty: companyList.length === 0 && contactList.length === 0 && dealList.length === 0,
     seed: () => callFn<{ seeded: boolean }>("seedWorkspace", {}),
-    catchUp: () => db.sync.pull(),
+    catchUp: () => db.sync.syncNow(),
   });
   const loading = replicaLoading || seeding;
 

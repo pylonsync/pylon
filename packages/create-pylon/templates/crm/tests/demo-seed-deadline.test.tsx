@@ -6,13 +6,13 @@ afterEach(cleanup);
 
 const wait = (ms: number) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
 
-test("the page stops loading when the seeded rows do not sync before the deadline", async () => {
+test("the page stops loading when no sync succeeds before the deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
       loading: false,
       empty: true,
       seed: async () => ({ seeded: true }),
-      catchUp: async () => {},
+      catchUp: async () => false,
       deadlineMs: 30,
     }),
   );
@@ -28,7 +28,7 @@ test("the page stops loading when the seed call does not answer before the deadl
       loading: false,
       empty: true,
       seed: () => new Promise(() => {}),
-      catchUp: async () => {},
+      catchUp: async () => false,
       deadlineMs: 30,
     }),
   );
@@ -38,7 +38,7 @@ test("the page stops loading when the seed call does not answer before the deadl
   expect(result.current.seeding).toBe(false);
 });
 
-test("the page stops loading when the pull does not finish before the deadline", async () => {
+test("the page stops loading when the sync does not finish before the deadline", async () => {
   const { result } = renderHook(() =>
     useDemoSeed({
       loading: false,
@@ -61,7 +61,7 @@ test("an answer that comes after the deadline does not bring the loading state b
       loading: false,
       empty: true,
       seed: () => new Promise((resolve) => (answer = resolve)),
-      catchUp: async () => {},
+      catchUp: async () => false,
       deadlineMs: 30,
     }),
   );

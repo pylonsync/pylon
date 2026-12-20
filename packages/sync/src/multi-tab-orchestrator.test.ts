@@ -42,6 +42,8 @@ function makeRig(opts: { isLeader?: boolean } = {}) {
       onUploadsChanged: record("uploadsChanged"),
       onSyncedReceived: record("synced"),
       onSyncStatusRequested: record("syncStatusRequested"),
+      onSyncRequested: record("syncRequested"),
+      onSyncAnswered: record("syncAnswered"),
       onBinaryReceived: record("binary"),
       onPeerLeft: record("peerLeft"),
       onReplayForwardedMutations: record("replayForwardedMutations"),

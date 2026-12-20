@@ -1837,10 +1837,12 @@ export class SyncEngine {
       onInitialLeader: () => {
         this.isMultiTabLeader = true;
         this.takeOwnReconcileRequests();
+        this.takeOwnSyncRequests();
       },
       onLatePromote: () => {
         this.isMultiTabLeader = true;
         this.takeOwnReconcileRequests();
+        this.takeOwnSyncRequests();
         void this.onMultiTabPromoted();
       },
       onDemote: () => {
@@ -1915,6 +1917,28 @@ export class SyncEngine {
           }
           this.markSynced();
         });
+      },
+      onSyncRequested: (request: string) => {
+        if (!this.isMultiTabLeader) return;
+        void this.syncNow().then((ok) => this.broadcastToTabs({ type: "sync-answer", request, ok }));
+      },
+      onSyncAnswered: (request: string, ok: boolean) => {
+        const answer = this.syncRequests.get(request);
+        if (!answer) return;
+        this.syncRequests.delete(request);
+        // The leader sent the rows of its pull before the answer. Resolve
+        // once they are applied here.
+        void this.chainApply(async () => {}).then(() =>
+          answer(ok && this.mutations.pending().length === 0),
+        );
+      },
+      onReplaySyncRequests: () => {
+        // Follower path: the previous leader closed before it answered
+        // these.
+        if (this.isMultiTabLeader) return;
+        for (const request of this.syncRequests.keys()) {
+          this.broadcastToTabs({ type: "sync-request", request });
+        }
       },
       onSyncStatusRequested: () => {
         if (!this.isMultiTabLeader) return;
@@ -2984,10 +3008,21 @@ export class SyncEngine {
    * background (a background fetch task or a silent push). Waits for a
    * startup still in progress. Resolves `true` when a pull reached the
    * server and succeeded and no write is still waiting.
+   *
+   * In a follower tab, the leader tab runs it, and the call resolves after
+   * this tab has applied the rows of that pull. A `stop()` before the
+   * answer resolves it `false`.
    */
   async syncNow(): Promise<boolean> {
     await this.starting?.catch(() => {});
     if (!this.running) return false;
+    if (!this.isMultiTabLeader) {
+      const request = generateId();
+      return new Promise<boolean>((resolve) => {
+        this.syncRequests.set(request, resolve);
+        this.broadcastToTabs({ type: "sync-request", request });
+      });
+    }
     // Writes made before the session resolved wait for it; the automatic
     // identity retry does not run in the background. That covers a
     // session that never resolved (an offline cold start).
@@ -3256,6 +3291,7 @@ export class SyncEngine {
     this.mutations.stop();
     this.closeConnection();
     this.cancelPendingReconcile();
+    this.failSyncRequests();
     if (this.identityRetryTimer !== null) {
       clearTimeout(this.identityRetryTimer);
       this.identityRetryTimer = null;
@@ -4212,6 +4248,28 @@ export class SyncEngine {
   /** Follower path: this tab's reconcile requests that no leader answered
    *  yet, as request id to the entities still waiting. */
   private reconcileRequests = new Map<string, Set<string>>();
+
+  /** Follower path: this tab's `syncNow()` calls that no leader answered
+   *  yet, as request id to the call's resolve function. */
+  private syncRequests = new Map<string, (ok: boolean) => void>();
+
+  /** This tab became the leader: it runs the `syncNow()` calls it sent to
+   *  the previous leader. */
+  private takeOwnSyncRequests(): void {
+    if (this.syncRequests.size === 0) return;
+    const waiting = [...this.syncRequests.values()];
+    this.syncRequests.clear();
+    void this.syncNow().then((ok) => {
+      for (const resolve of waiting) resolve(ok);
+    });
+  }
+
+  /** `stop()`: no leader will answer this tab's `syncNow()` calls. */
+  private failSyncRequests(): void {
+    const waiting = [...this.syncRequests.values()];
+    this.syncRequests.clear();
+    for (const resolve of waiting) resolve(false);
+  }
 
   /** This tab became the leader: it reconciles the entities it asked the
    *  previous leader for itself. */

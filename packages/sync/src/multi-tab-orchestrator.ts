@@ -146,6 +146,12 @@ export interface MultiTabOrchestratorHooks {
   /** Follower → leader: a tab that just started asks whether the leader
    *  has synced. */
   onSyncStatusRequested(): void;
+  /** Follower → leader: a follower called `syncNow()`. The leader runs
+   *  it and answers with `sync-answer` for `request`. */
+  onSyncRequested(request: string): void;
+  /** Leader → followers: the answer to the `syncNow()` call `request`.
+   *  `ok` is the leader's result. */
+  onSyncAnswered(request: string, ok: boolean): void;
   /** Leader → followers: the leader's push failed transiently and
    *  these op ids stay queued for retry. */
   onMutationsQueued(opIds: string[]): void;
@@ -201,6 +207,9 @@ export interface MultiTabOrchestratorHooks {
   /** Follower path: send the reconcile requests that no leader answered
    *  yet to the new leader. */
   onReplayReconcileRequests?(): void;
+  /** Follower path: send the `syncNow()` calls that no leader answered
+   *  yet to the new leader. */
+  onReplaySyncRequests?(): void;
   /** New leader → followers: re-declare your observed entities so the
    *  new leader's reconcile sweep covers them. */
   onReplayObservedEntities?(): void;
@@ -504,6 +513,21 @@ export class MultiTabOrchestrator {
         this.hooks.onSyncStatusRequested();
         break;
       }
+      case "sync-request": {
+        // Follower → leader.
+        if (!this._isLeader) return;
+        if (typeof msg.request === "string") this.hooks.onSyncRequested(msg.request);
+        break;
+      }
+      case "sync-answer": {
+        // Leader → followers. A leader ignores an answer from the previous
+        // leader that arrived after this tab took over.
+        if (this._isLeader) return;
+        if (typeof msg.request === "string" && typeof msg.ok === "boolean") {
+          this.hooks.onSyncAnswered(msg.request, msg.ok);
+        }
+        break;
+      }
       case "mutations-queued": {
         const opIds = msg.opIds as string[] | undefined;
         if (Array.isArray(opIds)) this.hooks.onMutationsQueued(opIds);
@@ -562,6 +586,8 @@ export class MultiTabOrchestrator {
         // ...and ask again for reconciles the previous leader did not
         // answer before it closed.
         this.hooks.onReplayReconcileRequests?.();
+        // ...and the syncNow() calls it did not answer.
+        this.hooks.onReplaySyncRequests?.();
         break;
       }
       case "entity-observe": {
