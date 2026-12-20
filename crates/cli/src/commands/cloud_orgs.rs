@@ -151,7 +151,7 @@ fn parse_create_opts(args: &[String]) -> Result<CreateOpts, String> {
                     args.get(i).cloned().ok_or("--slug requires a value")?
                 }
             };
-            if slug.replace(value.trim().to_lowercase()).is_some() {
+            if slug.replace(org_slug_arg(&value)?).is_some() {
                 return Err("--slug passed twice".into());
             }
         } else if a == "--json" {
@@ -170,14 +170,23 @@ fn parse_create_opts(args: &[String]) -> Result<CreateOpts, String> {
     if name.chars().count() > 120 {
         return Err("the org name is longer than 120 characters".into());
     }
-    if let Some(s) = &slug {
-        if !valid_org_slug(s) {
-            return Err(format!(
-                "invalid slug \"{s}\" — lowercase letters/numbers/dashes, 2–50 chars, must start with a letter or number"
-            ));
-        }
-    }
     Ok(CreateOpts { name, slug })
+}
+
+/// An org slug the user gives (`orgs create --slug`, `projects create
+/// --org`): trimmed and lowercased, then checked against
+/// createOrganization's rule. Every org slug the server stores follows
+/// that rule, so the result compares equal to the stored slug.
+pub(crate) fn org_slug_arg(raw: &str) -> Result<String, String> {
+    let slug = raw.trim().to_lowercase();
+    if valid_org_slug(&slug) {
+        Ok(slug)
+    } else {
+        Err(format!(
+            "invalid org slug \"{}\" — lowercase letters/numbers/dashes, 2–50 chars, must start with a letter or number",
+            raw.trim()
+        ))
+    }
 }
 
 /// Mirror of createOrganization's rule for a slug the user gives
@@ -420,12 +429,12 @@ mod tests {
         assert!(
             parse_create_opts(&args(&["orgs", "create", "A", "--slug", "a"]))
                 .unwrap_err()
-                .contains("invalid slug")
+                .contains("invalid org slug")
         );
         assert!(
             parse_create_opts(&args(&["orgs", "create", "A", "--slug", "-ab"]))
                 .unwrap_err()
-                .contains("invalid slug")
+                .contains("invalid org slug")
         );
         assert!(parse_create_opts(&args(&[
             "orgs", "create", "A", "--slug", "ab", "--slug", "cd"

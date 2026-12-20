@@ -231,6 +231,10 @@ fn parse_create_opts(args: &[String]) -> Result<CreateOpts, String> {
         }
     }
 
+    let org = org
+        .map(|o| crate::commands::cloud_orgs::org_slug_arg(&o))
+        .transpose()?;
+
     Ok(CreateOpts {
         slug,
         name,
@@ -816,6 +820,24 @@ mod tests {
     }
 
     #[test]
+    fn create_takes_the_org_slug_by_the_orgs_create_rules() {
+        // The slug `orgs create --slug Acme` makes is `acme`; `--org Acme`
+        // must find that org and suggest that slug.
+        let opts =
+            parse_create_opts(&argv(&["projects", "create", "app", "--org", " Acme "])).unwrap();
+        assert_eq!(opts.org.as_deref(), Some("acme"));
+        // A slug `orgs create` refuses is refused here, before any request,
+        // so no suggested command holds it.
+        for bad in ["bad_slug", "a", "-acme"] {
+            assert!(
+                parse_create_opts(&argv(&["projects", "create", "app", "--org", bad]))
+                    .unwrap_err()
+                    .contains("invalid org slug")
+            );
+        }
+    }
+
+    #[test]
     fn create_flag_value_never_becomes_slug() {
         // The bug the hand parser exists to prevent: `--name "My App"`
         // leaking "My App" in as the positional slug.
@@ -838,9 +860,10 @@ mod tests {
         assert!(parse_create_opts(&argv(&["projects", "create", "app", "extra"])).is_err());
         assert!(parse_create_opts(&argv(&["projects", "create", "app", "--bogus"])).is_err());
         assert!(parse_create_opts(&argv(&[
-            "projects", "create", "app", "--org", "a", "--org", "b"
+            "projects", "create", "app", "--org", "aa", "--org", "bb"
         ]))
-        .is_err());
+        .unwrap_err()
+        .contains("passed twice"));
         assert!(parse_create_opts(&argv(&["projects", "create", "app", "--name"])).is_err());
     }
 
