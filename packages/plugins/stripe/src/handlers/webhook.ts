@@ -10,7 +10,11 @@ import type {
 	StripeInvoice,
 	StripeSubscription,
 } from "../types";
-import { resolveSecretKey, resolveWebhookSecret } from "./internal";
+import {
+	resolveSecretKey,
+	resolveWebhookSecret,
+	subscriptionEntity,
+} from "./internal";
 
 /**
  * Factory: returns the unified webhook handler. Verifies signature,
@@ -138,25 +142,29 @@ async function handleInvoiceEvent(
 	event: StripeEvent,
 	inv: StripeInvoice,
 ): Promise<void> {
+	const onInvoice = cfg.hooks?.onInvoice;
+	if (!onInvoice) return;
 	const referenceId = await referenceFromCustomerId(ctx, cfg, inv.customer);
 	if (!referenceId) return;
-	if (cfg.hooks?.onInvoice) {
-		await cfg.hooks.onInvoice(ctx, {
-			referenceId,
-			eventType: event.type,
-			invoice: inv,
-		});
-	}
+	await onInvoice(ctx, { referenceId, eventType: event.type, invoice: inv });
 }
 
 /**
- * The reference of a Stripe customer. First the customer-holder row with
- * that customer id. The holder row keeps only the last customer of a
- * reference, and two first Checkouts at the same time create two
- * customers, so a customer with no holder row is read from Stripe: the
- * plugin creates each customer with `metadata.referenceId` and
- * `metadata.referenceType`. That reference is used when its type is
- * `cfg.referenceType` and its holder row exists.
+ * The reference of a Stripe customer. Invariant: an event is stored under
+ * a reference only when its holder row exists and the reference owns the
+ * customer. In order:
+ *
+ *   1. The customer-holder row with that customer id.
+ *   2. A stored subscription row of that customer. A customer belongs to
+ *      one reference, and the row was stored under it. This also maps a
+ *      customer deleted in Stripe, which keeps no metadata.
+ *   3. The customer read from Stripe. The holder row keeps only the last
+ *      customer of a reference (two first Checkouts at the same time make
+ *      two customers); the plugin creates each customer with
+ *      `metadata.referenceId` and `metadata.referenceType`. That reference
+ *      is used when its type is `cfg.referenceType`.
+ *
+ * 2 and 3 use the reference only when its holder row exists.
  */
 async function referenceFromCustomerId(
 	ctx: HandlerCtx,
@@ -171,6 +179,20 @@ async function referenceFromCustomerId(
 	);
 	if (row) return row.id;
 
+	const holderExists = async (id: string) =>
+		(await ctx.runQuery<{ id: string } | null>("_pylonStripeGetCustomerHolder", {
+			entity: holder,
+			id,
+		})) !== null;
+
+	const stored = await ctx.runQuery<{ referenceId?: string } | null>(
+		"_pylonStripeFindByCustomerId",
+		{ entity: subscriptionEntity(cfg), stripeCustomerId: customerId },
+	);
+	if (stored?.referenceId) {
+		return (await holderExists(stored.referenceId)) ? stored.referenceId : null;
+	}
+
 	const customer = await stripeRequest<{
 		deleted?: boolean;
 		metadata?: Record<string, string>;
@@ -182,9 +204,5 @@ async function referenceFromCustomerId(
 	const referenceId = customer.metadata?.referenceId;
 	if (customer.deleted || !referenceId) return null;
 	if (customer.metadata?.referenceType !== cfg.referenceType) return null;
-	const reference = await ctx.runQuery<{ id: string } | null>(
-		"_pylonStripeGetCustomerHolder",
-		{ entity: holder, id: referenceId },
-	);
-	return reference ? referenceId : null;
+	return (await holderExists(referenceId)) ? referenceId : null;
 }

@@ -11,9 +11,8 @@ import {
 
 /**
  * Factory: returns an action that undoes a pending cancellation of the
- * subscription `subscriptionId` names (it must belong to the
- * reference), else of the reference's only active one (with more than
- * one, a call without `subscriptionId` fails with SUBSCRIPTION_REQUIRED).
+ * subscription `subscriptionId` names (a Stripe subscription id, required;
+ * it must belong to the reference, else NOT_FOUND).
  * The subscription must be scheduled to cancel
  * (`cancel_at_period_end: true`) and not yet at its period end. Only works while
  * `subscription.status` is still `active` and the period hasn't
@@ -24,11 +23,11 @@ export function restoreSubscriptionHandler(cfg: StripeConfig) {
 	return action({
 		args: {
 			referenceId: v.optional(v.string()),
-			subscriptionId: v.optional(v.string()),
+			subscriptionId: v.string(),
 		},
 		async handler(
 			ctx: HandlerCtx,
-			args: { referenceId?: string; subscriptionId?: string },
+			args: { referenceId?: string; subscriptionId: string },
 		) {
 			const referenceId = args.referenceId ?? defaultReferenceId(ctx, cfg);
 			if (!referenceId) {
@@ -39,9 +38,7 @@ export function restoreSubscriptionHandler(cfg: StripeConfig) {
 			}
 			await authorizeReference(ctx, cfg, referenceId, "restore");
 
-			const sub = await subscriptionForReference(ctx, referenceId, {
-				subscriptionId: args.subscriptionId,
-			});
+			const sub = await subscriptionForReference(ctx, referenceId, args.subscriptionId);
 			if (!sub || !MUTABLE_STATUSES.includes(sub.status)) {
 				throw ctx.error("NOT_FOUND", "no subscription for reference");
 			}

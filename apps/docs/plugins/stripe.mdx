@@ -69,14 +69,13 @@ Create one more wrapper per handler key exposed by `billing.handlers` (`cancelSu
 
 ## More than one subscription
 
-A reference can have more than one subscription, for example after two first Checkouts at the same time. `cancelSubscription`, `restoreSubscription` and `createBillingPortalSession` take an optional `subscriptionId` (the Stripe subscription id):
+A reference can have more than one subscription, for example after two first Checkouts at the same time. `cancelSubscription` and `restoreSubscription` take a required `subscriptionId` (the Stripe subscription id). The action works only on that subscription, so a retry acts on the same subscription as the first try. The id must belong to the reference, or the action fails with `NOT_FOUND`. A retry of an immediate cancel of a subscription that is already canceled returns `{ scheduled: false }` and sends nothing to Stripe.
 
-- With `subscriptionId`, the action works on that subscription. The id must belong to the reference, or the action fails with `NOT_FOUND`. The portal opens for that subscription's customer.
-- Without it, `cancelSubscription` and `restoreSubscription` work on the reference's only active subscription. When the reference has more than one, they fail with `SUBSCRIPTION_REQUIRED`, so a retry cannot act on a different subscription. The portal opens for the customer on the customer-holder row.
+`createBillingPortalSession` takes an optional `subscriptionId`. With it, the portal opens for that subscription's customer. Without it, the portal opens for the customer on the customer-holder row.
 
-Show a control for each subscription and send its id. The webhook stores `annual` on each subscription row, so the control can show the billing interval.
+Show a control for each subscription and send its id. The webhook stores `annual` on each subscription row from the price's recurring interval, so the control can show the billing interval.
 
-The customer-holder row keeps only the last customer of a reference. The plugin creates each customer with `metadata.referenceId` and `metadata.referenceType`. For a webhook event of a customer that no holder row has, the webhook reads the customer from Stripe and uses that reference when it exists.
+The customer-holder row keeps only the last customer of a reference. For a webhook event of a customer that no holder row has, the webhook uses the reference of a stored subscription row of that customer. When there is none, it reads the customer from Stripe: the plugin creates each customer with `metadata.referenceId` and `metadata.referenceType`. In both cases the reference must still exist. Invoice events make no Stripe request when no `onInvoice` hook is set.
 
 ## Required env
 

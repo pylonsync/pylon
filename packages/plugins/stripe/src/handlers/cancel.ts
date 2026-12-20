@@ -10,11 +10,10 @@ import {
 } from "./internal";
 
 /**
- * Factory: returns an action that cancels a subscription of a
- * reference: the one `subscriptionId` names (it must belong to the
- * reference), else the reference's only active one. With more than one
- * active subscription, a call without `subscriptionId` fails with
- * SUBSCRIPTION_REQUIRED. Two modes:
+ * Factory: returns an action that cancels the subscription
+ * `subscriptionId` names (a Stripe subscription id). It must belong to
+ * the reference, else NOT_FOUND. The id is required, so a retry acts on
+ * the same subscription as the first try. Two modes:
  *
  *   - `scheduleAtPeriodEnd: true` (default) — sets
  *     `cancel_at_period_end` so the customer keeps access through
@@ -30,14 +29,14 @@ export function cancelSubscriptionHandler(cfg: StripeConfig) {
 	return action({
 		args: {
 			referenceId: v.optional(v.string()),
-			subscriptionId: v.optional(v.string()),
+			subscriptionId: v.string(),
 			scheduleAtPeriodEnd: v.optional(v.boolean()),
 		},
 		async handler(
 			ctx: HandlerCtx,
 			args: {
 				referenceId?: string;
-				subscriptionId?: string;
+				subscriptionId: string;
 				scheduleAtPeriodEnd?: boolean;
 			},
 		) {
@@ -50,14 +49,16 @@ export function cancelSubscriptionHandler(cfg: StripeConfig) {
 			}
 			await authorizeReference(ctx, cfg, referenceId, "cancel");
 
-			const sub = await subscriptionForReference(ctx, referenceId, {
-				subscriptionId: args.subscriptionId,
-			});
+			const sub = await subscriptionForReference(ctx, referenceId, args.subscriptionId);
+			const scheduleAtPeriodEnd = args.scheduleAtPeriodEnd ?? true;
+			// A retry of an immediate cancel whose first try went through.
+			if (sub && sub.status === "canceled" && !scheduleAtPeriodEnd) {
+				return { scheduled: false };
+			}
 			if (!sub || !MUTABLE_STATUSES.includes(sub.status)) {
-				throw ctx.error("NOT_FOUND", "no active subscription for reference");
+				throw ctx.error("NOT_FOUND", "no active subscription with that id for reference");
 			}
 
-			const scheduleAtPeriodEnd = args.scheduleAtPeriodEnd ?? true;
 			const secretKey = resolveSecretKey(ctx, cfg);
 			if (scheduleAtPeriodEnd) {
 				await stripeRequest(

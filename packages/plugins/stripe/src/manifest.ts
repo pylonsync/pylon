@@ -114,14 +114,14 @@ export function buildStripeManifest(
 			action("cancelSubscription", {
 				input: [
 					{ name: "referenceId", type: "string", optional: true },
-					{ name: "subscriptionId", type: "string", optional: true },
+					{ name: "subscriptionId", type: "string" },
 					{ name: "scheduleAtPeriodEnd", type: "bool", optional: true },
 				],
 			}),
 			action("restoreSubscription", {
 				input: [
 					{ name: "referenceId", type: "string", optional: true },
-					{ name: "subscriptionId", type: "string", optional: true },
+					{ name: "subscriptionId", type: "string" },
 				],
 			}),
 			// Public-by-handler: the handler factory declares `auth: "public"`

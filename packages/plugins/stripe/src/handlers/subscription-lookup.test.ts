@@ -143,3 +143,105 @@ test("a customer with no plugin metadata, another reference type, a deleted org 
 	expect((await deliver({ referenceId: "o1", referenceType: "org" }, [])).upserts).toEqual([]);
 	expect((await deliver(null, ["o1"])).upserts).toEqual([]);
 });
+
+/** Delivers one signed event to the webhook with a db of holder rows and stored subscription rows. */
+async function deliverEvent(
+	event: { type: string; object: Record<string, unknown> },
+	db: { holders: Array<{ id: string; stripeCustomerId?: string }>; subs: Array<{ referenceId: string; stripeCustomerId: string }> },
+	hooks: Record<string, (...a: unknown[]) => unknown> = {},
+) {
+	const secret = "whsec_test";
+	const plans = [{ name: "pro", priceId: "price_month", annualPriceId: "price_year" }];
+	const webhookCfg = { referenceType: "org", plans, hooks, getWebhookSecret: () => secret } as unknown as StripeConfig;
+	const fetched: string[] = [];
+	globalThis.fetch = (async (input: string | URL) => {
+		fetched.push(new URL(String(input)).pathname);
+		return new Response(JSON.stringify({ id: "cus_x", deleted: true }), { status: 200 });
+	}) as typeof fetch;
+	const body = JSON.stringify({ id: "evt_1", type: event.type, data: { object: event.object } });
+	const upserts: Record<string, unknown>[] = [];
+	const ctx = {
+		env: { STRIPE_SECRET_KEY: "sk_test_x" },
+		request: { headers: { "stripe-signature": await signed(secret, body) }, rawBody: body },
+		error: (code: string, message: string) => new Error(`${code}: ${message}`),
+		async runQuery(name: string, args: Record<string, string>) {
+			if (name === "_pylonStripeFindByCustomerId" && args.entity === "Org") {
+				return db.holders.find((h) => h.stripeCustomerId === args.stripeCustomerId) ?? null;
+			}
+			if (name === "_pylonStripeFindByCustomerId" && args.entity === "StripeSubscription") {
+				return db.subs.find((r) => r.stripeCustomerId === args.stripeCustomerId) ?? null;
+			}
+			if (name === "_pylonStripeGetCustomerHolder") return db.holders.find((h) => h.id === args.id) ?? null;
+			throw new Error(`unexpected query ${name} ${JSON.stringify(args)}`);
+		},
+		async runMutation(_name: string, args: Record<string, unknown>) {
+			upserts.push(args);
+			return null;
+		},
+	};
+	await (stripeWebhookHandler(webhookCfg) as unknown as Handler).handler(ctx, {});
+	return { upserts, fetched };
+}
+
+function subscriptionObject(customer: string, status: string, price: Record<string, unknown>) {
+	return {
+		id: "sub_first",
+		customer,
+		status,
+		cancel_at_period_end: false,
+		canceled_at: null,
+		trial_end: null,
+		items: { data: [{ quantity: 1, price }] },
+	};
+}
+
+test("a cancel event of a deleted customer reaches the reference of its stored subscription", async () => {
+	// Deleting a customer in Stripe cancels its subscriptions, and the deleted
+	// customer has no metadata. The stored row still names the org.
+	const canceled: unknown[] = [];
+	const { upserts, fetched } = await deliverEvent(
+		{ type: "customer.subscription.deleted", object: subscriptionObject("cus_first", "canceled", { id: "price_month" }) },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_second" }], subs: [{ referenceId: "o1", stripeCustomerId: "cus_first" }] },
+		{ onSubscriptionCancel: (_ctx, e) => canceled.push((e as { referenceId: string }).referenceId) },
+	);
+	expect(fetched).toEqual([]);
+	expect(upserts.map((u) => [u.referenceId, u.stripeSubscriptionId, u.status])).toEqual([["o1", "sub_first", "canceled"]]);
+	expect(canceled).toEqual(["o1"]);
+});
+
+test("a stored subscription row of a deleted org maps nothing", async () => {
+	const { upserts } = await deliverEvent(
+		{ type: "customer.subscription.deleted", object: subscriptionObject("cus_first", "canceled", { id: "price_month" }) },
+		{ holders: [], subs: [{ referenceId: "o1", stripeCustomerId: "cus_first" }] },
+	);
+	expect(upserts).toEqual([]);
+});
+
+test("an invoice event with no invoice hook sends no Stripe request", async () => {
+	const { fetched } = await deliverEvent(
+		{ type: "invoice.created", object: { id: "in_1", status: "draft", amount_due: 100, period_start: 0, period_end: 0, customer: "cus_unknown" } },
+		{ holders: [], subs: [] },
+	);
+	expect(fetched).toEqual([]);
+});
+
+test("the billing interval comes from the price's recurring interval", async () => {
+	// A yearly subscription keeps its old price id after the catalog changes.
+	const yearly = await deliverEvent(
+		{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_old_year", lookup_key: "pro", recurring: { interval: "year", interval_count: 1 } }) },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+	);
+	const monthly = await deliverEvent(
+		{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_year", recurring: { interval: "month", interval_count: 1 } }) },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+	);
+	const noRecurring = await deliverEvent(
+		{ type: "customer.subscription.updated", object: subscriptionObject("cus_1", "active", { id: "price_year" }) },
+		{ holders: [{ id: "o1", stripeCustomerId: "cus_1" }], subs: [] },
+	);
+	expect([yearly, monthly, noRecurring].map((d) => [d.upserts[0]?.plan, d.upserts[0]?.annual])).toEqual([
+		["pro", true],
+		["pro", false],
+		["pro", true],
+	]);
+});

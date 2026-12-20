@@ -50,9 +50,7 @@ export function createBillingPortalSessionHandler(cfg: StripeConfig) {
 
 			let customerId: string;
 			if (args.subscriptionId !== undefined) {
-				const sub = await subscriptionForReference(ctx, referenceId, {
-					subscriptionId: args.subscriptionId,
-				});
+				const sub = await subscriptionForReference(ctx, referenceId, args.subscriptionId);
 				if (!sub?.stripeCustomerId) {
 					throw ctx.error("NOT_FOUND", "no such subscription for reference");
 				}

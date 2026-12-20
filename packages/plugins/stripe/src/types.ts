@@ -220,6 +220,10 @@ export interface StripeSubscription {
 				id: string;
 				nickname?: string | null;
 				lookup_key?: string | null;
+				recurring?: {
+					interval: "day" | "week" | "month" | "year";
+					interval_count?: number;
+				} | null;
 			};
 		}>;
 	};
