@@ -372,13 +372,22 @@ pub(super) fn try_handle(
         let storage = &file_ops.storage;
         let storage: &dyn pylon_storage::files::FileStorage = storage.as_ref();
         let requires_owner_check = storage.requires_owner_check();
-        if requires_owner_check
-            && !file_confirm_authorized(
+        let check = if requires_owner_check {
+            file_confirm_check(
                 &storage.owner_of(&asset_id),
                 auth_ctx.user_id.as_deref(),
                 auth_ctx.tenant_id.as_deref(),
             )
-        {
+        } else {
+            FileConfirmCheck::Confirm
+        };
+        // Storage could not say who owns the file: the client tries again.
+        if check == FileConfirmCheck::StorageBusy {
+            let _ = request.respond(storage_busy(&cors_origin));
+            mt.record_request("POST", 503);
+            return None;
+        }
+        if check == FileConfirmCheck::NotFound {
             let err = json_error("NOT_FOUND", "File not found");
             let response = with_security_headers(
                 Response::from_string(&err)
