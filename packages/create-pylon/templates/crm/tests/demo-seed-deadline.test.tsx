@@ -182,3 +182,63 @@ test("a call that fails after its view unmounted does not change another scope's
   await wait(5);
   expect(calls).toBe(1);
 });
+
+test("a user who signs in while the replica loads gets their own call", async () => {
+  const pending: Array<(answer: { seeded: boolean; holds: SeedHolds }) => void> = [];
+  const seed = () => new Promise<{ seeded: boolean; holds: SeedHolds }>((resolve) => pending.push(resolve));
+  const ONE: SeedHolds = { companies: 1, contacts: 0, deals: 0 };
+  const { result, rerender } = renderHook(
+    ({ scope, loading }: { scope: string; loading: boolean }) =>
+      useDemoSeed({ scope, loading, holds: ONE, seed, deadlineMs: 10_000, confirmMs: 10_000 }),
+    { initialProps: { scope: "u1", loading: false } },
+  );
+  await wait(5);
+  rerender({ scope: "u2", loading: true });
+  await act(async () => pending[0]!({ seeded: false, holds: ONE }));
+  rerender({ scope: "u2", loading: false });
+  await wait(5);
+  expect(pending).toHaveLength(2);
+  await act(async () => pending[1]!({ seeded: false, holds: ONE }));
+  await wait(5);
+  expect(result.current.seeding).toBe(false);
+});
+
+test("an answer right after the deadline does not start the wait again", async () => {
+  let answer: (value: { seeded: boolean; holds: SeedHolds }) => void = () => {};
+  const { result } = renderHook(() =>
+    useDemoSeed({
+      scope: "u1",
+      loading: false,
+      holds: NONE,
+      seed: () => new Promise((resolve) => (answer = resolve)),
+      deadlineMs: 30,
+    }),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    answer({ seeded: true, holds: SEEDED });
+  });
+  await wait(20);
+  expect(result.current.seeding).toBe(false);
+});
+
+test("a call from an earlier visit of the same scope does not end the current wait", async () => {
+  const pending: Array<(answer: { seeded: boolean; holds: SeedHolds }) => void> = [];
+  const seed = () => new Promise<{ seeded: boolean; holds: SeedHolds }>((resolve) => pending.push(resolve));
+  const { result, rerender } = renderHook(
+    ({ scope }: { scope: string }) =>
+      useDemoSeed({ scope, loading: false, holds: NONE, seed, deadlineMs: 10_000 }),
+    { initialProps: { scope: "u1" } },
+  );
+  await wait(5);
+  rerender({ scope: "u2" });
+  await wait(5);
+  rerender({ scope: "u1" });
+  await wait(5);
+  expect(pending).toHaveLength(3);
+  // The first call for u1 answers that u1 holds nothing: it is not the
+  // current wait's answer.
+  await act(async () => pending[0]!({ seeded: false, holds: NONE }));
+  await wait(5);
+  expect(result.current.seeding).toBe(true);
+});
