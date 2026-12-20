@@ -5,6 +5,7 @@ import { callFn } from "@pylonsync/react";
 import type { BillingInterval } from "@/components/billing/interval-toggle";
 import { PlanCard, type BillingAction } from "@/components/billing/plan-card";
 import { billingErrorText } from "@/lib/errors";
+import { planFromSubscription } from "@/lib/plans";
 import { isActiveSubscription, isManager, type Subscription } from "@/lib/workspace";
 
 /**
@@ -75,8 +76,10 @@ export function BillingView({
           tenantId={tenantId}
           subscription={subscription}
           showSubscriptionId={subscriptions.length > 1}
+          // The same plan check as the server (planFromSubscriptions): only a
+          // renewing subscription with the pro plan keeps the workspace on Pro.
           otherRenews={subscriptions.some(
-            (other) => other !== subscription && isActiveSubscription(other) && !other.cancelAtPeriodEnd,
+            (other) => other !== subscription && planFromSubscription(other) === "pro" && !other.cancelAtPeriodEnd,
           )}
           canManage={canManage}
           interval={interval}

@@ -187,11 +187,37 @@ function fakeStripeCustomers(
         has_more: false,
       };
     } else if (method === "DELETE" && url.pathname.startsWith("/v1/invoices/")) {
-      const invoice = invoices.find((i) => url.pathname.endsWith(`/${i.id}`));
-      if (invoice) invoice.status = "deleted";
+      // Stripe deletes only one-off drafts; each invoice here is a subscription's.
+      return new Response(
+        JSON.stringify({ error: { message: "You can't delete invoices created by subscriptions." } }),
+        { status: 400 },
+      );
+    } else if (method === "POST" && url.pathname.endsWith("/finalize")) {
+      const invoice = invoices.find((i) => url.pathname.includes(`/${i.id}/`));
+      if (!invoice || invoice.status !== "draft") {
+        return new Response(JSON.stringify({ error: { message: "This invoice is not a draft." } }), { status: 400 });
+      }
+      const form = new URLSearchParams(String(init?.body ?? ""));
+      // With automatic collection off, finalizing charges nothing. Otherwise
+      // Stripe tries the payment, and the fake takes it.
+      const charged = form.get("auto_advance") !== "false";
+      invoice.status = charged ? "paid" : "open";
+      if (charged) invoice.amount_paid = 2000;
+      const expanded = [...form.entries()].some(([k, v]) => k.startsWith("expand[") && v === "payment_intent");
+      body = {
+        id: invoice.id,
+        status: invoice.status,
+        amount_paid: invoice.amount_paid,
+        payment_intent: expanded
+          ? { id: invoice.payment_intent, status: charged ? "succeeded" : "requires_payment_method" }
+          : invoice.payment_intent,
+      };
     } else if (method === "POST" && url.pathname.endsWith("/void")) {
       const invoice = invoices.find((i) => url.pathname.includes(`/${i.id}/`));
-      if (invoice) invoice.status = "void";
+      if (invoice?.status !== "open" && invoice?.status !== "uncollectible") {
+        return new Response(JSON.stringify({ error: { message: "Only an open invoice can be voided." } }), { status: 400 });
+      }
+      invoice.status = "void";
     } else if (method === "GET" && url.pathname === "/v1/refunds") {
       body = { data: refundRows.filter((r) => r.payment_intent === url.searchParams.get("payment_intent")), has_more: false };
     } else if (method === "POST" && url.pathname === "/v1/refunds") {
@@ -798,7 +824,7 @@ test("the cleanup job stays open until a payment that is processing after the wi
   expect(table("WorkspaceCleanup")).toHaveLength(0);
 });
 
-test("the cleanup job voids an open invoice and deletes a draft of a new subscription", async () => {
+test("the cleanup job voids an open invoice, and finalizes and voids a draft of a new subscription", async () => {
   const { ctx, db, table } = stripeWorkspace();
   const deletedAt = Date.now() - CLEANUP_WINDOW_MS - 60_000;
   await dueCleanup(db, ["cus_1"], deletedAt);
@@ -811,7 +837,8 @@ test("the cleanup job voids an open invoice and deletes a draft of a new subscri
   expect(changes(stripe.calls)).toEqual([
     "DELETE /v1/subscriptions/sub_new",
     "POST /v1/invoices/in_open/void",
-    "DELETE /v1/invoices/in_draft",
+    "POST /v1/invoices/in_draft/finalize",
+    "POST /v1/invoices/in_draft/void",
   ]);
   expect(table("WorkspaceCleanup")).toHaveLength(0);
 });
@@ -868,3 +895,228 @@ test("without the Stripe key, the cleanup job refunds from the time the delete s
   }
   expect(table("WorkspaceCleanup")[0].refundSince).toBe(new Date(started).toISOString());
 });
+
+test("a failed Checkout expire saves no cancel or refund state, so a Checkout paid later is canceled and refunded", async () => {
+  const { ctx, db, table } = stripeWorkspace();
+  const deletedAt = Date.now() - 60_000;
+  const id = await dueCleanup(db, ["cus_1"], deletedAt);
+  const stripe = fakeStripeCustomers({ cus_1: { sessions: ["cs_open"] } }, [
+    { id: "in_late", subscription: "sub_late", amount_paid: 2000, payment_intent: "pi_late" },
+  ]);
+  stripe.state.checkoutDown = true;
+  expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
+  const job = table("WorkspaceCleanup").find((j) => j.id === id)!;
+  expect(job.progress ?? {}).toEqual({});
+
+  // The open Checkout page is paid before the next try, after the window.
+  stripe.customers.cus_1 = { subs: [{ id: "sub_late", status: "active", created: Math.floor(Date.now() / 1000) }], sessions: [] };
+  stripe.state.checkoutDown = false;
+  job.deletedAt = new Date(Date.now() - CLEANUP_WINDOW_MS - 1000).toISOString();
+  job.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(stripe.customers.cus_1.subs?.[0].status).toBe("canceled");
+  expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_late"]);
+  expect(table("WorkspaceCleanup")).toHaveLength(0);
+});
+
+test("a waiting refund is checked once per round, after the first checks of the other customers", async () => {
+  const { ctx, db, table } = stripeWorkspace();
+  const now = Date.now();
+  const deletedAt = now - 60_000;
+  const id = await dueCleanup(db, ["cus_a", "cus_b"], deletedAt);
+  const created = Math.floor(deletedAt / 1000) + 10;
+  const stripe = fakeStripeCustomers(
+    {
+      cus_a: { subs: [{ id: "sub_a", status: "active", created }] },
+      cus_b: { subs: [{ id: "sub_b", status: "active" }], sessions: ["cs_b"] },
+    },
+    [{ id: "in_a", subscription: "sub_a", amount_paid: 2000, payment_intent: "pi_a" }],
+  );
+  stripe.state.refundStatus = "requires_action";
+  try {
+    setSystemTime(new Date(now));
+    // The budget ends at the first call for cus_b.
+    stripe.state.onCall = (_path, customer) => {
+      if (customer === "cus_b") setSystemTime(new Date(now + RUN_BUDGET_MS + 1));
+    };
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
+    const job = table("WorkspaceCleanup").find((j) => j.id === id)!;
+    expect(job.progress).toMatchObject({ "cus_a:refund": "waiting" });
+
+    // Reading cus_a's refunds takes the whole budget, so the next run must not read them first.
+    const at = Date.parse(String(job.nextAttemptAt));
+    setSystemTime(new Date(at));
+    stripe.state.onCall = (path) => {
+      if (path === "/v1/refunds") setSystemTime(new Date(at + RUN_BUDGET_MS + 1));
+    };
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 0 });
+    expect(stripe.customers.cus_b.subs?.[0].status).toBe("canceled");
+    // The round ended unsettled; the next round checks the refund again.
+    expect(job.progress).toEqual({});
+    expect(String(job.waiting)).toContain("cus_a");
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("a saved state older than a step that ran again does not count", async () => {
+  // Progress saved by an older version: cancel and refund done before expire succeeded.
+  const { ctx, db, table } = stripeWorkspace();
+  const id = await dueCleanup(db, ["cus_1"], Date.now() - CLEANUP_WINDOW_MS - 60_000);
+  const job = table("WorkspaceCleanup").find((j) => j.id === id)!;
+  job.progress = { "cus_1:cancel": "done", "cus_1:refund": "done" };
+  const stripe = fakeStripeCustomers({ cus_1: { subs: [{ id: "sub_1", status: "active" }] } });
+  await run(cleanupDeletedWorkspaces, ctx, {});
+  expect(stripe.customers.cus_1.subs?.[0].status).toBe("canceled");
+  expect(table("WorkspaceCleanup")).toHaveLength(0);
+});
+
+test("a round that started in the cleanup window does not end the job after the window", async () => {
+  // A Checkout page created in the window after the round's expire step is
+  // paid; the round's saved expire and cancel states do not see it.
+  const { ctx, db, table } = stripeWorkspace();
+  const now = Date.now();
+  const deletedAt = now - CLEANUP_WINDOW_MS + 60_000;
+  await dueCleanup(db, ["cus_1"], deletedAt);
+  const invoices: FakeInvoice[] = [];
+  const stripe = fakeStripeCustomers({ cus_1: { subs: [], sessions: [] } }, invoices);
+  try {
+    setSystemTime(new Date(now));
+    // The third call (the refund step's subscription list) fails.
+    let n = 0;
+    stripe.state.onCall = () => {
+      if (++n === 3) stripe.state.down = true;
+    };
+    expect(await run(cleanupDeletedWorkspaces, ctx, {})).toEqual({ checked: 1, failed: 1 });
+    expect(table("WorkspaceCleanup")[0].progress).toEqual({ "cus_1:expire": "done", "cus_1:cancel": "done" });
+
+    stripe.state.onCall = null;
+    stripe.state.down = false;
+    stripe.customers.cus_1.subs = [{ id: "sub_late", status: "active", created: Math.floor(now / 1000) + 30 }];
+    invoices.push({ id: "in_late", subscription: "sub_late", amount_paid: 2000, payment_intent: "pi_late" });
+    const after = deletedAt + CLEANUP_WINDOW_MS + 1000;
+    setSystemTime(new Date(after));
+    table("WorkspaceCleanup")[0].nextAttemptAt = new Date(after - 1000).toISOString();
+    await run(cleanupDeletedWorkspaces, ctx, {});
+    expect(stripe.customers.cus_1.subs?.[0].status).toBe("canceled");
+    expect(stripe.refunds.map((r) => r.paymentIntent)).toEqual(["pi_late"]);
+    expect(table("WorkspaceCleanup")).toHaveLength(0);
+  } finally {
+    setSystemTime();
+  }
+});
+
+/** A small seeded random number generator, so a failing case can be run again. */
+function seeded(seed: number) {
+  let x = seed >>> 0 || 1;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 2 ** 32;
+  };
+}
+
+test("invariant: the cleanup job ends only when no Checkout is open, each subscription is canceled, and each new payment is refunded", async () => {
+  // Runs the job through many seeded mixes of Stripe failures, slow calls
+  // that use up the run budget, refunds that Stripe settles later, and
+  // Checkout pages that customers pay between runs. Whenever the job ends,
+  // the done state must hold; and the job must end once Stripe works.
+  for (let seed = 1; seed <= 150; seed++) {
+    const random = seeded(seed);
+    const { ctx, db, table } = stripeWorkspace();
+    const start = Date.now();
+    // Some jobs start near or after the end of the cleanup window.
+    const deletedAt = start - Math.floor(random() * 1.2 * CLEANUP_WINDOW_MS);
+    const customers = ["cus_a", "cus_b", "cus_c"].slice(0, 1 + Math.floor(random() * 3));
+    await dueCleanup(db, customers, deletedAt);
+    const accounts: Record<string, { subs: FakeSub[]; sessions: string[] }> = {};
+    const invoices: FakeInvoice[] = [];
+    let n = 0;
+    for (const c of customers) {
+      accounts[c] = { subs: [], sessions: [] };
+      if (random() < 0.6) accounts[c].subs.push({ id: `sub_${c}_old`, status: "active", created: Math.floor(deletedAt / 1000) - 3600 });
+      for (let k = 0; k < 2; k++) if (random() < 0.5) accounts[c].sessions.push(`cs_${c}_${k}`);
+    }
+    const stripe = fakeStripeCustomers(accounts, invoices);
+    let clock = start;
+    let budgetEnds = 0;
+    stripe.state.onCall = () => {
+      // Some calls take the rest of the run budget.
+      if (budgetEnds > 0 && random() < 0.05) setSystemTime(new Date((clock = budgetEnds + 1)));
+    };
+    const realFetch2 = globalThis.fetch;
+    // Each seed fails a share of all calls, and a larger share of Checkout calls.
+    const failRate = random() * 0.1;
+    const checkoutFailRate = random() * 0.5;
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const checkout = new URL(String(input)).pathname.startsWith("/v1/checkout/");
+      if (random() < (checkout ? checkoutFailRate : failRate)) {
+        return new Response(JSON.stringify({ error: { message: "Stripe is down" } }), { status: 500 });
+      }
+      return realFetch2(input, init);
+    }) as typeof fetch;
+    // A customer pays an open Checkout page: a new subscription with a paid invoice.
+    const payOpenCheckout = () => {
+      for (const c of customers) {
+        // A Checkout request that started before the delete can create a page in the window.
+        if (clock < deletedAt + CLEANUP_WINDOW_MS && random() < 0.2) accounts[c].sessions.push(`cs_${c}_late_${++n}`);
+        const session = accounts[c].sessions[0];
+        if (session && random() < 0.3) {
+          accounts[c].sessions.shift();
+          const sub = `sub_${c}_${++n}`;
+          accounts[c].subs.push({ id: sub, status: random() < 0.5 ? "active" : "trialing", created: Math.floor(clock / 1000) });
+          const r = random();
+          invoices.push({
+            id: `in_${n}`,
+            subscription: sub,
+            amount_paid: r < 0.2 ? 0 : 2000,
+            payment_intent: `pi_${n}`,
+            status: r < 0.2 ? "draft" : r < 0.3 ? "open" : "paid",
+            paymentStatus: r >= 0.2 && r < 0.25 ? "processing" : undefined,
+          });
+        }
+      }
+    };
+    stripe.state.refundStatus = random() < 0.3 ? "pending" : "succeeded";
+    let ended = false;
+    try {
+      for (let runNo = 0; runNo < 400 && !ended; runNo++) {
+        payOpenCheckout();
+        // Stripe settles some pending refunds and processing payments between runs.
+        for (const row of stripe.refundRows) if (row.status === "pending" && random() < 0.4) row.status = random() < 0.8 ? "succeeded" : "failed";
+        if (random() < 0.3) stripe.state.refundStatus = "succeeded";
+        for (const inv of invoices) {
+          if (inv.paymentStatus === "processing" && random() < 0.4) Object.assign(inv, { status: "paid", amount_paid: 2000, paymentStatus: "succeeded" });
+        }
+        const [job] = table("WorkspaceCleanup");
+        if (!job) break;
+        clock = Math.max(clock, Date.parse(String(job.nextAttemptAt)));
+        setSystemTime(new Date(clock));
+        budgetEnds = clock + RUN_BUDGET_MS;
+        await run(cleanupDeletedWorkspaces, ctx, {});
+        ended = table("WorkspaceCleanup").length === 0;
+        if (ended) {
+          const refundSinceS = Math.floor(deletedAt / 1000);
+          for (const c of customers) {
+            expect([seed, c, accounts[c].sessions]).toEqual([seed, c, []]);
+            for (const sub of accounts[c].subs) expect([seed, sub.id, sub.status]).toEqual([seed, sub.id, "canceled"]);
+            for (const sub of accounts[c].subs.filter((x) => (x.created ?? 0) >= refundSinceS)) {
+              for (const inv of invoices.filter((i) => i.subscription === sub.id)) {
+                const refunded = stripe.refundRows
+                  .filter((r) => r.payment_intent === inv.payment_intent && r.status === "succeeded")
+                  .reduce((sum, r) => sum + r.amount, 0);
+                const settled = inv.status === "void" || (inv.status === "paid" && refunded >= inv.amount_paid);
+                expect([seed, inv.id, inv.status, settled]).toEqual([seed, inv.id, inv.status, true]);
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      setSystemTime();
+      globalThis.fetch = realFetch2;
+    }
+    expect([seed, ended]).toEqual([seed, true]);
+  }
+}, 120_000);

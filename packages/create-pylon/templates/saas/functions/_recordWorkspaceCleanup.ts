@@ -33,7 +33,7 @@ export default mutation<
         attempts: step.attempts,
         nextAttemptAt: step.nextAttemptAt,
         lastError: args.error ?? null,
-        ...(args.error === undefined ? { progress: {}, waiting: args.waiting ?? null } : {}),
+        ...(args.error === undefined ? { progress: {}, roundStartedAt: null, waiting: args.waiting ?? null } : {}),
       });
       return { done: false };
     }

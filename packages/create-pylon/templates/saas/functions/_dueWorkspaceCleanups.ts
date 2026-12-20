@@ -23,6 +23,7 @@ export default query<{ now: string; limit: number }, CleanupJob[]>({
         attempts: Number(row.attempts ?? 0),
         customerIds: await recordedCustomerIds(ctx, orgId),
         progress: parseCleanupProgress(row.progress),
+        ...(row.roundStartedAt ? { roundStartedAt: String(row.roundStartedAt) } : {}),
       });
     }
     return jobs;

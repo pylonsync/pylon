@@ -152,7 +152,9 @@ async function refundInvoice(call: StripeCall, invoice: Invoice, paymentIntent: 
  * still open when the workspace was deleted. For each invoice of those
  * subscriptions:
  *
- * - draft: deleted, so it is never sent.
+ * - draft: finalized with automatic collection off, then handled as the
+ *   invoice Stripe returns (open: voided; paid: refunded). Stripe deletes
+ *   only one-off drafts; a subscription's draft must be finalized and voided.
  * - open or uncollectible: voided, so Stripe does not collect it. While a
  *   payment is processing (for example a bank debit), the invoice cannot be
  *   voided; it is "waiting" until the payment ends.
@@ -174,12 +176,20 @@ export async function settleNewSubscriptionPayments(
       call,
       `/invoices?subscription=${encodeURIComponent(sub.id)}&expand%5B%5D=data.payment_intent`,
     );
-    for (const invoice of invoices) {
+    for (const listed of invoices) {
+      let invoice = listed;
+      if (invoice.status === "draft") {
+        invoice = await call<Invoice>(
+          "POST",
+          `/invoices/${encodeURIComponent(invoice.id)}/finalize`,
+          { auto_advance: false, expand: ["payment_intent"] },
+        );
+      }
       const payment = invoice.payment_intent;
       const paymentId = typeof payment === "string" ? payment : payment?.id;
       const paymentStatus = typeof payment === "object" ? payment?.status : undefined;
       if (invoice.status === "draft") {
-        await call("DELETE", `/invoices/${encodeURIComponent(invoice.id)}`);
+        throw new Error(`Stripe did not finalize the draft invoice ${invoice.id}.`);
       } else if (invoice.status === "open" || invoice.status === "uncollectible") {
         if (paymentStatus === "processing") {
           waiting.push(`invoice ${invoice.id}: a payment is processing`);
@@ -331,6 +341,9 @@ export function nextCleanupStep(
  */
 export type CleanupProgress = Record<string, "done" | "waiting">;
 
+/** What _recordWorkspaceCleanupStep saves for a step: a state, or "clear" to remove it. */
+export type CleanupStepState = "done" | "waiting" | "clear";
+
 /** Reads WorkspaceCleanup.progress. A value of another shape counts as no progress. */
 export function parseCleanupProgress(value: unknown): CleanupProgress {
   const progress: CleanupProgress = {};
@@ -351,43 +364,111 @@ export interface CleanupJob {
   attempts: number;
   customerIds: string[];
   progress: CleanupProgress;
+  /** When the first run of the current round started, if a step of it has a state. */
+  roundStartedAt?: string;
 }
 
 /**
- * Runs the steps of the current round that are not done, and saves each
- * step when it ends (_recordWorkspaceCleanupStep). So a run that stops at
- * its time budget does not repeat the steps that ended: the next run starts
- * at the first step that is not done. A step that is "waiting" runs again.
- * A step that fails does not stop the other steps.
+ * Runs one cleanup round, or the part of it that earlier runs did not end.
  *
- * When each step of the round ended, the round result is saved
+ * Invariant: the job ends (the round is complete with each step "done")
+ * only when, for each customer of the workspace, in one round: no open
+ * Checkout page is left, each subscription is canceled, and each invoice of
+ * a subscription created at or after `refundSince` is voided or refunded
+ * with succeeded refunds.
+ *
+ * A step's saved state is valid only for the Stripe state it saw. So a
+ * customer's steps form a chain (expire, cancel, refund): a step's state is
+ * saved only when each earlier step of that customer is "done" in this
+ * round, and a saved state counts only when no earlier step ran after it.
+ * A step after a failed or unfinished step still runs, so Stripe makes
+ * progress, but its state is not saved. A saved state that does not count is
+ * cleared, and the step runs again.
+ *
+ * A Checkout request that started before the delete can create a Checkout
+ * page until CLEANUP_WINDOW_MS after the delete. So a state saved by a round
+ * that started before the window ended does not count in a run after it:
+ * the run starts a new round. Only a round that started after the window can
+ * end the job, and in that round no new Checkout page can appear after its
+ * expire step.
+ *
+ * A "waiting" step (a payment or refund that Stripe has not finished) is
+ * checked once per round: a run skips it like a done step, so the steps of
+ * the other customers run first. The round then ends unsettled, and the next
+ * round checks it again.
+ *
+ * Each state is saved when its step ends (_recordWorkspaceCleanupStep), so a
+ * run that stops at its time budget does not repeat the steps that ended.
+ * When each step of the round has a state, the round result is saved
  * (_recordWorkspaceCleanup) and the next round starts with no progress.
  * Returns false when a step failed; the job then tries again later.
  */
 export async function runCleanup(
   ctx: Pick<ActionCtx, "runMutation">,
   call: StripeCall,
-  job: Pick<CleanupJob, "id" | "customerIds" | "refundSince" | "progress">,
+  job: Pick<CleanupJob, "id" | "customerIds" | "refundSince" | "progress" | "deletedAt" | "roundStartedAt">,
 ): Promise<boolean> {
   let error: string | null = null;
+  const runStartedAt = Date.now();
   const refundSinceMs = Date.parse(job.refundSince);
   const progress: CleanupProgress = { ...job.progress };
   const waiting: string[] = [];
+  const save = (key: string, state: CleanupStepState) =>
+    ctx.runMutation("_recordWorkspaceCleanupStep", {
+      id: job.id,
+      key,
+      state,
+      roundStartedAt: new Date(runStartedAt).toISOString(),
+    });
+  const windowEnd = Date.parse(job.deletedAt) + CLEANUP_WINDOW_MS;
+  const roundStartedAt = job.roundStartedAt ? Date.parse(job.roundStartedAt) : Number.NaN;
+  if (runStartedAt >= windowEnd && !(roundStartedAt >= windowEnd)) {
+    // The saved states are from a round that started in the window.
+    for (const key of Object.keys(progress)) {
+      delete progress[key];
+      await save(key, "clear");
+    }
+  }
   for (const customerId of job.customerIds) {
+    // True while each earlier step of this customer is "done" in this round.
+    let chain = true;
+    // True while each earlier step was skipped as saved. A state saved before
+    // an earlier step ran again is older than that step, so it does not count.
+    let unchanged = true;
     for (const step of CLEANUP_STEPS) {
       const key = `${customerId}:${step}`;
-      if (progress[key] === "done") continue;
+      const saved = progress[key];
+      if (chain && unchanged && saved !== undefined) {
+        if (saved === "waiting") {
+          chain = false;
+          waiting.push(`${customerId} ${step}: not complete at the last check`);
+        }
+        continue;
+      }
+      if (saved !== undefined) {
+        delete progress[key];
+        await save(key, "clear");
+      }
+      unchanged = false;
       try {
         const reasons = await runCleanupStep(call, customerId, step, refundSinceMs);
-        progress[key] = reasons.length > 0 ? "waiting" : "done";
-        waiting.push(...reasons.map((reason) => `${customerId}: ${reason}`));
-        await ctx.runMutation("_recordWorkspaceCleanupStep", { id: job.id, key, state: progress[key] });
+        if (chain) {
+          progress[key] = reasons.length > 0 ? "waiting" : "done";
+          waiting.push(...reasons.map((reason) => `${customerId}: ${reason}`));
+          await save(key, progress[key]);
+        }
+        if (reasons.length > 0) chain = false;
       } catch (err) {
-        error = `${customerId} ${step}: ${err instanceof Error ? err.message : String(err)}`;
+        chain = false;
+        error ??= `${customerId} ${step}: ${err instanceof Error ? err.message : String(err)}`;
         console.error(`workspace cleanup: the ${step} step of customer ${customerId} failed`, err);
       }
     }
   }
+  const complete = job.customerIds.every((customerId) =>
+    CLEANUP_STEPS.every((step) => progress[`${customerId}:${step}`] !== undefined),
+  );
+  if (error === null && !complete) error = "A cleanup step did not end.";
   const settled = !Object.values(progress).includes("waiting");
   await ctx.runMutation(
     "_recordWorkspaceCleanup",

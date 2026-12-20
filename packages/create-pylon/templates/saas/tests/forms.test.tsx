@@ -281,6 +281,25 @@ test("two subscriptions with the same plan and renewal date show their interval 
   expect(within(dialog).queryByText(/free plan/)).toBeNull();
 });
 
+test("a renewing subscription with no resolved plan does not keep the workspace on Pro", async () => {
+  // The webhook stores plan "pending" when it cannot resolve the price; the
+  // server grants Pro only for plan "pro".
+  render(
+    <BillingView
+      tenantId="o"
+      role="owner"
+      subscriptions={[
+        { id: "s1", referenceId: "o", plan: "pro", status: "active", currentPeriodEnd: "2026-04-01T00:00:00Z", stripeSubscriptionId: "sub_pro" },
+        { id: "s2", referenceId: "o", plan: "pending", status: "active", currentPeriodEnd: "2026-04-01T00:00:00Z", stripeSubscriptionId: "sub_pending" },
+      ]}
+    />,
+  );
+  fireEvent.click(screen.getAllByRole("button", { name: "Cancel subscription" })[0]!);
+  const dialog = await screen.findByRole("alertdialog");
+  expect(within(dialog).getByText(/Then the workspace moves to the free plan/)).toBeDefined();
+  expect(within(dialog).queryByText(/stays on Pro/)).toBeNull();
+});
+
 test("one subscription shows no id, and its cancel moves the workspace to the free plan", async () => {
   render(
     <BillingView

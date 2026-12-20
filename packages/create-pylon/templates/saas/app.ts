@@ -148,6 +148,9 @@ const WorkspaceCleanup = entity(
     // The steps that ended in the current round, by "customerId:step":
     // "done" or "waiting". A run starts at the first step that is not done.
     progress: field.json().optional(),
+    // When the first run of the current round started. A round that started
+    // in the cleanup window cannot end the job.
+    roundStartedAt: field.datetime().optional(),
     // The payments and refunds that have not ended. The job stays until
     // none is left.
     waiting: field.string().optional(),
