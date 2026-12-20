@@ -4,6 +4,7 @@ import { useState } from "react";
 import * as realReact from "@pylonsync/react";
 import * as realClient from "@pylonsync/client";
 import type { WorkspaceData } from "../app/workspace";
+import { SEED_COMPANIES, SEED_CONTACTS, SEED_DEALS } from "../lib/seed";
 
 afterEach(cleanup);
 
@@ -73,6 +74,15 @@ function reset() {
   for (const key of Object.keys(rows)) delete rows[key];
 }
 
+/** Rows for the whole seed, as the replica holds them once it has synced. */
+function seededRows(): Record<string, unknown[]> {
+  return {
+    Company: SEED_COMPANIES.map((c, i) => ({ id: `c${i}`, name: c.name })),
+    Contact: SEED_CONTACTS.map((c, i) => ({ id: `p${i}`, name: c.name, companyId: "c0" })),
+    Deal: SEED_DEALS.map((d, i) => ({ id: `d${i}`, title: d.title, stage: d.stage, companyId: "c0" })),
+  };
+}
+
 /** Every render that showed a loaded workspace with no deals. */
 const emptyRenders = () => seen.filter((data) => !data.loading && data.deals.length === 0);
 
@@ -86,12 +96,17 @@ test("a new workspace stays loading until the seeded rows sync", async () => {
   // The call has answered, but the rows are not in the replica yet.
   expect(seen.at(-1)!.loading).toBe(true);
 
-  sync({ rows: { Company: [{ id: "c1", name: "Acme" }] } });
+  const all = seededRows();
+  sync({ rows: { Company: all.Company! } });
   expect(seen.at(-1)!.loading).toBe(true);
 
-  sync({ rows: { Deal: [{ id: "d1", title: "Fleet rollout", stage: "lead", companyId: "c1" }] } });
+  // The first batch of deals: the board would show empty stage columns.
+  sync({ rows: { Contact: all.Contact!, Deal: all.Deal!.slice(0, 8) } });
+  expect(seen.at(-1)!.loading).toBe(true);
+
+  sync({ rows: { Deal: all.Deal! } });
   expect(seen.at(-1)!.loading).toBe(false);
-  expect(seen.at(-1)!.navCounts["/"]).toBe(1);
+  expect(seen.at(-1)!.deals.length).toBe(all.Deal!.length);
   expect(emptyRenders()).toEqual([]);
 });
 
@@ -130,4 +145,23 @@ test("a workspace with rows does not call the seed", () => {
   sync({ loading: false });
   expect(calls).toEqual([]);
   expect(seen.at(-1)!.loading).toBe(false);
+});
+
+test("rows that sync before the call answers end the loading state", async () => {
+  reset();
+  renderWorkspace();
+  sync({ loading: false });
+  expect(calls).toEqual(["seedWorkspace"]);
+  sync({ rows: seededRows() });
+  expect(seen.at(-1)!.loading).toBe(false);
+});
+
+test("a workspace with deals and no companies shows its deals and does not call the seed", () => {
+  reset();
+  rows.Deal = [{ id: "d1", title: "Fleet rollout", stage: "lead" }];
+  renderWorkspace();
+  sync({ loading: false });
+  expect(calls).toEqual([]);
+  expect(seen.at(-1)!.loading).toBe(false);
+  expect(seen.at(-1)!.deals.length).toBe(1);
 });

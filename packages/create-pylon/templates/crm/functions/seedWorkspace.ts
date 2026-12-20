@@ -1,14 +1,22 @@
-import { mutation } from "@pylonsync/functions";
+import { mutation, type DbReader } from "@pylonsync/functions";
 import { SEED_TEAM, shapeSeed } from "../lib/seed";
 import { ensureDemoUser } from "../lib/demo-team";
+
+/** Whether the workspace holds any company, contact or deal. */
+async function hasRecords(db: DbReader): Promise<boolean> {
+  for (const entity of ["Company", "Contact", "Deal"]) {
+    if ((await db.query(entity, { $limit: 1 })).length > 0) return true;
+  }
+  return false;
+}
 
 /**
  * Fill a brand-new workspace with a realistic pipeline, once.
  *
- * The client calls this after sign-in. It returns immediately if any company
- * already exists, so it is safe to call on every load and never duplicates the
- * fixtures or touches real data. An advisory lock stops two first loads from
- * seeding twice.
+ * The client calls this after sign-in. It returns immediately if any company,
+ * contact or deal already exists, so it is safe to call on every load and
+ * never duplicates the fixtures or touches real data. An advisory lock stops
+ * two first loads from seeding twice.
  *
  * Deals are spread across the person who signed in and four demo teammates
  * (see SEED_TEAM and lib/demo-team.ts). Delete this function,
@@ -21,9 +29,9 @@ export default mutation<Record<string, never>, { seeded: boolean }>({
   async handler(ctx) {
     // The guard is "has anything at all", not "has the seed", so a workspace
     // whose demo rows were deleted on purpose stays deleted.
-    if ((await ctx.db.query("Company", { $limit: 1 })).length > 0) return { seeded: false };
+    if (await hasRecords(ctx.db)) return { seeded: false };
     await ctx.db.advisoryLock("crm_seed_workspace");
-    if ((await ctx.db.query("Company", { $limit: 1 })).length > 0) return { seeded: false };
+    if (await hasRecords(ctx.db)) return { seeded: false };
 
     const seed = shapeSeed();
     const me = ctx.auth.userId;
