@@ -679,6 +679,65 @@ async function scrollReview(): Promise<Record<string, any>> {
     errors.push(String(e));
   }
   out.badEscape = { anchorScrolled, errors };
+
+  // 5. Back to a slow page's anchor entry paints its loading placeholder.
+  //    Back again, to the entry of the same page without the anchor,
+  //    before the page loads: the page still loads.
+  click("toslow");
+  await settle();
+  win.history.pushState(null, "", "/slow#tab");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  click("tofast");
+  await settle();
+  (globalThis as any).__loadingRendered = 0;
+  slowDelayMs = 400;
+  await traverse("back");
+  await wait(200);
+  const placeholderPainted = (globalThis as any).__loadingRendered;
+  await traverse("back");
+  await wait(600);
+  await settle();
+  slowDelayMs = 0;
+  out.placeholderThenBack = {
+    placeholderPainted,
+    url: win.location.pathname + win.location.hash,
+    heading: heading() ?? null,
+  };
+
+  // 6. A jump to an anchor while a seeded page loads: the page still gets
+  //    its server data, and the URL keeps the fragment.
+  click("tofast");
+  await settle();
+  slowDelayMs = 300;
+  const seededLoad = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  await settle();
+  win.history.pushState(null, "", "/slow#part");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  await seededLoad;
+  await wait(100);
+  await settle();
+  slowDelayMs = 0;
+  out.seededAnchor = { url: win.location.pathname + win.location.hash, heading: heading() ?? null };
+
+  // 7. Back to a slow page, then Forward before its placeholder paints: a
+  //    scroll on the restored page records at once, while the stopped
+  //    fetch has not ended.
+  click("toslow");
+  await settle();
+  click("tofast");
+  await settle();
+  slowDelayMs = 400;
+  await traverse("back");
+  await wait(50);
+  await traverse("forward");
+  scrollTo(321);
+  win.dispatchEvent(new win.Event("pagehide"));
+  const key = win.history.state?.key;
+  const positions = JSON.parse(win.sessionStorage.getItem("pylon:scroll") ?? "[]");
+  out.forwardScroll = positions.find((pair: [string, number]) => pair[0] === key)?.[1] ?? null;
+  await wait(500);
+  await settle();
+  slowDelayMs = 0;
   return out;
 }
 

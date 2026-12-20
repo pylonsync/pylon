@@ -1039,6 +1039,13 @@ function scrollToHeld(y, current) {
 // between anchors), not a navigation: re-rendering for it would reset the
 // scroll to the top.
 let renderedPath = "";
+// What the page area shows for renderedPath: "page" (the page, with its
+// data), "seeded" (a seeded paint whose server data is still loading) or
+// "placeholder" (the route's loading state).
+let pageArea = "page";
+// The navigation that is loading: the path and query it loads, and its
+// scroll hold. null when none is.
+let activeNav = null;
 
 function renderedPathname() {
   return renderedPath ? new URL(renderedPath, location.href).pathname : location.pathname;
@@ -1049,10 +1056,14 @@ function renderedPathname() {
 async function navigate(href, opts) {
   const seq = ++scrollHoldSeq;
   scrollHold = { seq, key: entryKey, y: window.scrollY };
+  const url = new URL(href, location.href);
+  const nav = { target: url.pathname + url.search, holdSeq: seq };
+  activeNav = nav;
   try {
     return await navigateNow(href, Object.assign({}, opts, { scrollHoldSeq: seq }));
   } finally {
     releaseScrollHold(seq);
+    if (activeNav === nav) activeNav = null;
   }
 }
 
@@ -1164,6 +1175,7 @@ async function navigateNow(href, opts) {
         }
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
+        pageArea = "seeded";
         applyScroll(opts, myEpoch);
         // The destination is on screen under its own entry: scrolls from
         // here on are its position.
@@ -1194,6 +1206,7 @@ async function navigateNow(href, opts) {
         if (navState.settled || myEpoch !== navEpoch) return;
         if (renderPendingPlaceholder(url.pathname, manifest, myEpoch)) {
           renderedPath = location.pathname + location.search;
+          pageArea = "placeholder";
           applyScroll(opts, myEpoch, false);
         }
       });
@@ -1234,6 +1247,7 @@ async function navigateNow(href, opts) {
       if (placeholderTimer) clearTimeout(placeholderTimer);
       replaceEntry(currentComponent, opts.shellPath);
       renderedPath = location.pathname + location.search;
+      pageArea = "page";
       window.dispatchEvent(new Event("pylon:navigation"));
       return;
     }
@@ -1321,13 +1335,16 @@ async function navigateNow(href, opts) {
   // here can invalidate them. Hovering on the new page re-warms in one request.
   navPayloads.clear();
   activeRoot.render(tree);
+  pageArea = "page";
   setTimeout(() => {
     if (pendingNav === target) pendingNav = null;
   }, 0);
   if (didOptimistic) {
     // URL + scroll already handled during the optimistic paint; only keep the
     // history entry's component in sync with the authoritative SSR component.
-    replaceEntry(data.component, target);
+    // A jump to an anchor on the page while it loaded added a fragment: keep it.
+    const here = location.pathname + location.search;
+    replaceEntry(data.component, here === target ? here + location.hash : target);
   } else {
     if (opts && opts.replace) {
       replaceEntry(data.component, target);
@@ -1414,6 +1431,7 @@ function renderFromClient(url, matched, route, myEpoch, opts, push) {
   }
   window.dispatchEvent(new Event("pylon:navigation"));
   renderedPath = location.pathname + location.search;
+  pageArea = "page";
   applyScroll(opts, myEpoch);
 }
 
@@ -1509,10 +1527,24 @@ function installNavHandlers() {
     entryKey = keyOfCurrentEntry();
     if (next === renderedPath) {
       // Same page, another entry (a hash, or a repeated URL): no render,
-      // only the entry's position, or its anchor when none is saved. A
-      // navigation still loading (Back, then Forward before it painted)
-      // would render another page under this URL: stop it.
-      navEpoch++;
+      // only the entry's position, or its anchor when none is saved.
+      const loadingThis = activeNav && activeNav.target === next;
+      if (pageArea === "placeholder" || (pageArea === "seeded" && !loadingThis)) {
+        // The page area shows a loading state, not the page: load the page.
+        navigate(next, { push: false, restoreScroll: true });
+        return;
+      }
+      // A seeded paint of this page waits for its server data: the
+      // navigation that loads it continues. A navigation to another page
+      // (Back, then Forward before it painted) would render that page under
+      // this URL: stop it, and let scrolls record for this entry.
+      if (!loadingThis) {
+        navEpoch++;
+        if (activeNav) {
+          releaseScrollHold(activeNav.holdSeq);
+          activeNav = null;
+        }
+      }
       const y = scrollByKey.get(entryKey);
       if (typeof y === "number") window.scrollTo(0, y);
       else if (location.hash) {

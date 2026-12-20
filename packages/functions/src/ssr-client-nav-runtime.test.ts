@@ -217,6 +217,20 @@ describe("history and scroll", () => {
   test("a fragment with a bad percent escape still scrolls to its anchor", () => {
     expect(report.scrollReview.badEscape).toEqual({ anchorScrolled: true, errors: [] });
   });
+
+  test("Back to the same page while its loading placeholder shows still loads the page", () => {
+    const seen = report.scrollReview.placeholderThenBack;
+    expect(seen.placeholderPainted).toBeGreaterThan(0);
+    expect([seen.url, seen.heading]).toEqual(["/slow", "slow /slow"]);
+  });
+
+  test("a jump to an anchor while a seeded page loads keeps the load and the fragment", () => {
+    expect(report.scrollReview.seededAnchor).toEqual({ url: "/slow#part", heading: "slow /slow" });
+  });
+
+  test("Forward before a slow page painted lets the restored page record its scroll", () => {
+    expect(report.scrollReview.forwardScroll).toBe(321);
+  });
 });
 
 describe("a deploy while the page is open", () => {
