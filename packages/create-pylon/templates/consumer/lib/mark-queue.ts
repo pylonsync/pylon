@@ -49,11 +49,15 @@ interface Entry {
  * A failed last request removes the pending state, so the screens show the
  * synced rows again.
  *
+ * `send` gets the user the tap was made by. A request can start after
+ * another user signed in, so the server must refuse it when the signed-in
+ * user is not that user.
+ *
  * `subscribe` and `version` let React read the pending states with
  * `useSyncExternalStore`.
  */
 export function createMarkQueue(
-  send: (kind: MarkKind, postId: string, on: boolean) => Promise<MarkResult>,
+  send: (owner: string, kind: MarkKind, postId: string, on: boolean) => Promise<MarkResult>,
   { holdMs = HOLD_MS }: { holdMs?: number } = {},
 ) {
   const tails = new Map<string, Promise<MarkResult>>();
@@ -120,7 +124,7 @@ export function createMarkQueue(
       entries.set(key, entry);
       changed();
       const previous = tails.get(key) ?? Promise.resolve();
-      const run = previous.catch(() => {}).then(() => send(kind, postId, on));
+      const run = previous.catch(() => {}).then(() => send(owner, kind, postId, on));
       tails.set(key, run);
       const last = () => tails.get(key) === run;
       return run.then(

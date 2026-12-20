@@ -6,13 +6,14 @@ import { isPostPath } from "../lib/social-view";
 // row per mark: an "on" request creates the next row id, an "off" request
 // deletes the row.
 function slowServer() {
-  const calls: { kind: MarkKind; postId: string; on: boolean; answer: (ok: boolean) => void }[] = [];
+  const calls: { owner: string; kind: MarkKind; postId: string; on: boolean; answer: (ok: boolean) => void }[] = [];
   const state = new Map<string, boolean>();
   const rows = new Map<string, string>();
   let next = 0;
-  const send = (kind: MarkKind, postId: string, on: boolean) =>
+  const send = (owner: string, kind: MarkKind, postId: string, on: boolean) =>
     new Promise<MarkResult>((resolve, reject) => {
       calls.push({
+        owner,
         kind,
         postId,
         on,
@@ -41,6 +42,31 @@ const replica = (ids: string[]) => () => ids;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("createMarkQueue", () => {
+  test("each request names the user who tapped, also when it starts after another user's tap", async () => {
+    const server = slowServer();
+    const marks = createMarkQueue(server.send);
+    const a1 = marks.set("a", "Save", "p1", true);
+    const a2 = marks.set("a", "Save", "p1", false);
+    // Another user signs in and taps while a's second request waits.
+    const b1 = marks.set("b", "Save", "p1", true);
+    await settle();
+    expect(server.calls.map((c) => [c.owner, c.on])).toEqual([
+      ["a", true],
+      ["b", true],
+    ]);
+    server.calls.shift()!.answer(true);
+    await a1;
+    await settle();
+    // a's unsave starts now, after b's tap, and still names a: the server
+    // refuses it for b (lib/post-mark.ts).
+    expect(server.calls.map((c) => [c.owner, c.on])).toEqual([
+      ["b", true],
+      ["a", false],
+    ]);
+    for (const call of server.calls.splice(0)) call.answer(true);
+    await Promise.all([a2, b1]);
+  });
+
   test("an unsave and a quick save reach the server in tap order", async () => {
     const server = slowServer();
     const marks = createMarkQueue(server.send);

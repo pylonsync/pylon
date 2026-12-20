@@ -12,6 +12,8 @@ afterEach(cleanup);
 // synced rows change only when the test says so, as a replica that catches up
 // after the response.
 const writes: string[] = [];
+/** The user each like or save call named. */
+const madeFor: string[] = [];
 const answers: ((ok: boolean) => void)[] = [];
 const rows: Record<string, unknown[]> = { Profile: [], Post: [], Like: [], Comment: [], Follow: [], Save: [] };
 let rowsChanged = () => {};
@@ -21,8 +23,9 @@ let userId = "u1";
 // deletes that row.
 mock.module("@pylonsync/react", () => ({
   ...realReact,
-  callFn: (name: string, args: { postId: string }) => {
+  callFn: (name: string, args: { postId: string; userId: string }) => {
     writes.push(name);
+    madeFor.push(args.userId);
     const id = `${name.includes("like") ? "l" : "s"}-${args.postId}`;
     const result = name.startsWith("un") ? { deleted: [id] } : { id };
     return new Promise((resolve, reject) =>
@@ -147,6 +150,33 @@ test("once the rows show the change, the rows decide again", async () => {
   sync("Like", []);
   await settle();
   expect(shown()).toBe("saved: false, liked: false, likes: 0");
+});
+
+test("a save and unsave queued by one user still name that user after another user signs in", async () => {
+  writes.length = 0;
+  madeFor.length = 0;
+  rows.Save = [];
+  renderPost("p7");
+  await act(async () => {
+    handlers!.onToggleSave("p7");
+    handlers!.onToggleSave("p7");
+  });
+  await settle();
+  userId = "u2";
+  act(() => rowsChanged());
+  await settle();
+  await tap(() => handlers!.onToggleSave("p7"));
+  await settle();
+  await answer(true);
+  await settle();
+  // u1's save, u2's save, then u1's unsave, which the server refuses for u2.
+  expect(writes).toEqual(["savePost", "savePost", "unsavePost"]);
+  expect(madeFor).toEqual(["u1", "u2", "u1"]);
+  while (answers.length) {
+    await answer(true);
+    await settle();
+  }
+  userId = "u1";
 });
 
 test("a pending save of one user does not show for the next user", async () => {

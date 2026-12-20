@@ -82,7 +82,7 @@ for (const [name, fn, entity] of [
 ] as const) {
   test(`${name} takes the post lock and refuses a deleted post`, async () => {
     const { ctx, table, locks } = fakeCtx();
-    await expect(run(fn, ctx, { postId: "gone" })).rejects.toThrow("That post was deleted.");
+    await expect(run(fn, ctx, { postId: "gone", userId: "u1" })).rejects.toThrow("That post was deleted.");
     expect(locks).toEqual(["post:gone"]);
     expect(table(entity)).toHaveLength(0);
   });
@@ -90,10 +90,29 @@ for (const [name, fn, entity] of [
   test(`${name} writes one row per person per post`, async () => {
     const { ctx, db, table } = fakeCtx();
     const postId = await db.insert("Post", { authorId: "u2" });
-    const first = await run(fn, ctx, { postId });
-    const second = await run(fn, ctx, { postId });
+    const first = await run(fn, ctx, { postId, userId: "u1" });
+    const second = await run(fn, ctx, { postId, userId: "u1" });
     expect(second.id).toBe(first.id);
     expect(table(entity)).toEqual([expect.objectContaining({ postId, userId: "u1" })]);
+  });
+}
+
+// A tap queued on the device can reach the server after another user signed
+// in. The call names the user who tapped, and the server refuses it for
+// another user.
+for (const [name, fn, entity] of [
+  ["likePost", likePost, "Like"],
+  ["savePost", savePost, "Save"],
+  ["unlikePost", unlikePost, "Like"],
+  ["unsavePost", unsavePost, "Save"],
+] as const) {
+  test(`${name} refuses a call made for another user`, async () => {
+    const { ctx, db, table, locks } = fakeCtx("u2");
+    const postId = await db.insert("Post", { authorId: "u3" });
+    const theirs = await db.insert(entity, { postId, userId: "u2" });
+    await expect(run(fn, ctx, { postId, userId: "u1" })).rejects.toMatchObject({ code: "USER_CHANGED" });
+    expect(table(entity)).toEqual([expect.objectContaining({ id: theirs, userId: "u2" })]);
+    expect(locks).toEqual([]);
   });
 }
 
@@ -107,11 +126,11 @@ for (const [name, fn, entity] of [
     const mine = await db.insert(entity, { postId, userId: "u1" });
     await db.insert(entity, { postId, userId: "u2" });
     // The answer names the deleted row: the client waits for it to go.
-    expect(await run(fn, ctx, { postId })).toEqual({ deleted: [mine] });
+    expect(await run(fn, ctx, { postId, userId: "u1" })).toEqual({ deleted: [mine] });
     expect(table(entity)).toEqual([expect.objectContaining({ postId, userId: "u2" })]);
     expect(locks).toEqual([`post:${postId}`]);
     // A second call finds nothing and changes nothing.
-    expect(await run(fn, ctx, { postId })).toEqual({ deleted: [] });
+    expect(await run(fn, ctx, { postId, userId: "u1" })).toEqual({ deleted: [] });
     expect(table(entity)).toHaveLength(1);
   });
 }

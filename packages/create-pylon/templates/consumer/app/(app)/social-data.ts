@@ -15,9 +15,11 @@ const FUNCTIONS = {
   Save: { on: "savePost", off: "unsavePost" },
 } as const;
 
-// One queue for the tab: the requests for a post go out in tap order.
-const marks = createMarkQueue((kind, postId, on) =>
-  callFn<MarkResult>(FUNCTIONS[kind][on ? "on" : "off"], { postId }),
+// One queue for the tab: the requests for a post go out in tap order. Each
+// request names the user who tapped, and the server refuses it when another
+// user is signed in (lib/post-mark.ts).
+const marks = createMarkQueue((owner, kind, postId, on) =>
+  callFn<MarkResult>(FUNCTIONS[kind][on ? "on" : "off"], { postId, userId: owner }),
 );
 
 /**
