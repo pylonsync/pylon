@@ -1112,7 +1112,11 @@ function waitlistDemoFiles(rootDir) {
 		}
 		return { file, imports, reexports, callsSeedDemo };
 	});
-	const demoModules = new Set(sources.filter((file) => /^(lib|functions)\/[^/]*demo[^/]*\.tsx?$/i.test(file)));
+	// A demo module is a file under lib/ or functions/ with "demo" in its
+	// name, or the index file of a directory there with "demo" in its name.
+	const demoModules = new Set(
+		sources.filter((file) => /^(lib|functions)\/(?:[^/]*demo[^/]*\.tsx?|[^/]*demo[^/]*\/index\.tsx?)$/i.test(file)),
+	);
 	// A barrel that re-exports a demo module is a demo module too, to any depth.
 	for (let grew = true; grew; ) {
 		grew = false;
@@ -1193,6 +1197,8 @@ test("waitlist demo checks: only the numbered steps count, and any import style 
 	write("shared.ts", "export const other = 1;\n");
 	write("shared/index.ts", 'export * from "../lib/demo";\n');
 	write("app/shared-user.tsx", 'import { other } from "../shared";\nexport const n = other;\n');
+	write("lib/sample-demo/index.ts", "export const sampleRows = [];\n");
+	write("app/dir.tsx", 'import { sampleRows } from "../lib/sample-demo";\nexport const n = sampleRows;\n');
 	write("app/call.ts", 'declare const callFn: (n: string) => void;\ncallFn("seedDemo");\n');
 	write("app/comment.ts", "// seedDemo lib/demo\nexport const x = 1;\n");
 	assert.deepEqual(waitlistDemoFiles(root).sort(), [
@@ -1200,11 +1206,13 @@ test("waitlist demo checks: only the numbered steps count, and any import style 
 		"app/barrel.tsx",
 		"app/barrel2.tsx",
 		"app/call.ts",
+		"app/dir.tsx",
 		"app/js-ext.tsx",
 		"app/single.tsx",
 		"lib/demo.ts",
 		"lib/helpers/index.ts",
 		"lib/index.ts",
+		"lib/sample-demo/index.ts",
 		"lib/seed-demo.ts",
 		"shared/index.ts",
 	]);
