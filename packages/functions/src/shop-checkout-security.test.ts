@@ -76,12 +76,20 @@ function fixture(stripeEnabled = true) {
   const mutations: string[] = [];
   const rowsOf = (entity: string): Record<string, unknown>[] =>
     entity === "Order" ? orders : entity === "SalesTotal" ? totals : [product];
-  // Equality, `{ $gt }`, `$order: { id }` and `$limit`: the filters the order helpers use.
+  // Equality, `$gt`, `$in`, `$order: { id }` and `$limit`: the filters the
+  // order and sales-total helpers use. Another operator throws, so a helper
+  // that starts to use one fails here instead of matching no rows.
+  const meets = (value: unknown, ops: Record<string, unknown>) =>
+    Object.entries(ops).every(([op, arg]) => {
+      if (op === "$gt") return String(value) > String(arg);
+      if (op === "$in") return (arg as unknown[]).includes(value);
+      throw new Error(`The fake db does not support ${op}.`);
+    });
   const matches = (row: Record<string, unknown>, filter: Record<string, unknown>) =>
     Object.entries(filter).every(([field, want]) =>
       field.startsWith("$") ||
       (want !== null && typeof want === "object"
-        ? String(row[field]) > String((want as { $gt: unknown }).$gt)
+        ? meets(row[field], want as Record<string, unknown>)
         : row[field] === want));
   const db = {
     advisoryLock: async () => {},

@@ -31,6 +31,7 @@ export default query({
       entity: "Order",
       filter: { status: { $in: tabStatuses(tab) } },
       key: "createdAt",
+      keyType: "datetime",
       dir: "desc",
       size: pageSize(args.size, ORDER_PAGE),
       after: parseCursor(args.after),

@@ -41,28 +41,28 @@ export async function addToSalesTotal(ctx: Ctx, units: number, cents: number): P
 
 /**
  * The units and revenue of every sale, read from the order rows a page at a
- * time. Used only while no SalesTotal row exists.
+ * time. Used only while no SalesTotal row exists. One query covers every
+ * sale status and pages by id, so an order whose status changes from one
+ * sale status to another while the pages are read counts once.
  */
 async function sumOfSales(db: TotalsReader): Promise<{ units: number; revenueCents: number }> {
   let units = 0;
   let revenueCents = 0;
-  for (const status of SALE_STATUSES) {
-    // Page by id. Stop on an empty answer only: the server can return fewer
-    // rows than BATCH when its PYLON_QUERY_MAX_LIMIT is lower.
-    for (let lastId = ""; ; ) {
-      const page = (await db.query("Order", {
-        status,
-        id: { $gt: lastId },
-        $order: { id: "asc" },
-        $limit: BATCH,
-      })) as unknown as { id: string; qty: number; unitPriceCents: number }[];
-      if (page.length === 0) break;
-      for (const line of page) {
-        units += Number(line.qty);
-        revenueCents += Number(line.qty) * Number(line.unitPriceCents);
-      }
-      lastId = page[page.length - 1].id;
+  // Stop on an empty answer only: the server can return fewer rows than
+  // BATCH when its PYLON_QUERY_MAX_LIMIT is lower.
+  for (let lastId = ""; ; ) {
+    const page = (await db.query("Order", {
+      status: { $in: [...SALE_STATUSES] },
+      id: { $gt: lastId },
+      $order: { id: "asc" },
+      $limit: BATCH,
+    })) as unknown as { id: string; qty: number; unitPriceCents: number }[];
+    if (page.length === 0) break;
+    for (const line of page) {
+      units += Number(line.qty);
+      revenueCents += Number(line.qty) * Number(line.unitPriceCents);
     }
+    lastId = page[page.length - 1].id;
   }
   return { units, revenueCents };
 }

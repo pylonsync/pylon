@@ -283,6 +283,26 @@ describe("RestockDialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
+  test("a product stays locked while its restock runs, after another product's restock starts", async () => {
+    const finishes: Array<() => void> = [];
+    const onRestock = mock(() => new Promise<void>((resolve) => finishes.push(resolve)));
+    const pear = product("pear", 2800, 2);
+    const view = render(<RestockDialog product={fig} onOpenChange={() => {}} onRestock={onRestock} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add stock" }));
+    await waitFor(() => expect(onRestock).toHaveBeenCalledTimes(1));
+    // The owner opens another product and restocks it too.
+    view.rerender(<RestockDialog product={pear} onOpenChange={() => {}} onRestock={onRestock} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add stock" }));
+    await waitFor(() => expect(onRestock).toHaveBeenCalledTimes(2));
+    // Back on the first product, its request still runs.
+    view.rerender(<RestockDialog product={fig} onOpenChange={() => {}} onRestock={onRestock} />);
+    expect(screen.getByRole("button", { name: "Adding…" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.submit(screen.getByRole("button", { name: "Adding…" }).closest("form")!);
+    expect(onRestock).toHaveBeenCalledTimes(2);
+    for (const finish of finishes) finish();
+    expect(await screen.findByRole("button", { name: "Add stock" })).toBeDefined();
+  });
+
   test("refuses a count that is not a whole number", () => {
     const onRestock = mock(async () => {});
     render(<RestockDialog product={fig} onOpenChange={() => {}} onRestock={onRestock} />);

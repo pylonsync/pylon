@@ -34,15 +34,17 @@ export function RestockDialog({
 }) {
   const [amount, setAmount] = useState("10");
   const [error, setError] = useState<string | null>(null);
-  // The request belongs to one product. Another product opened meanwhile is
-  // not locked, and the end of the request closes the dialog only while it
-  // shows the same product.
-  const [pendingId, setPendingId] = useState<string | null>(null);
+  // Each request belongs to one product, and several can run: the dialog
+  // can close and open on another product while a request runs. A product
+  // with a request running stays locked, and the end of a request closes the
+  // dialog only while it shows the same product.
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const running = useRef(new Set<string>());
   const shownId = useRef<string | null>(null);
   useEffect(() => {
     shownId.current = product?.id ?? null;
   });
-  const pending = product !== null && pendingId === product.id;
+  const pending = product !== null && pendingIds.has(product.id);
 
   // Start again only when another product opens. A live stock change gives
   // a new row for the same product and keeps what the owner typed.
@@ -62,16 +64,19 @@ export function RestockDialog({
       setError(`Enter a whole number from 1 to ${MAX_ADD}.`);
       return;
     }
-    setError(null);
     const id = product.id;
-    setPendingId(id);
+    if (running.current.has(id)) return;
+    setError(null);
+    running.current.add(id);
+    setPendingIds(new Set(running.current));
     try {
       await onRestock(product, add);
       if (shownId.current === id) onOpenChange(false);
     } catch {
       // The dialog stays open. The caller shows the error.
     } finally {
-      setPendingId((cur) => (cur === id ? null : cur));
+      running.current.delete(id);
+      setPendingIds(new Set(running.current));
     }
   }
 

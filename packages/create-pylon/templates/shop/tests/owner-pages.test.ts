@@ -12,6 +12,7 @@ import releaseGroup from "../functions/releaseGroup";
 import cancelOrder from "../functions/cancelOrder";
 import fulfillOrder from "../functions/fulfillOrder";
 import type { PageCursor } from "../lib/key-page";
+import { readSalesTotal } from "../lib/sales-total";
 import { fakeCtx, fakeDb, run } from "./fake-db";
 
 const OWNER = "owner@example.com";
@@ -135,6 +136,23 @@ describe("sales totals", () => {
     await run(cancelOrder, ctx, { orderId: paid.id });
     expect(table("SalesTotal")).toMatchObject([{ units: 4, revenueCents: 8000 }]);
     expect((await summary(ctx)).stats).toMatchObject({ unitsSold: 4, revenueCents: 8000 });
+  });
+
+  test("an order that moves between sale statuses while the totals are read counts once", async () => {
+    const { db } = await setup(2);
+    for (let i = 0; i < 6; i++) await addOrder(db, i === 0 ? "paid" : "reserved", `2026-01-01T00:0${i}:00.000Z`);
+    const first = (await db.query("Order", { status: "paid" }))[0];
+    // Another transaction fulfills the paid order after the first read.
+    let reads = 0;
+    const reader = {
+      lookup: db.lookup,
+      async query(entity: string, filter: Record<string, unknown>) {
+        const rows = await db.query(entity, filter);
+        if (entity === "Order" && ++reads === 1) await db.update("Order", first.id, { status: "fulfilled" });
+        return rows;
+      },
+    };
+    expect(await readSalesTotal(reader)).toEqual({ units: 6, revenueCents: 12000 });
   });
 
   test("markGroupPaid and releaseGroup reach every line of a large cart", async () => {
