@@ -13,7 +13,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import { MutationQueue, MutationRejectedError, SyncEngine, type PendingMutation } from "./index";
 import { createTestEnv, type TestEnv } from "./test-harness";
-import { MemoryUploadStore, type UploadStore } from "./upload-queue";
+import { MemoryUploadStore, UploadManager, type UploadStore } from "./upload-queue";
 
 const photo = () => new File([new Uint8Array(64)], "roof.jpg", { type: "image/jpeg" });
 const target = { entity: "Photo", id: "p1", field: "fileId", urlField: "url" };
@@ -159,5 +159,68 @@ describe("uploads and the session check", () => {
     await until(() => e.server.receivedPushKeys.filter((k) => k === "Photo/p1").length >= 2);
     const [row] = await e.server.listEntityRows("Photo", e.token);
     expect(row).toMatchObject({ fileId: file.id });
+  });
+
+  test("an upload queued with the saved user before the first session read takes that session's tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    const e = env;
+    // The host's tenant: unknown until the first session read.
+    let tenant: string | null | undefined;
+    const manager = new UploadManager({
+      transport: () => ({ baseUrl: "http://test.invalid", getToken: () => e.token }),
+      currentOwner: () => "u1",
+      currentTenant: () => tenant,
+      ownerForNewUpload: () => "u1",
+      tenantForNewUpload: () => tenant,
+      ownerForPendingUpload: () => undefined,
+      isLeader: () => true,
+      isRunning: () => true,
+      update: async () => {},
+      changed: () => {},
+      broadcast: () => {},
+      later: () => {},
+    });
+    const store = new MemoryUploadStore();
+    await manager.attachStore(store);
+    // `process` runs one pass at a time: let the running one end first.
+    const settle = async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      await manager.process();
+    };
+    const handle = await manager.enqueue(photo(), { attach: target });
+    await settle();
+    expect(e.server.files.initCount).toBe(0);
+
+    // The first read finds org A; then the session moves to org B.
+    manager.stampTenant("org-a");
+    tenant = "org-a";
+    e.selectOrg("org-b");
+    tenant = "org-b";
+    await settle();
+    expect(e.server.files.initCount).toBe(0);
+    expect((await store.list())[0]?.tenant).toBe("org-a");
+
+    e.selectOrg("org-a");
+    tenant = "org-a";
+    await settle();
+    const file = await handle.done;
+    expect(e.server.files.stored.get(file.id)?.tenant).toBe("org-a");
+  });
+
+  test("an upload the server keeps refusing with SESSION_CHANGED is tried again with backoff", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    await useStore(env.engine, new MemoryUploadStore());
+    await env.start();
+    // The session read agrees with the engine, and the server refuses.
+    env.server.files.rejectInit(409, "SESSION_CHANGED", "The session changed.");
+    await env.engine.queueUpload(photo(), { attach: target });
+    await new Promise((r) => setTimeout(r, 600));
+    // The first refusal reads the session and tries again once; the next
+    // one waits a second.
+    expect(env.server.files.initCount).toBeGreaterThanOrEqual(2);
+    expect(env.server.files.initCount).toBeLessThanOrEqual(3);
   });
 });

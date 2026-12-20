@@ -61,8 +61,9 @@ export interface UploadStore {
   delete(localId: string): Promise<void>;
   list(): Promise<QueuedUpload[]>;
   /** Give the stored upload `localId` the owner `owner` (and the tenant
-   *  `tenant`, when given) if its owner is still pending, in one step.
-   *  Resolves with the stored record after the step (whose owner may be
+   *  `tenant`, when given) if its owner is still pending, in one step. An
+   *  upload of `owner` whose tenant is not known takes `tenant`. Resolves
+   *  with the stored record after the step (whose owner or tenant may be
    *  one another tab set first), or null when no upload has that id. */
   claimOwner(
     localId: string,
@@ -72,13 +73,17 @@ export interface UploadStore {
 }
 
 /** `record` with the owner `owner` and tenant `tenant` if its owner is
- *  pending. */
+ *  pending, or with the tenant `tenant` if it is `owner`'s upload and its
+ *  tenant is not known. */
 function withClaimedOwner(
   record: QueuedUpload,
   owner: string | null,
   tenant: string | null | undefined,
 ): QueuedUpload {
-  if (!record.ownerPending) return record;
+  if (!record.ownerPending) {
+    if (tenant === undefined || record.tenant !== undefined || record.owner !== owner) return record;
+    return { ...record, tenant };
+  }
   const claimed = { ...record, owner };
   if (tenant !== undefined) claimed.tenant = tenant;
   delete claimed.ownerPending;
@@ -427,9 +432,16 @@ export class UploadManager {
     string,
     Array<{ resolve: (f: UploadedFile) => void; reject: (e: UploadRejectedError) => void }>
   >();
+  /** Tenant of the first session this tab read (`stampTenant`). */
+  private firstTenant: string | null | undefined = undefined;
   private running = false;
   private failureCount = 0;
   private retryScheduled = false;
+  /** `409 SESSION_CHANGED` answers in a row (`onSessionChanged`). */
+  private sessionRefusals = 0;
+  /** Until this time (ms) uploads wait out the backoff after repeated
+   *  refusals. A time, not a flag: a stopped engine drops the timer. */
+  private sessionBackoffUntil = 0;
   private _version = 0;
 
   constructor(
@@ -631,6 +643,53 @@ export class UploadManager {
     }
   }
 
+  /** This tab's first session was read in tenant `tenant`. An upload of a
+   *  known owner whose tenant was not known (queued before the read with
+   *  the user saved from an earlier run, or stored by an older client) was
+   *  made in it; `process` stamps it before it decides on any upload, and
+   *  runs now for the uploads that waited for the stamp. */
+  stampTenant(tenant: string | null): void {
+    if (this.firstTenant !== undefined) return;
+    this.firstTenant = tenant;
+    void this.process();
+  }
+
+  /** Give the first session's tenant to the uploads of a known owner
+   *  whose tenant is not known. True when a record changed. */
+  private async stampUnknownTenants(): Promise<boolean> {
+    const tenant = this.firstTenant;
+    if (tenant === undefined) return false;
+    const claims: Promise<boolean>[] = [];
+    for (const record of this.records.values()) {
+      if (record.ownerPending || record.tenant !== undefined) continue;
+      claims.push(
+        this.store.claimOwner(record.localId, record.owner, tenant).then(
+          (stored) => this.adoptTenant(record.localId, stored),
+          (err) => {
+            console.warn("[sync] upload tenant save failed:", err);
+            return false;
+          },
+        ),
+      );
+    }
+    return (await Promise.all(claims)).some(Boolean);
+  }
+
+  /** Take the stored tenant of `localId` into this tab's record. True
+   *  when the record changed. */
+  private adoptTenant(localId: string, stored: QueuedUpload | null): boolean {
+    const record = this.records.get(localId);
+    if (!record) return false;
+    if (!stored) {
+      this.records.delete(localId);
+      this.revoke(localId);
+      return true;
+    }
+    if (stored.tenant === undefined || record.tenant !== undefined) return false;
+    record.tenant = stored.tenant;
+    return true;
+  }
+
   /** Claim the owner `owner` for the pending upload `localId` (the step
    *  that stamped its `local:` write). Works from the store, so the upload
    *  need not be loaded in this tab. */
@@ -702,9 +761,13 @@ export class UploadManager {
     let changed = false;
     try {
       changed = await this.resolvePendingOwners();
+      if (await this.stampUnknownTenants()) changed = true;
       for (const record of this.list()) {
         if (!this.records.has(record.localId) || record.status !== "pending") continue;
         if (record.ownerPending) continue;
+        // Not stamped yet: no session read this run says which tenant it
+        // was made in.
+        if (this.host.currentTenant && record.tenant === undefined) continue;
         const verdict = this.verdict(record);
         if (verdict === "hold") continue;
         if (verdict === "discard") {
@@ -713,6 +776,7 @@ export class UploadManager {
           continue;
         }
         if (!record.uploaded) {
+          if (Date.now() < this.sessionBackoffUntil) break;
           try {
             const expect = this.expect();
             record.uploaded = await uploadBytes(this.host.transport(), record.blob, {
@@ -725,8 +789,7 @@ export class UploadManager {
             // The server's session is not the one this tab knows: read it
             // again, then decide by the upload's owner and tenant.
             if (isSessionChanged(err)) {
-              this.host.sessionChanged?.();
-              this.scheduleRetry();
+              this.onSessionChanged();
               break;
             }
             if (isTransientUploadError(err)) {
@@ -746,6 +809,7 @@ export class UploadManager {
             continue;
           }
           this.failureCount = 0;
+          this.sessionRefusals = 0;
           // Remember the confirmed file before attaching, so a restart
           // here attaches instead of uploading a second copy.
           await this.store.put(record);
@@ -810,6 +874,28 @@ export class UploadManager {
     );
     console.warn(`[sync] ${error.message} (${record.filename})`);
     this.settle(record.localId, { error });
+  }
+
+  /** The server refused an upload with `409 SESSION_CHANGED`. The first
+   *  refusal reads the session at once, and the answer runs `process`
+   *  again. After a second refusal in a row uploads wait with backoff
+   *  (1 s, 2 s, ... 30 s) before the session is read again, so a session
+   *  read that keeps disagreeing with the server does not loop. */
+  private onSessionChanged(): void {
+    const attempt = this.sessionRefusals;
+    this.sessionRefusals += 1;
+    if (attempt === 0) {
+      this.host.sessionChanged?.();
+      this.scheduleRetry();
+      return;
+    }
+    if (Date.now() < this.sessionBackoffUntil) return;
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt - 1, 5));
+    this.sessionBackoffUntil = Date.now() + delay;
+    this.host.later(delay, () => {
+      this.host.sessionChanged?.();
+      void this.process();
+    });
   }
 
   private scheduleRetry(): void {

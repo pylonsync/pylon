@@ -1243,8 +1243,8 @@ export class SyncEngine {
         isAutoBase,
         current,
         // A guest's write retried after sign-in is made in the account's
-        // session.
-        tenant ?? m.tenant,
+        // session (`undefined`: not known, the write keeps its own).
+        tenant,
       ),
     );
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
@@ -1350,11 +1350,24 @@ export class SyncEngine {
     if (owners.length > 0) this.broadcastToTabs({ type: "mutations-owned", owners });
   }
 
-  /** Apply the writes in one batch (see `LocalStore.applyPendingWrites`),
-   *  each from where it comes from (`writeSource`). */
+  /** Apply the writes the session sees in one batch (see
+   *  `LocalStore.applyPendingWrites`), each from where it comes from
+   *  (`writeSource`), and take the others off the screen (`writeShownTo`).
+   *  Before the session is known, the page's user is the viewer. */
   private reapplyPendingWrites(pending: PendingMutation[] = this.mutations.pending()): void {
-    const viewer = this.session.hasObserved() ? undefined : this.pageOwner;
-    const shown = viewer === undefined ? pending : pending.filter((m) => writeShownTo(m, viewer));
+    let viewer: string | null | SessionStamp | undefined = this.pageOwner;
+    if (this.session.hasObserved()) {
+      const { userId, tenantId } = this.session.resolved();
+      viewer = { userId, tenantId };
+    }
+    const shown: PendingMutation[] = [];
+    for (const m of pending) {
+      if (viewer === undefined || writeShownTo(m, viewer)) {
+        shown.push(m);
+      } else {
+        this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
+      }
+    }
     this.store.applyPendingWrites(shown, (m) => this.writeSource(m));
   }
 
@@ -3394,12 +3407,9 @@ export class SyncEngine {
     // of a signed-out user and discards the ones of another user.
     await this.resetReplica({ wipeMutations: false });
     this.persistReplicaIdentity();
-    // The reset cleared the writes on screen. The new user's queued writes
-    // show again over the rows the next pull brings.
-    this.store.applyPendingWrites(
-      this.mutations.pending().filter((m) => writeShownTo(m, now)),
-      (m) => this.writeSource(m),
-    );
+    // The reset cleared the writes on screen. The new session's queued
+    // writes show again over the rows the next pull brings.
+    this.reapplyPendingWrites();
   }
 
   /**
@@ -4988,7 +4998,8 @@ export class SyncEngine {
       // branch below.
       let committed = false;
       // The replica was wiped for the new session before the commit: the
-      // queued writes that session sends go back on screen.
+      // queued writes that session sends go back on screen, and the ones
+      // made meanwhile in the previous tenant come off it.
       let reshowWrites = false;
       const commit = () => {
         if (committed) return;
@@ -4999,27 +5010,18 @@ export class SyncEngine {
         // session's user, in every tab (see `UploadManager.stampSaving`).
         if (firstResolution) {
           this.uploads.stampSaving(next.userId, next.tenantId);
+          this.uploads.stampTenant(next.tenantId);
           // Writes made before this run knew its session were made in the
           // first one it reads.
           if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
         }
-        if (reshowWrites) {
-          this.store.applyPendingWrites(
-            this.mutations
-              .pending()
-              .filter((m) => writeShownTo(m, { userId: next.userId, tenantId: next.tenantId })),
-            (m) => this.writeSource(m),
-          );
-        }
-        // The stored writes were shown for the page's user. Show the ones
-        // of the user the session names.
-        if (this.pageOwner !== undefined) {
-          this.pageOwner = undefined;
-          this.store.applyPendingWrites(
-            this.mutations.pending().filter((m) => writeShownTo(m, next.userId)),
-            (m) => this.writeSource(m),
-          );
-        }
+        // The writes on screen were shown for the page's user, or for the
+        // previous session. Show the ones this session sees, and take off
+        // the ones of another user or tenant (a reload in another org shows
+        // the stored queue first).
+        const pageOwnerShown = this.pageOwner !== undefined;
+        this.pageOwner = undefined;
+        if (reshowWrites || firstResolution || pageOwnerShown) this.reapplyPendingWrites();
         // The reset above tagged the replica with the outgoing user (the
         // session was not committed yet). Re-tag it with the new owner.
         if (userFlipped && this.isMultiTabLeader) this.persistReplicaIdentity();
@@ -5892,6 +5894,15 @@ export class SyncEngine {
       }
       for (const chain of activeChains.values()) {
         finalizedChains.push(chain);
+      }
+      // A write push holds (another tenant's) was made on the row as that
+      // tenant showed it: an edit applied in this session is not its
+      // predecessor, and its base stays for the conflict check.
+      if (expect) {
+        const session = { userId: expect.user_id, tenantId: expect.tenant_id };
+        for (const m of this.mutations.pending()) {
+          if (!writeShownTo(m, session)) skipAdvanceIds.add(m.id);
+        }
       }
       for (const chain of finalizedChains) {
         this.mutations.advanceAutoBaseSeq(

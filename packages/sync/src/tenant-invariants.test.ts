@@ -141,9 +141,12 @@ async function until(cond: () => boolean, ms = 1000): Promise<boolean> {
 /** Engines and storage the tests opened; stopped and closed after each. */
 const opened: { engine: SyncEngine; persistence: GatedPersistence }[] = [];
 
-async function makeEngine(world: World): Promise<{ engine: SyncEngine; persistence: GatedPersistence }> {
+async function makeEngine(
+  world: World,
+  opts: { name?: string; conflictDetection?: boolean } = {},
+): Promise<{ engine: SyncEngine; persistence: GatedPersistence }> {
   globalThis.fetch = world.fetch;
-  const persistence = new GatedPersistence(`tenant-${Math.random().toString(36).slice(2)}`);
+  const persistence = new GatedPersistence(opts.name ?? `tenant-${Math.random().toString(36).slice(2)}`);
   const engine = new SyncEngine({
     baseUrl: "http://test.invalid",
     persistence,
@@ -151,11 +154,17 @@ async function makeEngine(world: World): Promise<{ engine: SyncEngine; persisten
     transport: "poll",
     pollInterval: 1e9,
     reconcileOnVisibility: false,
+    conflictDetection: opts.conflictDetection,
   });
   opened.push({ engine, persistence });
   await engine.start();
   await engine.notifySessionChanged();
   return { engine, persistence };
+}
+
+/** Titles of the Note rows on screen. */
+function shownTitles(engine: SyncEngine): string[] {
+  return engine.store.list("Note").map((r) => String((r as { title?: unknown }).title));
 }
 
 function shownTenant(engine: SyncEngine): string | null {
@@ -420,6 +429,8 @@ describe("tenant rules of the write queue", () => {
     expect(world.applied.filter((a) => a.title === "made under a")).toEqual([]);
     expect(made.result).toBe("ok");
     expect(engine.pendingCount()).toBe(1);
+    // Org B does not show it.
+    expect(shownTitles(engine)).toEqual([]);
 
     world.requested = "org-a";
     await engine.notifySessionChanged();
@@ -427,6 +438,55 @@ describe("tenant rules of the write queue", () => {
     await until(() => world.applied.length > 0);
     engine.stop();
     expect(world.applied).toEqual([{ title: "made under a", tenant: "org-a" }]);
+  });
+
+  test("a write held for org A is not shown after a reload in org B, and shows again back in org A", async () => {
+    const world = new World();
+    const name = `tenant-reload-${Math.random().toString(36).slice(2)}`;
+    const first = await makeEngine(world, { name });
+    world.failNextPush = true;
+    await first.engine.insert("Note", { title: "draft in a" });
+    world.requested = "org-b";
+    await first.engine.notifySessionChanged();
+    expect(shownTitles(first.engine)).toEqual([]);
+    first.engine.stop();
+    await tick(20);
+    first.persistence.connection?.close();
+
+    // The reload: the stored queue holds the org A write, the server is on
+    // org B.
+    const { engine } = await makeEngine(world, { name });
+    await tick(20);
+    expect(engine.pendingCount()).toBe(1);
+    expect(shownTitles(engine)).toEqual([]);
+    expect(world.applied).toEqual([]);
+
+    world.requested = "org-a";
+    await engine.notifySessionChanged();
+    expect(shownTitles(engine)).toEqual(["draft in a"]);
+    await engine.push();
+    await until(() => world.applied.length > 0);
+    engine.stop();
+    expect(world.applied).toEqual([{ title: "draft in a", tenant: "org-a" }]);
+  });
+
+  test("an edit applied in org B does not move the conflict base of an edit held for org A", async () => {
+    const world = new World();
+    const { engine } = await makeEngine(world, { conflictDetection: true });
+    const id = await engine.insert("Note", { title: "shared" });
+    world.failNextPush = true;
+    await engine.update("Note", id, { title: "edit in a" });
+    const held = engine.mutations.pending()[0]!;
+    const base = held.change.base_seq;
+    expect(base).toBeDefined();
+
+    world.requested = "org-b";
+    await engine.notifySessionChanged();
+    await engine.update("Note", id, { title: "edit in b" });
+    await until(() => world.applied.some((a) => a.title === "edit in b"));
+    await tick(20);
+    expect(engine.mutations.get(held.id)?.change.base_seq).toBe(base);
+    engine.stop();
   });
 
   test("a write made for the new tenant during the reset is kept and sent once", async () => {
