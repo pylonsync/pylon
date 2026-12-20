@@ -47,6 +47,13 @@ describe("a top-level field", () => {
       'owner: expected id, got null (use v.union(v.id("User"), v.null()) to allow null)',
     ]);
   });
+
+  // crates/router/src/routes/actions.rs sends the same text for /api/actions.
+  test("an int names int", () => {
+    expect(check({ count: null }, { count: v.int() }).errors).toEqual([
+      "count: expected int, got null (use v.union(v.int(), v.null()) to allow null)",
+    ]);
+  });
 });
 
 describe("a field inside v.object", () => {

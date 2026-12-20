@@ -163,7 +163,7 @@ describe("discoverFunctions", () => {
     expect(input.find((f) => f.name === "note")!.nullable).toBeUndefined();
   });
 
-  test("other unions stay json and are not marked nullable", async () => {
+  test("other unions stay json, marked nullable only when they accept null", async () => {
     fns({
       "pick.ts": fn(
         "action",
@@ -175,10 +175,31 @@ describe("discoverFunctions", () => {
       ),
     });
     const { actions } = await discoverFunctions();
-    for (const field of actions[0]!.input!) {
-      expect(field.type).toBe("json");
-      expect(field.nullable).toBeUndefined();
-    }
+    const input = actions[0]!.input!;
+    for (const field of input) expect(field.type).toBe("json");
+    expect(input.find((f) => f.name === "either")!.nullable).toBe(true);
+    expect(input.find((f) => f.name === "onlyNull")!.nullable).toBe(true);
+    expect(input.find((f) => f.name === "noNull")!.nullable).toBeUndefined();
+  });
+
+  test("a json arg is nullable only when its validator accepts null", async () => {
+    fns({
+      "save.ts": fn(
+        "mutation",
+        `{
+          items: { type: "array", items: { type: "string" } },
+          meta: { type: "object", fields: {} },
+          extra: { type: "any", optional: true },
+          blob: { type: "json" }
+        }`,
+      ),
+    });
+    const { actions } = await discoverFunctions();
+    const input = actions[0]!.input!;
+    expect(input.find((f) => f.name === "items")!.nullable).toBeUndefined();
+    expect(input.find((f) => f.name === "meta")!.nullable).toBeUndefined();
+    expect(input.find((f) => f.name === "extra")!.nullable).toBe(true);
+    expect(input.find((f) => f.name === "blob")!.nullable).toBe(true);
   });
 
   test("buildManifest keeps nullable on query and action inputs", async () => {

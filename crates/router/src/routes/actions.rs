@@ -77,8 +77,9 @@ pub(crate) fn handle(
         let value = input_obj.and_then(|o| o.get(&field.name));
         // The same rule as validateArgs in @pylonsync/functions: an
         // optional field may be omitted, and null is a value only for a
-        // field whose validator accepts it: a "json" field (v.null, v.any,
-        // v.json, a wider union) or a `nullable` one (v.union(T, v.null())).
+        // field whose validator accepts it. The SDK marks such a field
+        // `nullable` (v.union(T, v.null()), v.any, v.json, v.null, a union
+        // with one of them).
         if let Some(message) = value.and_then(|v| null_input_error(field, v)) {
             return Some((400, json_error("INVALID_ARGS", &message)));
         }
@@ -123,11 +124,19 @@ fn null_input_error(
     field: &pylon_kernel::ManifestField,
     value: &serde_json::Value,
 ) -> Option<String> {
-    if !value.is_null() || field.nullable || field.field_type == "json" {
+    if !value.is_null() || field.nullable {
         return None;
     }
+    if field.field_type == "json" {
+        // An array, object, literal or union validator: the manifest keeps
+        // only "json", so the message can not name the validator.
+        return Some(format!(
+            "{}: expected a value, got null (add v.null() to the validator to allow null)",
+            field.name
+        ));
+    }
     let (expected, source) = match field.field_type.as_str() {
-        "int" => ("number", "v.int()".to_string()),
+        "int" => ("int", "v.int()".to_string()),
         "float" => ("number", "v.number()".to_string()),
         "bool" => ("boolean", "v.boolean()".to_string()),
         t if t.starts_with("id(") => {
@@ -187,18 +196,28 @@ mod tests {
     }
 
     #[test]
-    fn null_is_a_value_for_a_json_field_and_other_values_pass() {
+    fn null_is_a_value_only_for_a_nullable_json_field() {
+        // v.any(), v.json(), or a union with v.null(): the SDK marks it nullable.
         assert_eq!(
-            null_input_error(&field("note", "json", true), &json!(null)),
+            null_input_error(&nullable("note", "json", true), &json!(null)),
             None
         );
+        // v.array(...) or v.object({...}): not nullable.
         assert_eq!(
-            null_input_error(&field("note", "json", false), &json!(null)),
-            None
+            null_input_error(&field("items", "json", false), &json!(null)).as_deref(),
+            Some("items: expected a value, got null (add v.null() to the validator to allow null)")
         );
         assert_eq!(
             null_input_error(&field("title", "string", true), &json!("x")),
             None
+        );
+    }
+
+    #[test]
+    fn an_int_field_names_int_as_validate_args_does() {
+        assert_eq!(
+            null_input_error(&field("count", "int", false), &json!(null)).as_deref(),
+            Some("count: expected int, got null (use v.union(v.int(), v.null()) to allow null)")
         );
     }
 }

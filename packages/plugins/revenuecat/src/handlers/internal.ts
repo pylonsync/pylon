@@ -42,8 +42,9 @@ export function upsertEntitlementHandler(cfg: RevenueCatConfig) {
 			productId: v.string(),
 			status: v.string(),
 			store: v.string(),
-			environment: v.optional(v.string()),
-			expiresAt: v.optional(v.string()),
+			// The webhook and the sync send null when RevenueCat has no value.
+			environment: v.optional(v.union(v.string(), v.null())),
+			expiresAt: v.optional(v.union(v.string(), v.null())),
 		},
 		async handler(ctx, args: UpsertArgs) {
 			const existing = (await ctx.db.query(entityName, {

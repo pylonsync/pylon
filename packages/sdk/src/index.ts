@@ -652,7 +652,11 @@ export interface InputFieldDefinition {
   name: string;
   type: FieldType;
   optional?: boolean;
-  /** The argument also accepts `null`, from `v.union(T, v.null())`. */
+  /**
+   * The argument also accepts `null`: `v.union(T, v.null())`, or a "json"
+   * argument whose validator accepts null (`v.any()`, `v.json()`,
+   * `v.null()`, a union with one of them).
+   */
   nullable?: boolean;
 }
 
@@ -2181,7 +2185,8 @@ interface RuntimeValidator {
  * `Validator.items` is information this boundary throws away — widening
  * `FieldType` is the fix, and it would materially improve a generated
  * OpenAPI spec. `argsToInput` maps `v.union(T, v.null())` to T with
- * `nullable: true` before it calls this.
+ * `nullable: true` before it calls this, and marks any other validator that
+ * accepts null (see `acceptsNull`).
  */
 function validatorToFieldType(validator: RuntimeValidator): FieldType {
   switch (validator.type) {
@@ -2218,9 +2223,27 @@ function argsToInput(
       // `v.optional(inner)` sets `optional: true` on the spread validator
       // itself, so this reads correctly without unwrapping.
       optional: validator.optional === true,
-      ...(inner ? { nullable: true } : {}),
+      ...(inner || acceptsNull(validator) ? { nullable: true } : {}),
     };
   });
+}
+
+/**
+ * True when the validator accepts `null`. The same rule as `acceptsNull` in
+ * @pylonsync/functions' validateArgs, which the router's /api/actions check
+ * follows through the manifest's `nullable` flag.
+ */
+function acceptsNull(validator: RuntimeValidator): boolean {
+  switch (validator.type) {
+    case "null":
+    case "any":
+    case "json":
+      return true;
+    case "union":
+      return (validator.variants ?? []).some(acceptsNull);
+    default:
+      return false;
+  }
 }
 
 /**
