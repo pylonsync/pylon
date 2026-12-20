@@ -20,6 +20,27 @@ final class MutationQueueTests: XCTestCase {
         _ = id1
     }
 
+    actor CountingStore: MutationQueuePersistence {
+        private(set) var saves = 0
+        func saveAll(_ mutations: [PendingMutation]) async throws { saves += 1 }
+        func loadAll() async throws -> [PendingMutation] { [] }
+    }
+
+    /// A second acknowledgment of the same write saves nothing.
+    func testARepeatedAcknowledgmentSavesNothing() async {
+        let store = CountingStore()
+        let queue = MutationQueue()
+        await queue.attachPersistence(store)
+        await queue.hydrate()
+        let id = await queue.add(ClientChange(entity: "Todo", row_id: "t1", kind: .insert))
+        // markApplied returns once its save finished.
+        await queue.markApplied(id)
+        let before = await store.saves
+        await queue.markApplied(id)
+        let after = await store.saves
+        XCTAssertEqual(after, before)
+    }
+
     func testAddSetsOpIdOnOutgoingChange() async {
         let queue = MutationQueue()
         let id = await queue.add(ClientChange(entity: "Todo", row_id: "t1", kind: .insert, data: ["title": "x"]))

@@ -102,6 +102,26 @@ describe("MutationQueue", () => {
     expect(Array.from(disk.rows.keys())).toEqual([pending]);
   });
 
+  test("a repeated acknowledgment saves nothing and keeps the queue version", async () => {
+    let saves = 0;
+    const disk = new MemoryQueueStore();
+    const save = disk.saveChanges.bind(disk);
+    disk.saveChanges = async (upserts, removedIds) => {
+      saves += 1;
+      await save(upserts, removedIds);
+    };
+    const q = new MutationQueue(disk);
+    const id = q.add({ entity: "Knock", row_id: "k1", kind: "insert", data: { id: "k1" } });
+    q.markAppliedMany([id]);
+    await tick();
+    const version = q.version();
+    const savesBefore = saves;
+    q.markAppliedMany([id]);
+    await tick();
+    expect(q.version()).toBe(version);
+    expect(saves).toBe(savesBefore);
+  });
+
   test("writes from an older client (no createdAt) sort first", () => {
     const q = new MutationQueue();
     const newer = q.add({ entity: "K", row_id: "a", kind: "insert", data: { id: "a" } });

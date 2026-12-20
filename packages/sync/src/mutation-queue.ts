@@ -905,7 +905,9 @@ export class MutationQueue {
     const changed: PendingMutation[] = [];
     for (const id of new Set(ids)) {
       const m = this.queue.get(id);
-      if (m) {
+      // A repeated acknowledgment changes nothing: no save, and the outbox
+      // keeps its snapshot.
+      if (m && m.status !== "applied") {
         m.status = "applied";
         changed.push(m);
       }

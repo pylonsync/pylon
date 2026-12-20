@@ -490,7 +490,8 @@ public actor MutationQueue {
     }
 
     public func markApplied(_ id: String) async {
-        if let idx = queue.firstIndex(where: { $0.id == id }) {
+        // A repeated acknowledgment changes nothing and saves nothing.
+        if let idx = queue.firstIndex(where: { $0.id == id }), queue[idx].status != .applied {
             queue[idx].status = .applied
             await flush(upserts: [queue[idx]])
         }
