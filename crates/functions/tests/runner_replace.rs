@@ -910,6 +910,41 @@ fn an_admitted_call_does_not_run_on_a_child_that_changed_its_access() {
     runner.kill();
 }
 
+/// A swap can publish a new child after the caller read the function's
+/// definition and before it took the admission, so the admission holds the
+/// new child already. The call is still checked against that child's
+/// definition.
+#[test]
+fn an_admission_taken_after_a_swap_is_checked_against_the_new_definition() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("admit-after-swap");
+    let runner = start(&dir);
+    // The definition the caller read before the swap.
+    let read_before = pid_def();
+    std::fs::write(
+        dir.join("functions.json"),
+        r#"[{ "name": "pid", "fn_type": "action", "auth": "public" }]"#,
+    )
+    .unwrap();
+    let defs = runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    let err = {
+        let _admission = runner.admit(&read_before);
+        call(&runner, "pid", serde_json::json!({}))
+    }
+    .expect_err("the call was checked against the old definition");
+    assert_eq!(err.code, "FN_CHANGED");
+    // An admission with the current definition runs.
+    let now = defs.into_iter().find(|d| d.name == "pid").unwrap();
+    let _admission = runner.admit(&now);
+    call(&runner, "pid", serde_json::json!({})).expect("the call runs");
+    runner.kill();
+}
+
 /// Captures the log lines that this thread writes. One global subscriber
 /// writes each line to the capture of the thread that logged it, so tests on
 /// other threads neither add lines nor change which call sites log.

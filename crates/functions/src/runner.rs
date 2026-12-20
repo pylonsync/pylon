@@ -142,6 +142,17 @@ fn same_access(a: &crate::registry::FnDef, b: &crate::registry::FnDef) -> bool {
     a.fn_type == b.fn_type && a.internal == b.internal && a.auth == b.auth && a.webhook == b.webhook
 }
 
+#[cfg(test)]
+type DrainReadHook = Box<dyn FnOnce(&FnRunner)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once between the two counter reads of the next
+    /// `FnRunner::drain_count` on this thread.
+    static DRAIN_READ_HOOK: std::cell::RefCell<Option<DrainReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 thread_local! {
     /// The calls and admissions this thread holds. A nested call
     /// (`ctx.runQuery` from a handler) runs on its caller's thread. It does
@@ -1363,6 +1374,21 @@ impl FnRunner {
         }
     }
 
+    /// The calls and admissions a swap drain waits for. A call that an
+    /// admission was taken for adds itself to `in_flight` before it leaves
+    /// `admitted`, so `admitted` is read first: read the other way, a call
+    /// that moves between the two reads is in neither count.
+    fn drain_count(&self) -> usize {
+        let admitted = self.admitted.load(Ordering::SeqCst);
+        #[cfg(test)]
+        DRAIN_READ_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(self);
+            }
+        });
+        admitted + self.in_flight.load(Ordering::SeqCst)
+    }
+
     /// Replace the child for a planned restart (a dev reload) without
     /// failing requests:
     ///
@@ -1391,8 +1417,7 @@ impl FnRunner {
 
         let gate = SwapGate::close(self);
         let deadline = Instant::now() + drain;
-        let busy = || self.in_flight.load(Ordering::SeqCst) + self.admitted.load(Ordering::SeqCst);
-        while busy() > 0 && Instant::now() < deadline {
+        while self.drain_count() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         let cut_off = self.in_flight.load(Ordering::SeqCst);
@@ -1418,7 +1443,7 @@ impl FnRunner {
         }
         if waiting > 0 {
             tracing::info!(
-                "[functions] runner replaced with {waiting} admitted call(s) not sent after {drain:?}; they run on the new child"
+                "[functions] runner replaced with {waiting} admitted call(s) not sent after {drain:?}"
             );
         }
         if let Some(old) = old {
@@ -3342,9 +3367,7 @@ impl FnRunner {
         // call of a call the drain is waiting for, or the call an admission
         // was taken for. Any other call waits at the swap gate.
         let binding = bound(runner_id);
-        let admitted = binding
-            .as_ref()
-            .and_then(|b| b.unsent.clone().map(|def| (def, b.conn.clone())));
+        let admitted = binding.as_ref().and_then(|b| b.unsent.clone());
         let conn = match binding {
             // The call an admission was taken for has sent nothing: it runs
             // on the child published now, which is a new child when a swap
@@ -3371,15 +3394,15 @@ impl FnRunner {
             });
         };
         // The caller checked who may call the function against the
-        // definition it had at admission. On a new child with other access
-        // settings for it, that check no longer holds.
-        if let Some((def, admitted_to)) = &admitted {
-            let moved = !admitted_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn));
-            if moved
-                && !conn
-                    .defs
-                    .get(&def.name)
-                    .is_some_and(|now| same_access(def, now))
+        // definition it read before admission. The child this call runs on
+        // can define it with other access settings: a swap can publish a
+        // new child between that read and the admission, or after it. The
+        // check holds only when this child's definition has the same ones.
+        if let Some(def) = &admitted {
+            if !conn
+                .defs
+                .get(&def.name)
+                .is_some_and(|now| same_access(def, now))
             {
                 gauge.fetch_sub(1, Ordering::SeqCst);
                 return Err(FnCallError {
@@ -6285,6 +6308,23 @@ mod tests {
     /// `replace` publishes the new child before it stops the old one. A call
     /// admitted before the swap that registers in that window has sent
     /// nothing, so it runs on the published child, not on the old one.
+    /// A call that an admission was taken for moves from `admitted` to
+    /// `in_flight` as it registers. A drain that reads the counts while it
+    /// moves still counts it.
+    #[test]
+    fn a_drain_counts_a_call_that_registers_between_its_reads() {
+        let runner = FnRunner::new(0);
+        runner.admitted.store(1, Ordering::SeqCst);
+        DRAIN_READ_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|runner: &FnRunner| {
+                runner.in_flight.fetch_add(1, Ordering::SeqCst);
+                runner.admitted.fetch_sub(1, Ordering::SeqCst);
+            }));
+        });
+        // Read while it moves, the call can count twice, never zero times.
+        assert!(runner.drain_count() > 0);
+    }
+
     #[test]
     fn an_unsent_admitted_call_runs_on_the_published_child() {
         let bun = std::process::Command::new("bun").arg("--version").output();
