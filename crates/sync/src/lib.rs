@@ -242,7 +242,34 @@ pub struct PushRequest {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// The session the client made these changes in. The server refuses
+    /// the whole batch with `SESSION_CHANGED` when the request's session
+    /// names another user or tenant (an org switch, a sign-in as someone
+    /// else). `None` (clients before this field) skips the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<SessionExpect>,
 }
+
+/// The user and tenant a client expects a request to act as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionExpect {
+    /// `None`: no user signed in.
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// `None`: no tenant selected.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+impl SessionExpect {
+    /// True when the request's session is the one the client expects.
+    pub fn matches(&self, user_id: Option<&str>, tenant_id: Option<&str>) -> bool {
+        self.user_id.as_deref() == user_id && self.tenant_id.as_deref() == tenant_id
+    }
+}
+
+/// Error code for a request whose `expect` names another session.
+pub const SESSION_CHANGED: &str = "SESSION_CHANGED";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientChange {
@@ -2402,6 +2429,10 @@ mod tests {
                 base_epoch: None,
             }],
             client_id: Some("cl_123".into()),
+            expect: Some(SessionExpect {
+                user_id: Some("u1".into()),
+                tenant_id: None,
+            }),
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: PushRequest = serde_json::from_str(&json).unwrap();
@@ -2416,6 +2447,27 @@ mod tests {
         let json = r#"{"changes":[]}"#;
         let parsed: PushRequest = serde_json::from_str(json).unwrap();
         assert!(parsed.client_id.is_none());
+        assert!(parsed.expect.is_none());
+    }
+
+    #[test]
+    fn session_expect_matches_user_and_tenant_exactly() {
+        let parsed: PushRequest =
+            serde_json::from_str(r#"{"changes":[],"expect":{"user_id":"u1","tenant_id":"org-a"}}"#)
+                .unwrap();
+        let expect = parsed.expect.unwrap();
+        assert!(expect.matches(Some("u1"), Some("org-a")));
+        assert!(!expect.matches(Some("u1"), Some("org-b")));
+        assert!(!expect.matches(Some("u1"), None));
+        assert!(!expect.matches(Some("u2"), Some("org-a")));
+        assert!(!expect.matches(None, Some("org-a")));
+        // A null or missing tenant expects no tenant.
+        let none: SessionExpect = serde_json::from_str(r#"{"user_id":"u1"}"#).unwrap();
+        assert!(none.matches(Some("u1"), None));
+        assert!(!none.matches(Some("u1"), Some("org-a")));
+        let anon: SessionExpect =
+            serde_json::from_str(r#"{"user_id":null,"tenant_id":null}"#).unwrap();
+        assert!(anon.matches(None, None));
     }
 
     // ---- op_id state machine ----
