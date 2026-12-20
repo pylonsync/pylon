@@ -98,20 +98,6 @@ export interface PendingMutation {
    *  `delete`. Passed to `onConflict`. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
   prevRow?: Row | null;
-  /** The order in which the write reached the queue that stores it
-   *  (see `MutationQueue.replacements`). Persisted with the queue. A
-   *  follower's own numbers are local: the leader numbers a forwarded
-   *  write again when it arrives. */
-  writeOrder?: number;
-  /** The fields of this update that later writes of the same row, made
-   *  by the same owner, set when the server applied them while this write
-   *  was queued. Persisted with the queue, so it holds after the later
-   *  writes leave the queue. Writes still queued are not recorded here. */
-  replacedFields?: string[];
-  /** Op id of the applied later write that completed `replacedFields`
-   *  (or a later insert or delete that replaces all of this write; see
-   *  `OutboxItem.replacedBy`). Persisted with the queue. */
-  replacedBy?: string;
 }
 
 /** One write as the outbox shows it. */
@@ -139,26 +125,6 @@ export interface OutboxItem {
   serverRow?: Row | null;
   /** `true` when `CONFLICT` requires a replica resync before retrying. */
   resyncRequired?: boolean;
-  /**
-   * Op id of a later write of the same row that replaces this write: a
-   * retry of a replaced write would undo the later write. Only writes of
-   * the same owner count, and only while they are queued or after the
-   * server applied them:
-   *
-   * - A later update replaces an earlier update once later updates set
-   *   every field the earlier one sends (in one write or in several).
-   * - A later delete replaces every earlier write of the row.
-   * - A later insert replaces an earlier insert or delete, not an update.
-   * - An update never replaces an insert or a delete.
-   *
-   * "Later" is the order in which writes reach the queue that stores them
-   * (the leader tab), not the device clock. A retried write is a new
-   * write, later than the queued writes. A write that is discarded,
-   * dismissed or wiped stops replacing at once. Every tab and every
-   * reload computes the same value from the stored queue. Never set on
-   * uploads.
-   */
-  replacedBy?: string;
 }
 
 /** Writes not yet on the server, and writes the server rejected. */
@@ -170,7 +136,6 @@ export interface Outbox {
 export function toOutboxItem(
   m: PendingMutation,
   currentOwner?: string | null,
-  replacements?: ReadonlyMap<string, string>,
 ): OutboxItem {
   const item: OutboxItem = {
     id: m.id,
@@ -180,8 +145,6 @@ export function toOutboxItem(
     data: { ...(m.change.data ?? {}) },
     createdAt: m.createdAt ?? 0,
   };
-  const replacedBy = replacements?.get(m.id);
-  if (replacedBy !== undefined) item.replacedBy = replacedBy;
   if (m.status === "failed") {
     if (m.error !== undefined) item.error = m.error;
     if (m.errorCode !== undefined) item.errorCode = m.errorCode;
@@ -330,8 +293,6 @@ export class MutationQueue {
   private remoteSaveWaiters = new Map<string, (() => void)[]>();
   /** The last queue time this queue gave out or read. */
   private lastQueuedAt = 0;
-  /** The highest `writeOrder` this queue gave out or read. */
-  private lastWriteOrder = 0;
   /** The last entry's place in queue order (`queueOrder`), or null: an
    *  entry after it is appended without a search. */
   private tail: QueuePlace | null = null;
@@ -597,13 +558,10 @@ export class MutationQueue {
           this.storedOutcomes.set(current, m);
         }
         const entry = current ?? m;
-        // The stored copy carries the storing tab's write order and the
-        // applies it recorded; a live copy takes them.
-        const joined = current !== undefined && joinStored(current, m);
         // A stored copy with no live entry is the one kept, so its
         // creation time is checked; a live entry's was checked when added.
         const cleaned = dropInvalidCreatedAt(m) && !current;
-        if (m.queuedAt !== at || cleaned || joined) this.dirty.set(m.id, ++this.changeCount);
+        if (m.queuedAt !== at || cleaned) this.dirty.set(m.id, ++this.changeCount);
         entry.queuedAt = at;
         merged.push({ entry, at });
       }
@@ -620,12 +578,6 @@ export class MutationQueue {
       }
       merged.sort((x, y) => queueOrder(x.at, x.entry.id, y.at, y.entry.id));
       this.queue = new Map(merged.map(({ entry }) => [entry.id, entry]));
-      // This queue stores the queue now: entries without a stored write
-      // order (an older client's, and this tab's own unstored writes) get
-      // theirs.
-      for (const m of this.numberWrites(storedIds)) {
-        this.dirty.set(m.id, ++this.changeCount);
-      }
       this.lastQueuedAt = Math.max(this.lastQueuedAt, latest);
       const last = merged.at(-1);
       this.tail = last ? { at: last.at, id: last.entry.id } : null;
@@ -677,8 +629,6 @@ export class MutationQueue {
       prevRow,
       createdAt: validTime(createdAt) ?? Date.now(),
       queuedAt: validTime(queuedAt) ?? this.nextQueuedAt(),
-      // A forwarded write is numbered here, on arrival.
-      writeOrder: ++this.lastWriteOrder,
     };
     if (owner !== undefined) entry.owner = owner;
     if (ownerPending) entry.ownerPending = true;
@@ -706,89 +656,22 @@ export class MutationQueue {
     for (const { entry, at } of storedOrder(entries)) {
       const held = this.queue.get(entry.id);
       if (held) {
-        // A held entry takes the stored time, write order and recorded
-        // applies, as a read does.
+        // A held entry takes the stored time, as a read does.
         if (held.queuedAt !== at) {
           held.queuedAt = at;
           moved = true;
         }
-        const order = held.writeOrder;
-        joinStored(held, entry);
-        if (held.writeOrder !== order) moved = true;
         continue;
       }
       const copy = { ...entry, queuedAt: at };
       dropInvalidCreatedAt(copy);
-      dropLegacyReplacements(copy);
       // Sorted once below, as a read does.
       this.queue.set(copy.id, copy);
       this.mirrored.add(entry.id);
       added = true;
     }
     if (added || moved) this.reorder();
-    // In memory only: a follower does not save another tab's entries, and
-    // its own entries are numbered again by the tab that stores them.
-    const renumbered = this.numberWrites(this.lastRead).length > 0;
-    if (added || moved || renumbered) this.changed();
-  }
-
-  /**
-   * Give write orders to the entries that need one, the same way in every
-   * tab that reads the same stored queue:
-   *
-   * - A stored entry without one (an older client's) goes before every
-   *   numbered entry, in queue order.
-   * - An entry that is not stored (`stored` lacks it: this tab's own
-   *   write) goes after every stored entry, in queue order.
-   *
-   * Returns the entries it changed.
-   */
-  private numberWrites(stored: ReadonlySet<string>): PendingMutation[] {
-    const entries = [...this.queue.values()];
-    const storedEntries = entries.filter((m) => stored.has(m.id));
-    const legacy = storedEntries.filter((m) => m.writeOrder === undefined);
-    let lowest = 1;
-    let high = 0;
-    for (const m of storedEntries) {
-      if (m.writeOrder === undefined) continue;
-      lowest = Math.min(lowest, m.writeOrder);
-      high = Math.max(high, m.writeOrder);
-    }
-    const changed: PendingMutation[] = [];
-    let low = lowest - legacy.length;
-    for (const m of legacy) {
-      dropLegacyReplacements(m);
-      m.writeOrder = low++;
-      changed.push(m);
-    }
-    for (const m of entries) {
-      if (stored.has(m.id)) continue;
-      if (m.writeOrder === undefined || m.writeOrder <= high) {
-        m.writeOrder = high + 1;
-        changed.push(m);
-      }
-      high = m.writeOrder;
-    }
-    this.lastWriteOrder = Math.max(this.lastWriteOrder, high);
-    return changed;
-  }
-
-  /**
-   * For each queued write that is not applied and that a later write
-   * replaces, the op id of that write (see `OutboxItem.replacedBy` for
-   * the rule). Computed from the queue, one row at a time.
-   */
-  replacements(): Map<string, string> {
-    const result = new Map<string, string>();
-    for (const list of rowsOf(this.queue.values()).values()) {
-      if (list.length < 2 && list[0]?.replacedBy === undefined) continue;
-      list.sort(byWriteOrder);
-      for (let i = 0; i < list.length; i++) {
-        const by = replacedIn(list, i);
-        if (by !== undefined) result.set(list[i]!.id, by);
-      }
-    }
-    return result;
+    if (added || moved) this.changed();
   }
 
   /** Sort the queue again after entries' queue times changed. */
@@ -919,7 +802,6 @@ export class MutationQueue {
       prevRow,
       createdAt: m.createdAt,
       queuedAt: this.nextQueuedAt(),
-      writeOrder: ++this.lastWriteOrder,
     };
     // The replacement is the signed-in user's write (a guest's write
     // retried after sign-in becomes the account's).
@@ -1021,27 +903,12 @@ export class MutationQueue {
   /** Persist one response batch once, then settle each caller. */
   markAppliedMany(ids: string[]): void {
     const changed: PendingMutation[] = [];
-    const applied: PendingMutation[] = [];
     for (const id of new Set(ids)) {
       const m = this.queue.get(id);
-      if (m && m.status !== "applied") {
+      if (m) {
         m.status = "applied";
         changed.push(m);
-        applied.push(m);
       }
-    }
-    // What an applied write replaces of the earlier writes of its row is
-    // saved with the apply: it holds after the write leaves the queue.
-    if (applied.length > 0) {
-      const rows = rowsOf(this.queue.values());
-      const touched = new Set<PendingMutation>();
-      for (const later of applied) {
-        for (const earlier of rows.get(rowKey(later)) ?? []) {
-          if (earlier.status === "applied" || byWriteOrder(earlier, later) >= 0) continue;
-          if (recordApplied(earlier, later)) touched.add(earlier);
-        }
-      }
-      changed.push(...touched);
     }
     if (changed.length > 0) {
       this.flush(changed);
@@ -1161,7 +1028,7 @@ export class MutationQueue {
     }
     if (changed.length > 0) {
       this.flush(changed);
-      // Owners decide which writes replace which (`replacements`).
+      // The outbox shows a write by its owner.
       this.changed();
     }
     return changed.map((m) => m.id);
@@ -2069,136 +1936,6 @@ function dropInvalidCreatedAt(m: PendingMutation): boolean {
   if (m.createdAt === undefined || validTime(m.createdAt) !== undefined) return false;
   delete m.createdAt;
   return true;
-}
-
-function rowKey(m: PendingMutation): string {
-  return `${m.change.entity}\u0000${m.change.row_id}`;
-}
-
-/** The entries of each row, in the order given. */
-function rowsOf(entries: Iterable<PendingMutation>): Map<string, PendingMutation[]> {
-  const rows = new Map<string, PendingMutation[]>();
-  for (const m of entries) {
-    const key = rowKey(m);
-    const list = rows.get(key);
-    if (list) list.push(m);
-    else rows.set(key, [m]);
-  }
-  return rows;
-}
-
-/** Write order (`writeOrder`), then op id. */
-function byWriteOrder(a: PendingMutation, b: PendingMutation): number {
-  const x = a.writeOrder ?? 0;
-  const y = b.writeOrder ?? 0;
-  if (x !== y) return x < y ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-/** The fields an update sends: `JSON.stringify` drops `undefined` ones. */
-function sentFields(m: PendingMutation): string[] {
-  const data = m.change.data ?? {};
-  return Object.keys(data).filter((field) => data[field] !== undefined);
-}
-
-/** Both writes go to the server as the same user. A write whose owner is
- *  not known yet goes as nobody known. */
-function sameOwner(a: PendingMutation, b: PendingMutation): boolean {
-  return !a.ownerPending && !b.ownerPending && a.owner === b.owner;
-}
-
-/**
- * What `later`, a later write of the same row, replaces of `earlier`:
- * all of it, some fields of it, or nothing (see `OutboxItem.replacedBy`).
- */
-function covers(earlier: PendingMutation, later: PendingMutation): "all" | string[] | null {
-  if (!sameOwner(earlier, later)) return null;
-  const kind = later.change.kind;
-  if (kind === "delete") return "all";
-  if (kind === "insert") return earlier.change.kind === "update" ? null : "all";
-  return earlier.change.kind === "update" ? sentFields(later) : null;
-}
-
-/**
- * INVARIANT: an unapplied write is replaced iff what applied later writes
- * covered of it when they were applied (`replacedFields`, `replacedBy`)
- * together with what each later unapplied write of its row covers
- * (`covers`) is all of it. Returns
- * the op id that completed the cover, or undefined. `list` is one row's
- * entries in write order.
- */
-function replacedIn(list: PendingMutation[], i: number): string | undefined {
-  const earlier = list[i]!;
-  if (earlier.status === "applied") return undefined;
-  if (earlier.replacedBy !== undefined) return earlier.replacedBy;
-  const own = earlier.change.kind === "update" ? sentFields(earlier) : null;
-  const covered = new Set(earlier.replacedFields ?? []);
-  for (let j = i + 1; j < list.length; j++) {
-    // An applied write counts through what its apply recorded only, so
-    // the mark does not change when it leaves the queue.
-    if (list[j]!.status === "applied") continue;
-    const cover = covers(earlier, list[j]!);
-    if (cover === null) continue;
-    if (cover === "all") return list[j]!.id;
-    if (own === null) continue;
-    for (const field of cover) covered.add(field);
-    if (own.length > 0 && own.every((field) => covered.has(field))) return list[j]!.id;
-  }
-  return undefined;
-}
-
-/**
- * Record on `earlier` what `later`, a later write of its row that the
- * server applied, replaces of it. Returns whether `earlier` changed.
- */
-function recordApplied(earlier: PendingMutation, later: PendingMutation): boolean {
-  if (earlier.replacedBy !== undefined) return false;
-  const cover = covers(earlier, later);
-  if (cover === null) return false;
-  if (cover === "all") {
-    earlier.replacedBy = later.id;
-    return true;
-  }
-  const own = sentFields(earlier);
-  const known = earlier.replacedFields ?? [];
-  const added = cover.filter((field) => own.includes(field) && !known.includes(field));
-  if (added.length === 0) return false;
-  const fields = [...known, ...added];
-  earlier.replacedFields = fields;
-  if (own.every((field) => fields.includes(field))) earlier.replacedBy = later.id;
-  return true;
-}
-
-/**
- * Give `live` the stored copy's write order and recorded applies: the
- * tab that stores the queue set them. Returns whether `live` changed
- * from what is stored.
- */
-function joinStored(live: PendingMutation, stored: PendingMutation): boolean {
-  if (stored.writeOrder === undefined) {
-    // Stored by an older client: numbered as one (`numberWrites`).
-    const had = live.writeOrder !== undefined;
-    delete live.writeOrder;
-    return had;
-  }
-  live.writeOrder = stored.writeOrder;
-  const fields = [...(stored.replacedFields ?? [])];
-  for (const field of live.replacedFields ?? []) if (!fields.includes(field)) fields.push(field);
-  const by = stored.replacedBy ?? live.replacedBy;
-  const changed = fields.length !== (stored.replacedFields ?? []).length || by !== stored.replacedBy;
-  if (fields.length > 0) live.replacedFields = fields;
-  else delete live.replacedFields;
-  if (by !== undefined) live.replacedBy = by;
-  else delete live.replacedBy;
-  return changed;
-}
-
-/** An entry stored without a write order was stored by a client that
- *  recorded replacements by other rules: they are dropped. */
-function dropLegacyReplacements(m: PendingMutation): void {
-  if (m.writeOrder !== undefined) return;
-  delete m.replacedFields;
-  delete m.replacedBy;
 }
 
 /** When an entry entered the queue (see `queuedAt`). */

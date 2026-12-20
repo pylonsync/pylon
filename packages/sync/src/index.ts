@@ -1061,14 +1061,13 @@ export class SyncEngine {
     // but are not shown.
     const visible = (m: { owner?: string | null; ownerPending?: boolean }) =>
       m.owner === undefined || m.ownerPending === true || ownerVerdict(m.owner, owner) === "send";
-    const replacements = this.mutations.replacements();
     const value: Outbox = {
       pending: [
-        ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner, replacements)),
+        ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "pending" && visible(u)).map(uploadOutboxItem),
       ].sort(byTime),
       failed: [
-        ...this.mutations.failed().filter(visible).map((m) => toOutboxItem(m, owner, replacements)),
+        ...this.mutations.failed().filter(visible).map((m) => toOutboxItem(m, owner)),
         ...uploads.filter((u) => u.status === "failed" && visible(u)).map(uploadOutboxItem),
       ].sort(byTime),
     };
