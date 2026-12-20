@@ -1050,9 +1050,12 @@ let renderedPath = "";
 // "placeholder" (the route's loading state).
 let pageArea = "page";
 // The navigation that is loading: the path and query it loads, its scroll
-// hold, its options (opts, set once navigateNow planned its scroll) and
-// whether it painted a seeded page (seeded). null when none is.
+// hold and its options (opts, set once navigateNow planned its scroll).
+// null when none is.
 let activeNav = null;
+// The navigation that painted the page area's seeded page or loading
+// placeholder. null while the page area shows a page.
+let pageAreaNav = null;
 
 function renderedPathname() {
   return renderedPath ? new URL(renderedPath, location.href).pathname : location.pathname;
@@ -1064,7 +1067,7 @@ async function navigate(href, opts) {
   const url = new URL(href, location.href);
   const seq = ++scrollHoldSeq;
   scrollHold = { seq, key: entryKey, y: window.scrollY };
-  const nav = { target: url.pathname + url.search, holdSeq: seq, opts: null, seeded: false };
+  const nav = { target: url.pathname + url.search, holdSeq: seq, opts: null };
   activeNav = nav;
   try {
     return await navigateNow(href, Object.assign({}, opts, { scrollHoldSeq: seq }));
@@ -1217,7 +1220,7 @@ async function navigateNow(href, opts) {
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
         pageArea = "seeded";
-        if (nav) nav.seeded = true;
+        pageAreaNav = nav;
         applyScroll(opts, myEpoch);
         // The destination is on screen under its own entry: scrolls from
         // here on are its position.
@@ -1249,6 +1252,7 @@ async function navigateNow(href, opts) {
         if (renderPendingPlaceholder(url.pathname, manifest, myEpoch)) {
           renderedPath = location.pathname + location.search;
           pageArea = "placeholder";
+          pageAreaNav = nav;
           applyScroll(opts, myEpoch, false);
         }
       });
@@ -1290,6 +1294,7 @@ async function navigateNow(href, opts) {
       replaceEntry(currentComponent, opts.shellPath);
       renderedPath = location.pathname + location.search;
       pageArea = "page";
+      pageAreaNav = null;
       window.dispatchEvent(new Event("pylon:navigation"));
       return;
     }
@@ -1378,6 +1383,7 @@ async function navigateNow(href, opts) {
   navPayloads.clear();
   activeRoot.render(tree);
   pageArea = "page";
+  pageAreaNav = null;
   setTimeout(() => {
     if (pendingNav === target) pendingNav = null;
   }, 0);
@@ -1483,6 +1489,7 @@ function renderFromClient(url, matched, route, myEpoch, opts, push) {
   window.dispatchEvent(new Event("pylon:navigation"));
   renderedPath = location.pathname + location.search;
   pageArea = "page";
+  pageAreaNav = null;
   applyScroll(opts, myEpoch);
 }
 
@@ -1579,27 +1586,34 @@ function installNavHandlers() {
     if (next === renderedPath) {
       // Same page, another entry (a hash, or a repeated URL): no render,
       // only the entry's position, or its anchor when none is saved.
-      const loadingThis = activeNav && activeNav.target === next;
-      if (pageArea === "placeholder" && loadingThis && activeNav.opts) {
-        // The navigation that painted this page's loading placeholder
-        // continues, and on commit it keeps this entry and restores its
+      // The navigation that painted the page area's loading state, still
+      // loading this page.
+      const owner =
+        activeNav && activeNav === pageAreaNav && activeNav.target === next && activeNav.opts
+          ? activeNav
+          : null;
+      if (pageArea === "placeholder" && owner) {
+        // It continues, and on commit it keeps this entry and restores its
         // position.
-        activeNav.opts.traversed = true;
-        activeNav.opts.scrollPlan = planScroll(new URL(location.href), { restoreScroll: true });
+        owner.opts.traversed = true;
+        owner.opts.scrollPlan = planScroll(new URL(location.href), { restoreScroll: true });
         return;
       }
-      if (pageArea === "placeholder" || (pageArea === "seeded" && !loadingThis)) {
-        // The page area shows a loading state, not the page: load the page.
+      if (pageArea !== "page" && !owner) {
+        // The page area shows a loading state that no running navigation
+        // will replace with this entry's page: load the page for this
+        // entry. This stops any other navigation (a refresh, or a push that
+        // has not painted), which would change this entry's URL or add one.
         navigate(next, { push: false, restoreScroll: true });
         return;
       }
       // A seeded paint of this page waits for its server data: the
-      // navigation that painted it continues. Any other navigation stops: one
-      // to another page (Back, then Forward before it painted) would render
-      // that page under this URL, and one of this page (a refresh, a push)
-      // would replace this entry's URL or add an entry. Scrolls record for
-      // this entry again.
-      if (!(loadingThis && activeNav.seeded)) {
+      // navigation that painted it continues. On a page that shows, any
+      // other navigation stops: one to another page (Back, then Forward
+      // before it painted) would render that page under this URL, and one
+      // of this page (a refresh, a push) would replace this entry's URL or
+      // add an entry. Scrolls record for this entry again.
+      if (!owner) {
         navEpoch++;
         if (activeNav) {
           releaseScrollHold(activeNav.holdSeq);

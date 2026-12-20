@@ -808,6 +808,57 @@ async function scrollReview(): Promise<Record<string, any>> {
     threw: parseError !== null,
     recorded: afterBadUrl.find((pair: [string, number]) => pair[0] === badUrlKey)?.[1] ?? null,
   };
+    // 11. A seeded navigation, then a refresh of the page before its server
+  //     data arrives, then a jump to an anchor: the page still gets its
+  //     server data, and the entry keeps its fragment.
+  click("tofast");
+  await settle();
+  slowDelayMs = 300;
+  const seededFirst = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  await settle();
+  const refreshed = win.__pylon.navigate("/slow", { replace: true, scroll: false });
+  await settle();
+  const lengthAtRefresh = win.history.length;
+  win.history.pushState(null, "", "/slow#part");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  await Promise.all([seededFirst, refreshed]);
+  await wait(500);
+  await settle();
+  slowDelayMs = 0;
+  out.seededRefreshAnchor = {
+    url: win.location.pathname + win.location.hash,
+    heading: heading() ?? null,
+    added: win.history.length - lengthAtRefresh,
+  };
+
+  // 12. Back to a slow page paints its loading placeholder. A seeded push
+  //     of the same page starts, and an anchor jump comes before its paint:
+  //     the push stops, and the page loads under the anchor's entry.
+  click("toslow");
+  await settle();
+  click("tofast");
+  await settle();
+  (globalThis as any).__loadingRendered = 0;
+  slowDelayMs = 400;
+  await traverse("back");
+  await wait(200);
+  const placeholderShown = (globalThis as any).__loadingRendered;
+  // The anchor's entry takes the place of the forward entry (/fast), so
+  // the length stays the same unless another entry is added.
+  const lengthAtPush = win.history.length;
+  const seededPush = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  win.history.pushState(null, "", "/slow#new");
+  win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  await seededPush;
+  await wait(600);
+  await settle();
+  slowDelayMs = 0;
+  out.placeholderSeededPushAnchor = {
+    placeholderShown,
+    url: win.location.pathname + win.location.hash,
+    heading: heading() ?? null,
+    added: win.history.length - lengthAtPush,
+  };
   return out;
 }
 

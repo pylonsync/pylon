@@ -284,6 +284,20 @@ describe("history and scroll", () => {
     });
   });
 
+  test("a refresh of a seeded page, then an anchor jump, still loads the page's server data", () => {
+    expect(report.scrollReview.seededRefreshAnchor).toEqual({
+      url: "/slow#part",
+      heading: "slow /slow",
+      added: 1,
+    });
+  });
+
+  test("an anchor jump before a seeded push paints over a placeholder keeps the anchor's entry", () => {
+    const seen = report.scrollReview.placeholderSeededPushAnchor;
+    expect(seen.placeholderShown).toBeGreaterThan(0);
+    expect([seen.url, seen.heading, seen.added]).toEqual(["/slow#new", "slow /slow", 0]);
+  });
+
   test("a URL that does not parse leaves scroll positions recording", () => {
     expect(report.scrollReview.badUrl).toEqual({ threw: true, recorded: 777 });
   });
