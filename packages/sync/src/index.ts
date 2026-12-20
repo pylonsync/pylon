@@ -402,6 +402,9 @@ interface ReconcileOutcome {
   /** The pending-request sequence when the pass began fetching. Callers
    *  that share the pass clear only requests at or below it. */
   startedAt: number;
+  /** Reconciled from a fetch that stopped at the row cap: rows past the
+   *  cap may be missing. Also in `done`. */
+  truncated: string[];
 }
 
 /** The largest delay `setTimeout` takes, divided by the 1.5 jitter factor. */
@@ -1846,6 +1849,7 @@ export class SyncEngine {
         this.isMultiTabLeader = true;
         this.leaderTerm += 1;
         this.takeOwnReconcileRequests();
+        this.armSyncRequestTimers(SyncEngine.SYNC_ANSWER_TIMEOUT_MS);
         this.takeOwnSyncRequests();
       },
       onLatePromote: () => {
@@ -1853,7 +1857,9 @@ export class SyncEngine {
         this.leaderTerm += 1;
         this.takeOwnReconcileRequests();
         // The `syncNow()` calls run after the stored queue is read: a write
-        // the previous leader stored is in the queue they report on.
+        // the previous leader stored is in the queue they report on. This
+        // tab runs them, so they get the answer time from now.
+        this.armSyncRequestTimers(SyncEngine.SYNC_ANSWER_TIMEOUT_MS);
         void this.onMultiTabPromoted().then(() => this.takeOwnSyncRequests());
       },
       onDemote: () => {
@@ -1902,7 +1908,7 @@ export class SyncEngine {
           () => this.planEntityReconcile(full.entity, full.rows, full.truncated, touched),
           { fromBroadcast: true },
         );
-        this.completeReconcileRequests(full.entity, full.requests);
+        this.completeReconcileRequests(full.entity, full.requests, full.truncated);
       },
       onReconcileFailedReceived: (entity: string, requests: string[]) => {
         // The leader's fetch failed in a way a retry would repeat.
@@ -2989,7 +2995,7 @@ export class SyncEngine {
   ): void {
     if (!this.isMultiTabLeader) return;
     // This tab's own requests that it took over as leader.
-    this.completeReconcileRequests(entity, share.requests);
+    this.completeReconcileRequests(entity, share.requests, share.truncated);
     const message: { type: "reconciled-full" } & ReconciledFull = {
       type: "reconciled-full",
       entity,
@@ -3529,6 +3535,9 @@ export class SyncEngine {
   ): Promise<void> {
     this.replicaEpoch += 1;
     this.liveBatch = null;
+    // A reset drops pending reconciles (`cancelPendingReconcile`) and the
+    // rows a `syncNow()` call waits for; such a call reports false.
+    this.failReconcileWaiters();
     this.resetDepth += 1;
     try {
       await this.resetReplicaSteps(opts);
@@ -4335,9 +4344,16 @@ export class SyncEngine {
   /** Counts this tab's promotions to leader. A `sync-answer` goes out only
    *  in the term the request arrived in. */
   private leaderTerm = 0;
+  /** How long a follower's `syncNow()` waits for the reconcile after the
+   *  leader's answer. The leader retries a failing fetch without end. */
+  private static readonly SYNC_RECONCILE_TIMEOUT_MS = 60_000;
   /** Follower path: reconcile requests a `syncNow()` call waits for, as
-   *  request id to the call's resolve function and whether a fetch failed. */
-  private reconcileWaiters = new Map<string, { resolve: (ok: boolean) => void; failed: boolean }>();
+   *  request id to the call's resolve function, whether a fetch failed or
+   *  stopped at the row cap, and its deadline. */
+  private reconcileWaiters = new Map<
+    string,
+    { resolve: (ok: boolean) => void; failed: boolean; timer: ReturnType<typeof setTimeout> }
+  >();
 
   /** Resolve the `syncNow()` request `request` false after `ms`. */
   private armSyncRequestTimer(request: string, ms: number): void {
@@ -4375,14 +4391,21 @@ export class SyncEngine {
       this.forwardSyncRequests();
       return;
     }
-    const waiting = [...this.syncRequests.keys()].map((request) => {
-      const entry = this.syncRequests.get(request)!;
-      this.dropSyncRequest(request);
-      return entry.resolve;
-    });
+    // Each call keeps its deadline until this sync ends.
+    const requests = [...this.syncRequests.keys()];
     void this.syncNowAsLeader().then((ok) => {
-      for (const resolve of waiting) resolve(ok);
+      for (const request of requests) {
+        const entry = this.syncRequests.get(request);
+        if (!entry) continue;
+        this.dropSyncRequest(request);
+        entry.resolve(ok);
+      }
     });
+  }
+
+  /** Give each open `syncNow()` request `ms` from now. */
+  private armSyncRequestTimers(ms: number): void {
+    for (const request of this.syncRequests.keys()) this.armSyncRequestTimer(request, ms);
   }
 
   /** `stop()`: no leader will answer this tab's `syncNow()` calls. */
@@ -4393,24 +4416,36 @@ export class SyncEngine {
       return entry.resolve;
     });
     for (const resolve of waiting) resolve(false);
-    const reconciles = [...this.reconcileWaiters.values()];
-    this.reconcileWaiters.clear();
-    for (const waiter of reconciles) waiter.resolve(false);
+    this.failReconcileWaiters();
   }
 
   /** Reconcile `entities` for a `syncNow()` call, and resolve whether every
    *  fetch succeeded once the rows are applied in this tab. */
   private async reconcileForSync(entities: string[]): Promise<boolean> {
     if (this.isMultiTabLeader) {
-      const { skipped, failed } = await this.reconcileReportingSkips(entities, true);
-      return skipped.length === 0 && failed.length === 0;
+      const { skipped, failed, truncated } = await this.reconcileReportingSkips(entities, true);
+      return skipped.length === 0 && failed.length === 0 && truncated.length === 0;
     }
     const request = newRequestId();
     return new Promise<boolean>((resolve) => {
-      this.reconcileWaiters.set(request, { resolve, failed: false });
+      const timer = setTimeout(() => this.failReconcileWaiters([request]), SyncEngine.SYNC_RECONCILE_TIMEOUT_MS);
+      this.reconcileWaiters.set(request, { resolve, failed: false, timer });
       this.reconcileRequests.set(request, new Set(entities));
       this.broadcastToTabs({ type: "reconcile-request", entities, request });
     });
+  }
+
+  /** Resolve the `syncNow()` reconcile waits `requests` (all when not
+   *  given) false, and drop their requests. */
+  private failReconcileWaiters(requests: Iterable<string> = [...this.reconcileWaiters.keys()]): void {
+    for (const request of requests) {
+      const waiter = this.reconcileWaiters.get(request);
+      if (!waiter) continue;
+      this.reconcileWaiters.delete(request);
+      this.reconcileRequests.delete(request);
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    }
   }
 
   /** This tab became the leader: it reconciles the entities it asked the
@@ -4430,23 +4465,24 @@ export class SyncEngine {
     }
   }
 
-  /** `requests` got their answer for `entity`. `failed`: the fetch failed
-   *  in a way a retry would repeat. */
+  /** `requests` got their answer for `entity`. `incomplete`: the fetch
+   *  failed in a way a retry would repeat, or stopped at the row cap. */
   private completeReconcileRequests(
     entity: string,
     requests: readonly string[],
-    failed = false,
+    incomplete = false,
   ): void {
     for (const request of requests) {
       const entities = this.reconcileRequests.get(request);
       if (!entities) continue;
       entities.delete(entity);
       const waiter = this.reconcileWaiters.get(request);
-      if (waiter && failed) waiter.failed = true;
+      if (waiter && incomplete) waiter.failed = true;
       if (entities.size > 0) continue;
       this.reconcileRequests.delete(request);
       if (!waiter) continue;
       this.reconcileWaiters.delete(request);
+      clearTimeout(waiter.timer);
       // The rows of the answer are applied through the apply queue.
       void this.chainApply(async () => {}).then(() => waiter.resolve(!waiter.failed));
     }
@@ -4633,7 +4669,7 @@ export class SyncEngine {
     const minIntervalMs = this.config.reconcileMinIntervalMs ?? 2_000;
     const now = Date.now();
     if (entities === undefined && !force && now - this.lastReconcileAt < minIntervalMs) {
-      return { done: [], skipped: [], failed: [], startedAt: this.pendingReconcileSeq };
+      return { done: [], skipped: [], failed: [], truncated: [], startedAt: this.pendingReconcileSeq };
     }
     // Reconcile waits behind any in-flight pull / refresh / push so it
     // can't apply rows captured under a stale session.
@@ -4659,7 +4695,7 @@ export class SyncEngine {
     }
     const batch: { entities: Set<string>; promise: Promise<ReconcileOutcome> } = {
       entities: new Set(entities),
-      promise: Promise.resolve({ done: [], skipped: [], failed: [], startedAt: this.pendingReconcileSeq }),
+      promise: Promise.resolve({ done: [], skipped: [], failed: [], truncated: [], startedAt: this.pendingReconcileSeq }),
     };
     this.scopedReconcileBatch = batch;
     this.scopedReconcileSeq += 1;
@@ -4702,7 +4738,7 @@ export class SyncEngine {
     const startedAt = this.pendingReconcileSeq;
     // Same reasoning as pullInner: the leader reconciles, broadcasts
     // results, and follower replicas converge via the channel.
-    if (!this.isMultiTabLeader) return { done: [], skipped: [], failed: [], startedAt };
+    if (!this.isMultiTabLeader) return { done: [], skipped: [], failed: [], truncated: [], startedAt };
     // Sweep entities with local rows PLUS entities the app has observed
     // via useQuery (even when empty locally). Without the observed set,
     // a server row in a never-cached entity is never reconciled and
@@ -4710,10 +4746,11 @@ export class SyncEngine {
     const names =
       entities ??
       [...new Set([...this.store.entityNames(), ...this.observedEntities])];
-    if (names.length === 0) return { done: [], skipped: [], failed: [], startedAt };
+    if (names.length === 0) return { done: [], skipped: [], failed: [], truncated: [], startedAt };
     const skipped: string[] = [];
     const failed: string[] = [];
     const done: string[] = [];
+    const truncated: string[] = [];
     // Tombstone seq for any local row the server doesn't return. Using
     // the current cursor means future inserts (which have higher seqs)
     // bypass the tombstone — re-creation server-side still propagates.
@@ -4807,6 +4844,7 @@ export class SyncEngine {
       // when the fetch ends, so a requested entity is fetched again.
       if (applied) done.push(entity);
       else skipped.push(entity);
+      if (applied && fetchTruncated) truncated.push(entity);
     };
     // Fan out the per-entity fetches in parallel. Bootstrap reconcile
     // used to serialize 5 entities × ~60ms each → 300ms of dead time
@@ -4849,7 +4887,7 @@ export class SyncEngine {
     // A full sweep that reconciled every entity matched the replica to the
     // server (see autoReconcileDue).
     if (entities === undefined && skipped.length === 0 && failed.length === 0) this.markMatchedServer();
-    return { done, skipped, failed, startedAt };
+    return { done, skipped, failed, truncated, startedAt };
   }
 
   /** Fetch every row for an entity. Uses cursor pagination so big tables

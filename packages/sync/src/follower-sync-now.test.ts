@@ -24,6 +24,14 @@ function openTab(env: TestEnv, appName: string): SyncEngine {
 
 const isLeader = (engine: SyncEngine) => (engine as unknown as Internal).isMultiTabLeader;
 
+async function until(cond: () => boolean, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 describe("syncNow in a follower tab", () => {
   let env: TestEnv | null = null;
   const tabs: SyncEngine[] = [];
@@ -199,5 +207,79 @@ describe("syncNow in a follower tab", () => {
     expect(waiting.size).toBe(1);
     follower.stop();
     expect(await call).toBe(false);
+  });
+
+  type Waits = {
+    reconcileWaiters: Map<string, unknown>;
+    reconcileRequests: Map<string, unknown>;
+  };
+  const waits = (tab: SyncEngine) => tab as unknown as Waits;
+  type Fetch = { fetchEntityRows: (entity: string) => Promise<{ rows: unknown[]; truncated: boolean }> };
+
+  test("resolves false when the leader's reconcile does not end", async () => {
+    const { env, follower } = await twoTabs();
+    // Every fetch fails with a 503: the leader retries without end.
+    (env.engine as unknown as Fetch).fetchEntityRows = async () => {
+      throw Object.assign(new Error("unavailable"), { status: 503 });
+    };
+    follower.observeEntity("Company");
+    const statics = SyncEngine as unknown as { SYNC_RECONCILE_TIMEOUT_MS: number };
+    const timeout = statics.SYNC_RECONCILE_TIMEOUT_MS;
+    statics.SYNC_RECONCILE_TIMEOUT_MS = 300;
+    try {
+      expect(await follower.syncNow()).toBe(false);
+      expect(waits(follower).reconcileWaiters.size).toBe(0);
+      expect(waits(follower).reconcileRequests.size).toBe(0);
+    } finally {
+      statics.SYNC_RECONCILE_TIMEOUT_MS = timeout;
+    }
+  });
+
+  test("resolves false when the leader resets before it reconciles", async () => {
+    const { env, follower } = await twoTabs();
+    follower.observeEntity("Company");
+    const call = follower.syncNow();
+    await until(() => waits(follower).reconcileWaiters.size === 1);
+    // The reset drops the leader's pending reconcile, which waits for its
+    // debounce.
+    await env.engine.resetReplica();
+    expect(await call).toBe(false);
+    expect(waits(follower).reconcileWaiters.size).toBe(0);
+    expect(waits(follower).reconcileRequests.size).toBe(0);
+  });
+
+  test("resolves false when the leader's reconcile stopped at the row cap", async () => {
+    const { env, follower } = await twoTabs();
+    env.server.insert("Company", { id: "c1", name: "Acme" });
+    const leader = env.engine as unknown as Fetch;
+    const fetchRows = leader.fetchEntityRows.bind(env.engine);
+    leader.fetchEntityRows = async (entity) => ({ ...(await fetchRows(entity)), truncated: true });
+    follower.observeEntity("Company");
+    expect(await follower.syncNow()).toBe(false);
+    // In the leader tab (a follower promoted before its reconcile).
+    const asLeader = env.engine as unknown as { reconcileForSync: (e: string[]) => Promise<boolean> };
+    expect(await asLeader.reconcileForSync(["Company"])).toBe(false);
+  });
+
+  test("a promoted follower does not time out its call while it takes over", async () => {
+    const { env, follower } = await twoTabs();
+    const f = follower as unknown as { takeQueueStorage: (...args: unknown[]) => Promise<unknown> };
+    const claim = f.takeQueueStorage.bind(follower);
+    // Taking over takes longer than a leader has to accept a request.
+    f.takeQueueStorage = async (...args) => {
+      await new Promise((r) => setTimeout(r, 1500));
+      return claim(...args);
+    };
+    const statics = SyncEngine as unknown as { SYNC_ACCEPT_TIMEOUT_MS: number };
+    const accept = statics.SYNC_ACCEPT_TIMEOUT_MS;
+    statics.SYNC_ACCEPT_TIMEOUT_MS = 1000;
+    try {
+      const call = follower.syncNow();
+      env.engine.stop();
+      expect(await call).toBe(true);
+      expect(isLeader(follower)).toBe(true);
+    } finally {
+      statics.SYNC_ACCEPT_TIMEOUT_MS = accept;
+    }
   });
 });
