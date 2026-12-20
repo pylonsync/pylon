@@ -2,6 +2,7 @@ import { afterAll, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 
 const dir = mkdtempSync(join(tmpdir(), "pylon-shop-security-"));
 const root = new URL("../../create-pylon/templates/shop/", import.meta.url);
@@ -18,12 +19,38 @@ export async function stripeRequest(...args) {
 `);
 const stripe = await import(stripePath);
 
+/**
+ * Rewrites the module specifiers of `source` with the TypeScript parser:
+ * import and export declarations and dynamic `import()` calls.
+ */
+function rewriteSpecifiers(source: string, fileName: string, map: (specifier: string) => string): string {
+  const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const visit = (node: ts.Node) => {
+    let specifier: ts.Expression | undefined;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
+    else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) specifier = node.arguments[0];
+    if (specifier && ts.isStringLiteralLike(specifier)) {
+      const next = map(specifier.text);
+      if (next !== specifier.text) edits.push({ start: specifier.getStart(file), end: specifier.end, text: JSON.stringify(next) });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  let out = source;
+  for (const edit of edits.sort((x, y) => y.start - x.start)) out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+  return out;
+}
+
 async function loadHandler(name: string) {
-  const source = (await Bun.file(new URL(`functions/${name}.ts`, root)).text())
-    .replace('"@pylonsync/functions"', JSON.stringify(new URL("./index.ts", import.meta.url).pathname))
-    .replace('"@pylonsync/stripe"', JSON.stringify(stripePath))
-    // Every template helper import, such as ../lib/order-lock, points at the template.
-    .replace(/"\.\.\/lib\/([\w.-]+)"/g, (_m, file: string) => JSON.stringify(new URL(`lib/${file}.ts`, root).pathname));
+  const at = new URL(`functions/${name}.ts`, root);
+  const source = rewriteSpecifiers(await Bun.file(at).text(), at.pathname, (specifier) => {
+    if (specifier === "@pylonsync/functions") return new URL("./index.ts", import.meta.url).pathname;
+    if (specifier === "@pylonsync/stripe") return stripePath;
+    // A relative import, such as ../lib/order-lock, points at the template.
+    if (specifier.startsWith(".")) return new URL(specifier, at).pathname;
+    return specifier;
+  });
   const path = join(dir, `${name}.ts`);
   await Bun.write(path, source);
   return (await import(path)).default;
@@ -47,7 +74,8 @@ function fixture(stripeEnabled = true) {
   const orders: Record<string, unknown>[] = [];
   const totals: Record<string, unknown>[] = [];
   const mutations: string[] = [];
-  const rowsOf = (entity: string) => (entity === "Order" ? orders : entity === "SalesTotal" ? totals : [product]);
+  const rowsOf = (entity: string): Record<string, unknown>[] =>
+    entity === "Order" ? orders : entity === "SalesTotal" ? totals : [product];
   // Equality, `{ $gt }`, `$order: { id }` and `$limit`: the filters the order helpers use.
   const matches = (row: Record<string, unknown>, filter: Record<string, unknown>) =>
     Object.entries(filter).every(([field, want]) =>
@@ -135,4 +163,22 @@ test("manual orders do not require unused payment redirects", async () => {
   expect(f.orders[0].status).toBe("reserved");
   expect(f.totals).toMatchObject([{ key: "all", units: 3, revenueCents: 6000 }]);
   expect(stripe.requests).toEqual([]);
+});
+
+test("the loader rewrites import specifiers only, in any quote style", () => {
+  const source = [
+    `import { a } from '../lib/a';`,
+    `import type { B } from "../lib/nested/b";`,
+    `export { c } from "../lib/c";`,
+    `const d = await import("../lib/d");`,
+    `const text = "../lib/a";`,
+  ].join("\n");
+  const out = rewriteSpecifiers(source, "/t/functions/f.ts", (s) => (s.startsWith(".") ? `/abs/${s.slice(3)}` : s));
+  expect(out.split("\n")).toEqual([
+    `import { a } from "/abs/lib/a";`,
+    `import type { B } from "/abs/lib/nested/b";`,
+    `export { c } from "/abs/lib/c";`,
+    `const d = await import("/abs/lib/d");`,
+    `const text = "../lib/a";`,
+  ]);
 });
