@@ -1,13 +1,24 @@
 "use client";
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { db, useOutbox, useSyncStatus } from "@pylonsync/react";
 import { EnsureGuest } from "@pylonsync/client";
 import { toast } from "@/components/ui/toast";
 import { TodoComposer } from "@/components/todo-composer";
 import { TodoList, TodoListSkeleton } from "@/components/todo-list";
 import { OutboxNotice } from "@/components/outbox-notice";
-import { isOffline, isQueued, replacedFailures, replacedQueued, sortTodos, type Todo } from "@/lib/todos";
+import {
+  ArrivalOrder,
+  byTodo,
+  isOffline,
+  isQueued,
+  recordLaterWrite,
+  replacedFailures,
+  replacedStore,
+  sortTodos,
+  type OutboxWrite,
+  type Todo,
+} from "@/lib/todos";
 
 // `<EnsureGuest>` mints a guest session (POST /api/auth/guest) on the first
 // load, so the list works with no sign-in. Each visitor is their own user,
@@ -46,31 +57,37 @@ function LiveTodos() {
     }
   }
 
-  // Queued writes that a later write replaces. If the server refuses one of
-  // them, its failure is dismissed (see `replacedQueued`).
-  const replaced = useRef(new Set<string>());
+  // Per write, what later writes to the same todo replaced (see `Replaced`
+  // in lib/todos.ts). Kept in localStorage, so it holds after a reload and
+  // in every tab.
+  const replaced = useMemo(() => replacedStore(typeof localStorage === "undefined" ? null : localStorage), []);
+  const arrivals = useRef(new ArrivalOrder());
   const { pending, failed, dismiss } = outbox;
   useEffect(() => {
+    // Writes from other tabs: a write that arrives after another write to
+    // the same todo is later than it.
+    const record = replaced.update((r) => arrivals.current.observe([...pending, ...failed], r));
     // A later write replaces these failures, so their Retry cannot undo it.
     // When the later write fails too, only it stays.
-    for (const id of replacedFailures({ pending, failed })) dismiss(id);
-    for (const id of replaced.current) {
-      if (failed.some((w) => w.id === id)) dismiss(id);
-      else if (pending.some((w) => w.id === id)) continue;
-      replaced.current.delete(id);
-    }
-  }, [pending, failed, dismiss]);
+    for (const id of replacedFailures(failed, record)) dismiss(id);
+  }, [pending, failed, dismiss, replaced]);
+
+  /** The writes in the outbox now, by todo. */
+  function outboxByTodo(): Map<string, OutboxWrite[]> {
+    const box = db.sync.outbox();
+    return byTodo([...box.pending, ...box.failed]);
+  }
 
   /**
    * Runs a write to `rowId` (`fields`, or null for a delete). `start` must
    * queue the write before it returns, as `db.update` and `db.delete` do.
-   * The queued writes it replaces are recorded, so a later refusal of one of
-   * them does not offer a Retry that would undo this write.
+   * The write replaces what it covers in the outbox as it was before the
+   * write, so the order needs no clock.
    */
   function write(rowId: string, fields: string[] | null, start: () => Promise<void>): Promise<void> {
-    const earlier = db.sync.outbox().pending;
+    const earlier = outboxByTodo().get(rowId) ?? [];
     const done = start();
-    for (const id of replacedQueued(earlier, rowId, fields)) replaced.current.add(id);
+    replaced.update((record) => recordLaterWrite(record, earlier, fields));
     return done;
   }
 
@@ -106,7 +123,14 @@ function LiveTodos() {
 
   async function clearDone(done: Todo[]) {
     try {
-      await Promise.all(done.map((todo) => write(todo.id, null, () => db.delete("Todo", todo.id))));
+      // One look at the outbox and one record update for the whole batch,
+      // each delete compared only with the writes to its own todo.
+      const earlier = outboxByTodo();
+      const deletes = done.map((todo) => db.delete("Todo", todo.id));
+      replaced.update((record) =>
+        done.reduce((changed, todo) => recordLaterWrite(record, earlier.get(todo.id) ?? [], null) || changed, false),
+      );
+      await Promise.all(deletes);
       const label = `${done.length} ${done.length === 1 ? "todo" : "todos"} deleted`;
       if (queued("delete", done.map((t) => t.id))) toast(`${label} on this device`, { description: LATER });
       else toast(label);
