@@ -1895,6 +1895,17 @@ pub struct ManifestAction {
     /// both land in `actions`; this preserves which one it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_type: Option<String>,
+    /// `true` when the SDK that wrote the manifest marks each input that
+    /// accepts null with [`ManifestField::nullable`]. An older SDK leaves
+    /// it out: it wrote every validator that accepts null (v.any, v.json,
+    /// v.null, a union) as a `json` input with no flag, so for such an
+    /// action `/api/actions` accepts null for any `json` input.
+    #[serde(
+        default,
+        rename = "nullableInputs",
+        skip_serializing_if = "is_false_ref"
+    )]
+    pub nullable_inputs: bool,
 }
 
 /// Row-level access policy attached to an entity or action.

@@ -79,8 +79,10 @@ pub(crate) fn handle(
         // optional field may be omitted, and null is a value only for a
         // field whose validator accepts it. The SDK marks such a field
         // `nullable` (v.union(T, v.null()), v.any, v.json, v.null, a union
-        // with one of them).
-        if let Some(message) = value.and_then(|v| null_input_error(field, v)) {
+        // with one of them). A manifest from an older SDK has no marks.
+        if let Some(message) =
+            value.and_then(|v| null_input_error(field, v, action_def.nullable_inputs))
+        {
             return Some((400, json_error("INVALID_ARGS", &message)));
         }
         if !field.optional {
@@ -120,14 +122,21 @@ pub(crate) fn handle(
 
 /// The error for a `null` sent to a field whose type does not accept null,
 /// or `None`. The message matches validateArgs in @pylonsync/functions.
+/// `nullable_inputs` is [`pylon_kernel::ManifestAction::nullable_inputs`]:
+/// without it the manifest does not say which `json` inputs accept null,
+/// and they all do, as with the SDK that wrote it.
 fn null_input_error(
     field: &pylon_kernel::ManifestField,
     value: &serde_json::Value,
+    nullable_inputs: bool,
 ) -> Option<String> {
     if !value.is_null() || field.nullable {
         return None;
     }
     if field.field_type == "json" {
+        if !nullable_inputs {
+            return None;
+        }
         // An array, object, literal or union validator: the manifest keeps
         // only "json", so the message can not name the validator.
         return Some(format!(
@@ -174,11 +183,15 @@ mod tests {
     #[test]
     fn null_is_a_value_for_a_nullable_typed_field() {
         assert_eq!(
-            null_input_error(&nullable("assigneeId", "id(User)", false), &json!(null)),
+            null_input_error(
+                &nullable("assigneeId", "id(User)", false),
+                &json!(null),
+                true
+            ),
             None
         );
         assert_eq!(
-            null_input_error(&nullable("dueAt", "datetime", true), &json!(null)),
+            null_input_error(&nullable("dueAt", "datetime", true), &json!(null), true),
             None
         );
     }
@@ -186,11 +199,11 @@ mod tests {
     #[test]
     fn null_is_not_a_value_for_an_optional_typed_field() {
         assert_eq!(
-            null_input_error(&field("title", "string", true), &json!(null)).as_deref(),
+            null_input_error(&field("title", "string", true), &json!(null), true).as_deref(),
             Some("title: expected string, got null (use v.union(v.string(), v.null()) to allow null)")
         );
         assert_eq!(
-            null_input_error(&field("owner", "id(User)", true), &json!(null)).as_deref(),
+            null_input_error(&field("owner", "id(User)", true), &json!(null), true).as_deref(),
             Some("owner: expected id, got null (use v.union(v.id(\"User\"), v.null()) to allow null)")
         );
     }
@@ -199,24 +212,50 @@ mod tests {
     fn null_is_a_value_only_for_a_nullable_json_field() {
         // v.any(), v.json(), or a union with v.null(): the SDK marks it nullable.
         assert_eq!(
-            null_input_error(&nullable("note", "json", true), &json!(null)),
+            null_input_error(&nullable("note", "json", true), &json!(null), true),
             None
         );
         // v.array(...) or v.object({...}): not nullable.
         assert_eq!(
-            null_input_error(&field("items", "json", false), &json!(null)).as_deref(),
+            null_input_error(&field("items", "json", false), &json!(null), true).as_deref(),
             Some("items: expected a value, got null (add v.null() to the validator to allow null)")
         );
         assert_eq!(
-            null_input_error(&field("title", "string", true), &json!("x")),
+            null_input_error(&field("title", "string", true), &json!("x"), true),
             None
         );
     }
 
     #[test]
+    fn a_manifest_from_an_older_sdk_accepts_null_for_every_json_field() {
+        // That SDK wrote v.any(), v.json() and v.null() as json with no
+        // nullable mark, and left out nullableInputs.
+        assert_eq!(
+            null_input_error(&field("note", "json", false), &json!(null), false),
+            None
+        );
+        // Typed fields keep the rule: null was never a string.
+        assert_eq!(
+            null_input_error(&field("title", "string", true), &json!(null), false).as_deref(),
+            Some("title: expected string, got null (use v.union(v.string(), v.null()) to allow null)")
+        );
+    }
+
+    #[test]
+    fn nullable_inputs_is_read_from_the_manifest() {
+        let old: pylon_kernel::ManifestAction =
+            serde_json::from_value(json!({ "name": "a", "input": [] })).unwrap();
+        assert!(!old.nullable_inputs);
+        let new: pylon_kernel::ManifestAction =
+            serde_json::from_value(json!({ "name": "a", "input": [], "nullableInputs": true }))
+                .unwrap();
+        assert!(new.nullable_inputs);
+    }
+
+    #[test]
     fn an_int_field_names_int_as_validate_args_does() {
         assert_eq!(
-            null_input_error(&field("count", "int", false), &json!(null)).as_deref(),
+            null_input_error(&field("count", "int", false), &json!(null), true).as_deref(),
             Some("count: expected int, got null (use v.union(v.int(), v.null()) to allow null)")
         );
     }

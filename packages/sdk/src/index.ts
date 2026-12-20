@@ -935,6 +935,9 @@ export interface ManifestAction {
   auth?: string;
   /** "mutation" or "action" — the manifest bucket holds both. */
   fn_type?: string;
+  /** Each input that accepts null has `nullable`. Without it (a manifest
+   *  from an older SDK), the router accepts null for every `json` input. */
+  nullableInputs?: boolean;
 }
 
 export interface ManifestPolicy {
@@ -2412,6 +2415,7 @@ export function actionsToManifest(
     const result: ManifestAction = { name: a.name };
     if (a.input && a.input.length > 0) {
       result.input = a.input.map(inputFieldToManifest);
+      result.nullableInputs = true;
     }
     if (a.auth) result.auth = a.auth;
     if (a.fnType) result.fn_type = a.fnType;

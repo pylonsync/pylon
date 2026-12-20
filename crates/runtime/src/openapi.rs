@@ -1038,6 +1038,7 @@ mod tests {
             input: vec![],
             auth: None,
             fn_type: Some("mutation".into()),
+            nullable_inputs: false,
         });
         let spec = generate_openapi(&manifest, "/");
         let summary = spec["paths"]["/api/fn/saveDraft"]["post"]["summary"]

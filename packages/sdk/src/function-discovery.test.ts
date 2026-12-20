@@ -230,6 +230,8 @@ describe("discoverFunctions", () => {
       { name: "assigneeId", type: "id(User)", optional: false, unique: false, nullable: true },
       { name: "note", type: "string", optional: false, unique: false },
     ]);
+    // The router reads the marks only from a manifest that says it has them.
+    expect(assign.nullableInputs).toBe(true);
     const search = manifest.queries.find((q) => q.name === "search")!;
     expect(search.input).toEqual([
       { name: "cursor", type: "string", optional: true, unique: false, nullable: true },
