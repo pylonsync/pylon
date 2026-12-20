@@ -521,6 +521,9 @@ export class SyncEngine {
    *  later `retryWrite` does not attach a NEW epoch to a stale `serverSeq`
    *  from an older lifetime. */
   private conflictEpochByOp = new Map<string, string | null>();
+  /** Upload claims in flight (`claimUploadsOf`), by the op id of the
+   *  write that started them. `pushInner` sends the write after they end. */
+  private uploadClaims = new Map<string, Promise<void>>();
   /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
@@ -5245,14 +5248,23 @@ export class SyncEngine {
     for (const id of opIds) {
       const m = this.mutations.get(id);
       if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
+      const claims: Promise<void>[] = [];
       for (const [field, value] of Object.entries(m.change.data)) {
         const localId = uploadIdOfRef(value);
         if (localId === null) continue;
         // Only the upload's own attachment write claims it: another write
         // that copied the reference is not the upload's.
         const attach = { entity: m.change.entity, id: m.change.row_id, field };
-        void this.uploads.claim(localId, m.owner, m.tenant, attach);
+        claims.push(this.uploads.claim(localId, m.owner, m.tenant, attach));
       }
+      if (claims.length === 0) continue;
+      const earlier = this.uploadClaims.get(id);
+      if (earlier) claims.push(earlier);
+      // `claim` catches its own store errors, so this never rejects.
+      const all: Promise<void> = Promise.all(claims).then(() => {
+        if (this.uploadClaims.get(id) === all) this.uploadClaims.delete(id);
+      });
+      this.uploadClaims.set(id, all);
     }
   }
 
@@ -5653,7 +5665,7 @@ export class SyncEngine {
     // Followers forward new writes only. During backoff, new writes settle
     // locally without copying or sending the existing queue again.
     const delta = newIds !== null && (!this.isMultiTabLeader || this.pushRetryTimer !== null);
-    const queued: PendingMutation[] = delta ? [] : this.mutations.pending();
+    let queued: PendingMutation[] = delta ? [] : this.mutations.pending();
     if (delta) {
       for (const id of newIds) {
         const mutation = this.mutations.get(id);
@@ -5673,6 +5685,19 @@ export class SyncEngine {
       const own = this.mutations.forwardable(queued);
       if (own.length > 0) this.broadcastToTabs({ type: "mutations", ops: own });
       return;
+    }
+
+    // A write leaves the queue once it is pushed. Its uploads save their
+    // tenant first, or a later run has no write to take it from. The
+    // checks below read the writes after the wait.
+    const claims = queued.flatMap((m) => this.uploadClaims.get(m.id) ?? []);
+    if (claims.length > 0) {
+      await Promise.all(claims);
+      queued = queued.flatMap((m) => {
+        const current = this.mutations.get(m.id);
+        return current?.status === "pending" ? [current] : [];
+      });
+      if (queued.length === 0) return;
     }
 
     // Owner check (see `pushable`). Discarded writes leave the queue with

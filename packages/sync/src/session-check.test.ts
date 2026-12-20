@@ -435,4 +435,56 @@ describe("uploads and the session check", () => {
     const record = (await store.list()).find((r) => r.localId === "up1");
     expect(record?.tenant).toBe("org-a");
   });
+
+  test("a forwarded write is pushed only after its upload saves the tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    // The tenant save waits until the test lets it go.
+    let releaseClaim: () => void = () => {};
+    const claimGate = new Promise<void>((r) => (releaseClaim = r));
+    class SlowClaimStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
+        await claimGate;
+        return super.claimOwner(localId, owner, tenant);
+      }
+    }
+    const store = new SlowClaimStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put({
+      localId: "up1",
+      blob: photo(),
+      filename: "roof.jpg",
+      contentType: "image/jpeg",
+      size: 64,
+      visibility: "private",
+      owner: "u1",
+      attach: target,
+      createdAt: Date.now(),
+      status: "pending",
+    });
+    const hooks = (env.engine as unknown as {
+      multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    }).multiTabHooks();
+    const pushesBefore = env.server.receivedPushes.length;
+    hooks.onMutationsForwarded([
+      {
+        id: "op-slow",
+        change: { entity: "Photo", row_id: "p1", kind: "update", data: { fileId: "local:up1" }, op_id: "op-slow" },
+        status: "pending",
+        owner: "u1",
+        tenant: "org-a",
+        createdAt: Date.now(),
+        queuedAt: Date.now(),
+      } as PendingMutation,
+    ]);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(env.server.receivedPushes.length).toBe(pushesBefore);
+    expect(env.engine.mutations.get("op-slow")?.status).toBe("pending");
+    releaseClaim();
+    await until(() => env!.server.receivedPushes.length > pushesBefore);
+    const record = (await store.list()).find((r) => r.localId === "up1");
+    expect(record?.tenant).toBe("org-a");
+  });
 });
