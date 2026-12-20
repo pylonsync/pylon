@@ -2896,6 +2896,10 @@ fn serve_via_ssr_rpc(
     // all render styled. Already-warm boots pay one uncontended lock. On
     // build failure we log and fall through to the unstyled render — which
     // `maybe_cache_render` now refuses to store.
+    //
+    // The render holds `bundle_read` until it ends, so a dev rebuild of the
+    // bundle does not rewrite the manifest under it (see `BundleUse`).
+    let bundle_read = BundleRead::enter();
     if let Err(e) = warm_client_bundle(&fn_ops, &derive_app_dir(&cfg.ssr_routes)) {
         tracing::warn!("SSR render proceeding without client bundle (build failed): {e}");
     }
@@ -3105,6 +3109,7 @@ fn serve_via_ssr_rpc(
         .stack_size(512 * 1024)
         .spawn(move || {
             let _render_in_flight = render_in_flight;
+            let _bundle_read = bundle_read;
             let on_response_start: pylon_functions::runner::ResponseStartCallback = Box::new(
                 move |status: u16, headers: std::collections::HashMap<String, String>| {
                     if headers.keys().any(|k| {
@@ -5405,6 +5410,115 @@ fn cached_bundle_outdir() -> &'static std::sync::Mutex<Option<std::path::PathBuf
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// The longest a dev rebuild of the client bundle waits for the renders in
+/// flight to finish. A render still running after it may read the manifest
+/// while the rebuild rewrites it.
+const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps renders and a dev rebuild of the client bundle apart. A render
+/// reads `client-build/manifest.json` from disk, and a render that finds it
+/// missing builds the bundle itself, in its own runner process. A rebuild
+/// deletes the build directory and the staged entries first, so a render
+/// during a rebuild either fails or starts a second build that deletes the
+/// first build's entries. A rebuild waits for the renders in flight (up to
+/// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
+struct BundleUse {
+    state: std::sync::Mutex<BundleUseState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct BundleUseState {
+    renders: usize,
+    rebuilding: bool,
+}
+
+impl BundleUse {
+    fn new() -> Self {
+        BundleUse {
+            state: std::sync::Mutex::new(BundleUseState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+}
+
+fn bundle_use() -> &'static BundleUse {
+    static USE: std::sync::OnceLock<BundleUse> = std::sync::OnceLock::new();
+    USE.get_or_init(BundleUse::new)
+}
+
+/// Held by a render from before its bundle check until the render ends.
+/// It holds no lock, so it can move to the render thread.
+pub(crate) struct BundleRead(&'static BundleUse);
+
+impl BundleRead {
+    pub(crate) fn enter() -> Self {
+        Self::enter_on(bundle_use())
+    }
+
+    fn enter_on(gate: &'static BundleUse) -> Self {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.rebuilding {
+            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.renders += 1;
+        BundleRead(gate)
+    }
+}
+
+impl Drop for BundleRead {
+    fn drop(&mut self) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.renders -= 1;
+        gate.changed.notify_all();
+    }
+}
+
+/// Held by a dev rebuild of the client bundle. New renders wait while it is
+/// held.
+struct BundleRebuild(&'static BundleUse);
+
+impl BundleRebuild {
+    fn begin(drain: std::time::Duration) -> Self {
+        Self::begin_on(bundle_use(), drain)
+    }
+
+    fn begin_on(gate: &'static BundleUse, drain: std::time::Duration) -> Self {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.rebuilding {
+            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.rebuilding = true;
+        let deadline = std::time::Instant::now() + drain;
+        while state.renders > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    renders = state.renders,
+                    "rebuilding the client bundle with renders still in flight"
+                );
+                break;
+            }
+            state = gate
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        BundleRebuild(gate)
+    }
+}
+
+impl Drop for BundleRebuild {
+    fn drop(&mut self) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.rebuilding = false;
+        gate.changed.notify_all();
+    }
+}
+
 /// Record `dir` as the built client bundle. For tests whose renderer is a
 /// stub: a render is stored in the page cache only when a bundle exists.
 #[doc(hidden)]
@@ -5670,9 +5784,11 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
     // stale hash: invalidate the memo, then rebuild synchronously. The rebuild
     // re-memoizes the cache and rewrites `client-build/manifest.json` (read by
     // the SSR render path), keeping the reloaded HTML + its assets coherent.
+    let rebuild = BundleRebuild::begin(BUNDLE_REBUILD_DRAIN);
     *cached_bundle_outdir().lock().unwrap() = None;
-    warm_client_bundle(&fn_ops, &app_dir)
-        .map_err(|e| format!("client bundle rebuild failed: {e}"))?;
+    let built = warm_client_bundle(&fn_ops, &app_dir);
+    drop(rebuild);
+    built.map_err(|e| format!("client bundle rebuild failed: {e}"))?;
     ping_dev_reload_clients();
     Ok(fn_count)
 }
@@ -6219,6 +6335,61 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bundle_rebuild_waits_for_renders_and_holds_new_renders() {
+        use super::{BundleRead, BundleRebuild, BundleUse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let render = BundleRead::enter_on(gate);
+        let rebuilt = Arc::new(AtomicBool::new(false));
+        let rebuild_done = Arc::new(AtomicBool::new(false));
+        let rebuild = {
+            let rebuilt = Arc::clone(&rebuilt);
+            let rebuild_done = Arc::clone(&rebuild_done);
+            std::thread::spawn(move || {
+                let guard = BundleRebuild::begin_on(gate, Duration::from_secs(10));
+                rebuilt.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                rebuild_done.store(true, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !rebuilt.load(Ordering::SeqCst),
+            "the rebuild started while a render was in flight"
+        );
+        drop(render);
+        while !rebuilt.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A render that arrives during the rebuild waits for it to end.
+        let render = BundleRead::enter_on(gate);
+        assert!(
+            rebuild_done.load(Ordering::SeqCst),
+            "a render entered while the rebuild was running"
+        );
+        drop(render);
+        rebuild.join().unwrap();
+    }
+
+    #[test]
+    fn a_bundle_rebuild_stops_waiting_for_renders_after_the_drain() {
+        use super::{BundleRead, BundleRebuild, BundleUse};
+        use std::time::{Duration, Instant};
+
+        let gate: &'static BundleUse = Box::leak(Box::new(BundleUse::new()));
+        let render = BundleRead::enter_on(gate);
+        let started = Instant::now();
+        let rebuild = BundleRebuild::begin_on(gate, Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(rebuild);
+        drop(render);
+    }
+
     #[test]
     fn client_build_files_get_their_content_types() {
         use super::bundle_content_type_for;
