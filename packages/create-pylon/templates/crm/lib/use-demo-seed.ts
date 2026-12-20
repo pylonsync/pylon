@@ -16,10 +16,11 @@ import type { SeedHolds } from "./seed";
  *
  * The wait ends early at the deadline: `deadlineMs` when the replica was
  * empty, `confirmMs` when it already held rows. A failed call (offline) ends
- * it at once, and the views show what the replica holds. Once the rows are
- * in, the workspace counts as loaded for the page's lifetime: a view that
- * mounts again for the same `scope` (a route change) shows the rows at once.
- * Another `scope` (another signed-in user, whose replica is new) waits again.
+ * it at once, and the views show what the replica holds. Once the wait ends,
+ * the workspace counts as loaded for the page's lifetime: a view that mounts
+ * again for the same `scope` (a route change) shows its rows at once and
+ * does not call again. An empty replica, or another `scope` (another
+ * signed-in user, whose replica is new), waits again.
  *
  * - `scope`: the replica the rows are in, as the signed-in user's id.
  * - `loading`: the replica has not finished its first load.
@@ -31,7 +32,7 @@ export const SEED_CONFIRM_MS = 3_000;
 
 type Phase = "unstarted" | "calling" | "arriving" | "done";
 
-/** The `scope` whose rows arrived on this page, or null. */
+/** The `scope` whose wait ended on this page, or null. */
 let confirmedScope: string | null = null;
 
 /** Forget the confirmation, as a new page load does (tests). */
@@ -96,7 +97,12 @@ export function useDemoSeed({
       },
       // A failed seed leaves what the replica holds, which is usable: every
       // view has an empty state that offers to create the first record.
-      () => setPhase((p) => (p === "calling" ? "done" : p)),
+      () =>
+        setPhase((p) => {
+          if (p !== "calling") return p;
+          confirmedScope = scope;
+          return "done";
+        }),
     );
   }, [loading, empty, scope]);
 
@@ -113,9 +119,12 @@ export function useDemoSeed({
   const limit = startedEmpty ? deadlineMs : confirmMs;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setTimeout(() => setPhase("done"), limit);
+    const timer = setTimeout(() => {
+      confirmedScope = scope;
+      setPhase("done");
+    }, limit);
     return () => clearTimeout(timer);
-  }, [waiting, limit]);
+  }, [waiting, limit, scope]);
 
   // The render where the replica first loads comes before the effect, so
   // `phase` is still "unstarted" there. Counting it as seeding keeps that

@@ -106,6 +106,10 @@ For per-rep isolation, tighten `allowRead` in `app.ts`:
 allowRead: "auth.userId == data.ownerId"
 ```
 
+Then change `READABLE` in `functions/seedWorkspace.ts` to the same rule, as
+`(userId) => ({ ownerId: userId })`. The first load waits until the replica
+holds the rows that `READABLE` counts.
+
 Contacts hold customer email and phone. There is no public route in this app and
 no policy allows an anonymous read — keep it that way if you add one.
 

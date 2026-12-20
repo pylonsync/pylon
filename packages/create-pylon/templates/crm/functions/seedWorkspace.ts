@@ -2,19 +2,28 @@ import { mutation, type DbReader } from "@pylonsync/functions";
 import { SEED_COUNT_CAP, SEED_TEAM, shapeSeed, type SeedHolds } from "../lib/seed";
 import { ensureDemoUser } from "../lib/demo-team";
 
-/** Whether the workspace holds any company, contact or deal. */
+/** Whether the workspace holds any company, contact or deal, whoever owns
+ *  it. */
 async function hasRecords(db: DbReader): Promise<boolean> {
   for (const entity of ["Company", "Contact", "Deal"]) {
-    if ((await db.query(entity, { $limit: 1 })).length > 0) return true;
+    // Server read: under strict function policies `ctx.db` sees only the
+    // caller's rows, and a per-rep policy would then seed the workspace again.
+    if ((await db.unsafe.query(entity, { $limit: 1 })).length > 0) return true;
   }
   return false;
 }
 
-/** The companies, contacts and deals the caller can read, up to
- *  SEED_COUNT_CAP of each. `ctx.db` reads with the caller's access, so a
- *  stricter read policy counts only what that user's replica gets. */
-async function readableHolds(db: DbReader): Promise<SeedHolds> {
-  const count = async (entity: string) => (await db.query(entity, { $limit: SEED_COUNT_CAP })).length;
+/**
+ * The companies, contacts and deals the caller's replica gets, up to
+ * SEED_COUNT_CAP of each. `READABLE` is the same rule as `allowRead` in
+ * app.ts: every row. Function reads do not apply read policies, so a
+ * stricter `allowRead` must change `READABLE` too (see the README).
+ */
+const READABLE = (_userId: string): Record<string, unknown> => ({});
+
+async function readableHolds(db: DbReader, userId: string): Promise<SeedHolds> {
+  const count = async (entity: string) =>
+    (await db.query(entity, { ...READABLE(userId), $limit: SEED_COUNT_CAP })).length;
   return { companies: await count("Company"), contacts: await count("Contact"), deals: await count("Deal") };
 }
 
@@ -38,9 +47,9 @@ export default mutation<Record<string, never>, { seeded: boolean; holds: SeedHol
   async handler(ctx) {
     // The guard is "has anything at all", not "has the seed", so a workspace
     // whose demo rows were deleted on purpose stays deleted.
-    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db) };
+    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db, ctx.auth.userId) };
     await ctx.db.advisoryLock("crm_seed_workspace");
-    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db) };
+    if (await hasRecords(ctx.db)) return { seeded: false, holds: await readableHolds(ctx.db, ctx.auth.userId) };
 
     const seed = shapeSeed();
     const me = ctx.auth.userId;
@@ -90,6 +99,6 @@ export default mutation<Record<string, never>, { seeded: boolean; holds: SeedHol
       });
     }
 
-    return { seeded: true, holds: await readableHolds(ctx.db) };
+    return { seeded: true, holds: await readableHolds(ctx.db, ctx.auth.userId) };
   },
 });
