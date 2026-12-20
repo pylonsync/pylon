@@ -67,6 +67,15 @@ export { createBillingPortalSession as default } from "../billing";
 
 Create one more wrapper per handler key exposed by `billing.handlers` (`cancelSubscription`, `restoreSubscription`, `stripeWebhook`, plus the `_pylonStripe*` internals).
 
+## More than one subscription
+
+A reference can have more than one subscription, for example after two first Checkouts at the same time. `cancelSubscription`, `restoreSubscription` and `createBillingPortalSession` take an optional `subscriptionId` (the Stripe subscription id):
+
+- With `subscriptionId`, the action works on that subscription. The id must belong to the reference, or the action fails with `NOT_FOUND`. The portal opens for that subscription's customer.
+- Without it, `cancelSubscription` takes the first subscription that still renews, `restoreSubscription` takes the first one that is scheduled to cancel, and the portal opens for the customer on the customer-holder row.
+
+Show a control for each subscription and send its id.
+
 ## Required env
 
 | Variable | Purpose |

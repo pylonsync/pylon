@@ -73,6 +73,46 @@ export async function authorizeReference(
 	);
 }
 
+/** A subscription row as the plugin stores it. */
+export interface SubscriptionRow {
+	id: string;
+	referenceId: string;
+	stripeSubscriptionId: string;
+	stripeCustomerId?: string | null;
+	status: string;
+	cancelAtPeriodEnd?: boolean;
+}
+
+/** Statuses a customer can still change: cancel, restore, or pay. */
+export const MUTABLE_STATUSES = ["active", "trialing", "past_due"];
+
+/**
+ * The subscription of the reference that an action works on.
+ *
+ * With `subscriptionId` (a Stripe subscription id), the row with that id,
+ * which must belong to the reference; an id of another reference is
+ * NOT_FOUND. Without it, the first row in a mutable status that `prefer`
+ * accepts, else the first row in a mutable status. A reference can have
+ * more than one subscription (two first Checkouts at the same time), so
+ * the UI passes the id of the one it shows.
+ */
+export async function subscriptionForReference(
+	ctx: HandlerCtx,
+	referenceId: string,
+	opts: { subscriptionId?: string; prefer?: (row: SubscriptionRow) => boolean },
+): Promise<SubscriptionRow | null> {
+	const rows = await ctx.runQuery<SubscriptionRow[]>(
+		"_pylonStripeListSubsForReference",
+		{ referenceId },
+	);
+	const own = rows.filter((r) => r.referenceId === referenceId);
+	if (opts.subscriptionId !== undefined) {
+		return own.find((r) => r.stripeSubscriptionId === opts.subscriptionId) ?? null;
+	}
+	const mutable = own.filter((r) => MUTABLE_STATUSES.includes(r.status));
+	return (opts.prefer && mutable.find(opts.prefer)) || mutable[0] || null;
+}
+
 /**
  * Find an existing Stripe customer for the reference, or create one
  * and persist its id on the customer-holder entity. Idempotent.
