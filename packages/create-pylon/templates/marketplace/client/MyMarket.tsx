@@ -91,6 +91,7 @@ function Dashboard() {
   const counts = useMarketCounts(
     myListings.map((l) => l.id),
     changes,
+    userId,
   );
   // While the server counts are unknown, show the loaded rows. They agree
   // while a list is shorter than its first page.

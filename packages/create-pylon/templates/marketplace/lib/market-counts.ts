@@ -16,6 +16,21 @@ export interface MarketCounts {
   pendingByListing: Record<string, number>;
 }
 
+/**
+ * True when `value` has the shape of a myMarketCounts answer. A call can
+ * answer with something else (an empty body reads as null), and the client
+ * counts such an answer as a failed call.
+ */
+export function isMarketCounts(value: unknown): value is MarketCounts {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  const counts = [v.listed, v.listings, v.waiting, v.sent, v.watching];
+  if (!counts.every((n) => typeof n === "number" && Number.isFinite(n))) return false;
+  const pending = v.pendingByListing;
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) return false;
+  return Object.values(pending).every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
 /** The most listings one call can ask about. */
 export const MAX_LISTING_IDS = 100;
 

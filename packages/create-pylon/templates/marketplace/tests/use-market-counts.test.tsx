@@ -1,6 +1,6 @@
 // The dashboard counts hook over a fake myMarketCounts: one load at a time,
-// unknown counts after a failed load, and partial answers when one call of
-// several fails.
+// unknown counts after a failed load, partial answers when one call of
+// several fails, and no answer from the account that signed out.
 import { afterEach, expect, test } from "bun:test";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { MarketCounts } from "../lib/market-counts";
@@ -28,7 +28,7 @@ test("a slow load shows its answer while changes keep arriving", async () => {
     await sleep(60);
     return answer(idsOf(args), () => 1);
   };
-  const { result, rerender } = renderHook(({ version }) => useMarketCounts(["l1"], version), {
+  const { result, rerender } = renderHook(({ version }) => useMarketCounts(["l1"], version, "u1"), {
     initialProps: { version: 0 },
   });
   // A change every 20 ms, each shorter than one load.
@@ -50,7 +50,7 @@ test("a load in which every call fails makes the counts unknown", async () => {
     if (fail) throw new Error("the counts failed");
     return answer(idsOf(args), () => 0);
   };
-  const { result, rerender } = renderHook(({ version }) => useMarketCounts(["l1"], version), {
+  const { result, rerender } = renderHook(({ version }) => useMarketCounts(["l1"], version, "u1"), {
     initialProps: { version: 0 },
   });
   await waitFor(() => expect(result.current).not.toBeNull());
@@ -61,21 +61,76 @@ test("a load in which every call fails makes the counts unknown", async () => {
 
 test("one failed call keeps the counts of the calls that succeeded", async () => {
   const ids = Array.from({ length: 130 }, (_, i) => `l${i}`);
-  let failSecond = false;
+  let load = 0;
   fake.callFn = async (_name, args) => {
     const batch = idsOf(args);
-    if (failSecond && batch.includes("l120")) throw new Error("the second call failed");
-    return answer(batch, (id) => (id === "l5" || id === "l120" ? 2 : 0));
+    if (load === 2 && batch.includes("l120")) throw new Error("the second call failed");
+    return {
+      ...answer(batch, (id) => (id === "l5" || id === "l120" ? load * 2 : 0)),
+      listings: load,
+    };
   };
-  const { result, rerender } = renderHook(({ version }) => useMarketCounts(ids, version), {
+  load = 1;
+  const { result, rerender } = renderHook(({ version }) => useMarketCounts(ids, version, "u1"), {
     initialProps: { version: 0 },
   });
   await waitFor(() => expect(result.current?.pendingByListing.l120).toBe(2));
-  failSecond = true;
+  // The second load changes the counts, and its call for l120 fails.
+  load = 2;
   rerender({ version: 1 });
-  await act(() => sleep(20));
-  expect(result.current?.listings).toBe(1);
-  expect(result.current?.pendingByListing.l5).toBe(2);
+  // The call that succeeded gives the new totals and the new count for l5.
+  await waitFor(() => expect(result.current?.listings).toBe(2));
+  expect(result.current?.pendingByListing.l5).toBe(4);
   // The failed listing keeps its last count.
   expect(result.current?.pendingByListing.l120).toBe(2);
+});
+
+test("an answer that is not a count is a failed call", async () => {
+  const ids = Array.from({ length: 130 }, (_, i) => `l${i}`);
+  let empty: "none" | "second" | "all" = "none";
+  fake.callFn = async (_name, args) => {
+    const batch = idsOf(args);
+    if (empty === "all" || (empty === "second" && batch.includes("l120"))) return null;
+    return answer(batch, (id) => (id === "l5" ? 3 : 1));
+  };
+  const { result, rerender } = renderHook(({ version }) => useMarketCounts(ids, version, "u1"), {
+    initialProps: { version: 0 },
+  });
+  await waitFor(() => expect(result.current?.pendingByListing.l120).toBe(1));
+  empty = "second";
+  rerender({ version: 1 });
+  await act(() => sleep(20));
+  expect(result.current?.pendingByListing.l5).toBe(3);
+  expect(result.current?.pendingByListing.l120).toBe(1);
+  empty = "all";
+  rerender({ version: 2 });
+  await waitFor(() => expect(result.current).toBeNull());
+});
+
+test("an answer for the account that signed out is not shown", async () => {
+  const release: Array<() => void> = [];
+  fake.callFn = (_name, args) =>
+    new Promise((resolve) => {
+      const user = currentUser;
+      release.push(() => resolve({ ...answer(idsOf(args), () => 0), watching: user === "u1" ? 11 : 22 }));
+    });
+  let currentUser = "u1";
+  const seen: Array<number | undefined> = [];
+  const { result, rerender } = renderHook(
+    ({ user }) => {
+      const counts = useMarketCounts(["l1"], 0, user);
+      seen.push(counts?.watching);
+      return counts;
+    },
+    { initialProps: { user: "u1" } },
+  );
+  await waitFor(() => expect(release).toHaveLength(1));
+  // Another account signs in while the first account's load runs.
+  currentUser = "u2";
+  rerender({ user: "u2" });
+  await act(async () => release[0]());
+  await waitFor(() => expect(release).toHaveLength(2));
+  await act(async () => release[1]());
+  await waitFor(() => expect(result.current?.watching).toBe(22));
+  expect(seen).not.toContain(11);
 });
