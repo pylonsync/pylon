@@ -22,6 +22,7 @@ use pylon_kernel::{AppManifest, ManifestRoute};
 use pylon_runtime::Runtime;
 
 struct StubFnOps {
+    /// Renders of the `/:slug` page.
     renders: Arc<AtomicUsize>,
 }
 
@@ -54,7 +55,7 @@ impl pylon_router::FnOps for StubFnOps {
         &self,
         _component: &str,
         _layouts: Vec<String>,
-        _route_path: &str,
+        route_path: &str,
         _url: &str,
         host: &str,
         _params: serde_json::Value,
@@ -69,7 +70,10 @@ impl pylon_router::FnOps for StubFnOps {
         mut on_chunk: pylon_functions::runner::ByteStreamCallback,
     ) -> Result<(), pylon_functions::runner::FnCallError> {
         let _ = host;
-        self.renders.fetch_add(1, Ordering::SeqCst);
+        // Only the dynamic route: the boot warms `/` in the background.
+        if route_path == "/:slug" {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some(mut start) = on_response_start {
             let mut headers = HashMap::new();
             headers.insert(
@@ -248,14 +252,12 @@ fn a_stale_built_favicon_goes_to_the_dev_server_or_the_build_failed_page() {
     // Dev proxy: the dev server answers, not the stale file or the page.
     let renders = Arc::new(AtomicUsize::new(0));
     let port = start_server(Arc::clone(&renders));
-    // The boot may warm a page; count from here.
-    let before = renders.load(Ordering::SeqCst);
     let (status, body) = get(port, "/favicon.ico");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("DEV-SERVER-ICON"), "{body}");
     assert_eq!(
         renders.load(Ordering::SeqCst),
-        before,
+        0,
         "the /:slug page rendered"
     );
 
@@ -269,14 +271,12 @@ fn a_stale_built_favicon_goes_to_the_dev_server_or_the_build_failed_page() {
     );
     let renders = Arc::new(AtomicUsize::new(0));
     let port = start_server(Arc::clone(&renders));
-    // The boot may warm a page; count from here.
-    let before = renders.load(Ordering::SeqCst);
     let (status, body) = get(port, "/favicon.ico");
     assert_eq!(status, 500, "{body}");
     assert!(!body.contains("STALE-ICON"), "{body}");
     assert_eq!(
         renders.load(Ordering::SeqCst),
-        before,
+        0,
         "the /:slug page rendered"
     );
 
