@@ -140,6 +140,29 @@ describe("decideRequest", () => {
     expect(t.Request.find((r) => r.id === "r1")?.status).toBe("approved");
   });
 
+  test("an edit after the clock went back does not record its activity in the future", async () => {
+    setSystemTime(new Date("2026-03-10T12:00:00.000Z"));
+    try {
+      const rows = tables();
+      // The last edit was stamped by a clock five minutes ahead.
+      Object.assign(rows.Request.find((r) => r.id === "r1")!, { updatedAt: "2026-03-10T12:05:00.000Z" });
+      const { ctx, tables: t } = fakeCtx(rows, { userId: "mem1" });
+      await run(editRequest, ctx, { requestId: "r1", amountCents: 32900 });
+      const revision = t.Request.find((r) => r.id === "r1")?.updatedAt as string;
+      expect(revision > "2026-03-10T12:05:00.000Z").toBe(true);
+      setSystemTime(new Date("2026-03-10T12:00:01.000Z"));
+      ctx.auth.userId = "admin1";
+      await run(decideRequest, ctx, { requestId: "r1", decision: "approved", seenUpdatedAt: revision });
+      const history = t.Activity.filter((a) => a.requestId === "r1").map((a) => [a.kind, a.createdAt]);
+      expect(history).toEqual([
+        ["edited", "2026-03-10T12:00:00.000Z"],
+        ["approved", "2026-03-10T12:00:01.000Z"],
+      ]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test("two edits in the same millisecond give the request different revisions", async () => {
     setSystemTime(new Date("2026-03-10T12:00:00.000Z"));
     try {

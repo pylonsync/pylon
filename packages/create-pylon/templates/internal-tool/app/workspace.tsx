@@ -82,7 +82,10 @@ export interface WorkspaceData {
  */
 const TEAM_ENTITIES = ["User", "Member", "Settings", "Request", "Activity"] as const;
 
-/** How long the workspace waits for the replica to hold the team's rows. */
+/**
+ * How long the workspace waits for the reconcile and for the replica to hold
+ * the team's rows, both together.
+ */
 const TEAM_LOAD_TIMEOUT_MS = 15_000;
 
 interface Replica {
@@ -103,9 +106,21 @@ interface Replica {
 async function loadTeamRows(replica: Replica, userId: string, joined: boolean): Promise<void> {
   const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
   if (!joined && linked()) return;
-  await replica.reconcile([...TEAM_ENTITIES]);
   const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
-  while (!linked()) {
+  // The reconcile can wait for queued writes and for slow fetches, so the
+  // deadline covers it too.
+  const reconcile: { done: boolean; error: unknown } = { done: false, error: null };
+  replica.reconcile([...TEAM_ENTITIES]).then(
+    () => {
+      reconcile.done = true;
+    },
+    (error: unknown) => {
+      reconcile.done = true;
+      reconcile.error = error ?? new Error("The team data did not load.");
+    },
+  );
+  while (!reconcile.done || !linked()) {
+    if (reconcile.error) throw reconcile.error;
     if (Date.now() >= deadline) throw new Error("The team data did not load.");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }

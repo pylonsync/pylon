@@ -50,16 +50,20 @@ export default mutation<
     const count = Object.keys(changes).length;
     if (count === 0) return { ok: true, changed: 0 } as const;
 
+    const now = new Date();
     // Under the lock, so each edit gets an `updatedAt` no other edit has.
-    const now = nextUpdatedAt(request.updatedAt as string | null | undefined, new Date());
+    // It can be later than `now`, so the activity uses `now`: the request's
+    // history is sorted by `createdAt`, and the other activities use the
+    // clock.
+    const revision = nextUpdatedAt(request.updatedAt as string | null | undefined, now);
     // Request and Activity deny client writes. The checks above are the gate.
-    await ctx.db.unsafe.update("Request", args.requestId, { ...changes, updatedAt: now });
+    await ctx.db.unsafe.update("Request", args.requestId, { ...changes, updatedAt: revision });
     await ctx.db.unsafe.insert("Activity", {
       requestId: args.requestId,
       actorId: caller.userId,
       actorName: caller.name,
       kind: "edited",
-      createdAt: now,
+      createdAt: now.toISOString(),
     });
     return { ok: true, changed: count } as const;
   },

@@ -10,6 +10,8 @@ let joinResult = { member: true, role: "member", email: "pat@team.test", joined:
 let replicaRows: Record<string, Array<Record<string, unknown>>> = {};
 let afterReconcile: Record<string, Array<Record<string, unknown>>> = {};
 let queryRows: Record<string, Array<Record<string, unknown>>> = {};
+/** The reconcile does not end, as with a server that does not answer. */
+let reconcileHangs = false;
 const real = await import("@pylonsync/react");
 mock.module("@pylonsync/react", () => ({
   ...real,
@@ -20,6 +22,7 @@ mock.module("@pylonsync/react", () => ({
   getSync: () => ({
     reconcile: async (entities: string[]) => {
       events.push(`reconcile:${entities.join(",")}`);
+      if (reconcileHangs) return new Promise<void>(() => {});
       setTimeout(() => {
         for (const [entity, rows] of Object.entries(afterReconcile)) {
           replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
@@ -49,6 +52,7 @@ afterEach(() => {
   replicaRows = {};
   afterReconcile = {};
   queryRows = {};
+  reconcileHangs = false;
   shown = null;
   setSystemTime();
 });
@@ -109,6 +113,18 @@ test("the workspace does not show while the team's rows have not loaded", async 
     await new Promise((resolve) => setTimeout(resolve, 300));
   });
   expect(screen.queryByText("workspace")).toBeNull();
+  setSystemTime(new Date(Date.now() + 60_000));
+  expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
+  expect(events).not.toContain("render:workspace");
+});
+
+test("a reconcile that does not end counts toward the load timeout", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  reconcileHangs = true;
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
   setSystemTime(new Date(Date.now() + 60_000));
   expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
   expect(events).not.toContain("render:workspace");
