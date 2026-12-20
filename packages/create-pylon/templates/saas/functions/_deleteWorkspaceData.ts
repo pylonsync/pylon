@@ -14,16 +14,24 @@ import { lockBilling, recordedCustomerIds, workspaceCustomerIds } from "../lib/w
 // WorkspaceCleanup row: the cleanup job then cancels the customers'
 // subscriptions and expires their Checkout pages, also after a restart.
 //
+// `checkedAt` is when deleteWorkspace started its Stripe check. The cleanup
+// job refunds the subscriptions that Stripe created at or after it: they
+// started from a Checkout page that was open during the delete.
+//
 // Without `checkedCustomerIds` (STRIPE_SECRET_KEY is not set), the local
 // subscription rows are the only record, and a renewing one blocks the
 // delete. The cleanup job is still added, and it waits until the key is
 // set.
 export default mutation<
-  { orgId: string; checkedCustomerIds?: string[] },
+  { orgId: string; checkedCustomerIds?: string[]; checkedAt?: string },
   { ok: true; projects: number; tasks: number; cleanupId: string | null }
 >({
   internal: true,
-  args: { orgId: v.string(), checkedCustomerIds: v.optional(v.array(v.string())) },
+  args: {
+    orgId: v.string(),
+    checkedCustomerIds: v.optional(v.array(v.string())),
+    checkedAt: v.optional(v.string()),
+  },
   async handler(ctx, args) {
     await ctx.requireMember(args.orgId, { role: ["owner"] });
 
@@ -108,6 +116,7 @@ export default mutation<
         await ctx.db.unsafe.insert("WorkspaceCleanup", {
           orgId: args.orgId,
           deletedAt: now,
+          refundSince: args.checkedAt ?? now,
           nextAttemptAt: now,
           attempts: 0,
         }),

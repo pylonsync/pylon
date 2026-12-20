@@ -19,6 +19,7 @@ export default query<{ now: string; limit: number }, CleanupJob[]>({
         id: String(row.id),
         orgId,
         deletedAt: String(row.deletedAt),
+        refundSince: String(row.refundSince ?? row.deletedAt),
         attempts: Number(row.attempts ?? 0),
         customerIds: await recordedCustomerIds(ctx, orgId),
       });

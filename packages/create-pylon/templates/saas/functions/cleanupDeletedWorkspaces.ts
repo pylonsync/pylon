@@ -4,10 +4,21 @@ import { runCleanup, stripeCaller, type CleanupJob } from "../lib/workspace-bill
 /** Jobs that one run checks. The next run takes the rest. */
 const JOBS_PER_RUN = 20;
 
+/**
+ * The time one run may spend on Stripe calls. It is less than the runtime's
+ * 30-second function timeout, so the run always records its results.
+ */
+export const RUN_BUDGET_MS = 20_000;
+
 // Every minute (app.ts crons): checks the Stripe customers of deleted
-// workspaces whose WorkspaceCleanup job is due. Each check cancels the
-// subscriptions that have not ended and expires the open Checkout pages.
+// workspaces whose WorkspaceCleanup job is due. Each check expires the open
+// Checkout pages, cancels the subscriptions that have not ended, and refunds
+// the ones created after the delete started.
 // lib/workspace-billing.ts (nextCleanupStep) decides when a job ends.
+//
+// A run stops starting jobs when RUN_BUDGET_MS is used up, and a Stripe call
+// fails at the end of the budget. A job that fails waits longer before its
+// next try (nextCleanupStep), so a slow job does not stay first in the queue.
 // Internal.
 export default action<Record<string, never>, { checked: number; failed: number }>({
   internal: true,
@@ -27,11 +38,15 @@ export default action<Record<string, never>, { checked: number; failed: number }
       for (const job of jobs) await ctx.runMutation("_recordWorkspaceCleanup", { id: job.id, error });
       return { checked: 0, failed: jobs.length };
     }
-    const call = stripeCaller(secretKey);
+    const deadline = Date.now() + RUN_BUDGET_MS;
+    const call = stripeCaller(secretKey, { deadline });
+    let checked = 0;
     let failed = 0;
     for (const job of jobs) {
+      if (Date.now() >= deadline) break;
+      checked++;
       if (!(await runCleanup(ctx, call, job))) failed++;
     }
-    return { checked: jobs.length, failed };
+    return { checked, failed };
   },
 });

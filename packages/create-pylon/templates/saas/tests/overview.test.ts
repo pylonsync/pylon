@@ -3,7 +3,7 @@ import { formatDate, plural, unixToIso } from "../lib/format";
 import { RECENT_LIMIT, overviewData } from "../lib/overview";
 import { projectTeam, projectsIn, type Project } from "../lib/projects";
 import type { TaskRow } from "../lib/tasks";
-import { isActiveSubscription, isManager } from "../lib/workspace";
+import { billingSubscriptions, isActiveSubscription, isManager } from "../lib/workspace";
 
 const TODAY = "2026-03-10";
 
@@ -78,4 +78,15 @@ test("only owners and admins manage the workspace, and only live plans count", (
   expect(isActiveSubscription(sub)).toBe(true);
   expect(isActiveSubscription({ ...sub, status: "canceled" })).toBe(false);
   expect(isActiveSubscription(null)).toBe(false);
+});
+
+test("the Billing page shows each usable subscription, the ones that renew first", () => {
+  const base = { referenceId: "o1", plan: "pro", status: "active" };
+  const canceling = { ...base, id: "s1", stripeSubscriptionId: "sub_1", cancelAtPeriodEnd: true };
+  const renewing = { ...base, id: "s2", stripeSubscriptionId: "sub_2" };
+  const ended = { ...base, id: "s3", status: "canceled" };
+  const other = { ...base, id: "s4", referenceId: "o2" };
+  expect(billingSubscriptions([canceling, renewing, ended, other], "o1").map((s) => s.id)).toEqual(["s2", "s1"]);
+  expect(billingSubscriptions([ended, other], "o1").map((s) => s.id)).toEqual(["s3"]);
+  expect(billingSubscriptions([other], "o1")).toEqual([]);
 });

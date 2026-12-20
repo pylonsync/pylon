@@ -109,11 +109,16 @@ another workspace or skip the free plan's project cap.
   Stripe Checkout (with the trial) and the Customer Portal, kept in sync by the
   `/api/fn/stripeWebhook` handler.
 - **Workspace deletion and billing:** `functions/deleteWorkspace.ts` refuses
-  while a subscription renews. After the delete, a `WorkspaceCleanup` job
-  cancels the workspace's Stripe subscriptions and expires its Checkout pages.
-  The `cleanupDeletedWorkspaces` cron runs the job every minute for an hour,
-  and retries a failed Stripe call until it succeeds. Without
+  while a subscription renews, and it expires the open Checkout pages before
+  the delete commits. After the delete, a `WorkspaceCleanup` job cancels the
+  workspace's Stripe subscriptions, expires its Checkout pages again, and
+  refunds each subscription created after the delete started. The
+  `cleanupDeletedWorkspaces` cron runs the job every minute for an hour, and
+  retries a failed Stripe call until it succeeds. Without
   `STRIPE_SECRET_KEY`, the job waits until the key is set.
+- **More than one subscription:** two first Checkouts at the same time can
+  give a workspace two subscriptions. The Billing page shows a card for each,
+  and each card's buttons act on its own subscription.
 
 ## Deploy
 

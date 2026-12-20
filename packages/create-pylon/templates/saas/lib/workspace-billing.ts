@@ -4,12 +4,19 @@ import { ACTIVE_STATUSES } from "./plans";
 import { BATCH } from "./project-lock";
 
 /** One Stripe API call. Tests pass a fake. */
-export type StripeCall = <T>(method: "GET" | "POST" | "DELETE", path: string) => Promise<T>;
+export type StripeCall = <T>(
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: Record<string, unknown>,
+  opts?: { idempotencyKey?: string },
+) => Promise<T>;
 
 export interface StripeSub {
   id: string;
   status: string;
   cancel_at_period_end?: boolean;
+  /** Unix seconds. */
+  created?: number;
 }
 
 interface Page<T> {
@@ -20,9 +27,26 @@ interface Page<T> {
 /** Stripe statuses after which a subscription never charges again. */
 const ENDED = ["canceled", "incomplete_expired"];
 
-/** A Stripe call with the app's secret key. */
-export function stripeCaller(secretKey: string): StripeCall {
-  return (method, path) => stripeRequest({ secretKey }, method, path);
+/** The longest one Stripe call may take. */
+export const STRIPE_CALL_TIMEOUT_MS = 10_000;
+
+/**
+ * A Stripe call with the app's secret key. Each call is aborted after
+ * STRIPE_CALL_TIMEOUT_MS. With `deadline` (Unix ms), a call also ends at the
+ * deadline, and a call after it fails at once, so an action stops before the
+ * runtime's function timeout.
+ */
+export function stripeCaller(secretKey: string, opts: { deadline?: number } = {}): StripeCall {
+  return (method, path, body, callOpts) => {
+    const left = opts.deadline === undefined ? STRIPE_CALL_TIMEOUT_MS : opts.deadline - Date.now();
+    if (left <= 0) return Promise.reject(new Error("The time for Stripe calls in this run is used up."));
+    return stripeRequest(
+      { secretKey, timeoutMs: Math.min(STRIPE_CALL_TIMEOUT_MS, left), idempotencyKey: callOpts?.idempotencyKey },
+      method,
+      path,
+      body,
+    );
+  };
 }
 
 async function listAll<T extends { id: string }>(call: StripeCall, path: string): Promise<T[]> {
@@ -71,22 +95,68 @@ export async function endSubscriptions(call: StripeCall, subs: StripeSub[]): Pro
 }
 
 /**
- * Expires the customer's open Checkout pages and cancels the customer's
- * subscriptions that have not ended. The cleanup job runs it for each
- * customer of a deleted workspace. The two steps run even when the other
- * fails; the function throws when either failed.
+ * Refunds the paid invoices of each subscription that Stripe created at or
+ * after `sinceMs` (Unix ms). Those started from a Checkout page that was
+ * still open when the workspace was deleted, so nobody pays for a deleted
+ * workspace. Each refund has an idempotency key per invoice, and an invoice
+ * that is already refunded counts as done.
  */
-export async function endCustomerBilling(call: StripeCall, customerId: string): Promise<void> {
+export async function refundSubscriptionsCreatedSince(
+  call: StripeCall,
+  subs: StripeSub[],
+  sinceMs: number,
+): Promise<number> {
+  let refunded = 0;
+  for (const sub of subs) {
+    // Stripe's `created` is in whole seconds.
+    if (sub.created === undefined || sub.created < Math.floor(sinceMs / 1000)) continue;
+    const invoices = await listAll<{ id: string; amount_paid?: number; payment_intent?: string | null }>(
+      call,
+      `/invoices?subscription=${encodeURIComponent(sub.id)}&status=paid`,
+    );
+    for (const invoice of invoices) {
+      if (!invoice.payment_intent || !invoice.amount_paid) continue;
+      try {
+        await call(
+          "POST",
+          "/refunds",
+          { payment_intent: invoice.payment_intent, metadata: { reason: "workspace_deleted", invoice: invoice.id } },
+          { idempotencyKey: `workspace-cleanup-refund-${invoice.id}` },
+        );
+        refunded++;
+      } catch (err) {
+        if ((err as { code?: string }).code !== "charge_already_refunded") throw err;
+      }
+    }
+  }
+  return refunded;
+}
+
+/**
+ * Expires the customer's open Checkout pages, cancels the customer's
+ * subscriptions that have not ended, and refunds the subscriptions created
+ * at or after `refundSinceMs`. The cleanup job runs it for each customer of
+ * a deleted workspace. Each step runs even when another fails; the function
+ * throws when any failed.
+ */
+export async function endCustomerBilling(call: StripeCall, customerId: string, refundSinceMs?: number): Promise<void> {
   const failures: string[] = [];
-  const attempt = async (step: string, work: () => Promise<unknown>) => {
+  const attempt = async <T>(step: string, work: () => Promise<T>): Promise<T | null> => {
     try {
-      await work();
+      return await work();
     } catch (err) {
       failures.push(`${step}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
     }
   };
   await attempt("expire Checkout pages", () => expireOpenCheckouts(call, customerId));
-  await attempt("cancel subscriptions", async () => endSubscriptions(call, await listSubscriptions(call, customerId)));
+  const subs = await attempt("list subscriptions", () => listSubscriptions(call, customerId));
+  if (subs) {
+    await attempt("cancel subscriptions", () => endSubscriptions(call, subs));
+    if (refundSinceMs !== undefined) {
+      await attempt("refund new subscriptions", () => refundSubscriptionsCreatedSince(call, subs, refundSinceMs));
+    }
+  }
   if (failures.length > 0) throw new Error(failures.join("; "));
 }
 
@@ -183,6 +253,8 @@ export interface CleanupJob {
   id: string;
   orgId: string;
   deletedAt: string;
+  /** Subscriptions Stripe created at or after this time are refunded. */
+  refundSince: string;
   attempts: number;
   customerIds: string[];
 }
@@ -195,12 +267,13 @@ export interface CleanupJob {
 export async function runCleanup(
   ctx: Pick<ActionCtx, "runMutation">,
   call: StripeCall,
-  job: Pick<CleanupJob, "id" | "customerIds">,
+  job: Pick<CleanupJob, "id" | "customerIds" | "refundSince">,
 ): Promise<boolean> {
   let error: string | null = null;
+  const refundSinceMs = Date.parse(job.refundSince);
   for (const customerId of job.customerIds) {
     try {
-      await endCustomerBilling(call, customerId);
+      await endCustomerBilling(call, customerId, refundSinceMs);
     } catch (err) {
       error = `${customerId}: ${err instanceof Error ? err.message : String(err)}`;
       console.error(`workspace cleanup: the Stripe check of customer ${customerId} failed`, err);

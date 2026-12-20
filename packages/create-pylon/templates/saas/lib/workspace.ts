@@ -34,6 +34,8 @@ export interface Subscription {
   referenceId: string;
   plan: string;
   status: string;
+  /** The Stripe subscription id. The Billing page sends it with cancel, resume and manage. */
+  stripeSubscriptionId?: string;
   cancelAtPeriodEnd?: boolean;
   currentPeriodEnd?: string;
 }
@@ -66,6 +68,21 @@ export const ACTIVE_SUBSCRIPTION = ["active", "trialing", "past_due"];
 /** True when the subscription is usable. */
 export function isActiveSubscription(sub: Subscription | null | undefined): sub is Subscription {
   return !!sub && ACTIVE_SUBSCRIPTION.includes(sub.status);
+}
+
+/**
+ * The subscriptions the Billing page shows for the workspace: each usable
+ * one, the ones that renew first. A workspace can have two (two first
+ * Checkouts at the same time), and the owner must be able to cancel each.
+ * With no usable one, the latest row, or none.
+ */
+export function billingSubscriptions(subs: Subscription[], tenantId: string): Subscription[] {
+  const own = subs.filter((s) => s.referenceId === tenantId);
+  const usable = own.filter((s) => isActiveSubscription(s));
+  if (usable.length > 0) {
+    return [...usable].sort((a, b) => Number(!!a.cancelAtPeriodEnd) - Number(!!b.cancelAtPeriodEnd));
+  }
+  return own.length > 0 ? [own[0]] : [];
 }
 
 const STATUS_LABEL: Record<string, string> = {

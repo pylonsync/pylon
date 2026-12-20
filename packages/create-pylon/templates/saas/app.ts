@@ -131,13 +131,16 @@ const OrgStripeCustomer = entity(
 // WorkspaceCleanup: one row for each deleted workspace that had a Stripe
 // customer. _deleteWorkspaceData adds it in the delete transaction. The
 // cleanupDeletedWorkspaces cron cancels the customers' subscriptions and
-// expires their Checkout pages. When the job ends, it deletes the row and the
+// expires their Checkout pages, and refunds the subscriptions created after
+// the delete started. When the job ends, it deletes the row and the
 // workspace's OrgStripeCustomer rows (lib/workspace-billing.ts).
 const WorkspaceCleanup = entity(
   "WorkspaceCleanup",
   {
     orgId: field.string(),
     deletedAt: field.datetime(),
+    // Subscriptions Stripe created at or after this time are refunded.
+    refundSince: field.datetime().optional(),
     nextAttemptAt: field.datetime(),
     attempts: field.int(),
     lastError: field.string().optional(),

@@ -1,5 +1,11 @@
 import { action, v } from "@pylonsync/functions";
-import { listSubscriptions, renews, stripeCaller, type StripeCall } from "../lib/workspace-billing";
+import {
+  expireOpenCheckouts,
+  listSubscriptions,
+  renews,
+  stripeCaller,
+  type StripeCall,
+} from "../lib/workspace-billing";
 
 type Result = { ok: true; projects: number; tasks: number };
 
@@ -12,18 +18,22 @@ type Result = { ok: true; projects: number; tasks: number };
 // reported yet). With Stripe configured, this action reads the
 // subscriptions of every Stripe customer of the workspace from Stripe:
 // 1. A subscription that renews blocks the delete. The owner cancels it on
-//    the Billing page first. Nothing in Stripe changes before step 2
-//    commits, so a failed delete leaves the paid period as it was.
-// 2. _deleteWorkspaceData deletes the rows in one transaction. It fails with
+//    the Billing page first.
+// 2. The action expires the customers' open Checkout pages, so nobody can
+//    pay from one after the delete. If Stripe does not answer, the delete
+//    fails. A failed delete leaves every subscription as it was; only the
+//    open Checkout pages are gone, and the owner can open a new one.
+// 3. _deleteWorkspaceData deletes the rows in one transaction. It fails with
 //    BILLING_CHANGED if the workspace got a customer that step 1 did not
 //    read. When the workspace has a Stripe customer, it also adds a
 //    WorkspaceCleanup job that is due at once.
-// 3. The cleanupDeletedWorkspaces cron (every minute) runs the job: it
-//    cancels each subscription that has not ended and expires the open
-//    Checkout pages, also after a restart. A Checkout request that started
-//    before the delete can create a page after the first check, so the job
-//    checks again for an hour. This action does not call Stripe after the
-//    commit, so a slow Stripe answer cannot make a finished delete time out.
+// 4. The cleanupDeletedWorkspaces cron (every minute) runs the job, also
+//    after a restart: it expires the open Checkout pages again, cancels each
+//    subscription that has not ended, and refunds each subscription created
+//    after step 1 started (a Checkout page that finished during the delete).
+//    The job checks again for an hour. This action does not call Stripe
+//    after the commit, so a slow Stripe answer cannot make a finished delete
+//    time out.
 export default action<{ orgId: string }, Result>({
   args: { orgId: v.string() },
   async handler(ctx, args) {
@@ -35,17 +45,28 @@ export default action<{ orgId: string }, Result>({
     const secretKey = ctx.env.STRIPE_SECRET_KEY;
     const call: StripeCall | null = secretKey ? stripeCaller(secretKey) : null;
 
+    const checkedAt = new Date().toISOString();
     if (call) {
       for (const customerId of stripeCustomerIds) {
         if ((await listSubscriptions(call, customerId)).some(renews)) {
           throw ctx.error("SUBSCRIPTION_ACTIVE", "Cancel the subscription on the Billing page first.");
         }
       }
+      for (const customerId of stripeCustomerIds) {
+        try {
+          await expireOpenCheckouts(call, customerId);
+        } catch (err) {
+          console.error(`deleteWorkspace: expiring the Checkout pages of customer ${customerId} failed`, err);
+          throw ctx.error("STRIPE_UNAVAILABLE", "Stripe did not close the open Checkout pages. Try again.");
+        }
+      }
     }
 
     const deleted = await ctx.runMutation<Result & { cleanupId: string | null }>(
       "_deleteWorkspaceData",
-      call ? { orgId: args.orgId, checkedCustomerIds: stripeCustomerIds } : { orgId: args.orgId },
+      call
+        ? { orgId: args.orgId, checkedCustomerIds: stripeCustomerIds, checkedAt }
+        : { orgId: args.orgId },
     );
     return { ok: deleted.ok, projects: deleted.projects, tasks: deleted.tasks };
   },

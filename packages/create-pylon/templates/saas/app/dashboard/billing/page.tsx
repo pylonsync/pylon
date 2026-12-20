@@ -1,6 +1,6 @@
 import { use } from "react";
 import { type Metadata, type PageProps } from "@pylonsync/react";
-import { isActiveSubscription, type Subscription } from "@/lib/workspace";
+import { billingSubscriptions, type Subscription } from "@/lib/workspace";
 import { BillingView } from "../billing-view";
 
 export const metadata: Metadata = {
@@ -19,7 +19,11 @@ export default function BillingPage({ auth, response, serverData }: PageProps) {
     return null;
   }
   const subs = use(serverData.list<Subscription>("StripeSubscription"));
-  const subscription =
-    subs.find((s) => s.referenceId === auth.tenant_id && isActiveSubscription(s)) ?? subs[0] ?? null;
-  return <BillingView tenantId={auth.tenant_id} role={auth.roles?.[0] ?? ""} subscription={subscription} />;
+  return (
+    <BillingView
+      tenantId={auth.tenant_id}
+      role={auth.roles?.[0] ?? ""}
+      subscriptions={billingSubscriptions(subs, auth.tenant_id)}
+    />
+  );
 }
