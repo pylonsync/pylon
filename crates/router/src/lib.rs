@@ -6633,6 +6633,16 @@ mod auth_gate_tests {
                     "token": { "type": "string" },
                     "rawBody": { "type": "string", "optional": true },
                 }),
+            )
+            .define_with_args(
+                "typedWithRequiredRaw",
+                FnType::Action,
+                FnAuthMode::Public,
+                false,
+                serde_json::json!({
+                    "rawBody": { "type": "string" },
+                    "token": { "type": "string" },
+                }),
             );
 
         let payload = r#"{"token":"tok_1","message":"hi"}"#;
@@ -6688,10 +6698,31 @@ mod auth_gate_tests {
                 None,
             );
             assert_eq!(opt_raw_status, 200, "{opt_raw_body}");
+
+            // A required `rawBody` next to a required typed field: the JSON
+            // fields are parsed, and `rawBody` is the raw request string even
+            // when the body has a `rawBody` field.
+            let (req_raw_status, req_raw_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/typedWithRequiredRaw",
+                r#"{"token":"tok_3","rawBody":"forged"}"#,
+                None,
+            );
+            assert_eq!(req_raw_status, 200, "{req_raw_body}");
+            let (req_bad_status, req_bad_body, _ct) = route(
+                ctx,
+                HttpMethod::Post,
+                "/api/webhooks/typedWithRequiredRaw",
+                "token=tok_3",
+                None,
+            );
+            assert_eq!(req_bad_status, 400, "{req_bad_body}");
+            assert!(req_bad_body.contains("INVALID_JSON"), "{req_bad_body}");
         });
 
         let calls = fns.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
         assert_eq!(calls[0].0, "chatbotReply");
         assert_eq!(
             calls[0].1,
@@ -6711,6 +6742,11 @@ mod auth_gate_tests {
         assert_eq!(
             calls[3].1,
             serde_json::json!({"token": "tok_2", "rawBody": r#"{"token":"tok_2"}"#})
+        );
+        assert_eq!(calls[4].0, "typedWithRequiredRaw");
+        assert_eq!(
+            calls[4].1,
+            serde_json::json!({"token": "tok_3", "rawBody": r#"{"token":"tok_3","rawBody":"forged"}"#})
         );
     }
 

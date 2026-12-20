@@ -437,7 +437,10 @@ If the action declares typed `args` (any field other than `rawBody`),
 validates it against `args` just like `/api/fn/<action>`, while still
 populating `ctx.request.rawBody` for signature checks. Actions with no
 `args`, `args: {}`, or only `rawBody` receive `{ rawBody }` so non-JSON
-payloads (such as form-encoded webhooks) work unchanged.
+payloads (such as form-encoded webhooks) work unchanged. A required
+`rawBody` with only optional other fields also receives `{ rawBody }`.
+A required `rawBody` with another required field receives the parsed JSON
+fields, and `args.rawBody` is the raw request body.
 
 On a Cloud app with [org-only access](/operations/cloud-access), also set
 `webhook: true` on the action. Without it, the gate refuses the provider's
