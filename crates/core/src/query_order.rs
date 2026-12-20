@@ -26,11 +26,14 @@ pub enum OrderDirection {
 }
 
 impl OrderDirection {
-    /// The SQL keyword: `ASC` or `DESC`.
+    /// The SQL for this direction, with the place of NULL stated: after
+    /// every value in ascending order, before every value in descending
+    /// order. That is the Postgres default and the client comparator's
+    /// order. SQLite (and D1) put NULL first in ascending order by default.
     pub fn sql(self) -> &'static str {
         match self {
-            OrderDirection::Asc => "ASC",
-            OrderDirection::Desc => "DESC",
+            OrderDirection::Asc => "ASC NULLS LAST",
+            OrderDirection::Desc => "DESC NULLS FIRST",
         }
     }
 }

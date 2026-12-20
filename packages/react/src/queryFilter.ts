@@ -132,8 +132,12 @@ export function compileWhere(where: Record<string, unknown>): (row: Row) => bool
 export function compareForOrder(a: unknown, b: unknown, dir: OrderDirection): number {
   const mult = dir === "desc" ? -1 : 1;
   if (a === b) return 0;
-  if (a === undefined || a === null) return mult;
-  if (b === undefined || b === null) return -mult;
+  // A missing field and null are the same value: the next order term decides.
+  const aNull = a === undefined || a === null;
+  const bNull = b === undefined || b === null;
+  if (aNull && bNull) return 0;
+  if (aNull) return mult;
+  if (bNull) return -mult;
   const c = compareValues(a, b);
   if (c !== null) return Math.sign(c) * mult;
   const sa = String(a);

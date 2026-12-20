@@ -7231,6 +7231,8 @@ fn build_filtered_sql_with_row_filter(
 
     for (key, val) in obj {
         match key.as_str() {
+            // A count has no order, so it does not read `$order`.
+            "$order" if count => {}
             "$order" => {
                 order_clause = order_by_clause(val, ent, col_ref)?;
             }

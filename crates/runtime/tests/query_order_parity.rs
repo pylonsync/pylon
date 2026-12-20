@@ -269,3 +269,63 @@ fn bad_order_values_are_rejected() {
         );
     });
 }
+
+/// NULL sorts after every value in ascending order and before every value
+/// in descending order on both backends, so a page cut by `$limit` holds
+/// the same rows on each. The client comparator uses the same rule.
+#[test]
+fn null_sorts_last_ascending_and_first_descending() {
+    on_both(|env| {
+        env.rt
+            .insert(ENTITY, &json!({ "key": "e", "name": "e" }))
+            .unwrap();
+        assert_eq!(
+            query(
+                env,
+                json!({ "$order": [{ "startsAt": "asc" }, { "key": "asc" }] })
+            ),
+            ["b", "c", "a", "d", "e"],
+            "{}",
+            env.name
+        );
+        assert_eq!(
+            query(
+                env,
+                json!({ "$order": [{ "startsAt": "desc" }, { "key": "asc" }] })
+            ),
+            ["e", "d", "a", "b", "c"],
+            "{}",
+            env.name
+        );
+        assert_eq!(
+            query(
+                env,
+                json!({ "$order": [{ "startsAt": "asc" }, { "key": "asc" }], "$limit": 1, "$offset": 4 })
+            ),
+            ["e"],
+            "{}",
+            env.name
+        );
+    });
+}
+
+/// A count has no order, so it ignores `$order`, also a value a query
+/// rejects.
+#[test]
+fn a_count_ignores_the_order() {
+    on_both(|env| {
+        for order in [
+            json!({ "startsAt": "asc", "name": "asc" }),
+            json!([{ "startsAt": "asc" }, { "name": "asc" }]),
+        ] {
+            assert_eq!(
+                env.rt
+                    .count_matching(ENTITY, &json!({ "name": "a", "$order": order }))
+                    .unwrap(),
+                2,
+                "{} {order}",
+                env.name
+            );
+        }
+    });
+}

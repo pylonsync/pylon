@@ -802,6 +802,7 @@ jobs:
           cargo test -p pylon-runtime --test postgres_write_round_trips -- --test-threads=1
           cargo test -p pylon-runtime --test postgres_auth_backends -- --test-threads=1
           cargo test -p pylon-runtime --test filtered_count -- --test-threads=1
+          cargo test -p pylon-runtime --test query_order_parity -- --test-threads=1
           cargo test -p pylon-runtime --test postgres_change_log --test change_log_prune --test db_copy --test encryption_e2e --test captured_writes --test service_row_delete -- --test-threads=1
           cargo test -p pylon-runtime --test sync_scope_scan --test sync_scope_filter_parity -- --test-threads=1
           cargo test -p pylon-runtime --test totp_atomic -- --include-ignored --test-threads=1

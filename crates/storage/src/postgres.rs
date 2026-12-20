@@ -2266,6 +2266,8 @@ pub mod live {
                             JsonParam::Text(raw),
                         ));
                     }
+                    // A count has no order, so it does not read `$order`.
+                    "$order" if count => {}
                     "$order" => {
                         let terms = pylon_kernel::query_order::parse_order(val).map_err(|e| {
                             StorageError {
