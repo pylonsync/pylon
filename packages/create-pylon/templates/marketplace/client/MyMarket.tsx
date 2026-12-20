@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { callFn, db } from "@pylonsync/react";
 import { Plus } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
@@ -14,7 +14,8 @@ import { AuthGate, MarketProvider, useIdentity } from "./MarketProvider";
 import { SellButton } from "./SellSheet";
 import { money, type Listing, type Offer, type Watch } from "./market";
 import { useEntityChanges } from "./use-entity-changes";
-import { hasMoreRows, listingIdBatches, type MarketCounts } from "@/lib/market-counts";
+import { hasMoreRows, type MarketCounts } from "@/lib/market-counts";
+import { useMarketCounts } from "./use-market-counts";
 
 function uniqueById<T extends { id: string }>(rows: T[]): T[] {
   return Array.from(new Map(rows.map((row) => [row.id, row])).values());
@@ -32,7 +33,6 @@ function Dashboard() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [accepting, setAccepting] = useState<Offer | null>(null);
   const [limits, setLimits] = useState<Record<MarketTab, number>>({ waiting: PAGE, listings: PAGE, sent: PAGE, watching: PAGE });
-  const [counts, setCounts] = useState<MarketCounts | null>(null);
 
   // Four live queries, each narrowed to this user and to the rows on screen.
   // A new offer on one of your listings, or a seller answering yours, updates
@@ -65,13 +65,21 @@ function Dashboard() {
   const { data: linkedRows } = db.useQuery<Listing>("Listing", { where: { id: { $in: linkedIds } } });
   const listingById = new Map([...(linkedRows ?? []), ...myListings].map((l) => [l.id, l]));
   // The offer in the accept dialog, read by id, so its own status controls
-  // the dialog wherever it sits in the loaded rows.
+  // the dialog wherever it sits in the loaded rows. Offers are public, so the
+  // row must also be an offer on this user's listing.
   const { data: acceptingRow } = db.useQueryOne<Offer>("Offer", accepting?.id ?? "");
-  const acceptingLive = accepting && acceptingRow?.id === accepting.id ? acceptingRow : null;
+  const acceptingLive =
+    accepting && acceptingRow?.id === accepting.id && acceptingRow.sellerId === userId ? acceptingRow : null;
   // An answered offer closes the dialog and is not opened again.
   useEffect(() => {
     if (acceptingLive && acceptingLive.status !== "pending") setAccepting(null);
   }, [acceptingLive]);
+  // The account that opened the dialog. When another account signs in, the
+  // dialog closes and is not opened again for the first account.
+  const acceptingFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (accepting && acceptingFor.current !== userId) setAccepting(null);
+  }, [accepting, userId]);
   const offerCreatedAt = new Map([...waiting, ...sent].map((o) => [o.id, o.createdAt]));
   const isNew = useArrivals(
     [...waiting, ...sent].map((o) => o.id),
@@ -80,25 +88,12 @@ function Dashboard() {
   );
 
   const changes = useEntityChanges(["Listing", "Offer", "Watch"]);
-  const shownListingIds = myListings.map((l) => l.id).join(",");
-  useEffect(() => {
-    let current = true;
-    // One call for each group of listings. Every call returns the totals; the
-    // pending counts of the groups are merged.
-    const batches = listingIdBatches(shownListingIds ? shownListingIds.split(",") : []);
-    Promise.all(batches.map((listingIds) => callFn<MarketCounts>("myMarketCounts", { listingIds })))
-      .then((answers) => {
-        if (!current) return;
-        const pendingByListing = Object.assign({}, ...answers.map((a) => a.pendingByListing));
-        setCounts({ ...answers[0], pendingByListing });
-      })
-      .catch((err) => console.warn("myMarketCounts failed", err));
-    return () => {
-      current = false;
-    };
-  }, [changes, shownListingIds]);
-  // Until the server counts arrive, show the loaded rows. They agree while a
-  // list is shorter than its first page.
+  const counts = useMarketCounts(
+    myListings.map((l) => l.id),
+    changes,
+  );
+  // While the server counts are unknown, show the loaded rows. They agree
+  // while a list is shorter than its first page.
   const shown: MarketCounts = counts ?? {
     listed: myListings.filter((l) => l.status === "active").length,
     listings: myListings.length,
@@ -168,7 +163,10 @@ function Dashboard() {
         pendingFor={(id) => shown.pendingByListing[id] ?? 0}
         busyId={busyId}
         isNew={isNew}
-        onAccept={setAccepting}
+        onAccept={(offer) => {
+          acceptingFor.current = userId;
+          setAccepting(offer);
+        }}
         onDecline={(offer) => void respond(offer, false).catch(() => {})}
         sellAction={sellButton}
       />

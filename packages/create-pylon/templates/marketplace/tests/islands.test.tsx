@@ -342,6 +342,68 @@ describe("the market dashboard", () => {
     changeReplica();
     await waitFor(() => expect(document.querySelectorAll("li.market-flash")).toHaveLength(1));
   });
+
+  test("a failed count refresh brings back Show more for a full page", async () => {
+    replicaRows.offers = Array.from({ length: 24 }, (_, i) => offerRow(i));
+    let fail = false;
+    fake.callFn = async () => {
+      if (fail) throw new Error("the counts failed");
+      return { listed: 0, listings: 0, waiting: 24, sent: 0, watching: 0, pendingByListing: {} };
+    };
+    const listeners: Array<(entity?: string) => void> = [];
+    fake.subscribe = (listener) => {
+      listeners.push(listener);
+      return () => {};
+    };
+    openMarket();
+    await screen.findByRole("tab", { name: /Offers waiting\s*24/ });
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+    // A 25th offer arrives, and the count refresh fails.
+    fail = true;
+    replicaRows.offers = [...replicaRows.offers, offerRow(99)];
+    changeReplica();
+    for (const listener of listeners) listener("Offer");
+    expect(await screen.findByRole("button", { name: "Show more" }, { timeout: 2000 })).toBeDefined();
+  });
+
+  test("a slow count refresh still shows its answer while changes keep arriving", async () => {
+    replicaRows.offers = Array.from({ length: 30 }, (_, i) => offerRow(i));
+    fake.callFn = async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      return { listed: 0, listings: 0, waiting: 30, sent: 0, watching: 0, pendingByListing: {} };
+    };
+    const listeners: Array<(entity?: string) => void> = [];
+    fake.subscribe = (listener) => {
+      listeners.push(listener);
+      return () => {};
+    };
+    openMarket();
+    // A replica change every 50 ms for 1.5 s, each shorter than one count load.
+    let found = false;
+    for (let i = 0; i < 30 && !found; i++) {
+      for (const listener of listeners) listener("Offer");
+      await act(() => new Promise((r) => setTimeout(r, 50)));
+      found = screen.queryByRole("tab", { name: /Offers waiting\s*30/ }) !== null;
+    }
+    expect(found).toBe(true);
+  });
+
+  test("the accept dialog closes when another account signs in", async () => {
+    replicaRows.offers = [offerRow(0)];
+    fake.callFn = async () => ({ listed: 0, listings: 0, waiting: 1, sent: 0, watching: 0, pendingByListing: {} });
+    openMarket();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    expect(await screen.findByRole("alertdialog")).toBeDefined();
+    // The offer is public, but it is not on the new account's listing.
+    identity = { userId: "someone-else", name: "Sam" };
+    act(() => void window.dispatchEvent(new Event("pylon-auth-changed")));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    // Signing back in does not open it again.
+    identity = { userId: "me", name: "Pat" };
+    act(() => void window.dispatchEvent(new Event("pylon-auth-changed")));
+    await screen.findByRole("button", { name: "Accept" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
 });
 
 test("useEntityChanges counts a steady stream of changes while it lasts", async () => {
