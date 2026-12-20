@@ -4755,9 +4755,10 @@ export class SyncEngine {
     await this.enqueueReconcilePlan(entity, tombstoneSeq, () => {
       const removalIds: string[] = [];
       for (const id of this.store.reconcileIds(entity)) {
-        if (!held.has(id)) continue;
+        // A change event can insert a row after `held` was read, while it
+        // waits in the apply queue, so `touched` is checked first.
         if (touched.has(id)) kept = true;
-        else removalIds.push(id);
+        else if (held.has(id)) removalIds.push(id);
       }
       return { upserts: [], removalIds };
     });

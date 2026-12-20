@@ -127,6 +127,37 @@ describe("reconcile across a session change or a change event", () => {
     expect(env!.engine.store.get("Request", "r1")).toMatchObject({ title: "Monitor arm" });
   });
 
+  test("a dropped entity keeps a row whose insert waited in the apply queue", async () => {
+    const engine = await leader();
+    const fetch404 = holdRequestFetch(404);
+    const outcome = engine.reconcileInner(["Request"]);
+    await until("the fetch starts", fetch404.started);
+    let unblock: () => void = () => {};
+    void engine.chainApply(() => new Promise<void>((resolve) => (unblock = resolve)));
+    void engine.enqueueApply(
+      [
+        {
+          seq: engine.cursor.last_seq + 1,
+          entity: "Request",
+          row_id: "r9",
+          kind: "insert",
+          data: { id: "r9", title: "Desk" },
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      undefined,
+      { fromBroadcast: true },
+    );
+    fetch404.release();
+    await new Promise((r) => setTimeout(r, 50));
+    unblock();
+
+    expect(await outcome).toMatchObject({ done: [], skipped: ["Request"] });
+    await env!.flush();
+    expect(env!.engine.store.get("Request", "r1")).toBeNull();
+    expect(env!.engine.store.get("Request", "r9")).not.toBeNull();
+  });
+
   test("a failed fetch that spans a session change is reported as skipped", async () => {
     const engine = await leader();
     const fetch500 = holdRequestFetch(500);
