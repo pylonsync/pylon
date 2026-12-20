@@ -280,11 +280,18 @@ pub struct CloudAccess {
 
 impl CloudAccess {
     /// Build the gate and start the thread that pulls the member list.
-    pub fn start(cfg: CloudAccessConfig) -> Arc<Self> {
+    /// Fails when the thread cannot start.
+    pub fn start(cfg: CloudAccessConfig) -> Result<Arc<Self>, String> {
+        Self::start_on(
+            cfg,
+            std::thread::Builder::new().name("pylon-cloud-access".into()),
+        )
+    }
+
+    fn start_on(cfg: CloudAccessConfig, thread: std::thread::Builder) -> Result<Arc<Self>, String> {
         let access = Arc::new(Self::new(cfg));
         let worker = Arc::clone(&access);
-        let _ = std::thread::Builder::new()
-            .name("pylon-cloud-access".into())
+        thread
             .spawn(move || loop {
                 let ok = worker.tick();
                 std::thread::sleep(if ok {
@@ -292,8 +299,9 @@ impl CloudAccess {
                 } else {
                     worker.cfg.retry_interval
                 });
-            });
-        access
+            })
+            .map_err(|e| format!("the member list thread did not start: {e}"))?;
+        Ok(access)
     }
 
     /// The gate without the pull thread. Tests drive it with
@@ -1330,6 +1338,19 @@ mod tests {
         want.push(other_name.clone());
         want.sort();
         assert_eq!(state_cookies_to_clear(jar.into_iter(), now + 7), want);
+    }
+
+    #[test]
+    fn a_member_list_thread_that_cannot_start_fails_the_start() {
+        let cfg = CloudAccessConfig::from_lookup(env(&full_env()))
+            .unwrap()
+            .unwrap();
+        // A stack the OS cannot map: the thread does not start.
+        let thread = std::thread::Builder::new().stack_size(1 << 62);
+        let err = CloudAccess::start_on(cfg, thread)
+            .err()
+            .expect("start fails");
+        assert!(err.contains("member list thread"), "{err}");
     }
 
     #[test]

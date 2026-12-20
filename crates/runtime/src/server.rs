@@ -294,7 +294,9 @@ fn start_server(
         Some(cfg) => Some(cfg),
         None => crate::cloud_access::CloudAccessConfig::from_env()?,
     };
-    let cloud_access = cloud_access_cfg.map(crate::cloud_access::CloudAccess::start);
+    let cloud_access = cloud_access_cfg
+        .map(crate::cloud_access::CloudAccess::start)
+        .transpose()?;
     if cloud_access.is_some() {
         pylon_auth::relay_blob::set_max_ttl_secs(crate::cloud_access::RELAY_TOKEN_MAX_TTL_SECS);
         tracing::info!(
