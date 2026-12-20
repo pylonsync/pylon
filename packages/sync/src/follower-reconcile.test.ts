@@ -265,3 +265,143 @@ describe("reconcile on a follower tab, with two tabs", () => {
     expect(requests.length).toBe(2);
   });
 });
+
+describe("follower reconcile requests, answers and hand-over", () => {
+  let env: TestEnv | null = null;
+  const tabs: SyncEngine[] = [];
+  const realFetch = globalThis.fetch;
+  afterEach(async () => {
+    globalThis.fetch = realFetch;
+    for (const tab of tabs) tab.stop();
+    tabs.length = 0;
+    if (env) await env.dispose();
+    env = null;
+  });
+
+  /** A started leader whose broadcasts are recorded in `sent`. */
+  async function leader(): Promise<{ engine: Internal; sent: Array<Record<string, unknown>> }> {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [{ id: "r1", title: "Monitor" }]);
+    await env.start();
+    const engine = env.engine as unknown as Internal;
+    const sent: Array<Record<string, unknown>> = [];
+    engine.broadcastToTabs = (payload: unknown) => {
+      sent.push(payload as Record<string, unknown>);
+    };
+    return { engine, sent };
+  }
+
+  /** Answer the Request entity's reconcile fetch with `status`. */
+  function failRequestFetch(status: number): void {
+    const serve = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/entities/Request/cursor")) {
+        return new Response(JSON.stringify({ error: { code: "X", message: "x" } }), { status });
+      }
+      return serve(input, init);
+    }) as typeof fetch;
+  }
+
+  test("an entity the server removed answers the request with no rows", async () => {
+    const { engine, sent } = await leader();
+    failRequestFetch(404);
+    engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"], request: "q1" }, "tab-2");
+    await env!.flush(1_500);
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: "reconciled-full", entity: "Request", rows: [], requests: ["q1"] }),
+    );
+  });
+
+  test("a fetch that would fail again answers the request as failed", async () => {
+    const { engine, sent } = await leader();
+    failRequestFetch(400);
+    engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"], request: "q1" }, "tab-2");
+    await env!.flush(1_500);
+    expect(sent).toContainEqual({ type: "reconcile-failed", entity: "Request", requests: ["q1"] });
+  });
+
+  test("a follower stops asking once the leader reports the fetch failed", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1" });
+    await env.start();
+    const engine = env.engine as unknown as Internal & {
+      orchestrator: { _isLeader: boolean };
+      reconcileRequests: Map<string, Set<string>>;
+    };
+    engine.isMultiTabLeader = false;
+    engine.orchestrator._isLeader = false;
+    const sent: Array<Record<string, unknown>> = [];
+    engine.broadcastToTabs = (payload: unknown) => {
+      sent.push(payload as Record<string, unknown>);
+    };
+    await env.engine.reconcile(["Request"]);
+    const request = sent.find((m) => m.type === "reconcile-request")?.request;
+    expect(engine.reconcileRequests.size).toBe(1);
+    engine.orchestrator.handleMessage({ type: "reconcile-failed", entity: "Request", requests: [request] }, "leader");
+    expect(engine.reconcileRequests.size).toBe(0);
+  });
+
+  test("a leader that loses the lead while it applies the rows does not send them", async () => {
+    const { engine, sent } = await leader();
+    // r2 is new to this replica, so the apply writes it, and the write
+    // is where this tab loses the lead.
+    env!.server.seed("Request", [{ id: "r2", title: "Laptop" }]);
+    const store = (env!.engine as unknown as { store: { _persistFn: unknown } }).store;
+    store._persistFn = async () => {
+      engine.isMultiTabLeader = false;
+      return true;
+    };
+    engine.orchestrator.handleMessage({ type: "reconcile-request", entities: ["Request"], request: "q1" }, "tab-2");
+    await env!.flush(1_500);
+    expect(sent.filter((m) => m.type === "reconciled-full")).toEqual([]);
+  });
+
+  test("a request made before the first election reaches the leader", async () => {
+    let joined = false;
+    const appName = `follower-reconcile-${Math.random()}`;
+    env = createTestEnv({
+      transport: "poll",
+      multiTab: true,
+      appName,
+      visible: (entity, rows) => (entity === "Request" && !joined ? [] : rows),
+    });
+    env.signIn({ userId: "u1" });
+    env.server.seed("Request", [{ id: "r1", title: "Monitor" }]);
+    await env.start();
+
+    const follower = openTab(env, appName);
+    tabs.push(follower);
+    joined = true;
+    await follower.reconcile(["Request"]);
+    await follower.start();
+    expect(isLeader(follower)).toBe(false);
+    await until("the follower has r1", () => follower.store.get("Request", "r1") !== null);
+  });
+
+  test("a tab that takes the lead and loses it before it fetched sends its requests on", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1" });
+    await env.start();
+    const engine = env.engine as unknown as Internal & {
+      takeOwnReconcileRequests(): void;
+      onMultiTabDemoted(): void;
+    };
+    engine.isMultiTabLeader = false;
+    await env.engine.reconcile(["Request"]);
+    // Promoted, then demoted before the queued fetch ran.
+    engine.isMultiTabLeader = true;
+    engine.takeOwnReconcileRequests();
+    engine.isMultiTabLeader = false;
+    const sent: Array<Record<string, unknown>> = [];
+    engine.broadcastToTabs = (payload: unknown) => {
+      sent.push(payload as Record<string, unknown>);
+    };
+    engine.onMultiTabDemoted();
+    expect(sent).toContainEqual({
+      type: "reconcile-request",
+      entities: ["Request"],
+      request: expect.any(String),
+    });
+  });
+});

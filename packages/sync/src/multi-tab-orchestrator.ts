@@ -109,6 +109,9 @@ export interface MultiTabOrchestratorHooks {
    *  leader fetched, so each tab compares them with its own replica.
    *  `requests` names the follower requests it answers. */
   onReconciledFullReceived?(full: ReconciledFull): void;
+  /** The leader's fetch for the follower requests `requests` failed in a
+   *  way a retry would repeat. */
+  onReconcileFailedReceived?(entity: string, requests: string[]): void;
   /** Replica reset broadcast from the leader. `wipeMutations` is true
    *  when the reset was an identity flip (drop the outgoing identity's
    *  pending offline writes), false for a same-user 410 RESYNC (keep
@@ -617,6 +620,14 @@ export class MultiTabOrchestrator {
         if (this._isLeader) return;
         const full = parseReconciledFull(msg);
         if (full) this.hooks.onReconciledFullReceived?.(full);
+        break;
+      }
+      case "reconcile-failed": {
+        // Leader → followers.
+        if (this._isLeader) return;
+        if (typeof msg.entity === "string" && isStringArray(msg.requests)) {
+          this.hooks.onReconcileFailedReceived?.(msg.entity, msg.requests);
+        }
         break;
       }
       case "room-sub-register": {

@@ -1684,6 +1684,7 @@ export class SyncEngine {
       for (const entity of this.observedEntities) {
         this.broadcastToTabs({ type: "entity-observe", entity });
       }
+      this.forwardReconcileRequests();
       const pendingOps = this.mutations.forwardable();
       if (pendingOps.length > 0) {
         this.broadcastToTabs({ type: "mutations", ops: pendingOps });
@@ -1891,12 +1892,12 @@ export class SyncEngine {
           () => this.planEntityReconcile(full.entity, full.rows, full.truncated, touched),
           { fromBroadcast: true },
         );
-        for (const request of full.requests) {
-          const entities = this.reconcileRequests.get(request);
-          if (!entities) continue;
-          entities.delete(full.entity);
-          if (entities.size === 0) this.reconcileRequests.delete(request);
-        }
+        this.completeReconcileRequests(full.entity, full.requests);
+      },
+      onReconcileFailedReceived: (entity: string, requests: string[]) => {
+        // The leader's fetch failed in a way a retry would repeat.
+        if (this.isMultiTabLeader) return;
+        this.completeReconcileRequests(entity, requests);
       },
       onResetReceived: (wipeMutations: boolean) => {
         this.followerResetPendingSync = true;
@@ -2194,9 +2195,7 @@ export class SyncEngine {
         // Follower path: the previous leader closed before it answered
         // these.
         if (this.isMultiTabLeader) return;
-        for (const [request, entities] of this.reconcileRequests) {
-          this.broadcastToTabs({ type: "reconcile-request", entities: [...entities], request });
-        }
+        this.forwardReconcileRequests();
       },
       onReplayObservedEntities: () => {
         // Follower path: re-declare every observed entity to the new
@@ -2488,6 +2487,8 @@ export class SyncEngine {
     for (const entity of this.observedEntities) {
       this.broadcastToTabs({ type: "entity-observe", entity });
     }
+    // Requests this tab took over as leader and had not answered yet.
+    this.forwardReconcileRequests();
     const pending = this.mutations.forwardable();
     if (pending.length > 0) {
       this.broadcastToTabs({ type: "mutations", ops: pending });
@@ -2935,12 +2936,18 @@ export class SyncEngine {
     });
   }
 
+  /** Answer follower requests with the fetched rows. Only while this tab is
+   *  the leader: a tab that lost the lead during the apply leaves the
+   *  requests open, and the tabs send them to the new leader. */
   private broadcastReconciledFull(
     entity: string,
     share: { rows: Row[]; truncated: boolean; requests: string[] },
     touched: string[],
     tombstoneSeq: number,
   ): void {
+    if (!this.isMultiTabLeader) return;
+    // This tab's own requests that it took over as leader.
+    this.completeReconcileRequests(entity, share.requests);
     const message: { type: "reconciled-full" } & ReconciledFull = {
       type: "reconciled-full",
       entity,
@@ -4245,8 +4252,9 @@ export class SyncEngine {
     return this.reconcileAndRetrySkips(entities, false);
   }
 
-  /** Follower path: this tab's reconcile requests that no leader answered
-   *  yet, as request id to the entities still waiting. */
+  /** This tab's reconcile requests that are not answered yet, as request
+   *  id to the entities still waiting. A request stays here until a leader
+   *  answers it, also when this tab is the leader that answers it. */
   private reconcileRequests = new Map<string, Set<string>>();
 
   /** Follower path: this tab's `syncNow()` calls that no leader answered
@@ -4272,14 +4280,30 @@ export class SyncEngine {
   }
 
   /** This tab became the leader: it reconciles the entities it asked the
-   *  previous leader for itself. */
+   *  previous leader for itself. The requests stay open until that
+   *  reconcile answers them, so a tab that loses the lead first sends them
+   *  to the next leader. */
   private takeOwnReconcileRequests(): void {
-    const entities = new Set<string>();
-    for (const waiting of this.reconcileRequests.values()) {
-      for (const e of waiting) entities.add(e);
+    for (const [request, entities] of this.reconcileRequests) {
+      this.queuePendingReconcile([...entities], request);
     }
-    this.reconcileRequests.clear();
-    if (entities.size > 0) this.queuePendingReconcile([...entities]);
+  }
+
+  /** Send this tab's open reconcile requests to the leader. */
+  private forwardReconcileRequests(): void {
+    for (const [request, entities] of this.reconcileRequests) {
+      this.broadcastToTabs({ type: "reconcile-request", entities: [...entities], request });
+    }
+  }
+
+  /** `requests` got their answer for `entity`. */
+  private completeReconcileRequests(entity: string, requests: readonly string[]): void {
+    for (const request of requests) {
+      const entities = this.reconcileRequests.get(request);
+      if (!entities) continue;
+      entities.delete(entity);
+      if (entities.size === 0) this.reconcileRequests.delete(request);
+    }
   }
 
   /** `force`: a full sweep runs even within `reconcileMinIntervalMs` of
@@ -4567,7 +4591,7 @@ export class SyncEngine {
         if (status === 404) {
           // Entity removed from the manifest — definitive. Drop its rows.
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq);
+          await this.dropEntity(entity, tombstoneSeq, requests?.get(entity));
           done.push(entity);
           return;
         }
@@ -4594,14 +4618,18 @@ export class SyncEngine {
             return;
           }
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq);
+          await this.dropEntity(entity, tombstoneSeq, requests?.get(entity));
           done.push(entity);
           return;
         }
         // Not reconciled (offline, 408, 429, a 5xx): reported, so a server
         // hint stays pending and retries. Another failure would fail again.
-        if (isRetryableFetchError(err)) skipped.push(entity);
-        else failed.push(entity);
+        if (isRetryableFetchError(err)) {
+          skipped.push(entity);
+        } else {
+          failed.push(entity);
+          this.answerFailedReconcile(entity, requests?.get(entity));
+        }
         return;
       }
       // Successful fetch — the entity is readable, so any prior 403 streak
@@ -4812,14 +4840,36 @@ export class SyncEngine {
     return { upserts, removalIds };
   }
 
+  /** Remove every row of an entity this replica may no longer read (404,
+   *  or 403 twice). `requests`: follower requests for it, answered with no
+   *  rows, so each tab removes its own rows of it. */
   private async dropEntity(
     entity: string,
     tombstoneSeq: number,
+    requests?: string[],
   ): Promise<void> {
+    if (requests && requests.length > 0) {
+      await this.enqueueReconcilePlan(
+        entity,
+        tombstoneSeq,
+        () => this.planEntityReconcile(entity, [], false, new Set()),
+        { share: { rows: [], truncated: false, touched: new Set(), requests } },
+      );
+      return;
+    }
     const removalIds = this.store.reconcileIds(entity);
     if (removalIds.length > 0) {
       await this.enqueueReconcile(entity, [], removalIds, tombstoneSeq);
     }
+  }
+
+  /** The fetch for follower requests failed in a way a retry would repeat
+   *  (a 400, a response that does not parse): tell the tabs, so they stop
+   *  asking. */
+  private answerFailedReconcile(entity: string, requests: string[] | undefined): void {
+    if (!requests || requests.length === 0 || !this.isMultiTabLeader) return;
+    this.completeReconcileRequests(entity, requests);
+    this.broadcastToTabs({ type: "reconcile-failed", entity, requests });
   }
 
   /**
