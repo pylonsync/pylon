@@ -365,3 +365,89 @@ test("the clock does not restart a list load that is still running", async () =>
     globalThis.setInterval = realSetInterval;
   }
 });
+
+// Detail reads for the order in the sheet: `reads` holds one settle
+// function per bookingForOwner-style read, so the test decides when and how
+// each read ends.
+function detailFake(rowsRef: { rows: typeof paid[] }) {
+  const reads: Array<{ ok: (value: unknown) => void; fail: (err: Error) => void }> = [];
+  answer = ({ name }) => {
+    const rows = rowsRef.rows;
+    if (name === "orderSummaryForOwner") return Promise.resolve(summary(2));
+    if (name === "ordersForOwner") return Promise.resolve({ authorized: true, tab: "open", rows, next: null });
+    if (name === "orderForOwner") return new Promise((ok, fail) => reads.push({ ok, fail }));
+    return Promise.resolve(null);
+  };
+  return reads;
+}
+
+test("a read of the order that started before Mark fulfilled does not undo it", async () => {
+  const ref = { rows: [paid] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  // The order leaves the list, and a read of it starts.
+  ref.rows = [];
+  products = [{ ...fig, stock: 41 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The owner acts while the read runs. The action succeeds.
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Mark fulfilled" }));
+  const actionGone = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Mark fulfilled" }) === null;
+  await waitFor(() => expect(calls.some((x) => x.name === "fulfillOrder")).toBe(true));
+  await waitFor(() => expect(actionGone()).toBe(true));
+  // The read answers with the status from before the action. The sheet keeps the new status.
+  await act(async () => reads[0].ok({ authorized: true, order: paid }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(actionGone()).toBe(true);
+  // A new read starts, and its answer shows.
+  await waitFor(() => expect(reads).toHaveLength(2));
+  await act(async () => reads[1].ok({ authorized: true, order: { ...paid, status: "fulfilled" } }));
+  expect(actionGone()).toBe(true);
+});
+
+test("a failed read of the order is ignored once the list has the order again", async () => {
+  const ref = { rows: [paid] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  products = [{ ...fig, stock: 42 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The next list load has the order again. Then the read fails.
+  const lists = calls.filter((x) => x.name === "ordersForOwner").length;
+  ref.rows = [paid];
+  products = [{ ...fig, stock: 43 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "ordersForOwner").length).toBeGreaterThan(lists));
+  await new Promise((r) => setTimeout(r, 20));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(document.querySelector('[role="dialog"]') === null).toBe(false);
+  expect(toasts).toEqual([]);
+});
+
+test("a failed read of the order ends the reads, with no queued read after it", async () => {
+  const ref = { rows: [paid] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  products = [{ ...fig, stock: 44 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // A list change while the read runs queues one more read.
+  const lists = calls.filter((x) => x.name === "ordersForOwner").length;
+  products = [{ ...fig, stock: 45 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "ordersForOwner").length).toBeGreaterThan(lists));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads).toHaveLength(1);
+  expect(toasts).toEqual(["The order did not load"]);
+});
