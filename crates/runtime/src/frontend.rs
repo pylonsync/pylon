@@ -5471,6 +5471,8 @@ const BUNDLE_REBUILD_DRAIN: std::time::Duration = std::time::Duration::from_secs
 /// during a rebuild either fails or starts a second build that deletes the
 /// first build's entries. A rebuild waits for the renders in flight (up to
 /// [`BUNDLE_REBUILD_DRAIN`]), and a render waits for a rebuild in progress.
+/// A rebuild that swaps the runtime waits for the renders again after the
+/// swap, because a render the swap cut off runs again on the new child.
 struct BundleUse {
     state: std::sync::Mutex<BundleUseState>,
     changed: std::sync::Condvar,
@@ -5480,6 +5482,8 @@ struct BundleUse {
 struct BundleUseState {
     renders: usize,
     rebuilding: bool,
+    /// Renders waiting for a rebuild to end.
+    waiting: usize,
 }
 
 impl BundleUse {
@@ -5496,6 +5500,17 @@ fn bundle_use() -> &'static BundleUse {
     USE.get_or_init(BundleUse::new)
 }
 
+/// The number of renders that wait for a dev rebuild of the client bundle
+/// to end. For tests that need a request to be held at that point.
+#[doc(hidden)]
+pub fn renders_waiting_for_bundle_rebuild() -> usize {
+    bundle_use()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting
+}
+
 /// Held by a render from before its bundle check until the render ends.
 /// It holds no lock, so it can move to the render thread.
 pub(crate) struct BundleRead(&'static BundleUse);
@@ -5507,8 +5522,12 @@ impl BundleRead {
 
     fn enter_on(gate: &'static BundleUse) -> Self {
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.rebuilding {
-            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.rebuilding {
+            state.waiting += 1;
+            while state.rebuilding {
+                state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.waiting -= 1;
         }
         state.renders += 1;
         BundleRead(gate)
@@ -5539,6 +5558,18 @@ impl BundleRebuild {
             state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.rebuilding = true;
+        drop(state);
+        let rebuild = BundleRebuild(gate);
+        rebuild.drain(drain);
+        rebuild
+    }
+
+    /// Wait for the renders in flight to end, up to `drain`. New renders
+    /// cannot start while the rebuild is held, so the renders it waits for
+    /// started before the rebuild.
+    fn drain(&self, drain: std::time::Duration) {
+        let gate = self.0;
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + drain;
         while state.renders > 0 {
             let now = std::time::Instant::now();
@@ -5555,7 +5586,6 @@ impl BundleRebuild {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        BundleRebuild(gate)
     }
 }
 
@@ -5831,6 +5861,12 @@ pub fn trigger_dev_reload_with(what: DevReload) -> Result<usize, String> {
         fn_count = fn_ops
             .reload_runtime()
             .map_err(|e| format!("runtime respawn failed: {e}"))?;
+        // A render that the swap cut off before it sent anything runs again
+        // on the new child and keeps its `BundleRead`. Wait for it before the
+        // rebuild deletes the bundle it reads.
+        if let Some(rebuild) = &rebuild {
+            rebuild.drain(BUNDLE_REBUILD_DRAIN);
+        }
     }
     let Some(app_dir) = app_dir else {
         ping_dev_reload_clients();
