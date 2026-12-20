@@ -536,3 +536,81 @@ test("an answer whose token changed while it waited behind another answer is not
   await env.flush(200);
   expect(env.engine.resolvedSession().userId).toBe("u2");
 });
+
+test("a token-flip pull's read that answers after a later rebuild resets the replica", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOwner });
+  env.server.seed("Note", [
+    { id: "n1", ownerId: "u1" },
+    { id: "n2", ownerId: "u2" },
+  ]);
+  env.signIn({ userId: "u1" });
+  await env.start();
+
+  // Sign-out: the pull rebuilds the replica, and its read is held.
+  const serve = globalThis.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let reads = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/me")) {
+      reads += 1;
+      if (reads === 1) {
+        const answer = await serve(input, init);
+        await held;
+        return answer;
+      }
+      if (reads === 2) return new Response("", { status: 503 });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  env.signOut();
+  await env.engine.pull();
+  await env.flush(50);
+
+  // Another user signs in: the pull rebuilds the replica with their rows,
+  // and its read fails.
+  env.signIn({ userId: "u2" });
+  await env.engine.pull();
+  await env.flush(50);
+  expect(reads).toBe(2);
+  expect(env.engine.store.get("Note", "n2")).toBeTruthy();
+
+  // They sign out before the first read answers. That answer (signed out)
+  // matches the token again, but the replica holds the second user's rows.
+  env.signOut();
+  release();
+  await env.flush(300);
+  expect(env.engine.resolvedSession().userId).toBeNull();
+  expect(env.engine.store.get("Note", "n2")).toBeNull();
+});
+
+test("a retried read after a token-flip rebuild keeps the writes queued since", async () => {
+  env = createTestEnv({ transport: "poll", visible: byOrg });
+  env.server.seed("Doc", [
+    { id: "a1", orgId: "org-a" },
+    { id: "b1", orgId: "org-b" },
+  ]);
+  env.signIn({ userId: "u1", tenantId: "org-a" });
+  await env.start();
+
+  // A new token for org B: the pull rebuilds the replica with org B's
+  // rows, and its session read fails.
+  const left = failSessionReads(1);
+  env.signIn({ userId: "u1", tenantId: "org-b" });
+  await env.engine.pull();
+  await env.flush(100);
+  expect(left()).toBe(0);
+  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+
+  // A write for org B that cannot be pushed yet.
+  env.server.primeNextPushOutcome({ kind: "network" });
+  const queued = await env.engine.insert("Doc", { orgId: "org-b", title: "queued" });
+  await env.flush(50);
+  expect(env.engine.pendingCount()).toBe(1);
+
+  // The retried read answers org B. The write is sent, not deleted.
+  await env.engine.syncNow();
+  await env.flush(300);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-b");
+  expect(env.server.receivedPushKeys).toContain(`Doc/${queued}`);
+});

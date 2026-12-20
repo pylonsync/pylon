@@ -222,6 +222,13 @@ public actor SyncEngine {
     /// in and drops its pages once a reset happened: they belong to the
     /// wiped replica.
     private var replicaEpoch: UInt64 = 0
+    /// The `replicaEpoch` of the replica the last token-flip pull rebuilt,
+    /// until a session is applied or a session change is reported. A
+    /// session read retried after that pull's own read failed resets the
+    /// replica when the tenant differs, but keeps the queued writes: the
+    /// token flip already kept them by owner, and the writes queued since
+    /// were made against the rebuilt replica. TS `flipRebuildEpoch`.
+    private var flipRebuildEpoch: UInt64? = nil
     /// > 0 while `resetReplica` runs. Live frames arriving then come from
     /// the socket of the replica being wiped and are dropped; the pull
     /// that follows every reset delivers anything current.
@@ -237,6 +244,8 @@ public actor SyncEngine {
     private var identityPending = false
     private var identityRetryScheduled = false
     private var identityRetryTask: Task<Void, Never>? = nil
+    /// Numbers the scheduled identity retries (see `runIdentityRetry`).
+    private var identityRetryKey: UInt64 = 0
     private var identityRetryAttempts = 0
     /// Identifies the pull that owns `pullHold`, so an older overlapping
     /// pull that ends (or is cut short by a reset) does not close a newer
@@ -696,7 +705,9 @@ public actor SyncEngine {
             // tenant its rows belong to), so it resets if the session
             // differs. The new socket waits for this same read instead of
             // making its own.
-            let read = Task { await self.refreshResolvedSession(replicaAlreadyReset: true) }
+            flipRebuildEpoch = replicaEpoch
+            let flip = FlipRead(token: tokenNow, epoch: replicaEpoch)
+            let read = Task { await self.refreshResolvedSession(flip: flip) }
             reopenTransport(reopen, sessionRead: read)
         }
         lastSeenToken = tokenNow
@@ -1576,7 +1587,7 @@ public actor SyncEngine {
         if let flipRead {
             sessionRead = await flipRead.value
         } else {
-            sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+            sessionRead = await refreshResolvedSession(flip: nil)
         }
         guard current() else { return }
         let url: URL
@@ -1782,7 +1793,7 @@ public actor SyncEngine {
         if let flipRead {
             sessionRead = await flipRead.value
         } else {
-            sessionRead = await refreshResolvedSession(replicaAlreadyReset: false)
+            sessionRead = await refreshResolvedSession(flip: nil)
         }
         guard current() else { return }
         let url = deriveSseURL()
@@ -2262,20 +2273,30 @@ public actor SyncEngine {
     }
 
     public func refreshResolvedSession() async {
-        await refreshResolvedSession(replicaAlreadyReset: false)
+        await refreshResolvedSession(flip: nil)
+    }
+
+    /// The read a token-flip pull sends with its rebuild: the token the
+    /// pull saw and the `replicaEpoch` of the rebuilt replica.
+    struct FlipRead: Sendable {
+        let token: String?
+        let epoch: UInt64
     }
 
     /// Returns false when /api/auth/me could not be read.
-    /// `replicaAlreadyReset`: the read a token-flip pull sent with its
-    /// rebuild. It skips the reset unless a session change was reported
-    /// after it went out.
+    /// `flip`: the read a token-flip pull sent with its rebuild. It skips
+    /// the reset only when it read the pull's token, no session change was
+    /// reported after it went out, and the replica was not reset since.
     @discardableResult
-    private func refreshResolvedSession(replicaAlreadyReset: Bool) async -> Bool {
+    private func refreshResolvedSession(flip: FlipRead?) async -> Bool {
         do {
             let tokenUsed = await client.currentToken()
             sessionReadSeq &+= 1
             let seq = sessionReadSeq
             let next = try await client.me()
+            // A cancelled read (an identity retry that `stop()` cancelled)
+            // applies nothing.
+            if Task.isCancelled { return false }
             await acquireSessionApply()
             // An answer for a token that changed since the request went out
             // describes the previous sign-in. Applying it would mark the new
@@ -2284,7 +2305,7 @@ public actor SyncEngine {
             // waits for it. The lock is released before the new read.
             if await client.currentToken() != tokenUsed {
                 releaseSessionApply()
-                return await refreshResolvedSession(replicaAlreadyReset: false)
+                return await refreshResolvedSession(flip: nil)
             }
             defer { releaseSessionApply() }
             // The answer to a request sent after this one was applied
@@ -2297,13 +2318,20 @@ public actor SyncEngine {
             // failure starts the backoff again (TS `commit`).
             identityRetryAttempts = 0
             // After a reported change, the rebuild may hold the rows from
-            // before it.
-            let alreadyReset = replicaAlreadyReset && seq > sessionChangeSeq
+            // before it. A read of another token, or a reset since the
+            // rebuild, leaves rows this answer does not describe.
+            let alreadyReset = flip.map {
+                seq > sessionChangeSeq && $0.token == tokenUsed && $0.epoch == replicaEpoch
+            } ?? false
+            // A tenant reset of the replica a token flip rebuilt keeps its
+            // writes (see `flipRebuildEpoch`).
+            let keepWrites = flipRebuildEpoch == replicaEpoch
+            flipRebuildEpoch = nil
             let firstResolution = !lastSeenTenantObserved
-            defer {
-                sessionToken = tokenUsed
-                sessionTokenKnown = true
-            }
+            // Recorded before the first await: a push that runs during the
+            // reset below checks writes against this token.
+            sessionToken = tokenUsed
+            sessionTokenKnown = true
             // Writes made before any session resolved belong to this one.
             if firstResolution { await mutations.stampPendingOwner(next.userId) }
             await tagReplicaIdentity(next.userId)
@@ -2394,8 +2422,9 @@ public actor SyncEngine {
                 // Re-pull under the new tenant. After a wipe this is the
                 // from-zero snapshot; without one it is the delta.
                 if replicaInvalidated && !skipReset {
-                    // Tenant flip is an identity change → wipe rows + queued writes.
-                    await resetAndPull(wipeMutations: true)
+                    // Tenant flip is an identity change → wipe rows + queued
+                    // writes, unless the replica is a token flip's rebuild.
+                    await resetAndPull(wipeMutations: !keepWrites)
                 } else {
                     await pull()
                 }
@@ -2497,10 +2526,12 @@ public actor SyncEngine {
         let attempt = identityRetryAttempts
         identityRetryAttempts += 1
         let delayMs = min(30_000, 1000 * (1 << min(attempt, 5)))
+        identityRetryKey &+= 1
+        let key = identityRetryKey
         identityRetryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
             guard !Task.isCancelled else { return }
-            await self?.runIdentityRetry()
+            await self?.runIdentityRetry(key)
         }
     }
 
@@ -2510,13 +2541,17 @@ public actor SyncEngine {
         identityRetryScheduled = false
     }
 
-    private func runIdentityRetry() async {
+    /// `key`: the retry's number. Its task handle stays set through the
+    /// read, so `stop()` can cancel the read, and a cancelled read applies
+    /// nothing.
+    private func runIdentityRetry(_ key: UInt64) async {
         identityRetryScheduled = false
-        identityRetryTask = nil
+        defer { if identityRetryKey == key { identityRetryTask = nil } }
         // enterForeground refreshes the session; a stopped engine reads
         // nothing.
         guard running, !suspended else { return }
         await retrySessionRead()
+        guard !Task.isCancelled, running else { return }
         if identityPending || !(replicaUserKnown || lastSeenTenantObserved) || sessionReadOwed() {
             scheduleIdentityRetry()
         }
@@ -2527,11 +2562,12 @@ public actor SyncEngine {
     /// is reset again when they differ, because nothing says which tenant
     /// its rows belong to.
     func retrySessionRead() async {
-        await refreshResolvedSession(replicaAlreadyReset: false)
+        await refreshResolvedSession(flip: nil)
     }
 
     public func notifySessionChanged() async {
         sessionChangeSeq = sessionReadSeq
+        flipRebuildEpoch = nil
         await refreshResolvedSession()
     }
 

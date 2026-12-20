@@ -412,4 +412,182 @@ final class SessionStaleTokenTests: XCTestCase {
         tenant = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(tenant, "org-a")
     }
+
+    // MARK: - Replica generation and the flip read's token
+
+    /// Parity with "a token-flip pull's read that answers after a later
+    /// rebuild resets the replica".
+    func testAFlipReadThatAnswersAfterALaterRebuildResetsTheReplica() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: nil)
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+
+        // Sign-out: the pull rebuilds the replica, and its read answers
+        // signed out but is held.
+        let gate = Gate()
+        await server.setAnonymous()
+        faults.onMe = { await gate.wait() }
+        await client.clearSession()
+        await engine.pull()
+        while faults.meCount < 2 { try await Task.sleep(nanoseconds: 5_000_000) }
+
+        // Another user signs in: the pull rebuilds the replica with their
+        // row, and its read fails.
+        await server.setMe(userId: "u2", tenantId: nil)
+        await seedNote(server)
+        faults.meFailures = 1
+        await client.setSession(token: "tok-u2")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(faults.meFailures, 0)
+        var row = await engine.store.get("Note", id: "n1")
+        XCTAssertNotNil(row)
+
+        // They sign out before the first read answers. That answer matches
+        // the token again, but the replica holds the second user's row.
+        await server.setAnonymous()
+        await client.clearSession()
+        faults.failPulls = true
+        await gate.open()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertNil(user)
+        row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "u2's row must not stay after the sign-out")
+    }
+
+    /// Parity with "a retried read after a token-flip rebuild keeps the
+    /// writes queued since".
+    func testARetriedReadAfterATokenFlipRebuildKeepsTheWritesQueuedSince() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        await engine.start()
+
+        // A new token for org B: the pull rebuilds the replica, and its
+        // session read fails. Owned writes wait for the session.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await client.setSession(token: "tok2")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(faults.meFailures, 0)
+        let id = try await engine.insert("Note", ["title": .string("queued for org b")])
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // The retried read answers org B. The write is sent, not deleted.
+        await engine.retrySessionRead()
+        await engine.push()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let stored = await server.rows["Note"]?[id]
+        XCTAssertNotNil(stored, "the write queued for org B must reach the server")
+    }
+
+    /// Token storage that changes the token at one read: after `arm`, the
+    /// first `reads` token reads see the stored token, and the ones after
+    /// see `next`.
+    final class SwitchingStorage: PylonStorage, @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: String] = [:]
+        private var armed: (left: Int, next: String)?
+        func arm(after reads: Int, next: String) {
+            lock.lock(); defer { lock.unlock() }
+            armed = (reads, next)
+        }
+        func get(_ key: String) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            if key.hasSuffix("token"), let a = armed {
+                if a.left == 0 {
+                    map[key] = a.next
+                    armed = nil
+                } else {
+                    armed = (a.left - 1, a.next)
+                }
+            }
+            return map[key]
+        }
+        func set(_ key: String, value: String) {
+            lock.lock(); defer { lock.unlock() }
+            map[key] = value
+        }
+        func remove(_ key: String) {
+            lock.lock(); defer { lock.unlock() }
+            map.removeValue(forKey: key)
+        }
+    }
+
+    /// A flip read that reads another token than the one the pull saw does
+    /// not skip the reset: the pull's rows belong to the token it sent.
+    func testAFlipReadOfAnotherTokenResetsTheReplica() async throws {
+        let server = Server()
+        let storage = SwitchingStorage()
+        let mock = MockTransport()
+        // The session answer names the user the request's token belongs to.
+        mock.setHandler { [server] req in
+            if req.url?.path == "/api/auth/me" {
+                switch req.value(forHTTPHeaderField: "Authorization") {
+                case "Bearer tok-u2": await server.setMe(userId: "u2", tenantId: nil)
+                case "Bearer tok-u3": await server.setMe(userId: "u3", tenantId: nil)
+                default: await server.setMe(userId: "u1", tenantId: nil)
+                }
+            }
+            // u3's pulls fail, so only a reset removes u2's row.
+            if req.url?.path == "/api/sync/pull",
+               req.value(forHTTPHeaderField: "Authorization") == "Bearer tok-u3" {
+                return (503, Data())
+            }
+            return try await server.handle(req)
+        }
+        let client = PylonClient(
+            config: PylonClientConfig(baseURL: URL(string: "http://test.invalid")!),
+            storage: storage,
+            transport: mock
+        )
+        await client.setSession(token: "tok1")
+        let cfg = SyncEngineConfig(
+            baseURL: URL(string: "http://test.invalid")!, transport: .poll, pollInterval: 60)
+        let engine = await SyncEngine(config: cfg, client: client, persistence: nil)
+        await engine.refreshResolvedSession()
+        await engine.pull()
+
+        // The pull reads u2's token and sends its request with it (two
+        // reads). The flip read then reads u3's token.
+        await seedNote(server)
+        await client.setSession(token: "tok-u2")
+        storage.arm(after: 2, next: "tok-u3")
+        await engine.pull()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let user = await engine.currentResolvedSession().userId
+        XCTAssertEqual(user, "u3")
+        let row = await engine.store.get("Note", id: "n1")
+        XCTAssertNil(row, "u2's row must not stay under u3's session")
+    }
+
+    func testStopCancelsAnIdentityRetryThatIsReading() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, _) = await makeEngine(server, faults)
+        await engine.start()
+
+        // A switch to org B whose read fails schedules a retry after 1 s.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+        let gate = Gate()
+        faults.beforeMe = { await gate.wait() }
+        let before = faults.meCount
+        // The retry starts its read; the engine stops while it waits.
+        while faults.meCount == before { try await Task.sleep(nanoseconds: 10_000_000) }
+        await engine.stop()
+        let pulls = await server.paths(startingWith: "/api/sync/pull").count
+        await gate.open()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let after = await server.paths(startingWith: "/api/sync/pull").count
+        XCTAssertEqual(after, pulls, "a stopped engine must not pull for a retry's answer")
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-a", "a cancelled retry applies nothing")
+    }
 }
