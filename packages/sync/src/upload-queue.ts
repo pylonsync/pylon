@@ -55,6 +55,19 @@ export interface UploadStore {
   put(record: QueuedUpload): Promise<void>;
   delete(localId: string): Promise<void>;
   list(): Promise<QueuedUpload[]>;
+  /** Give the stored upload `localId` the owner `owner` if its owner is
+   *  still pending, in one step. Resolves with the stored record after the
+   *  step (whose owner may be one another tab set first), or null when no
+   *  upload has that id. */
+  claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null>;
+}
+
+/** `record` with the owner `owner` if its owner is pending. */
+function withClaimedOwner(record: QueuedUpload, owner: string | null): QueuedUpload {
+  if (!record.ownerPending) return record;
+  const claimed = { ...record, owner };
+  delete claimed.ownerPending;
+  return claimed;
 }
 
 /** The prefix of a field value that names a queued upload. */
@@ -104,6 +117,13 @@ export class MemoryUploadStore implements UploadStore {
   }
   async list(): Promise<QueuedUpload[]> {
     return Array.from(this.rows.values(), (r) => ({ ...r }));
+  }
+  async claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null> {
+    const row = this.rows.get(localId);
+    if (!row) return null;
+    const claimed = withClaimedOwner(row, owner);
+    this.rows.set(localId, claimed);
+    return { ...claimed };
   }
 }
 
@@ -164,6 +184,26 @@ export class IndexedDBUploadStore implements UploadStore {
   }
   async list(): Promise<QueuedUpload[]> {
     return ((await this.run<QueuedUpload[]>("readonly", (s) => s.getAll())) ?? []).slice();
+  }
+  async claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null> {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      // One readwrite transaction: IndexedDB runs it alone against the
+      // store, also across tabs, so the read and the write are one step.
+      const tx = db.transaction(UPLOAD_STORE, "readwrite");
+      const store = tx.objectStore(UPLOAD_STORE);
+      let result: QueuedUpload | null = null;
+      const get = store.get(localId);
+      get.onsuccess = () => {
+        const row = get.result as QueuedUpload | undefined;
+        if (!row) return;
+        result = withClaimedOwner(row, owner);
+        if (result !== row) store.put(result);
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("upload store transaction aborted"));
+    });
   }
   /** Close the connection (tests; a deleteDatabase waits for it). */
   async close(): Promise<void> {
@@ -276,8 +316,21 @@ export interface UploadManagerHost {
   /** Only the leader tab uploads. */
   isLeader(): boolean;
   isRunning(): boolean;
-  /** Queue an ordinary write that sets fields on a record. */
-  update(entity: string, id: string, patch: Record<string, unknown>): void;
+  /** Queue an ordinary write that sets fields on a record, as `owner`
+   *  (`undefined` = pending, stamped with the writes made before the
+   *  session was known). Resolves once the write is in the queue the
+   *  leader pushes from (a follower forwards it), not when it is pushed. */
+  update(
+    entity: string,
+    id: string,
+    patch: Record<string, unknown>,
+    owner: string | null | undefined,
+  ): Promise<void>;
+  /** The owner a pending upload takes now, or `undefined` to wait. The
+   *  owner of its queued `local:` write; for an upload stored before this
+   *  run with no queued write, the session of the current token.
+   *  `fromEarlierRun`: the upload was in the store when this tab loaded it. */
+  ownerForPendingUpload(record: QueuedUpload, fromEarlierRun: boolean): string | null | undefined;
   /** The outbox changed. */
   changed(): void;
   /** Tell other tabs to reload the queue. */
@@ -294,8 +347,10 @@ export class UploadManager {
   private store: UploadStore = new MemoryUploadStore();
   private records = new Map<string, QueuedUpload>();
   /** Uploads made before the first session, while `enqueue` saves them for
-   *  the first time. `stampPendingOwner` stamps them too. */
+   *  the first time. `stampSaving` stamps them. */
   private saving = new Map<string, QueuedUpload>();
+  /** Ids in the store when this tab first loaded it, or null before that. */
+  private loadedAtStart: Set<string> | null = null;
   private objectUrls = new Map<string, string>();
   private waiters = new Map<
     string,
@@ -337,6 +392,7 @@ export class UploadManager {
       return;
     }
     const next = new Map(rows.map((r) => [r.localId, r]));
+    this.loadedAtStart ??= new Set(next.keys());
     for (const id of this.records.keys()) {
       if (!next.has(id)) this.revoke(id);
     }
@@ -406,17 +462,22 @@ export class UploadManager {
     } finally {
       this.saving.delete(localId);
     }
-    // The first session resolved during the save, and `stampPendingOwner`
-    // gave the record that session's user. Store the owner. If that save
-    // fails, the stored record has no owner, so remove it: the caller gets
-    // the error and the file is not uploaded later.
+    // The first session resolved during the save, and `stampSaving` gave
+    // the record that session's user. Claim it in the store, where another
+    // tab may have claimed it first; the stored owner is the owner. If the
+    // claim fails, the stored record has no owner, so remove it: the caller
+    // gets the error and the file is not uploaded later.
     if (owner === undefined && !record.ownerPending) {
+      let stored: QueuedUpload | null;
       try {
-        await this.store.put(record);
+        stored = await this.store.claimOwner(localId, record.owner);
       } catch (error) {
         await this.store.delete(localId).catch(() => {});
         throw error;
       }
+      if (!stored) throw new Error("queueUpload: the upload was removed while it was saved");
+      record.owner = stored.owner;
+      if (stored.ownerPending) record.ownerPending = true;
     }
     this.records.set(localId, record);
     const done = new Promise<UploadedFile>((resolve, reject) => {
@@ -430,7 +491,11 @@ export class UploadManager {
     const ref = LOCAL_FILE_PREFIX + localId;
     const patch: Record<string, unknown> = { [attach.field]: ref };
     if (attach.urlField) patch[attach.urlField] = ref;
-    this.host.update(attach.entity, attach.id, patch);
+    // The `local:` write has the upload's owner (pending while the
+    // upload's is), so it is never pushed as another user.
+    // The leader hears of the upload after it has the `local:` write, so
+    // the write with the file id goes after it.
+    await this.host.update(attach.entity, attach.id, patch, record.ownerPending ? undefined : record.owner);
     this.changed();
     this.host.broadcast();
     void this.process();
@@ -475,20 +540,70 @@ export class UploadManager {
     await this.store.delete(localId);
   }
 
-  /** Stamp uploads made before anyone was known to be signed in. */
-  async stampPendingOwner(owner: string | null): Promise<void> {
-    // An upload whose first save is still running: `enqueue` stores the
-    // owner when the save ends.
+  /** This tab's first session resolved: uploads whose first save is
+   *  still running belong to its user. `enqueue` claims the owner in the
+   *  store when the save ends, and queues the `local:` write with it. */
+  stampSaving(owner: string | null): void {
     for (const r of this.saving.values()) {
       r.owner = owner;
       delete r.ownerPending;
     }
-    for (const r of this.records.values()) {
-      if (!r.ownerPending) continue;
-      r.owner = owner;
-      delete r.ownerPending;
-      await this.store.put(r);
+  }
+
+  /** Claim the owner `owner` for the pending upload `localId` (the step
+   *  that stamped its `local:` write). Works from the store, so the upload
+   *  need not be loaded in this tab. */
+  async claim(localId: string, owner: string | null): Promise<void> {
+    let stored: QueuedUpload | null;
+    try {
+      stored = await this.store.claimOwner(localId, owner);
+    } catch (err) {
+      console.warn("[sync] upload owner save failed:", err);
+      return;
     }
+    if (this.adopt(localId, stored)) {
+      this.changed();
+      this.host.broadcast();
+    }
+  }
+
+  /** Take the stored owner of `localId` into this tab's record. True when
+   *  the record changed. */
+  private adopt(localId: string, stored: QueuedUpload | null): boolean {
+    const record = this.records.get(localId);
+    if (!record) return false;
+    if (!stored) {
+      this.records.delete(localId);
+      this.revoke(localId);
+      return true;
+    }
+    if (stored.ownerPending || !record.ownerPending) return false;
+    record.owner = stored.owner;
+    delete record.ownerPending;
+    return true;
+  }
+
+  /** Give each pending upload the owner `ownerForPendingUpload` names. */
+  private async resolvePendingOwners(): Promise<boolean> {
+    const claims: Promise<boolean>[] = [];
+    for (const record of this.records.values()) {
+      if (!record.ownerPending) continue;
+      const owner = this.host.ownerForPendingUpload(
+        record,
+        this.loadedAtStart?.has(record.localId) === true,
+      );
+      if (owner === undefined) continue;
+      claims.push(
+        this.store.claimOwner(record.localId, owner).then(
+          (stored) => this.adopt(record.localId, stored),
+          (err) => {
+            console.warn("[sync] upload owner save failed:", err);
+            return false;
+          },
+        ),
+      );
+    }
+    return (await Promise.all(claims)).some(Boolean);
   }
 
   /**
@@ -502,21 +617,15 @@ export class UploadManager {
     this.running = true;
     let changed = false;
     try {
+      changed = await this.resolvePendingOwners();
       for (const record of this.list()) {
         if (!this.records.has(record.localId) || record.status !== "pending") continue;
         if (record.ownerPending) continue;
         const verdict = ownerVerdict(record.owner, this.host.currentOwner());
         if (verdict === "hold") continue;
         if (verdict === "discard") {
-          await this.remove(record.localId);
+          await this.discard(record);
           changed = true;
-          const error = new UploadRejectedError(
-            "The upload was discarded because the signed-in user changed.",
-            "DISCARDED",
-            record.localId,
-          );
-          console.warn(`[sync] ${error.message} (${record.filename})`);
-          this.settle(record.localId, { error });
           continue;
         }
         if (!record.uploaded) {
@@ -548,10 +657,19 @@ export class UploadManager {
           // here attaches instead of uploading a second copy.
           await this.store.put(record);
         }
+        // The session can change during the upload. The file id is
+        // attached only for the upload's owner, and as that owner.
+        const after = ownerVerdict(record.owner, this.host.currentOwner());
+        if (after === "hold") continue;
+        if (after === "discard") {
+          await this.discard(record);
+          changed = true;
+          continue;
+        }
         const file = record.uploaded;
         const patch: Record<string, unknown> = { [record.attach.field]: file.id };
         if (record.attach.urlField) patch[record.attach.urlField] = file.url;
-        this.host.update(record.attach.entity, record.attach.id, patch);
+        void this.host.update(record.attach.entity, record.attach.id, patch, record.owner);
         await this.remove(record.localId);
         changed = true;
         this.settle(record.localId, { file });
@@ -563,6 +681,18 @@ export class UploadManager {
         this.host.broadcast();
       }
     }
+  }
+
+  /** Drop an upload of a user who is not signed in. */
+  private async discard(record: QueuedUpload): Promise<void> {
+    await this.remove(record.localId);
+    const error = new UploadRejectedError(
+      "The upload was discarded because the signed-in user changed.",
+      "DISCARDED",
+      record.localId,
+    );
+    console.warn(`[sync] ${error.message} (${record.filename})`);
+    this.settle(record.localId, { error });
   }
 
   private scheduleRetry(): void {

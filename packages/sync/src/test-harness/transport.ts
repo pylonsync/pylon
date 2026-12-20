@@ -367,6 +367,12 @@ async function handle(
       for (const c of changes) {
         if (c && typeof c.entity === "string" && typeof c.row_id === "string") {
           server.receivedPushKeys.push(`${c.entity}/${c.row_id}`);
+          server.receivedPushes.push({
+            entity: c.entity,
+            rowId: c.row_id,
+            data: c.data,
+            userId: server.authContextFor(token).userId,
+          });
         }
       }
     } catch {

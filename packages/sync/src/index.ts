@@ -29,7 +29,9 @@ import {
 import { MultiTabOrchestrator, type ReconciledFull } from "./multi-tab-orchestrator";
 import {
   IndexedDBUploadStore,
+  LOCAL_FILE_PREFIX as UPLOAD_REF_PREFIX,
   UploadManager,
+  localUploadId as uploadIdOfRef,
   uploadOutboxItem,
   ownerVerdict,
   type QueuedUpload,
@@ -1360,17 +1362,21 @@ export class SyncEngine {
           baseUrl: this.config.baseUrl,
           getToken: () => this.currentToken() ?? undefined,
         }),
-        currentOwner: () =>
-          this.identityPending || !this.session.hasObserved()
-            ? undefined
-            : this.session.resolved().userId,
+        currentOwner: () => this.uploadSessionOwner(),
         ownerForNewUpload: () => this.currentOwner(),
+        ownerForPendingUpload: (record, fromEarlierRun) =>
+          this.ownerForPendingUpload(record, fromEarlierRun),
         isLeader: () => this.isMultiTabLeader,
         isRunning: () => this.running,
-        update: (entity, id, patch) => {
-          // An ordinary queued write: its outcome shows in the outbox.
-          this.update(entity, id, patch).catch(() => {});
-        },
+        update: (entity, id, patch, owner) =>
+          new Promise<void>((queued) => {
+            // An ordinary queued write: its outcome shows in the outbox.
+            this.updateAs(owner, entity, id, patch, undefined, queued)
+              .catch(() => {})
+              .finally(queued);
+            // The leader pushes from its own queue, in order.
+            if (this.isMultiTabLeader) queued();
+          }),
         changed: () => this.store.notify(OUTBOX_CHANNEL),
         broadcast: () => this.broadcastToTabs({ type: "uploads-changed" }),
         later: (ms, fn) => this.later(ms, fn),
@@ -2011,6 +2017,7 @@ export class SyncEngine {
         }
         // The tab that made them takes the owner before it gets their result.
         this.sendForwardedOwners(owners);
+        this.claimUploadsOf(owners.map(([id]) => id));
         // The token changed since the session was read: owned writes wait
         // for a refresh that says whose it is, as in `pushable`.
         if (
@@ -5253,6 +5260,9 @@ export class SyncEngine {
         committed = true;
         const firstResolution = !this.session.hasObserved();
         this.session.commitObservation(next);
+        // Uploads this tab is saving for the first time belong to the first
+        // session's user, in every tab (see `UploadManager.stampSaving`).
+        if (firstResolution) this.uploads.stampSaving(next.userId);
         // The stored writes were shown for the page's user. Show the ones
         // of the user the session names.
         if (this.pageOwner !== undefined) {
@@ -5278,21 +5288,16 @@ export class SyncEngine {
             this.sendForwardedOwners(
               stamped.filter((id) => this.forwardedOpIds.has(id)).map((id) => [id, next.userId]),
             );
+            this.claimUploadsOf(stamped);
           }
           this.identityPending = false;
           this.identityRetryAttempts = 0;
           if ((wasPending || userFlipped) && this.mutations.pending().length > 0) {
             void this.push();
           }
-          // Uploads follow the same owner rule: stamp the ones made before
-          // the session was known, then send (or, for another user's,
-          // discard) what is queued.
-          if (wasPending || userFlipped) {
-            const stamp = firstResolution
-              ? this.uploads.stampPendingOwner(next.userId)
-              : Promise.resolve();
-            void stamp.then(() => this.uploads.process());
-          }
+          // Uploads follow the same owner rule: send (or, for another
+          // user's, discard) what is queued for the session of this token.
+          void this.uploads.process();
         }
         if (verdict.identityChanged || firstResolution) {
           // The first answer flips `sessionResolved()` even when the
@@ -5390,6 +5395,49 @@ export class SyncEngine {
     }).then(() => {
       if (this.isMultiTabLeader) this.markInitialSyncSettled();
     });
+  }
+
+  /** The signed-in user for uploads: the session read with the current
+   *  token, or `undefined` while that is not known. */
+  private uploadSessionOwner(): string | null | undefined {
+    if (this.identityPending || !this.session.hasObserved()) return undefined;
+    if (this.sessionToken !== undefined && this.currentToken() !== this.sessionToken) return undefined;
+    return this.session.resolved().userId;
+  }
+
+  /** See `UploadManagerHost.ownerForPendingUpload`. Leader only, once the
+   *  stored queue is read: before that a write of the upload may be
+   *  missing from the queue. */
+  private ownerForPendingUpload(record: QueuedUpload, fromEarlierRun: boolean): string | null | undefined {
+    if (!this.isMultiTabLeader || !this.queueWriter) return undefined;
+    if (this.queueStorage && !this.mutations.storageRead()) return undefined;
+    const ref = UPLOAD_REF_PREFIX + record.localId;
+    const write = [...this.mutations.pending(), ...this.mutations.failed()].find(
+      (m) =>
+        m.change.entity === record.attach.entity &&
+        m.change.row_id === record.attach.id &&
+        (m.change.data as Record<string, unknown> | undefined)?.[record.attach.field] === ref,
+    );
+    if (write?.ownerPending) return undefined;
+    // A write of an older client has no owner; then the rule below applies.
+    if (write && write.owner !== undefined) return write.owner;
+    // An upload made in this run whose write is not here yet: the write
+    // is on its way from the tab that made it.
+    if (!fromEarlierRun) return undefined;
+    return this.uploadSessionOwner();
+  }
+
+  /** The writes `opIds` just got their owner. Each pending upload a write
+   *  names with `local:<id>` gets the same owner, in the store. */
+  private claimUploadsOf(opIds: readonly string[]): void {
+    for (const id of opIds) {
+      const m = this.mutations.get(id);
+      if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
+      for (const value of Object.values(m.change.data)) {
+        const localId = uploadIdOfRef(value);
+        if (localId !== null) void this.uploads.claim(localId, m.owner);
+      }
+    }
   }
 
   /** The user a write made now belongs to: the resolved session, or,
@@ -6393,13 +6441,14 @@ export class SyncEngine {
   /** Push, then wait for the mutation's outcome and for the queue save.
    *  The wait starts before the push so an outcome that lands during the
    *  push is not missed. */
-  private async sendAndAwait(opId: string): Promise<void> {
+  private async sendAndAwait(opId: string, forwarded?: () => void): Promise<void> {
     const outcome = this.mutations.waitForOutcome(opId);
     // Mark the promise handled: push() can settle it before we await it.
     outcome.catch(() => {});
     // The leader can report the save before the push outcome arrives.
     const savedByLeader = this.mutations.savedElsewhere(opId);
     await this.pushNew([opId]);
+    forwarded?.();
     if (!this.isMultiTabLeader) {
       // A follower forwards the write and waits for the leader's verdict.
       // A frozen or dying leader must not hang the caller: after the
@@ -6431,6 +6480,19 @@ export class SyncEngine {
     data: Partial<Row>,
     opts?: { baseSeq?: number },
   ): Promise<void> {
+    return this.updateAs(this.currentOwner(), entity, id, data, opts);
+  }
+
+  /** `update` as the owner `owner` (`undefined` = pending). `forwarded`
+   *  runs once a follower sent the write to the leader. */
+  private async updateAs(
+    owner: string | null | undefined,
+    entity: string,
+    id: string,
+    data: Partial<Row>,
+    opts?: { baseSeq?: number },
+    forwarded?: () => void,
+  ): Promise<void> {
     // The row before the write, for `onConflict` (`prevRow`).
     const before = this.store.get(entity, id);
     const prev = before ? { ...before } : null;
@@ -6449,13 +6511,13 @@ export class SyncEngine {
           ...(baseSeq !== undefined && this.logEpoch ? { base_epoch: this.logEpoch } : {}),
         },
         prev,
-        this.currentOwner(),
-        this.currentOwner() === undefined,
+        owner,
+        owner === undefined,
         undefined,
         autoStamped,
       ),
     );
-    await this.sendAndAwait(opId);
+    await this.sendAndAwait(opId, forwarded);
   }
 
   /** Delete a row with optimistic local update. Settles like `insert`:

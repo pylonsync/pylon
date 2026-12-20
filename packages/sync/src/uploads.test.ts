@@ -257,9 +257,10 @@ describe("an upload saved while the first session resolves", () => {
       transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
       currentOwner: () => owner,
       ownerForNewUpload: () => owner,
+      ownerForPendingUpload: () => undefined,
       isLeader: () => false,
       isRunning: () => true,
-      update: () => {},
+      update: async () => {},
       changed: () => {},
       broadcast: () => {},
       later: () => {},
@@ -280,7 +281,7 @@ describe("an upload saved while the first session resolves", () => {
     await new Promise((r) => setTimeout(r, 0));
     // The session resolves during the save.
     owner = "rep1";
-    await manager.stampPendingOwner("rep1");
+    manager.stampSaving("rep1");
     release();
     const { localId } = await queued;
     expect(manager.get(localId)).toMatchObject({ owner: "rep1" });
@@ -290,16 +291,21 @@ describe("an upload saved while the first session resolves", () => {
     expect(saved?.ownerPending).toBeUndefined();
   });
 
-  /** An upload manager whose store holds `put` calls the test lets go. */
+  /** An upload manager whose store holds `put` and `claimOwner` calls the
+   *  test lets go. */
   async function slowManager(owner: { current: string | null | undefined }) {
     const { MemoryUploadStore, UploadManager } = await import("./upload-queue");
+    const updates: { patch: Record<string, unknown>; owner: string | null | undefined }[] = [];
     const manager = new UploadManager({
       transport: () => ({ baseUrl: "http://test.invalid", getToken: () => undefined }),
       currentOwner: () => owner.current,
       ownerForNewUpload: () => owner.current,
+      ownerForPendingUpload: () => undefined,
       isLeader: () => false,
       isRunning: () => true,
-      update: () => {},
+      update: async (_entity, _id, patch, writeOwner) => {
+        updates.push({ patch, owner: writeOwner });
+      },
       changed: () => {},
       broadcast: () => {},
       later: () => {},
@@ -315,21 +321,29 @@ describe("an upload saved while the first session resolves", () => {
           release: (error) => (error ? reject(error) : put(record).then(resolve, reject)),
         }),
       );
+    const claim = store.claimOwner.bind(store);
+    store.claimOwner = (localId, claimed) =>
+      new Promise((resolve, reject) =>
+        puts.push({
+          record: localId,
+          release: (error) => (error ? reject(error) : claim(localId, claimed).then(resolve, reject)),
+        }),
+      );
     const nextPut = async () => {
       while (puts.length === 0) await new Promise((r) => setTimeout(r, 0));
       return puts.shift()!;
     };
-    return { manager, store, nextPut };
+    return { manager, store, nextPut, updates };
   }
 
   test("keeps the first session's user when the session changes before the save ends", async () => {
     const owner = { current: undefined as string | null | undefined };
-    const { manager, store, nextPut } = await slowManager(owner);
+    const { manager, store, nextPut, updates } = await slowManager(owner);
     const queued = manager.enqueue(photo(), { attach: target });
     const first = await nextPut();
     // The first session is rep1; then rep2 signs in, before the save ends.
     owner.current = "rep1";
-    await manager.stampPendingOwner("rep1");
+    manager.stampSaving("rep1");
     owner.current = "rep2";
     first.release();
     (await nextPut()).release();
@@ -338,6 +352,10 @@ describe("an upload saved while the first session resolves", () => {
     const [saved] = await store.list();
     expect(saved).toMatchObject({ owner: "rep1" });
     expect(saved?.ownerPending).toBeUndefined();
+    // The `local:` write is queued as rep1, not as the user signed in now.
+    expect(updates).toEqual([
+      { patch: { fileId: `local:${localId}`, url: `local:${localId}` }, owner: "rep1" },
+    ]);
   });
 
   test("a failed save of the owner removes the stored file and rejects", async () => {
@@ -346,7 +364,7 @@ describe("an upload saved while the first session resolves", () => {
     const queued = manager.enqueue(photo(), { attach: target });
     const first = await nextPut();
     owner.current = "rep1";
-    await manager.stampPendingOwner("rep1");
+    manager.stampSaving("rep1");
     first.release();
     (await nextPut()).release(new Error("quota"));
     await expect(queued).rejects.toThrow("quota");

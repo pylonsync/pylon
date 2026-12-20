@@ -120,6 +120,14 @@ export class TestServer {
    *  whose pending timer fires against the globally-installed fetch
    *  mock (that pushes ITS ops, never this test's row). */
   readonly receivedPushKeys: string[] = [];
+  /** Every op the engine pushed, with its fields and the user whose token
+   *  sent it. */
+  readonly receivedPushes: Array<{
+    entity: string;
+    rowId: string;
+    data: Record<string, unknown> | undefined;
+    userId: string | null;
+  }> = [];
   /** Captured outbound WS messages from clients — tests assert against
    *  this to verify `reactive-subscribe`, `crdt-subscribe`, etc., were
    *  actually sent over the wire. */
