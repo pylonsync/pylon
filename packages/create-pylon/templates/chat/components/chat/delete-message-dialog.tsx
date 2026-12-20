@@ -60,11 +60,27 @@ export function DeleteMessageDialog({
 }
 
 /**
- * The delete dialog for the message in `target`. It lives outside the message
- * list, so it stays when the row moves. A new dialog instance per message, so
- * a pending delete never shows on another message. When the message leaves
- * the list (deleted elsewhere, or a resync that empties the list for a
- * moment), `target` is cleared, so the dialog does not come back with the row.
+ * The message the delete dialog asks about, and whether it is in `messages`.
+ * When the message leaves the list (deleted elsewhere, or a resync that
+ * empties the list for a moment), the target is cleared, so the dialog does
+ * not come back with the row. Call it before any early return: the clearing
+ * must run while the dialog is not rendered.
+ */
+export function useDeleteTarget(messages: readonly { id: string }[]) {
+  const [target, setTarget] = useState<string | null>(null);
+  const present = target !== null && messages.some((m) => m.id === target);
+  const gone = target !== null && !present;
+  useEffect(() => {
+    if (gone) setTarget((current) => (current === target ? null : current));
+  }, [gone, target]);
+  return { target, setTarget, present };
+}
+
+/**
+ * The delete dialog for the message in `target` (see `useDeleteTarget`). It
+ * lives outside the message list, so it stays when the row moves. A new
+ * dialog instance per message, so a pending delete never shows on another
+ * message.
  */
 export function DeleteMessageConfirm({
   target,
@@ -79,10 +95,6 @@ export function DeleteMessageConfirm({
   /** Resolves when the server has deleted the message; throws to keep the dialog open. */
   onDelete: (id: string) => Promise<void>;
 }) {
-  const gone = target !== null && !present;
-  useEffect(() => {
-    if (gone) onTargetChange((current) => (current === target ? null : current));
-  }, [gone, target, onTargetChange]);
   const clear = () => onTargetChange((current) => (current === target ? null : current));
 
   return (

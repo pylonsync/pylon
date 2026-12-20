@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useState } from "react";
-import { DeleteMessageConfirm, DeleteMessageDialog } from "../components/chat/delete-message-dialog";
+import { DeleteMessageConfirm, DeleteMessageDialog, useDeleteTarget } from "../components/chat/delete-message-dialog";
 import { MessageRow } from "../components/chat/message-row";
 import { RenameDialog } from "../components/chat/rename-dialog";
 import { TypingIndicator } from "../components/chat/typing-indicator";
@@ -99,12 +98,12 @@ function Confirm({
   onDelete: (id: string) => Promise<void>;
   onTarget: (set: (t: string | null) => void) => void;
 }) {
-  const [target, setTarget] = useState<string | null>(null);
+  const { target, setTarget, present } = useDeleteTarget(ids.map((id) => ({ id })));
   onTarget(setTarget);
   return (
     <DeleteMessageConfirm
       target={target}
-      present={target !== null && ids.includes(target)}
+      present={present}
       onTargetChange={setTarget}
       onDelete={onDelete}
     />

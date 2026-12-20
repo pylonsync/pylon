@@ -18,7 +18,7 @@ import { ChannelHeader } from "@/components/chat/channel-header";
 import { ChatSidebar, type SidebarChannel } from "@/components/chat/chat-sidebar";
 import { ChatSkeleton } from "@/components/chat/chat-skeleton";
 import { Composer } from "@/components/chat/composer";
-import { DeleteMessageConfirm } from "@/components/chat/delete-message-dialog";
+import { DeleteMessageConfirm, useDeleteTarget } from "@/components/chat/delete-message-dialog";
 import { MessageList } from "@/components/chat/message-list";
 import { RenameDialog } from "@/components/chat/rename-dialog";
 import { TypingIndicator } from "@/components/chat/typing-indicator";
@@ -171,9 +171,13 @@ function Chat({ selfId, initialChannel }: { selfId: string; initialChannel?: str
   }
 
   // The message the delete dialog asks about. It lives here, not in the
-  // row, so it stays when the row leaves the list.
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const deleteTargetPresent = deleteTarget !== null && messageRows.some((m) => m.id === deleteTarget);
+  // row, so it stays when the row leaves the list. It is read before the
+  // skeleton return below, so a resync that shows the skeleton clears it.
+  const {
+    target: deleteTarget,
+    setTarget: setDeleteTarget,
+    present: deleteTargetPresent,
+  } = useDeleteTarget(messageRows);
 
   async function deleteMessage(id: string) {
     // A server call: it resolves only after the server has deleted the row.
