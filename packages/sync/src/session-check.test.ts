@@ -652,4 +652,45 @@ describe("uploads and the session check", () => {
     expect(env.engine.mutations.get("op-u0")?.status).toBe("pending");
     expect(env.server.receivedPushes.filter((p) => p.rowId === "p1")).toHaveLength(0);
   });
+
+  test("a delta push in a backoff does not discard a write that names an upload", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    const store = new MemoryUploadStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put({ ...queuedPhoto(), owner: null, ownerPending: true });
+    // A failed push starts a backoff.
+    env.server.primeNextPushOutcome({ kind: "network" });
+    await env.engine.insert("Note", { title: "first" }).catch(() => {});
+    const engine = env.engine as unknown as ClaimHooks & { pushRetryTimer: unknown };
+    await until(() => engine.pushRetryTimer !== null);
+    const previousUsers = { ...forwardedPhotoWrite("op-u0", "org-a"), owner: "u0" };
+    engine.multiTabHooks().onMutationsForwarded([previousUsers]);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(env.engine.mutations.get("op-u0")?.status).toBe("pending");
+  });
+
+  test("a held write of another user does not keep this user's edit to the row back", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    class BrokenStore extends MemoryUploadStore {
+      override async claimOwner(): Promise<never> {
+        throw new Error("store unavailable");
+      }
+    }
+    const store = new BrokenStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put({ ...queuedPhoto(), owner: null, ownerPending: true });
+    const change = forwardedPhotoWrite("op-u0").change;
+    env.engine.mutations.add(change, null, "u0", false, Date.now(), false, Date.now(), "org-a");
+    const mine = { entity: "Photo", row_id: "p1", kind: "update" as const, data: { fileId: "f-mine" }, op_id: "op-u1" };
+    env.engine.mutations.add(mine, null, "u1", false, Date.now(), false, Date.now(), "org-a");
+    void env.engine.push();
+    await until(() => env!.server.receivedPushes.some((p) => p.data?.fileId === "f-mine"));
+    expect(env.engine.mutations.get("op-u0")?.status).toBe("pending");
+  });
 });

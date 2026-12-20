@@ -5776,10 +5776,18 @@ export class SyncEngine {
       const verdict = this.pushable(m, token);
       const row = `${m.change.entity}\u0000${m.change.row_id}`;
       // A write about to be discarded is held too: it is the record of
-      // its upload's owner until the upload saves that owner.
-      if (verdict !== "hold" && (unclaimed?.has(m.id) || blockedRows.has(row))) {
+      // its upload's owner until the upload saves that owner. A delta
+      // push claims nothing, so it leaves those writes to a full push.
+      // Only a write that will be sent keeps later writes to its row back.
+      const claimPending =
+        unclaimed?.has(m.id) === true || (delta && verdict === "discard" && this.namesUpload(m));
+      if (verdict === "send" && (claimPending || blockedRows.has(row))) {
         blockedRows.add(row);
-        claimHeld = true;
+        claimHeld ||= !delta;
+        this.mutations.settleQueued(m.id);
+        held.push(m.id);
+      } else if (verdict === "discard" && claimPending) {
+        claimHeld ||= !delta;
         this.mutations.settleQueued(m.id);
         held.push(m.id);
       } else if (verdict === "send") {
