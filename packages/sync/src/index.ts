@@ -4497,10 +4497,10 @@ export class SyncEngine {
         if (status === 404) {
           // Entity removed from the manifest — definitive. Drop its rows.
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq, touched);
+          const kept = await this.dropEntity(entity, tombstoneSeq, touched);
           // A kept row may have changed before the failing page was asked
           // for: reported as skipped, so the entity is fetched again.
-          (touched.size > 0 ? skipped : done).push(entity);
+          (kept ? skipped : done).push(entity);
           return;
         }
         if (status === 403) {
@@ -4526,10 +4526,10 @@ export class SyncEngine {
             return;
           }
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq, touched);
+          const kept = await this.dropEntity(entity, tombstoneSeq, touched);
           // A kept row may have changed before the failing page was asked
           // for: reported as skipped, so the entity is fetched again.
-          (touched.size > 0 ? skipped : done).push(entity);
+          (kept ? skipped : done).push(entity);
           return;
         }
         // Not reconciled (offline, 408, 429, a 5xx): reported, so a server
@@ -4740,18 +4740,28 @@ export class SyncEngine {
   }
 
   /** Remove every row of an entity this replica may no longer read (404,
-   *  or 403 twice), except the rows change events wrote during the fetch
-   *  (`touched`): they are newer than the answer. The rows are picked on
-   *  the apply queue, after the change events queued ahead of the removal. */
+   *  or 403 twice): the rows it held when the fetch failed, except the rows
+   *  change events wrote during the fetch (`touched`), which are newer than
+   *  the answer. The rows are picked on the apply queue, after the change
+   *  events queued ahead of the removal. Resolves true when it kept a
+   *  touched row. */
   private async dropEntity(
     entity: string,
     tombstoneSeq: number,
     touched: ReadonlySet<string> = new Set(),
-  ): Promise<void> {
-    await this.enqueueReconcilePlan(entity, tombstoneSeq, () => ({
-      upserts: [],
-      removalIds: this.store.reconcileIds(entity).filter((id) => !touched.has(id)),
-    }));
+  ): Promise<boolean> {
+    const held = new Set(this.store.reconcileIds(entity));
+    let kept = false;
+    await this.enqueueReconcilePlan(entity, tombstoneSeq, () => {
+      const removalIds: string[] = [];
+      for (const id of this.store.reconcileIds(entity)) {
+        if (!held.has(id)) continue;
+        if (touched.has(id)) kept = true;
+        else removalIds.push(id);
+      }
+      return { upserts: [], removalIds };
+    });
+    return kept;
   }
 
   /**

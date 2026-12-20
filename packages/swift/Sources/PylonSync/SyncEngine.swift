@@ -1135,12 +1135,18 @@ public actor SyncEngine {
             do {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
-                failedReconcile[entity] = nil
+                // A reset during the fetch dropped the old replica's rows
+                // and retries.
+                guard replicaEpoch == epochBefore else { continue }
                 let touched = reconcileWatches[watch]?.touched ?? []
-                dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: touched)
                 // A kept row may have changed before the failing page was
-                // asked for: fetched again by `scheduleReconcileRetry`.
-                if !touched.isEmpty { recordReconcileFailure(entity) }
+                // asked for: fetched again by `scheduleReconcileRetry`, with
+                // the backoff of earlier failures.
+                if dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: touched) {
+                    recordReconcileFailure(entity)
+                } else {
+                    failedReconcile[entity] = nil
+                }
                 continue
             } catch {
                 // A reset during the fetch dropped the old replica's retries.
@@ -1225,10 +1231,16 @@ public actor SyncEngine {
     /// around just leaks invisible state.
     /// Rows that change events wrote during the fetch (`touched`) stay:
     /// they are newer than the answer.
-    private func dropEntity(_ entity: String, tombstoneSeq: Int64, touched: Set<String>) {
-        let removalIds = store.reconcileIds(entity).filter { !touched.contains($0) }
-        if removalIds.isEmpty { return }
-        store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
+    /// Returns true when it kept a touched row.
+    @discardableResult
+    private func dropEntity(_ entity: String, tombstoneSeq: Int64, touched: Set<String>) -> Bool {
+        let ids = store.reconcileIds(entity)
+        let removalIds = ids.filter { !touched.contains($0) }
+        let kept = removalIds.count < ids.count
+        if !removalIds.isEmpty {
+            store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
+        }
+        return kept
     }
 
     /// Push pending mutations. Coalesces concurrent callers to a single
