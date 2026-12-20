@@ -61,7 +61,7 @@ mock.module("@pylonsync/client", () => ({
   useAuth: () => ({ userId: "u1", signOut: async () => {} }),
 }));
 
-const { Workspace, forgetTeamLoad } = await import("../app/workspace");
+const { Workspace } = await import("../app/workspace");
 type Data = Parameters<Parameters<typeof Workspace>[0]["children"]>[0];
 
 const MINE = { id: "m1", email: "pat@team.test", userId: "u1", role: "member" };
@@ -78,7 +78,6 @@ afterEach(() => {
   emptyReconciles = 0;
   atReconcileStart = {};
   reconcileGate = null;
-  forgetTeamLoad();
   shown = null;
   setSystemTime();
 });

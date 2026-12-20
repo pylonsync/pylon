@@ -113,7 +113,12 @@ interface Replica {
  * engine. After TEAM_LOAD_TIMEOUT_MS the load fails, and the gate offers to
  * check again.
  */
-async function loadTeamRows(replica: Replica, userId: string, refetch: boolean): Promise<void> {
+async function loadTeamRows(
+  replica: Replica,
+  userId: string,
+  refetch: boolean,
+  onLoaded: () => void,
+): Promise<void> {
   const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
   if (!refetch && linked()) return;
   const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
@@ -132,7 +137,7 @@ async function loadTeamRows(replica: Replica, userId: string, refetch: boolean):
           if (fetching !== request) return;
           finished = true;
           // Also after the deadline: Check again then does not fetch again.
-          if (linked()) teamLoadedFor = userId;
+          if (linked()) onLoaded();
         },
         () => {},
       );
@@ -144,15 +149,6 @@ async function loadTeamRows(replica: Replica, userId: string, refetch: boolean):
     await pause(Math.max(0, TEAM_LOAD_RETRY_MS - (Date.now() - started)));
     if (loaded()) return;
   }
-}
-
-/** The account whose team load finished on this page, also after its
- *  deadline. */
-let teamLoadedFor: string | null = null;
-
-/** Forget the finished load, as a new page load does (tests). */
-export function forgetTeamLoad(): void {
-  teamLoadedFor = null;
 }
 
 type Access =
@@ -184,6 +180,9 @@ export function Workspace({
   const { signOut, userId } = useAuth();
   const [access, setAccess] = useState<Access>({ state: "checking" });
   const [attempt, setAttempt] = useState(0);
+  // The account whose team load finished while this workspace was mounted,
+  // also after the deadline. A sign-out unmounts it.
+  const loadedFor = useRef<string | null>(null);
 
   useEffect(() => {
     if (!userId) return;
@@ -193,8 +192,12 @@ export function Workspace({
       .then(async (result) => {
         // Check again fetches again, unless an earlier fetch for this
         // account finished after its deadline.
-        const refetch = result.joined || (attempt > 0 && teamLoadedFor !== userId);
-        if (result.member) await loadTeamRows(getSync(), userId, refetch);
+        const refetch = result.joined || (attempt > 0 && loadedFor.current !== userId);
+        if (result.member) {
+          await loadTeamRows(getSync(), userId, refetch, () => {
+            loadedFor.current = userId;
+          });
+        }
         if (!live) return;
         setAccess(
           result.member && isRole(result.role)
