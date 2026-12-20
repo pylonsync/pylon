@@ -683,6 +683,30 @@ final class TenantInvariantTests: XCTestCase {
         XCTAssertFalse(world.appliedWrites.contains { $0.title == "for org a" }, "a push ran after stop()")
     }
 
+    /// A write that joins a push after the push took its batch returns
+    /// when `stop()` skips the push that would send it. It stays queued.
+    func testAWriteThatJoinsAPushReturnsWhenStopSkipsItsPush() async throws {
+        let server = Server()
+        let world = World(tenant: "org-a")
+        let engine = await makeEngine(server, world: world, persistence: StagePersistence())
+        await engine.start()
+        world.delayNextPush(300_000_000)
+        let first = Task { _ = try? await engine.insert("Note", ["title": .string("first")]) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let returned = expectation(description: "the second insert returns")
+        Task {
+            _ = try? await engine.insert("Note", ["title": .string("second")])
+            returned.fulfill()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await engine.stop()
+        _ = await first.value
+        await fulfillment(of: [returned], timeout: 2)
+        let queued = await engine.mutations.pending().contains { $0.change.data?["title"] == .string("second") }
+        XCTAssertTrue(queued)
+        XCTAssertFalse(world.appliedWrites.contains { $0.title == "second" })
+    }
+
     /// A push refused in the background marks the session read as owed, so
     /// the next `syncNow` reads it.
     func testARefusalInTheBackgroundMakesSyncNowReadTheSession() async throws {

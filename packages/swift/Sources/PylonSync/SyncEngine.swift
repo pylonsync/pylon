@@ -1268,10 +1268,16 @@ public actor SyncEngine {
         // queued. Send any mutation no push has attempted yet. Mutations
         // that failed transiently were attempted and wait for their
         // backoff retry instead. Parity with the TS `push()`.
-        let unsent = await mutations.pending().contains { !attemptedOps.contains($0.id) }
+        let unsent = await mutations.pending().filter { !attemptedOps.contains($0.id) }
+        guard !unsent.isEmpty else { return }
         // A stopped or backgrounded engine pushes only when asked
         // (`syncNow`): a push that ends after `stop()` starts no other.
-        if unsent, !stopped, !suspended || syncNowInProgress { await push() }
+        // The writes stay queued for the next sync; their callers return.
+        if stopped || (suspended && !syncNowInProgress) {
+            await settleQueued(unsent)
+            return
+        }
+        await push()
     }
 
     /// Op ids of pending mutations that some push already sent.
