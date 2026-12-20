@@ -381,6 +381,11 @@ export interface UploadManagerHost {
   ownerForNewUpload(): string | null | undefined;
   /** The tenant a new upload is made in; `undefined` = not known yet. */
   tenantForNewUpload?(): string | null | undefined;
+  /** For an upload of a known owner whose tenant is not known: the tenant
+   *  of its queued `local:` write, `undefined` while that write has none
+   *  yet (or this tab cannot read the queue), or `false` when no queued
+   *  write of a known owner names the upload. */
+  tenantOfUploadWrite?(record: QueuedUpload): string | null | undefined | false;
   /** The server answered `409 SESSION_CHANGED`: read the session again.
    *  The upload is tried again with the session the read finds. */
   sessionChanged?(): void;
@@ -432,9 +437,11 @@ export class UploadManager {
     string,
     Array<{ resolve: (f: UploadedFile) => void; reject: (e: UploadRejectedError) => void }>
   >();
-  /** Tenant of the first session this tab read (`stampTenant`). */
+  /** Tenant of the first session this tab read (`stampFirstTenant`). */
   private firstTenant: string | null | undefined = undefined;
   private running = false;
+  /** `process` was called while a pass ran: run another after it. */
+  private processAgain = false;
   private failureCount = 0;
   private retryScheduled = false;
   /** `409 SESSION_CHANGED` answers in a row (`onSessionChanged`). */
@@ -547,6 +554,14 @@ export class UploadManager {
     } finally {
       this.saving.delete(localId);
     }
+    // Queued with the saved user before the first session read, which
+    // came during the save: the upload and its `local:` write were made in
+    // that session's tenant.
+    if (owner !== undefined && record.tenant === undefined && this.firstTenant !== undefined) {
+      const stored = await this.store.claimOwner(localId, record.owner, this.firstTenant);
+      if (!stored) throw new Error("queueUpload: the upload was removed while it was saved");
+      if (stored.tenant !== undefined) record.tenant = stored.tenant;
+    }
     // The first session resolved during the save, and `stampSaving` gave
     // the record that session's user. Claim it in the store, where another
     // tab may have claimed it first; the stored owner is the owner. If the
@@ -643,25 +658,26 @@ export class UploadManager {
     }
   }
 
-  /** This tab's first session was read in tenant `tenant`. An upload of a
-   *  known owner whose tenant was not known (queued before the read with
-   *  the user saved from an earlier run, or stored by an older client) was
-   *  made in it; `process` stamps it before it decides on any upload, and
-   *  runs now for the uploads that waited for the stamp. */
-  stampTenant(tenant: string | null): void {
-    if (this.firstTenant !== undefined) return;
-    this.firstTenant = tenant;
-    void this.process();
+  /** This tab's first session was read in tenant `tenant`. An upload this
+   *  tab queues with the saved user before that read, and whose first save
+   *  ends after it, was made in it (`enqueue`). So was an upload stored by
+   *  an earlier run with no queued write (`stampUnknownTenants`). */
+  stampFirstTenant(tenant: string | null): void {
+    if (this.firstTenant === undefined) this.firstTenant = tenant;
   }
 
-  /** Give the first session's tenant to the uploads of a known owner
-   *  whose tenant is not known. True when a record changed. */
+  /** Give a tenant to the uploads of a known owner whose tenant is not
+   *  known (queued before a session read with the user saved from an
+   *  earlier run, or stored by an older client): the tenant of the upload's
+   *  `local:` write, so the file and the write go in the same tenant. True
+   *  when a record changed. */
   private async stampUnknownTenants(): Promise<boolean> {
-    const tenant = this.firstTenant;
-    if (tenant === undefined) return false;
+    if (!this.host.tenantOfUploadWrite) return false;
     const claims: Promise<boolean>[] = [];
     for (const record of this.records.values()) {
       if (record.ownerPending || record.tenant !== undefined) continue;
+      const tenant = this.tenantForUnstamped(record);
+      if (tenant === undefined) continue;
       claims.push(
         this.store.claimOwner(record.localId, record.owner, tenant).then(
           (stored) => this.adoptTenant(record.localId, stored),
@@ -673,6 +689,15 @@ export class UploadManager {
       );
     }
     return (await Promise.all(claims)).some(Boolean);
+  }
+
+  /** The tenant an upload with none takes: its write's, or, for an upload
+   *  stored by an earlier run with no queued write, the first session's.
+   *  `undefined` = wait. */
+  private tenantForUnstamped(record: QueuedUpload): string | null | undefined {
+    const fromWrite = this.host.tenantOfUploadWrite?.(record);
+    if (fromWrite !== false) return fromWrite;
+    return this.loadedAtStart?.has(record.localId) === true ? this.firstTenant : undefined;
   }
 
   /** Take the stored tenant of `localId` into this tab's record. True
@@ -704,6 +729,7 @@ export class UploadManager {
     if (this.adopt(localId, stored)) {
       this.changed();
       this.host.broadcast();
+      void this.process();
     }
   }
 
@@ -756,7 +782,11 @@ export class UploadManager {
    * refuses is marked failed and not tried again until `retry`.
    */
   async process(): Promise<void> {
-    if (this.running || !this.host.isLeader() || !this.host.isRunning()) return;
+    if (this.running) {
+      this.processAgain = true;
+      return;
+    }
+    if (!this.host.isLeader() || !this.host.isRunning()) return;
     this.running = true;
     let changed = false;
     try {
@@ -836,6 +866,10 @@ export class UploadManager {
       if (changed) {
         this.changed();
         this.host.broadcast();
+      }
+      if (this.processAgain) {
+        this.processAgain = false;
+        void this.process();
       }
     }
   }

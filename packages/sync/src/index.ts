@@ -1415,6 +1415,7 @@ export class SyncEngine {
         currentTenant: () => this.uploadSessionTenant(),
         ownerForNewUpload: () => this.currentOwner(),
         tenantForNewUpload: () => this.currentTenant(),
+        tenantOfUploadWrite: (record) => this.tenantOfUploadWrite(record),
         sessionChanged: () => {
           void this.notifySessionChanged();
         },
@@ -5010,7 +5011,7 @@ export class SyncEngine {
         // session's user, in every tab (see `UploadManager.stampSaving`).
         if (firstResolution) {
           this.uploads.stampSaving(next.userId, next.tenantId);
-          this.uploads.stampTenant(next.tenantId);
+          this.uploads.stampFirstTenant(next.tenantId);
           // Writes made before this run knew its session were made in the
           // first one it reads.
           if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
@@ -5021,7 +5022,9 @@ export class SyncEngine {
         // the stored queue first).
         const pageOwnerShown = this.pageOwner !== undefined;
         this.pageOwner = undefined;
-        if (reshowWrites || firstResolution || pageOwnerShown) this.reapplyPendingWrites();
+        if (reshowWrites || firstResolution || pageOwnerShown || verdict.tenantChanged) {
+          this.reapplyPendingWrites();
+        }
         // The reset above tagged the replica with the outgoing user (the
         // session was not committed yet). Re-tag it with the new owner.
         if (userFlipped && this.isMultiTabLeader) this.persistReplicaIdentity();
@@ -5186,6 +5189,22 @@ export class SyncEngine {
     record: QueuedUpload,
     fromEarlierRun: boolean,
   ): { owner: string | null; tenant: string | null | undefined } | undefined {
+    const write = this.uploadWriteOf(record);
+    if (write === undefined) return undefined;
+    if (write?.ownerPending) return undefined;
+    // A write of an older client has no owner; then the rule below applies.
+    if (write && write.owner !== undefined) return { owner: write.owner, tenant: write.tenant };
+    // An upload made in this run whose write is not here yet: the write
+    // is on its way from the tab that made it.
+    if (!fromEarlierRun) return undefined;
+    const owner = this.uploadSessionOwner();
+    return owner === undefined ? undefined : { owner, tenant: this.uploadSessionTenant() };
+  }
+
+  /** The queued `local:` write that attaches `record`, or null when there
+   *  is none. `undefined` when this tab cannot read the whole queue (a
+   *  follower, or the stored queue is not read yet). */
+  private uploadWriteOf(record: QueuedUpload): PendingMutation | null | undefined {
     if (!this.isMultiTabLeader || !this.queueWriter) return undefined;
     if (this.queueStorage && !this.mutations.storageRead()) return undefined;
     const ref = UPLOAD_REF_PREFIX + record.localId;
@@ -5195,14 +5214,17 @@ export class SyncEngine {
         m.change.row_id === record.attach.id &&
         (m.change.data as Record<string, unknown> | undefined)?.[record.attach.field] === ref,
     );
-    if (write?.ownerPending) return undefined;
-    // A write of an older client has no owner; then the rule below applies.
-    if (write && write.owner !== undefined) return { owner: write.owner, tenant: write.tenant };
-    // An upload made in this run whose write is not here yet: the write
-    // is on its way from the tab that made it.
-    if (!fromEarlierRun) return undefined;
-    const owner = this.uploadSessionOwner();
-    return owner === undefined ? undefined : { owner, tenant: this.uploadSessionTenant() };
+    return write ?? null;
+  }
+
+  /** The tenant of the `local:` write of an upload whose tenant is not
+   *  known (see `UploadManagerHost.tenantOfUploadWrite`). */
+  private tenantOfUploadWrite(record: QueuedUpload): string | null | undefined | false {
+    const write = this.uploadWriteOf(record);
+    if (write === undefined) return undefined;
+    // No write, or an older client's write with no owner.
+    if (write === null || (write.owner === undefined && !write.ownerPending)) return false;
+    return write.ownerPending ? undefined : write.tenant;
   }
 
   /** The writes `opIds` just got their owner. Each pending upload a write

@@ -161,51 +161,113 @@ describe("uploads and the session check", () => {
     expect(row).toMatchObject({ fileId: file.id });
   });
 
-  test("an upload queued with the saved user before the first session read takes that session's tenant", async () => {
-    env = createTestEnv({ transport: "poll" });
-    env.signIn({ userId: "u1", tenantId: "org-a" });
-    const e = env;
-    // The host's tenant: unknown until the first session read.
-    let tenant: string | null | undefined;
-    const manager = new UploadManager({
+  /** An upload manager on the test server's transport, with the host's
+   *  session and the upload's `local:` write set by the test. */
+  function manager(e: TestEnv, store: UploadStore) {
+    const host = {
+      tenant: undefined as string | null | undefined,
+      writeTenant: undefined as string | null | undefined,
+      updates: [] as { tenant: string | null | undefined }[],
+    };
+    const m = new UploadManager({
       transport: () => ({ baseUrl: "http://test.invalid", getToken: () => e.token }),
       currentOwner: () => "u1",
-      currentTenant: () => tenant,
+      currentTenant: () => host.tenant,
       ownerForNewUpload: () => "u1",
-      tenantForNewUpload: () => tenant,
+      tenantForNewUpload: () => host.tenant,
+      tenantOfUploadWrite: () => host.writeTenant,
       ownerForPendingUpload: () => undefined,
       isLeader: () => true,
       isRunning: () => true,
-      update: async () => {},
+      update: async (_entity, _id, _patch, _owner, tenant) => {
+        host.updates.push({ tenant });
+      },
       changed: () => {},
       broadcast: () => {},
       later: () => {},
     });
-    const store = new MemoryUploadStore();
-    await manager.attachStore(store);
-    // `process` runs one pass at a time: let the running one end first.
-    const settle = async () => {
-      await new Promise((r) => setTimeout(r, 10));
-      await manager.process();
+    // `process` runs one pass at a time (a call during a pass runs another
+    // after it): let the passes end before checking.
+    const pass = async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      await m.process();
+      await new Promise((r) => setTimeout(r, 20));
     };
-    const handle = await manager.enqueue(photo(), { attach: target });
-    await settle();
+    return { m, host, pass };
+  }
+
+  test("an upload queued with the saved user before the first session read takes its write's tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    const e = env;
+    const store = new MemoryUploadStore();
+    const { m, host, pass } = manager(e, store);
+    await m.attachStore(store);
+    const handle = await m.enqueue(photo(), { attach: target });
+    await pass();
     expect(e.server.files.initCount).toBe(0);
 
-    // The first read finds org A; then the session moves to org B.
-    manager.stampTenant("org-a");
-    tenant = "org-a";
+    // The first read finds org A and stamps the `local:` write with it;
+    // then the session moves to org B.
+    m.stampFirstTenant("org-a");
+    host.writeTenant = "org-a";
     e.selectOrg("org-b");
-    tenant = "org-b";
-    await settle();
+    host.tenant = "org-b";
+    await pass();
     expect(e.server.files.initCount).toBe(0);
     expect((await store.list())[0]?.tenant).toBe("org-a");
 
     e.selectOrg("org-a");
-    tenant = "org-a";
-    await settle();
+    host.tenant = "org-a";
+    await pass();
     const file = await handle.done;
     expect(e.server.files.stored.get(file.id)?.tenant).toBe("org-a");
+  });
+
+  test("an upload with no tenant takes the tenant of its write, not the first session's", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-b" });
+    const e = env;
+    const store = new MemoryUploadStore();
+    const { m, host, pass } = manager(e, store);
+    await m.attachStore(store);
+    // This tab's first session was org A; the write (forwarded by a tab
+    // opened in org B) has org B.
+    const handle = await m.enqueue(photo(), { attach: target });
+    m.stampFirstTenant("org-a");
+    host.writeTenant = "org-b";
+    host.tenant = "org-b";
+    await pass();
+    await handle.done;
+    expect([...e.server.files.stored.values()].map((f) => f.tenant)).toEqual(["org-b"]);
+  });
+
+  test("an upload whose first save spans the first session read gives its write that session's tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    const e = env;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const store = new MemoryUploadStore();
+    const put = store.put.bind(store);
+    let first = true;
+    store.put = async (record) => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return put(record);
+    };
+    const { m, host } = manager(e, store);
+    await m.attachStore(store);
+    const queued = m.enqueue(photo(), { attach: target });
+    // During the save: the first read finds org A, then a switch to B.
+    m.stampFirstTenant("org-a");
+    host.tenant = "org-b";
+    release();
+    await queued;
+    expect(host.updates[0]?.tenant).toBe("org-a");
+    expect((await store.list())[0]?.tenant).toBe("org-a");
   });
 
   test("an upload the server keeps refusing with SESSION_CHANGED is tried again with backoff", async () => {
