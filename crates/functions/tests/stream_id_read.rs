@@ -200,6 +200,50 @@ fn a_runtime_that_does_not_report_reads_has_every_stream_id_counted_as_read() {
     runner.kill();
 }
 
+/// A runtime that reports reads but does not say so in its handshake (the
+/// release between read reports and the handshake field).
+const UNANNOUNCED_REPORTS_RUNTIME: &str = r#"
+const readline = require("readline");
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+out({ type: "ready", functions: [] });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "call") {
+    if (m.stream_id) {
+      out({ type: "stream_id_read", call_id: m.call_id });
+      out({ type: "stream_id_read", call_id: m.call_id });
+    }
+    out({ type: "return", call_id: m.call_id, value: { id: m.stream_id ?? null } });
+  }
+});
+"#;
+
+#[test]
+fn a_read_is_reported_once_when_the_runtime_reports_reads_unannounced() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pylon-stream-id-unannounced-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("unannounced-runtime.js");
+    std::fs::write(&script, UNANNOUNCED_REPORTS_RUNTIME).unwrap();
+    let runner = FnRunner::new(16);
+    runner
+        .start("bun", &[script.to_str().unwrap()])
+        .expect("runtime starts");
+    let (_, seen) = call(&runner, "anything", Some("st_1"));
+    assert_eq!(seen, ["id"], "one report per call");
+    runner.kill();
+}
+
 struct NullStore;
 
 impl DataStore for NullStore {

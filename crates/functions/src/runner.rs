@@ -2177,6 +2177,8 @@ impl FnRunner {
         if let Some(r) = request {
             call_msg = call_msg.with_request(r);
         }
+        // `IdRead` goes to `on_stream` at most once per call.
+        let mut id_read_reported = false;
         if let Some(sid) = stream_id {
             call_msg = call_msg.with_stream_id(sid);
             // A runtime that does not report reads may store the id without
@@ -2184,6 +2186,7 @@ impl FnRunner {
             if !route.conn.reports_stream_id_read {
                 if let Some(ref mut cb) = on_stream {
                     cb(StreamEvent::IdRead);
+                    id_read_reported = true;
                 }
             }
         }
@@ -2330,7 +2333,10 @@ impl FnRunner {
 
                 TsMessage::StreamIdRead(read) if read.call_id == call_id => {
                     if let Some(ref mut cb) = on_stream {
-                        cb(StreamEvent::IdRead);
+                        if !id_read_reported {
+                            cb(StreamEvent::IdRead);
+                            id_read_reported = true;
+                        }
                     }
                 }
 
