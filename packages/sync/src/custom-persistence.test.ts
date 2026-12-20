@@ -254,6 +254,21 @@ test("a new write on such a page belongs to the page's user, also in a later run
   expect(mem.queued.map((m) => m.owner)).toEqual(["user-1", "user-2"]);
 });
 
+test("on a new install, a write on a page for a signed-in user belongs to that user", async () => {
+  const mem = new MemoryPersistenceWithQueue();
+  engine = await offlineRunOnPage(mem, "user-2", "User 2 offline");
+  expect(mem.queued.map((m) => [m.owner, m.ownerPending])).toEqual([["user-2", undefined]]);
+});
+
+test("a page for the replica's user does not show another user's queued write", async () => {
+  const mem = await storedWriteOfUser1();
+  await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();
+  expect(mem.identity).toBe("user-1");
+  engine = await offlineRunOnPage(mem, "user-1");
+  expect(titles(engine).sort()).toEqual(["Cached", "User 1 offline"]);
+  expect(engine.outbox().pending.length).toBe(1);
+});
+
 test("when the session confirms the page's user, that user's queued writes stay on screen after the replica reset", async () => {
   const mem = await storedWriteOfUser1();
   await (await offlineRunOnPage(mem, "user-2", "User 2 offline")).stop();

@@ -126,6 +126,9 @@ export interface MultiTabOrchestratorHooks {
   /** Leader → follower: op_ids the leader has saved in the stored
    *  queue. */
   onMutationsStored(opIds: string[]): void;
+  /** Leader → followers: owners the leader gave to forwarded writes that
+   *  had none, as [op id, owner] pairs. */
+  onMutationsOwned(owners: [string, string | null][]): void;
   /** Follower → leader: the follower's identity changed; read the
    *  session now. */
   onSessionCheckRequested(): void;
@@ -152,6 +155,8 @@ export interface MultiTabOrchestratorHooks {
   /** Follower → leader: a follower called `syncNow()`. The leader runs
    *  it and answers with `sync-answer` for `request`. */
   onSyncRequested(request: string): void;
+  /** Leader → followers: the leader runs the `syncNow()` call `request`. */
+  onSyncAccepted(request: string): void;
   /** Leader → followers: the answer to the `syncNow()` call `request`.
    *  `ok` is the leader's result. */
   onSyncAnswered(request: string, ok: boolean): void;
@@ -480,7 +485,25 @@ export class MultiTabOrchestrator {
         if (Array.isArray(opIds)) this.hooks.onMutationsStored(opIds);
         break;
       }
-      case "session-check": {
+      case "mutations-owned": {
+        // Leader → followers.
+        if (this._isLeader) return;
+        const owners = msg.owners;
+        if (
+          Array.isArray(owners) &&
+          owners.every(
+            (pair) =>
+              Array.isArray(pair) &&
+              pair.length === 2 &&
+              typeof pair[0] === "string" &&
+              (pair[1] === null || typeof pair[1] === "string"),
+          )
+        ) {
+          this.hooks.onMutationsOwned(owners as [string, string | null][]);
+        }
+        break;
+      }
+            case "session-check": {
         if (!this._isLeader) return;
         this.hooks.onSessionCheckRequested();
         break;
@@ -520,6 +543,11 @@ export class MultiTabOrchestrator {
         // Follower → leader.
         if (!this._isLeader) return;
         if (typeof msg.request === "string") this.hooks.onSyncRequested(msg.request);
+        break;
+      }
+      case "sync-accepted": {
+        if (this._isLeader) return;
+        if (typeof msg.request === "string") this.hooks.onSyncAccepted(msg.request);
         break;
       }
       case "sync-answer": {

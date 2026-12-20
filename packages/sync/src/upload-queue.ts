@@ -293,6 +293,9 @@ export interface UploadManagerHost {
 export class UploadManager {
   private store: UploadStore = new MemoryUploadStore();
   private records = new Map<string, QueuedUpload>();
+  /** Uploads made before the first session, while `enqueue` saves them for
+   *  the first time. `stampPendingOwner` stamps them too. */
+  private saving = new Map<string, QueuedUpload>();
   private objectUrls = new Map<string, string>();
   private waiters = new Map<
     string,
@@ -392,17 +395,28 @@ export class UploadManager {
       createdAt: Date.now(),
       status: "pending",
     };
-    if (owner === undefined) record.ownerPending = true;
+    if (owner === undefined) {
+      record.ownerPending = true;
+      this.saving.set(localId, record);
+    }
     // Stored before the call returns: a page closed right after this keeps
     // the file.
-    await this.store.put(record);
-    // The first session may have resolved during the save: `stampPendingOwner`
-    // ran before this record was in `records`. Stamp it here.
-    const resolved = record.ownerPending ? this.host.currentOwner() : undefined;
-    if (resolved !== undefined) {
-      record.owner = resolved;
-      delete record.ownerPending;
+    try {
       await this.store.put(record);
+    } finally {
+      this.saving.delete(localId);
+    }
+    // The first session resolved during the save, and `stampPendingOwner`
+    // gave the record that session's user. Store the owner. If that save
+    // fails, the stored record has no owner, so remove it: the caller gets
+    // the error and the file is not uploaded later.
+    if (owner === undefined && !record.ownerPending) {
+      try {
+        await this.store.put(record);
+      } catch (error) {
+        await this.store.delete(localId).catch(() => {});
+        throw error;
+      }
     }
     this.records.set(localId, record);
     const done = new Promise<UploadedFile>((resolve, reject) => {
@@ -463,6 +477,12 @@ export class UploadManager {
 
   /** Stamp uploads made before anyone was known to be signed in. */
   async stampPendingOwner(owner: string | null): Promise<void> {
+    // An upload whose first save is still running: `enqueue` stores the
+    // owner when the save ends.
+    for (const r of this.saving.values()) {
+      r.owner = owner;
+      delete r.ownerPending;
+    }
     for (const r of this.records.values()) {
       if (!r.ownerPending) continue;
       r.owner = owner;

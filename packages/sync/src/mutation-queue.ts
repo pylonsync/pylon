@@ -1006,18 +1006,28 @@ export class MutationQueue {
     }
   }
 
-  /** Stamp every write whose owner was pending with the user the first
-   *  resolved session names. */
-  stampPendingOwner(owner: string | null): void {
+  /** Stamp every write whose owner was pending with the user the resolved
+   *  session names. Returns the ids of the writes it stamped. */
+  stampPendingOwner(owner: string | null): string[] {
+    return this.adoptOwners(
+      [...this.queue.values()].filter((m) => m.ownerPending).map((m) => [m.id, owner]),
+    );
+  }
+
+  /** Give each write in `owners` whose owner is pending that owner. The
+   *  leader tab sends these for writes this tab forwarded. Returns the ids
+   *  of the writes it changed. */
+  adoptOwners(owners: Iterable<[string, string | null]>): string[] {
     const changed: PendingMutation[] = [];
-    for (const m of this.queue.values()) {
-      if (m.ownerPending) {
-        m.owner = owner;
-        delete m.ownerPending;
-        changed.push(m);
-      }
+    for (const [id, owner] of owners) {
+      const m = this.queue.get(id);
+      if (!m?.ownerPending) continue;
+      m.owner = owner;
+      delete m.ownerPending;
+      changed.push(m);
     }
     if (changed.length > 0) this.flush(changed);
+    return changed.map((m) => m.id);
   }
 
   /** Drop one mutation that must never be pushed (it belongs to another

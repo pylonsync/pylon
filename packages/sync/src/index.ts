@@ -54,7 +54,7 @@ import {
   type TransportHost,
   type TransportKind,
 } from "./transports";
-import { generateClientId, generateId } from "./ids";
+import { generateClientId, generateId, newRequestId } from "./ids";
 export {
   RoomSubscriptions,
   rowRoom,
@@ -680,10 +680,11 @@ export class SyncEngine {
   private _replicaIdentity: string | null | undefined = undefined;
 
   /**
-   * The user a server-rendered page names, when the stored replica belongs
-   * to another user (see `startInner`). Set until the session resolves.
-   * While it is set, a new write or upload belongs to this user, and the
-   * stored writes of another user are kept in the queue but not shown.
+   * The signed-in user a server-rendered page names (see `startInner`). Set
+   * until the session resolves. While it is set, a new write or upload
+   * belongs to this user, and the stored writes of another user are kept in
+   * the queue but not shown. The stored replica's identity does not change
+   * this: a queue can hold writes of a user other than the replica's.
    */
   private pageOwner: string | undefined = undefined;
 
@@ -1534,7 +1535,7 @@ export class SyncEngine {
           serverUserId !== undefined &&
           this._replicaIdentity !== undefined &&
           this._replicaIdentity !== serverUserId;
-        if (foreign) this.pageOwner = serverUserId;
+        this.pageOwner = serverUserId;
         let hydrated = false;
         for (const [entity, rows] of foreign ? [] : Object.entries(cached)) {
           for (const row of rows) {
@@ -1837,14 +1838,17 @@ export class SyncEngine {
     return {
       onInitialLeader: () => {
         this.isMultiTabLeader = true;
+        this.leaderTerm += 1;
         this.takeOwnReconcileRequests();
         this.takeOwnSyncRequests();
       },
       onLatePromote: () => {
         this.isMultiTabLeader = true;
+        this.leaderTerm += 1;
         this.takeOwnReconcileRequests();
-        this.takeOwnSyncRequests();
-        void this.onMultiTabPromoted();
+        // The `syncNow()` calls run after the stored queue is read: a write
+        // the previous leader stored is in the queue they report on.
+        void this.onMultiTabPromoted().then(() => this.takeOwnSyncRequests());
       },
       onDemote: () => {
         this.isMultiTabLeader = false;
@@ -1897,7 +1901,7 @@ export class SyncEngine {
       onReconcileFailedReceived: (entity: string, requests: string[]) => {
         // The leader's fetch failed in a way a retry would repeat.
         if (this.isMultiTabLeader) return;
-        this.completeReconcileRequests(entity, requests);
+        this.completeReconcileRequests(entity, requests, true);
       },
       onResetReceived: (wipeMutations: boolean) => {
         this.followerResetPendingSync = true;
@@ -1921,25 +1925,35 @@ export class SyncEngine {
       },
       onSyncRequested: (request: string) => {
         if (!this.isMultiTabLeader) return;
-        void this.syncNow().then((ok) => this.broadcastToTabs({ type: "sync-answer", request, ok }));
+        this.broadcastToTabs({ type: "sync-accepted", request });
+        // Answer only while this tab is still the leader of the same term:
+        // a tab that lost the lead during the pull may not have sent its
+        // rows. The requester sends the request to the new leader.
+        const term = this.leaderTerm;
+        void this.syncNow().then((ok) => {
+          if (this.isMultiTabLeader && this.leaderTerm === term) {
+            this.broadcastToTabs({ type: "sync-answer", request, ok });
+          }
+        });
+      },
+      onSyncAccepted: (request: string) => {
+        const waiting = this.syncRequests.get(request);
+        if (!waiting) return;
+        this.armSyncRequestTimer(request, SyncEngine.SYNC_ANSWER_TIMEOUT_MS);
       },
       onSyncAnswered: (request: string, ok: boolean) => {
-        const answer = this.syncRequests.get(request);
-        if (!answer) return;
-        this.syncRequests.delete(request);
+        const waiting = this.syncRequests.get(request);
+        if (!waiting) return;
+        this.dropSyncRequest(request);
         // The leader sent the rows of its pull before the answer. Resolve
         // once they are applied here.
-        void this.chainApply(async () => {}).then(() =>
-          answer(ok && this.mutations.pending().length === 0),
-        );
+        void this.chainApply(async () => {}).then(() => waiting.resolve(ok));
       },
       onReplaySyncRequests: () => {
         // Follower path: the previous leader closed before it answered
         // these.
         if (this.isMultiTabLeader) return;
-        for (const request of this.syncRequests.keys()) {
-          this.broadcastToTabs({ type: "sync-request", request });
-        }
+        this.forwardSyncRequests();
       },
       onSyncStatusRequested: () => {
         if (!this.isMultiTabLeader) return;
@@ -1967,15 +1981,19 @@ export class SyncEngine {
         const settled = this.answerSettledForwards(ops);
         ops = ops.filter((op) => !settled.has(op.id));
         // A follower made these before it knew who is signed in. The tabs
-        // share the token, so once this tab's session is known, the writes
-        // belong to its user, as this tab's own writes do at the first
-        // session (`stampPendingOwner`).
+        // share the token, so when this tab's session was read with the
+        // current token, the writes belong to its user. Otherwise they wait
+        // for the session refresh, which stamps them (`stampPendingOwner`).
         const known =
-          this.session.hasObserved() && !this.identityPending
+          this.session.hasObserved() &&
+          !this.identityPending &&
+          this.sessionToken === this.currentToken()
             ? { owner: this.session.resolved().userId }
             : null;
+        const owners: [string, string | null][] = [];
         for (const op of ops) {
           const adopted = op.ownerPending === true && known !== null ? known : null;
+          if (adopted) owners.push([op.id, adopted.owner]);
           // Track that this op originated on a follower tab so the leader
           // delegates `onConflict` firing to the originating tab instead of
           // firing `onConflict` on both tabs (which would double-retry).
@@ -1991,6 +2009,19 @@ export class SyncEngine {
             op.queuedAt,
           );
         }
+        // The tab that made them takes the owner before it gets their result.
+        this.sendForwardedOwners(owners);
+        // The token changed since the session was read: owned writes wait
+        // for a refresh that says whose it is, as in `pushable`.
+        if (
+          known === null &&
+          this.session.hasObserved() &&
+          !this.identityPending &&
+          ops.some((op) => op.ownerPending === true)
+        ) {
+          this.identityPending = true;
+          this.refreshSessionIfStale().catch(() => {});
+        }
         const opIds = ops.map((op) => op.id);
         // The tab that made these writes confirms them once they are
         // saved. A tab that lost the stored queue meanwhile confirms
@@ -2002,6 +2033,10 @@ export class SyncEngine {
       },
       onMutationsStored: (opIds: string[]) => {
         this.mutations.confirmSaved(opIds);
+      },
+      onMutationsOwned: (owners: [string, string | null][]) => {
+        if (this.isMultiTabLeader) return;
+        this.mutations.adoptOwners(owners);
       },
       onSessionCheckRequested: () => {
         void this.refreshResolvedSession();
@@ -3016,20 +3051,36 @@ export class SyncEngine {
    * startup still in progress. Resolves `true` when a pull reached the
    * server and succeeded and no write is still waiting.
    *
-   * In a follower tab, the leader tab runs it, and the call resolves after
-   * this tab has applied the rows of that pull. A `stop()` before the
-   * answer resolves it `false`.
+   * In a follower tab, the leader tab runs it. The call then compares this
+   * tab's entities with the server through the leader (`reconcile`), since
+   * the leader's broadcasts do not hold rows it applied before this tab
+   * opened. It resolves `false` when the leader does not accept the request
+   * within 5 seconds or answer within 60, when this tab's replica is reset
+   * during the call, and on `stop()`.
    */
   async syncNow(): Promise<boolean> {
     await this.starting?.catch(() => {});
     if (!this.running) return false;
-    if (!this.isMultiTabLeader) {
-      const request = generateId();
-      return new Promise<boolean>((resolve) => {
-        this.syncRequests.set(request, resolve);
-        this.broadcastToTabs({ type: "sync-request", request });
-      });
-    }
+    if (!this.isMultiTabLeader) return this.syncNowAsFollower();
+    return this.syncNowAsLeader();
+  }
+
+  private async syncNowAsFollower(): Promise<boolean> {
+    const epoch = this.replicaEpoch;
+    const current = () => this.running && this.replicaEpoch === epoch;
+    const synced = await new Promise<boolean>((resolve) => {
+      const request = newRequestId();
+      this.syncRequests.set(request, { resolve, timer: null });
+      this.armSyncRequestTimer(request, SyncEngine.SYNC_ACCEPT_TIMEOUT_MS);
+      this.broadcastToTabs({ type: "sync-request", request });
+    });
+    if (!synced || !current()) return false;
+    const entities = [...new Set([...this.store.entityNames(), ...this.observedEntities])];
+    if (entities.length > 0 && !(await this.reconcileForSync(entities))) return false;
+    return current() && this.mutations.pending().length === 0;
+  }
+
+  private async syncNowAsLeader(): Promise<boolean> {
     // Writes made before the session resolved wait for it; the automatic
     // identity retry does not run in the background. That covers a
     // session that never resolved (an offline cold start).
@@ -4244,7 +4295,7 @@ export class SyncEngine {
       // tab keeps the request until that answer arrives, and sends it
       // again to the next leader if this leader closes first. The promise
       // does not wait for the answer.
-      const request = generateId();
+      const request = newRequestId();
       this.reconcileRequests.set(request, new Set(entities));
       this.broadcastToTabs({ type: "reconcile-request", entities: [...entities], request });
       return;
@@ -4257,26 +4308,102 @@ export class SyncEngine {
    *  answers it, also when this tab is the leader that answers it. */
   private reconcileRequests = new Map<string, Set<string>>();
 
+  /** Leader path: tell the tabs the owner given to writes they forwarded
+   *  with no owner, so a tab can retry its write after a failure. */
+  private sendForwardedOwners(owners: [string, string | null][]): void {
+    if (owners.length > 0) this.broadcastToTabs({ type: "mutations-owned", owners });
+  }
+
   /** Follower path: this tab's `syncNow()` calls that no leader answered
-   *  yet, as request id to the call's resolve function. */
-  private syncRequests = new Map<string, (ok: boolean) => void>();
+   *  yet, as request id to the call's resolve function and its timer. */
+  private syncRequests = new Map<
+    string,
+    { resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> | null }
+  >();
+  /** How long a leader has to accept a `sync-request`. A leader that runs
+   *  an older client does not know the message. */
+  private static readonly SYNC_ACCEPT_TIMEOUT_MS = 5_000;
+  /** How long a leader that accepted a `sync-request` has to answer it. */
+  private static readonly SYNC_ANSWER_TIMEOUT_MS = 60_000;
+  /** Counts this tab's promotions to leader. A `sync-answer` goes out only
+   *  in the term the request arrived in. */
+  private leaderTerm = 0;
+  /** Follower path: reconcile requests a `syncNow()` call waits for, as
+   *  request id to the call's resolve function and whether a fetch failed. */
+  private reconcileWaiters = new Map<string, { resolve: (ok: boolean) => void; failed: boolean }>();
+
+  /** Resolve the `syncNow()` request `request` false after `ms`. */
+  private armSyncRequestTimer(request: string, ms: number): void {
+    const waiting = this.syncRequests.get(request);
+    if (!waiting) return;
+    if (waiting.timer !== null) clearTimeout(waiting.timer);
+    waiting.timer = setTimeout(() => {
+      if (this.syncRequests.get(request) !== waiting) return;
+      this.dropSyncRequest(request);
+      waiting.resolve(false);
+    }, ms);
+  }
+
+  private dropSyncRequest(request: string): void {
+    const waiting = this.syncRequests.get(request);
+    if (waiting?.timer) clearTimeout(waiting.timer);
+    this.syncRequests.delete(request);
+  }
+
+  /** Send this tab's open `syncNow()` requests to the leader, and give it
+   *  the accept time again. */
+  private forwardSyncRequests(): void {
+    for (const request of this.syncRequests.keys()) {
+      this.armSyncRequestTimer(request, SyncEngine.SYNC_ACCEPT_TIMEOUT_MS);
+      this.broadcastToTabs({ type: "sync-request", request });
+    }
+  }
 
   /** This tab became the leader: it runs the `syncNow()` calls it sent to
-   *  the previous leader. */
+   *  the previous leader. A tab that lost the lead again sends them to the
+   *  new leader. */
   private takeOwnSyncRequests(): void {
     if (this.syncRequests.size === 0) return;
-    const waiting = [...this.syncRequests.values()];
-    this.syncRequests.clear();
-    void this.syncNow().then((ok) => {
+    if (!this.isMultiTabLeader) {
+      this.forwardSyncRequests();
+      return;
+    }
+    const waiting = [...this.syncRequests.keys()].map((request) => {
+      const entry = this.syncRequests.get(request)!;
+      this.dropSyncRequest(request);
+      return entry.resolve;
+    });
+    void this.syncNowAsLeader().then((ok) => {
       for (const resolve of waiting) resolve(ok);
     });
   }
 
   /** `stop()`: no leader will answer this tab's `syncNow()` calls. */
   private failSyncRequests(): void {
-    const waiting = [...this.syncRequests.values()];
-    this.syncRequests.clear();
+    const waiting = [...this.syncRequests.keys()].map((request) => {
+      const entry = this.syncRequests.get(request)!;
+      this.dropSyncRequest(request);
+      return entry.resolve;
+    });
     for (const resolve of waiting) resolve(false);
+    const reconciles = [...this.reconcileWaiters.values()];
+    this.reconcileWaiters.clear();
+    for (const waiter of reconciles) waiter.resolve(false);
+  }
+
+  /** Reconcile `entities` for a `syncNow()` call, and resolve whether every
+   *  fetch succeeded once the rows are applied in this tab. */
+  private async reconcileForSync(entities: string[]): Promise<boolean> {
+    if (this.isMultiTabLeader) {
+      const { skipped, failed } = await this.reconcileReportingSkips(entities, true);
+      return skipped.length === 0 && failed.length === 0;
+    }
+    const request = newRequestId();
+    return new Promise<boolean>((resolve) => {
+      this.reconcileWaiters.set(request, { resolve, failed: false });
+      this.reconcileRequests.set(request, new Set(entities));
+      this.broadcastToTabs({ type: "reconcile-request", entities, request });
+    });
   }
 
   /** This tab became the leader: it reconciles the entities it asked the
@@ -4296,13 +4423,25 @@ export class SyncEngine {
     }
   }
 
-  /** `requests` got their answer for `entity`. */
-  private completeReconcileRequests(entity: string, requests: readonly string[]): void {
+  /** `requests` got their answer for `entity`. `failed`: the fetch failed
+   *  in a way a retry would repeat. */
+  private completeReconcileRequests(
+    entity: string,
+    requests: readonly string[],
+    failed = false,
+  ): void {
     for (const request of requests) {
       const entities = this.reconcileRequests.get(request);
       if (!entities) continue;
       entities.delete(entity);
-      if (entities.size === 0) this.reconcileRequests.delete(request);
+      const waiter = this.reconcileWaiters.get(request);
+      if (waiter && failed) waiter.failed = true;
+      if (entities.size > 0) continue;
+      this.reconcileRequests.delete(request);
+      if (!waiter) continue;
+      this.reconcileWaiters.delete(request);
+      // The rows of the answer are applied through the apply queue.
+      void this.chainApply(async () => {}).then(() => waiter.resolve(!waiter.failed));
     }
   }
 
@@ -4868,7 +5007,7 @@ export class SyncEngine {
    *  asking. */
   private answerFailedReconcile(entity: string, requests: string[] | undefined): void {
     if (!requests || requests.length === 0 || !this.isMultiTabLeader) return;
-    this.completeReconcileRequests(entity, requests);
+    this.completeReconcileRequests(entity, requests, true);
     this.broadcastToTabs({ type: "reconcile-failed", entity, requests });
   }
 
@@ -5114,9 +5253,8 @@ export class SyncEngine {
         committed = true;
         const firstResolution = !this.session.hasObserved();
         this.session.commitObservation(next);
-        // The page named another user than the stored replica's, so the
-        // stored writes were shown for the page's user. Show the ones of
-        // the user the session names.
+        // The stored writes were shown for the page's user. Show the ones
+        // of the user the session names.
         if (this.pageOwner !== undefined) {
           this.pageOwner = undefined;
           this.store.applyPendingWrites(
@@ -5132,8 +5270,15 @@ export class SyncEngine {
         if (this.isMultiTabLeader) {
           const wasPending = this.identityPending || firstResolution;
           if (opts.token !== undefined) this.sessionToken = opts.token;
-          // Writes made before any session resolved belong to this one.
-          if (firstResolution) this.mutations.stampPendingOwner(next.userId);
+          // Writes made before a session was known for the current token
+          // (before the first one, or forwarded by a tab during a token
+          // change) belong to this one.
+          if (wasPending) {
+            const stamped = this.mutations.stampPendingOwner(next.userId);
+            this.sendForwardedOwners(
+              stamped.filter((id) => this.forwardedOpIds.has(id)).map((id) => [id, next.userId]),
+            );
+          }
           this.identityPending = false;
           this.identityRetryAttempts = 0;
           if ((wasPending || userFlipped) && this.mutations.pending().length > 0) {
@@ -5249,8 +5394,7 @@ export class SyncEngine {
 
   /** The user a write made now belongs to: the resolved session, or,
    *  before `/api/auth/me` answered this run, the user the page was
-   *  rendered for when it names another user than the replica's, else
-   *  the identity the replica was tagged with on disk. `undefined` =
+   *  rendered for, else the identity the replica was tagged with on disk. `undefined` =
    *  unknown. The owner is stored with the write, so a later run, or the
    *  leader tab, pushes it only as that user. */
   private currentOwner(): string | null | undefined {
