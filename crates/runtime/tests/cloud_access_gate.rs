@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 use pylon_functions::protocol::FnType;
 use pylon_functions::registry::{FnAuthMode, FnDef};
 use pylon_kernel::AppManifest;
-use pylon_runtime::cloud_access::{CloudAccess, CloudAccessConfig, ACCESS_COOKIE, STATE_COOKIE};
+use pylon_runtime::cloud_access::{
+    CloudAccess, CloudAccessConfig, Denial, ACCESS_COOKIE, STATE_COOKIE,
+};
 use pylon_runtime::Runtime;
 
 const PROJECT: &str = "proj_1";
@@ -1842,13 +1844,17 @@ fn sign_ins_at_the_same_time_share_one_failed_pull() {
             std::thread::spawn(move || access.refresh_for_sign_in(&stranger, now(), since))
         })
         .collect();
+    // No list has loaded, so every sign-in is refused as unavailable.
     for t in sign_ins {
-        t.join().unwrap();
+        assert_eq!(t.join().unwrap(), Err(Denial::Unavailable));
     }
     assert_eq!(stub.state.lock().unwrap().member_requests, 1);
     // A sign-in that redeemed its code after that pull started gets a pull.
     let stranger = identity_of(&access, "stranger");
-    let _ = access.refresh_for_sign_in(&stranger, now(), std::time::Instant::now());
+    assert_eq!(
+        access.refresh_for_sign_in(&stranger, now(), std::time::Instant::now()),
+        Err(Denial::Unavailable)
+    );
     assert_eq!(stub.state.lock().unwrap().member_requests, 2);
 }
 
