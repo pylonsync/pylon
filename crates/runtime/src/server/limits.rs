@@ -207,34 +207,12 @@ pub(super) fn spawn_streaming_response<R: std::io::Read + Send + 'static>(
         .spawn(move || {
             let _slot = slot;
             crate::metrics::resume_current_request(log_context);
-            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counter = Arc::clone(&read);
-            let response = response.map_reader(move |inner| CountingReader {
-                inner,
-                read: counter,
-            });
-            let _ = request.respond(response);
-            crate::metrics::set_current_response_bytes(
-                read.load(std::sync::atomic::Ordering::Relaxed),
-            );
+            let mut sent = 0;
+            let _ = request.respond_counting(response, &mut sent);
+            crate::metrics::set_current_response_bytes(sent);
             metrics.record_request(&method, status);
         });
     Ok(())
-}
-
-/// A response body that counts the bytes the server reads from it to send,
-/// for the response size in the request log.
-struct CountingReader<R> {
-    inner: R,
-    read: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl<R: std::io::Read> std::io::Read for CountingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.read.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        Ok(n)
-    }
 }
 
 /// Send `bytes` on a streaming response and add them to `sent`.

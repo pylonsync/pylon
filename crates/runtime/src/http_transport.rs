@@ -390,16 +390,6 @@ impl<R: Read> Response<R> {
         self
     }
 
-    /// The same response, with its body read through `f(reader)`.
-    pub fn map_reader<R2: Read>(self, f: impl FnOnce(R) -> R2) -> Response<R2> {
-        Response {
-            status_code: self.status_code,
-            headers: self.headers,
-            reader: f(self.reader),
-            data_length: self.data_length,
-        }
-    }
-
     pub fn with_status_code<S: Into<StatusCode>>(mut self, code: S) -> Self {
         self.status_code = code.into();
         self
@@ -1449,7 +1439,18 @@ impl Request {
         &mut self.0.body
     }
 
-    pub fn respond<R: Read>(self, mut response: Response<R>) -> io::Result<()> {
+    pub fn respond<R: Read>(self, response: Response<R>) -> io::Result<()> {
+        self.respond_counting(response, &mut 0)
+    }
+
+    /// [`Request::respond`], adding to `sent` each body byte the transport
+    /// accepts. A chunk the transport refuses (the client disconnected) is
+    /// not counted.
+    pub fn respond_counting<R: Read>(
+        self,
+        mut response: Response<R>,
+        sent: &mut usize,
+    ) -> io::Result<()> {
         let inner = *self.0;
         let Some(responder) = inner.responder else {
             // Synthetic `TestRequest`: no wire socket to write to.
@@ -1519,10 +1520,11 @@ impl Request {
                 let http_resp = builder
                     .body(TransportBody::Full(Some(Bytes::from(buf))))
                     .map_err(io::Error::other)?;
-                responder
-                    .tx
-                    .send(http_resp)
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))
+                responder.tx.send(http_resp).map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected")
+                })?;
+                *sent += len;
+                Ok(())
             }
             other_len => {
                 if let Some(len) = other_len {
@@ -1588,6 +1590,7 @@ impl Request {
                                     "client disconnected",
                                 ));
                             }
+                            *sent += n;
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
@@ -2217,6 +2220,116 @@ mod tests {
     }
 
     use super::*;
+
+    /// A GET request whose response goes to the returned receiver, as the
+    /// hyper service does.
+    fn live_request(
+        rt: &tokio::runtime::Runtime,
+    ) -> (Request, oneshot::Receiver<http::Response<TransportBody>>) {
+        let (parts, ()) = http::Request::builder()
+            .method("GET")
+            .uri("/api/fn-streams/s1")
+            .version(http::Version::HTTP_11)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (tx, rx) = oneshot::channel();
+        let request = Request::from_parts_and_body(
+            parts,
+            RequestBody::Memory(Cursor::new(Vec::new())),
+            Some(0),
+            None,
+            "127.0.0.1:9".parse().unwrap(),
+            tx,
+            rt.handle().clone(),
+            WriteTracker::new(),
+        );
+        (request, rx)
+    }
+
+    /// A body of unknown length: `chunks` reads of `size` bytes each. Each
+    /// read waits until `gate` lets it go.
+    struct GatedBody {
+        chunks: usize,
+        size: usize,
+        gate: mpsc::Receiver<()>,
+    }
+
+    impl Read for GatedBody {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.chunks == 0 {
+                return Ok(0);
+            }
+            let _ = self.gate.recv();
+            self.chunks -= 1;
+            let n = self.size.min(buf.len());
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn respond_counting_counts_every_streamed_byte_the_client_takes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (request, rx) = live_request(&rt);
+        let (open, gate) = mpsc::channel();
+        for _ in 0..3 {
+            open.send(()).unwrap();
+        }
+        let body = GatedBody {
+            chunks: 3,
+            size: 100,
+            gate,
+        };
+        let sender = std::thread::spawn(move || {
+            let mut sent = 0;
+            let result =
+                request.respond_counting(Response::new(200, vec![], body, None, None), &mut sent);
+            (result, sent)
+        });
+        let received = rt.block_on(async {
+            let mut body = rx.await.unwrap().into_body();
+            let mut total = 0;
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+            {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    total += data.len();
+                }
+            }
+            total
+        });
+        let (result, sent) = sender.join().unwrap();
+        assert!(result.is_ok());
+        assert_eq!(received, 300);
+        assert_eq!(sent, 300);
+    }
+
+    #[test]
+    fn respond_counting_leaves_out_a_chunk_refused_after_the_client_disconnects() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (request, rx) = live_request(&rt);
+        let (open, gate) = mpsc::channel();
+        let body = GatedBody {
+            chunks: 3,
+            size: 100,
+            gate,
+        };
+        let sender = std::thread::spawn(move || {
+            let mut sent = 0;
+            let result =
+                request.respond_counting(Response::new(200, vec![], body, None, None), &mut sent);
+            (result, sent)
+        });
+        // The client gets the head, then disconnects before the first chunk
+        // is read from the body.
+        let response = rt.block_on(rx).unwrap();
+        drop(response);
+        open.send(()).unwrap();
+        let (result, sent) = sender.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(sent, 0);
+    }
 
     #[test]
     fn header_rejects_crlf_nul_and_non_token_names() {

@@ -270,10 +270,14 @@ pub(crate) fn take_response_status() -> Option<u16> {
 
 /// Remove query strings and fragments, which can contain credentials, and
 /// the id of a resumable function stream: for a stream an anonymous caller
-/// started, the id is the only credential that reads it.
+/// started, the id is the only credential that reads it. The request target
+/// is parsed as a URI, so an absolute-form target
+/// (`http://host/api/fn-streams/<id>`) is redacted by its path too.
 pub(crate) fn request_log_path(url: &str) -> &str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    if path.starts_with("/api/fn-streams/") {
+    let uri = url.parse::<http::Uri>().ok();
+    let target = uri.as_ref().map_or(path, http::Uri::path);
+    if target.starts_with("/api/fn-streams/") {
         return "/api/fn-streams/:id";
     }
     path
@@ -709,6 +713,19 @@ mod tests {
             (
                 "/api/fn-streams/synthetic-stream-id?since=4",
                 "/api/fn-streams/:id",
+            ),
+            // An HTTP/1.1 absolute-form request target.
+            (
+                "http://localhost:4321/api/fn-streams/synthetic-stream-id",
+                "/api/fn-streams/:id",
+            ),
+            (
+                "https://app.example.com/api/fn-streams/synthetic-stream-id?since=4#x",
+                "/api/fn-streams/:id",
+            ),
+            (
+                "http://localhost:4321/api/items?token=secret",
+                "http://localhost:4321/api/items",
             ),
         ] {
             assert_eq!(request_log_path(url), expected);
