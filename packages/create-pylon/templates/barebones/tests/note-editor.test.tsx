@@ -301,3 +301,37 @@ test("Duplicate copies the text on screen, also when its save failed", async () 
   });
   expect(onDuplicate.mock.calls.map((c) => c[0])).toEqual([{ title: "Plan", body: "Words the server does not have" }]);
 });
+
+test("a save of two fields that the server takes in part sends only the refused field again", async () => {
+  const onSave = mock(async (patch: Partial<NoteText>): Promise<SaveResult> => {
+    if ("title" in patch) throw new Error("refused");
+    return "saved";
+  });
+  const { title, body } = setup(onSave);
+  fireEvent.change(title, { target: { value: "Refused title" } });
+  fireEvent.change(body, { target: { value: "Taken body" } });
+  await wait(DELAY * 3);
+  expect(onSave.mock.calls.map((c) => c[0])).toEqual([{ title: "Refused title" }, { body: "Taken body" }]);
+  expect(status()).toContain("Not saved");
+  fireEvent.focus(title);
+  fireEvent.blur(title);
+  await wait(0);
+  // The body the server took is not sent again.
+  expect(onSave.mock.calls.map((c) => c[0]).slice(2)).toEqual([{ title: "Refused title" }]);
+});
+
+test("an edit that goes back to the saved text restores the save status", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two" } });
+  await act(async () => calls[0].resolve("saved"));
+  expect(status()).toContain("Saving");
+  // Back to the saved text before the debounce ends.
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  expect(calls).toHaveLength(1);
+  expect(status()).toContain("Saved");
+});

@@ -8,7 +8,7 @@ const FIELDS: TextField[] = ["title", "body"];
 
 /**
  * - `idle`: nothing was saved since the editor opened.
- * - `saving`: a save is in progress.
+ * - `saving`: a save is in progress, or an edit waits for its save.
  * - `saved`: the server has the text.
  * - `queued`: the text is saved on this device and syncs when the connection comes back.
  * - `failed`: the last save failed. The next edit or blur tries again.
@@ -16,9 +16,9 @@ const FIELDS: TextField[] = ["title", "body"];
 export type SaveState = "idle" | "saving" | "saved" | "queued" | "failed";
 
 /**
- * The result of one save. `"saved"`: the server has it. `{ queued }`: the
- * write waits on this device; `queued` resolves when the server applies it
- * and rejects when the server refuses it.
+ * The result of the save of one field. `"saved"`: the server has it.
+ * `{ queued }`: the write waits on this device; `queued` resolves when the
+ * server applies it and rejects when the server refuses it.
  */
 export type SaveResult = "saved" | { queued: Promise<void> };
 
@@ -26,8 +26,9 @@ interface Options {
   /** The note's text as the live query has it now. */
   remote: NoteText;
   /**
-   * Saves the changed fields. It must queue the write before its first
-   * `await`, so the writes keep their order. Rejects when the save fails.
+   * Saves one changed field (`patch` has one key). It must queue the write
+   * before its first `await`, so the writes keep their order. Rejects when
+   * the save fails.
    */
   onSave: (patch: Partial<NoteText>) => Promise<SaveResult>;
   /** Milliseconds after the last keystroke before a save. */
@@ -38,15 +39,16 @@ interface Options {
  * Autosave for the note editor.
  *
  * `synced` holds, per field, the last value this editor sent or took from
- * the server. A field is dirty when the draft differs from it. A save sends
- * only the dirty fields, at once: it does not wait for an earlier save, so
+ * the server. A field is dirty when the draft differs from it. A flush saves
+ * each dirty field on its own, so the server can take one field and refuse
+ * the other. It does not wait for an earlier save, so
  * a tab that closes during a save still queues the latest text. The sync
  * engine stores a queued write on the device in the same task and sends the
  * writes in the order they were made. The editor saves when the page hides,
  * so the text typed last is queued before the tab closes.
  *
  * A save that fails, also a queued one that the server refuses later, makes
- * its fields dirty again, unless a later save sent them.
+ * its field dirty again, unless a later save sent the field.
  *
  * A remote change (another tab) is a new value in `remote` that this editor
  * did not send. It replaces a field only when the user is not in that field,
@@ -103,8 +105,77 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     // An edit that waits for its save (the typing has not stopped yet).
     else if (Object.keys(dirtyPatch()).length > 0) setState("saving");
     else if (queued > 0) setState("queued");
-    else if (last.current) setState("saved");
+    else setState(last.current ?? "idle");
   }, [dirtyPatch]);
+
+  /** Saves `field` with `value`; the save's outcome touches only that field. */
+  const saveField = useCallback(
+    async (field: TextField, value: string): Promise<void> => {
+      const before = syncedRef.current[field];
+      // Mark the value as sent now: the optimistic write shows it in
+      // `remote` before the server answers, and it must not count as a
+      // remote change.
+      syncedRef.current = { ...syncedRef.current, [field]: value };
+      // The user's text replaces a remote change that waited.
+      waiting.current.delete(field);
+      open.current[field] += 1;
+      revision.current[field] += 1;
+      const mine = revision.current[field];
+      failed.current = false;
+      counts.current.sending += 1;
+      report();
+
+      const close = () => {
+        open.current[field] -= 1;
+        // The field is free: apply a remote change that waited for it.
+        if (mounted.current) setClosed((n) => n + 1);
+      };
+      const refused = () => {
+        // Make the field dirty again, so the next flush sends it. A later
+        // save of the field keeps its value, also when it sent the same text.
+        if (revision.current[field] === mine) {
+          syncedRef.current = { ...syncedRef.current, [field]: before };
+          failed.current = true;
+        }
+      };
+
+      let result: SaveResult;
+      try {
+        result = await onSaveRef.current({ [field]: value });
+      } catch {
+        counts.current.sending -= 1;
+        close();
+        refused();
+        report();
+        return;
+      }
+      counts.current.sending -= 1;
+      if (result === "saved") {
+        close();
+        last.current = "saved";
+        report();
+        return;
+      }
+      counts.current.queued += 1;
+      last.current = "queued";
+      report();
+      result.queued.then(
+        () => {
+          counts.current.queued -= 1;
+          close();
+          last.current = "saved";
+          report();
+        },
+        () => {
+          counts.current.queued -= 1;
+          close();
+          refused();
+          report();
+        },
+      );
+    },
+    [report],
+  );
 
   const flush = useCallback(async (): Promise<void> => {
     if (timer.current) {
@@ -114,77 +185,12 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     if (discarded.current) return;
     const patch = dirtyPatch();
     const fields = FIELDS.filter((field) => field in patch);
-    if (fields.length === 0) return;
-
-    const before = { ...syncedRef.current };
-    // Mark the values as sent now: the optimistic write shows them in
-    // `remote` before the server answers, and they must not count as a
-    // remote change.
-    syncedRef.current = { ...syncedRef.current, ...patch };
-    const revisions: Partial<Record<TextField, number>> = {};
-    for (const field of fields) {
-      // The user's text replaces a remote change that waited.
-      waiting.current.delete(field);
-      open.current[field] += 1;
-      revision.current[field] += 1;
-      revisions[field] = revision.current[field];
-    }
-    failed.current = false;
-    counts.current.sending += 1;
-    report();
-
-    const close = () => {
-      for (const field of fields) open.current[field] -= 1;
-      // The fields are free: apply a remote change that waited for them.
-      if (mounted.current) setClosed((n) => n + 1);
-    };
-    const refused = () => {
-      // Make the fields dirty again, so the next flush sends them. A field
-      // that a later save sent keeps that save's value, also when the later
-      // save sent the same text.
-      for (const field of fields) {
-        if (revision.current[field] === revisions[field]) {
-          syncedRef.current = { ...syncedRef.current, [field]: before[field] };
-          failed.current = true;
-        }
-      }
-    };
-
-    let result: SaveResult;
-    try {
-      result = await onSaveRef.current(patch);
-    } catch {
-      counts.current.sending -= 1;
-      close();
-      refused();
-      report();
-      return;
-    }
-    counts.current.sending -= 1;
-    if (result === "saved") {
-      close();
-      last.current = "saved";
-      report();
-      return;
-    }
-    counts.current.queued += 1;
-    last.current = "queued";
-    report();
-    result.queued.then(
-      () => {
-        counts.current.queued -= 1;
-        close();
-        last.current = "saved";
-        report();
-      },
-      () => {
-        counts.current.queued -= 1;
-        close();
-        refused();
-        report();
-      },
-    );
-  }, [dirtyPatch, report]);
+    // An edit that went back to the saved text leaves nothing to send; the
+    // status no longer waits for it.
+    if (fields.length === 0) return report();
+    // Each field starts its save (and queues its write) before the next.
+    await Promise.all(fields.map((field) => saveField(field, patch[field]!)));
+  }, [dirtyPatch, report, saveField]);
 
   const change = useCallback(
     (field: TextField, value: string) => {
