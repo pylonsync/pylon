@@ -39,41 +39,6 @@ import type {
  *  settle before forcing the leader role if no peer claimed it. */
 const ELECTION_SETTLE_MAX_MS = 400;
 
-/** A `reconciled-full` message: the rows a leader fetched to reconcile an
- *  entity that a follower asked for. */
-export interface ReconciledFull {
-  entity: string;
-  /** Every row the fetch returned. */
-  rows: Row[];
-  /** The fetch stopped at the row cap: rows missing from it may exist. */
-  truncated: boolean;
-  /** Ids of rows a change event wrote during the fetch. The fetched copy
-   *  of these may be older, so a tab leaves them alone. */
-  touched: string[];
-  tombstoneSeq: number;
-  /** The follower requests this answers. */
-  requests: string[];
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((v) => typeof v === "string");
-}
-
-function parseReconciledFull(msg: Record<string, unknown>): ReconciledFull | null {
-  const { entity, rows, truncated, touched, tombstoneSeq, requests } = msg;
-  if (
-    typeof entity !== "string" ||
-    !Array.isArray(rows) ||
-    typeof truncated !== "boolean" ||
-    !isStringArray(touched) ||
-    typeof tombstoneSeq !== "number" ||
-    !isStringArray(requests)
-  ) {
-    return null;
-  }
-  return { entity, rows: rows as Row[], truncated, touched, tombstoneSeq, requests };
-}
-
 /** Hooks the engine registers to receive inbound multi-tab events.
  *  Cases that purely concern subscriptions are NOT routed through
  *  these — the orchestrator dispatches them directly to its
@@ -105,13 +70,6 @@ export interface MultiTabOrchestratorHooks {
     removalIds: string[],
     tombstoneSeq: number,
   ): void;
-  /** Inbound reconcile of an entity a follower asked for: every row the
-   *  leader fetched, so each tab compares them with its own replica.
-   *  `requests` names the follower requests it answers. */
-  onReconciledFullReceived?(full: ReconciledFull): void;
-  /** The leader's fetch for the follower requests `requests` failed in a
-   *  way a retry would repeat. */
-  onReconcileFailedReceived?(entity: string, requests: string[]): void;
   /** Replica reset broadcast from the leader. `wipeMutations` is true
    *  when the reset was an identity flip (drop the outgoing identity's
    *  pending offline writes), false for a same-user 410 RESYNC (keep
@@ -154,14 +112,6 @@ export interface MultiTabOrchestratorHooks {
   /** Follower → leader: a tab that just started asks whether the leader
    *  has synced. */
   onSyncStatusRequested(): void;
-  /** Follower → leader: a follower called `syncNow()`. The leader runs
-   *  it and answers with `sync-answer` for `request`. */
-  onSyncRequested(request: string): void;
-  /** Leader → followers: the leader runs the `syncNow()` call `request`. */
-  onSyncAccepted(request: string): void;
-  /** Leader → followers: the answer to the `syncNow()` call `request`.
-   *  `ok` is the leader's result. */
-  onSyncAnswered(request: string, ok: boolean): void;
   /** Leader → followers: the leader's push failed transiently and
    *  these op ids stay queued for retry. */
   onMutationsQueued(opIds: string[]): void;
@@ -210,16 +160,6 @@ export interface MultiTabOrchestratorHooks {
    *  broadcast back as a `reconciled` batch. Without this, a follower's
    *  view on a never-cached entity stays empty forever. */
   onEntityObserve?(entity: string, fromTabId: string): void;
-  /** Follower → leader: a follower called `reconcile(entities)`. Only the
-   *  leader fetches, so it reconciles them and broadcasts the fetched rows
-   *  as a `reconciled-full` message that names `request`. Leader-only. */
-  onReconcileRequest?(entities: string[], fromTabId: string, request?: string): void;
-  /** Follower path: send the reconcile requests that no leader answered
-   *  yet to the new leader. */
-  onReplayReconcileRequests?(): void;
-  /** Follower path: send the `syncNow()` calls that no leader answered
-   *  yet to the new leader. */
-  onReplaySyncRequests?(): void;
   /** New leader → followers: re-declare your observed entities so the
    *  new leader's reconcile sweep covers them. */
   onReplayObservedEntities?(): void;
@@ -546,26 +486,6 @@ export class MultiTabOrchestrator {
         this.hooks.onSyncStatusRequested();
         break;
       }
-      case "sync-request": {
-        // Follower → leader.
-        if (!this._isLeader) return;
-        if (typeof msg.request === "string") this.hooks.onSyncRequested(msg.request);
-        break;
-      }
-      case "sync-accepted": {
-        if (this._isLeader) return;
-        if (typeof msg.request === "string") this.hooks.onSyncAccepted(msg.request);
-        break;
-      }
-      case "sync-answer": {
-        // Leader → followers. A leader ignores an answer from the previous
-        // leader that arrived after this tab took over.
-        if (this._isLeader) return;
-        if (typeof msg.request === "string" && typeof msg.ok === "boolean") {
-          this.hooks.onSyncAnswered(msg.request, msg.ok);
-        }
-        break;
-      }
       case "mutations-queued": {
         const opIds = msg.opIds as string[] | undefined;
         if (Array.isArray(opIds)) this.hooks.onMutationsQueued(opIds);
@@ -621,11 +541,6 @@ export class MultiTabOrchestrator {
         // optimistic ghost until this follower's next write — the new
         // leader only drained its own queue on promotion.
         this.hooks.onReplayForwardedMutations?.();
-        // ...and ask again for reconciles the previous leader did not
-        // answer before it closed.
-        this.hooks.onReplayReconcileRequests?.();
-        // ...and the syncNow() calls it did not answer.
-        this.hooks.onReplaySyncRequests?.();
         break;
       }
       case "entity-observe": {
@@ -635,33 +550,6 @@ export class MultiTabOrchestrator {
         const entity = msg.entity as string | undefined;
         if (typeof entity === "string") {
           this.hooks.onEntityObserve?.(entity, fromTabId);
-        }
-        break;
-      }
-      case "reconcile-request": {
-        // Follower → leader. Leader-only — a follower receiving this
-        // (own broadcast echo, or stale leader transition) ignores.
-        if (!this._isLeader) return;
-        const entities = msg.entities;
-        const request = typeof msg.request === "string" ? msg.request : undefined;
-        if (Array.isArray(entities) && entities.length > 0 && entities.every((e) => typeof e === "string")) {
-          this.hooks.onReconcileRequest?.(entities as string[], fromTabId, request);
-        }
-        break;
-      }
-      case "reconciled-full": {
-        // Leader → followers. A leader ignores it (a message from the
-        // previous leader that arrived after this tab took over).
-        if (this._isLeader) return;
-        const full = parseReconciledFull(msg);
-        if (full) this.hooks.onReconciledFullReceived?.(full);
-        break;
-      }
-      case "reconcile-failed": {
-        // Leader → followers.
-        if (this._isLeader) return;
-        if (typeof msg.entity === "string" && isStringArray(msg.requests)) {
-          this.hooks.onReconcileFailedReceived?.(msg.entity, msg.requests);
         }
         break;
       }

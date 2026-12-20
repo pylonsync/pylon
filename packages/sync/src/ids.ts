@@ -43,12 +43,6 @@ export function generateClientId(storage: Storage): string {
   return fresh;
 }
 
-/** A random id for a request one tab sends to the others. Answers go to
- *  every tab, so the id must not repeat in another tab. */
-export function newRequestId(): string {
-  return newUuidLike();
-}
-
 function newUuidLike(): string {
   try {
     if (
