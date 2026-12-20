@@ -33,6 +33,8 @@ use pylon_http::{DataError, DataStore};
 
 /// Answers `call` and `render_route` frames:
 /// - `pid` returns the child's pid.
+/// - `host` returns what the host told the child: `PYLON_HOST_OP_IDS` and
+///   the call frame's `timeout_ms`.
 /// - `slow` waits `args.ms`, appends a line to `args.log`, returns the pid.
 /// - `ticking` sends a `stream` frame every 50 ms for `args.ms`, then
 ///   returns the pid. The frames keep its idle timeout from running out.
@@ -76,6 +78,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const args = m.args || {};
     if (m.fn_name === "pid") {
       out({ type: "return", call_id: m.call_id, value: process.pid });
+    } else if (m.fn_name === "host") {
+      out({
+        type: "return",
+        call_id: m.call_id,
+        value: { op_ids: process.env.PYLON_HOST_OP_IDS ?? null, timeout_ms: m.timeout_ms ?? null },
+      });
     } else if (m.fn_name === "slow") {
       setTimeout(() => {
         fs.appendFileSync(args.log, "ran\n");
@@ -787,6 +795,23 @@ fn the_pool_skips_a_runner_that_is_swapping() {
     );
     a.kill();
     b.kill();
+}
+
+/// The host tells the runtime that it echoes files op ids, and sends each
+/// call's timeout in the call frame.
+#[test]
+fn a_call_frame_carries_the_call_timeout_and_the_child_knows_about_op_ids() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("host-info");
+    let runner = start(&dir);
+    assert_eq!(
+        call(&runner, "host", serde_json::json!({})).unwrap(),
+        serde_json::json!({ "op_ids": "1", "timeout_ms": 10_000 })
+    );
+    runner.kill();
 }
 
 #[test]

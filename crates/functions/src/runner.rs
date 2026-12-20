@@ -1207,6 +1207,10 @@ impl FnRunner {
             // adds each instance's own token to the requests it makes.
             // App code gets neither.
             .env_remove("PYLON_SERVICES_TOKEN")
+            // This host echoes the `op_id` of a `files_op` frame in its
+            // reply. A runtime that does not see it sends one files op of a
+            // call at a time, keyed by the call id.
+            .env("PYLON_HOST_OP_IDS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -2295,7 +2299,8 @@ impl FnRunner {
         // caller provided it — this lets TypeScript actions invoked via
         // /api/webhooks/:name see raw headers + body for signature checks.
         let mut call_msg =
-            CallMessage::new(call_id.clone(), fn_name.to_string(), fn_type, args, auth);
+            CallMessage::new(call_id.clone(), fn_name.to_string(), fn_type, args, auth)
+                .with_timeout(timeout);
         if let Some(r) = request {
             call_msg = call_msg.with_request(r);
         }

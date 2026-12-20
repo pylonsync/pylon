@@ -39,6 +39,12 @@ pub struct CallMessage {
     /// it; nothing a client sends can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInvocation>,
+    /// The call's idle timeout on the host, in milliseconds: its function's
+    /// `timeout`, or the mutation or global call timeout
+    /// (`PYLON_FN_CALL_TIMEOUT`). The TS runtime waits at least this long
+    /// for the reply to one RPC of the call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// How an agent was started by `ctx.agents.run`. See
@@ -101,7 +107,14 @@ impl CallMessage {
             request: None,
             stream_id: None,
             agent: None,
+            timeout_ms: None,
         }
+    }
+
+    /// Tell the TS runtime the call's idle timeout on the host.
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout_ms = Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
+        self
     }
 
     /// Mark the call as an agent run started by `ctx.agents.run`.

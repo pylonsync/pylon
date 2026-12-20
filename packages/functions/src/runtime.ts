@@ -15,7 +15,7 @@
  *   needs to queue multiple RPCs per call_id.
  */
 
-import { RPC_TIMEOUT_MS, rpcTimeoutForFunction } from "./rpc-timeout";
+import { RPC_TIMEOUT_MS, rpcTimeoutForFunction, rpcTimeoutForHostTimeout } from "./rpc-timeout";
 import { EXTERNAL_URL_MAX_TTL_SECS, SIGNED_URL_MAX_TTL_SECS, fileUrlTtl } from "./file-url-ttl";
 import { createLineSplitter } from "./ndjson-lines";
 import type {
@@ -101,6 +101,8 @@ interface CallMessage {
   /** Present only when server code started this call with
    *  `ctx.agents.run`; the host sets it, never a client. */
   agent?: { context?: Record<string, unknown> | null };
+  /** The call's idle timeout on the host, in ms. Older hosts omit it. */
+  timeout_ms?: number;
 }
 
 interface ResultMessage {
@@ -142,8 +144,8 @@ function send(msg: Record<string, unknown>): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Pending RPCs keyed by op_id (with a fallback to call_id for legacy hosts
- * that don't echo op_id). Each in-flight host → TS RPC gets its own
+ * Pending RPCs keyed by op_id, or by call_id for the RPCs that `rpc` sends
+ * one at a time per call (their replies carry no op_id). Each in-flight host → TS RPC gets its own
  * op_id so two concurrent DB ops from the same handler —
  * `Promise.all([ctx.db.get(a), ctx.db.get(b)])` — don't collide on the
  * outer call_id. Scheduler/runFn replies still route by call_id (one
@@ -339,30 +341,11 @@ function dispatch(line: string): void {
     if (sink) sink(ev.event);
   } else if (msg.type === "result") {
     const res = msg as unknown as ResultMessage & { op_id?: string };
-    // Prefer op_id when the host sent it. Fall back to call_id for replies
-    // that don't have one (scheduler / runFn) and for legacy hosts (e.g.
-    // pre-0.22.96 hosts replying to files_op without op_id). When an op_id-less
-    // reply arrives with no direct call_id entry, settle the call's single
-    // pending non-streaming op_id RPC if unambiguous; if multiple ops are in
-    // flight concurrently, ignore it so we never settle the wrong op.
-    let key = res.op_id ?? res.call_id;
-    let pending = pendingRpcs.get(key);
-    if (!pending && res.op_id == null) {
-      const prefix = `${res.call_id}#`;
-      let matchedKey: string | undefined;
-      let count = 0;
-      for (const k of pendingRpcs.keys()) {
-        if (k.startsWith(prefix) && !streamSinks.has(k)) {
-          matchedKey = k;
-          count += 1;
-          if (count > 1) break;
-        }
-      }
-      if (count === 1 && matchedKey !== undefined) {
-        key = matchedKey;
-        pending = pendingRpcs.get(key);
-      }
-    }
+    // A reply settles the RPC with its op_id. A reply without one settles
+    // the call's call_id-keyed RPC (see `rpc`): scheduler, runFn, and files
+    // ops on a host that does not echo op_id (see `filesOp`).
+    const key = res.op_id ?? res.call_id;
+    const pending = pendingRpcs.get(key);
     if (!pending) return;
     pendingRpcs.delete(key);
     clearTimeout(pending.timeout);
@@ -525,6 +508,21 @@ function llmCancelledError(signal?: AbortSignal): Error {
 const rpcQueues = new Map<string, Promise<unknown>>();
 
 /**
+ * Calls with a call_id-keyed RPC that timed out. Its reply can still
+ * arrive, and it would settle the next call_id-keyed RPC of the call, so
+ * every later one fails. An entry is removed when the call ends.
+ */
+const timedOutRpcCalls = new Set<string>();
+
+function rpcTimedOutError(callId: string): Error {
+  const err = new Error(
+    `an earlier RPC of this call timed out, and its reply could settle this one (call_id=${callId})`,
+  );
+  (err as { code?: string }).code = "RPC_TIMED_OUT";
+  return err;
+}
+
+/**
  * RPC for non-db protocol replies (scheduler.runAfter, elevate, email,
  * nested function calls, etc.). These reply frames carry no op_id, so
  * only one can be in flight per call_id — but instead of rejecting a
@@ -542,8 +540,9 @@ const rpcQueues = new Map<string, Promise<unknown>>();
  *
  * The timeout starts when the frame is actually SENT, not while the
  * request is queued behind a predecessor, and each request chains on
- * the predecessor's SETTLEMENT — a rejected predecessor doesn't poison
- * the rest of the queue.
+ * the predecessor's SETTLEMENT. A predecessor that fails with a host
+ * error does not affect the rest of the queue. After a predecessor times
+ * out, every later request of the call fails (see `timedOutRpcCalls`).
  */
 function rpc(callId: string, msg: Record<string, unknown>): Promise<unknown> {
   throwIfCancelled(callId);
@@ -556,10 +555,15 @@ function rpc(callId: string, msg: Record<string, unknown>): Promise<unknown> {
     .then(
       () =>
         new Promise((resolve, reject) => {
+          if (timedOutRpcCalls.has(callId)) {
+            reject(rpcTimedOutError(callId));
+            return;
+          }
           const limit = rpcTimeoutFor(callId);
           const timeout = setTimeout(() => {
             if (pendingRpcs.has(callId)) {
               pendingRpcs.delete(callId);
+              timedOutRpcCalls.add(callId);
               reject(
                 new Error(
                   `RPC timed out after ${limit}ms (call_id=${callId})`,
@@ -827,12 +831,18 @@ function buildShards(callId: string): Shards {
 }
 
 /**
- * One `files_op`. Each op has its own `op_id`, which the host echoes: a
- * reply that arrives after the op timed out cannot settle a later op of
- * the same call.
+ * One `files_op`. On a host that echoes the op's `op_id` (it sets
+ * `PYLON_HOST_OP_IDS=1` in the runtime's environment), each op has its own
+ * `op_id`, so a reply that arrives after the op timed out cannot settle a
+ * later op of the same call. An older host replies with the call id only,
+ * so its files ops go through the call's queue of call_id-keyed RPCs, one
+ * at a time.
  */
 function filesOp(callId: string, msg: Record<string, unknown>): Promise<unknown> {
-  return rpcDb(callId, { type: "files_op", ...msg });
+  if (process.env.PYLON_HOST_OP_IDS === "1") {
+    return rpcDb(callId, { type: "files_op", ...msg });
+  }
+  return rpc(callId, { type: "files_op", ...msg });
 }
 
 /** `ctx.files` — signed download URLs, minted host-side, and what the host knows of a file. */
@@ -1827,7 +1837,11 @@ function agentInvocationRefusal(
 }
 
 async function handleCall(msg: CallMessage): Promise<void> {
-  const limit = rpcTimeoutForFunction(registry.get(msg.fn_name)?.timeout);
+  // The host's timeout already includes the function's own `timeout`.
+  const limit =
+    typeof msg.timeout_ms === "number"
+      ? rpcTimeoutForHostTimeout(msg.timeout_ms)
+      : rpcTimeoutForFunction(registry.get(msg.fn_name)?.timeout);
   if (limit !== RPC_TIMEOUT_MS) callRpcTimeouts.set(msg.call_id, limit);
   try {
     await runCall(msg);
@@ -2118,6 +2132,7 @@ async function runCall(msg: CallMessage): Promise<void> {
     }
   } finally {
     callAborts.delete(msg.call_id);
+    timedOutRpcCalls.delete(msg.call_id);
   }
 }
 
