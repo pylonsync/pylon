@@ -2641,13 +2641,6 @@ export class SyncEngine {
    *  was queued in and drops its work when a reset happened since: its
    *  changes belong to the replica that was wiped. */
   private replicaEpoch = 0;
-  /** The `replicaEpoch` of the replica the last token-flip pull rebuilt,
-   *  until a session is committed or a session change is reported. A
-   *  session read retried after that pull's own read failed resets the
-   *  replica when the tenant differs, but keeps the queued writes: the
-   *  token flip already kept them by owner, and the writes queued since
-   *  were made against the rebuilt replica. */
-  private flipRebuildEpoch: number | null = null;
   /** > 0 while `resetReplicaInner` runs. Live frames that arrive then
    *  come from the socket of the replica being wiped; the pull that
    *  follows every reset delivers anything current. */
@@ -3659,10 +3652,9 @@ export class SyncEngine {
       // answer and the rebuild see the server at the same time. A read
       // retried later does not have that evidence (no pull says which
       // tenant its rows belong to), so it compares with the session
-      // committed before the flip and resets if that differs. Until a
-      // session is committed for it, the rebuilt replica's queued writes
-      // stay through such a reset (see `flipRebuildEpoch`).
-      this.flipRebuildEpoch = this.replicaEpoch;
+      // committed before the flip and resets if that differs. That reset
+      // also drops the writes queued since: nothing says which tenant they
+      // were made for, so they are not sent to the tenant the read found.
       void this.refreshResolvedSession({ replicaAlreadyReset: true, replicaEpoch: this.replicaEpoch });
     }
 
@@ -4981,8 +4973,6 @@ export class SyncEngine {
         opts.replicaAlreadyReset === true &&
         (opts.readSeq === undefined || opts.readSeq > this.sessionChangeSeq) &&
         opts.replicaEpoch === this.replicaEpoch;
-      // A tenant reset of the replica a token flip rebuilt keeps its writes.
-      const keepWrites = this.flipRebuildEpoch === this.replicaEpoch;
       // Defer the null→X / X→Y / first-resolution distinction to the
       // resolver, but DON'T commit the new resolved session until the
       // old identity's rows are gone — that closes the window where
@@ -5000,7 +4990,6 @@ export class SyncEngine {
       const commit = () => {
         if (committed) return;
         committed = true;
-        this.flipRebuildEpoch = null;
         const firstResolution = !this.session.hasObserved();
         this.session.commitObservation(next);
         // The page named another user than the stored replica's, so the
@@ -5092,9 +5081,8 @@ export class SyncEngine {
         if (reset) {
           // Reset and re-pull in one op-queue slot (see resetAndPull).
           // The tenant's view changed → wipe the outgoing tenant's
-          // pending offline writes too, unless the replica is a token
-          // flip's rebuild (see `flipRebuildEpoch`).
-          await this.resetAndPull({ wipeMutations: !keepWrites }, commit);
+          // pending offline writes too.
+          await this.resetAndPull({ wipeMutations: true }, commit);
         }
         if (this.isMultiTabLeader) {
           // Only the leader pulls — followers receive subsequent
@@ -5251,7 +5239,6 @@ export class SyncEngine {
    */
   notifySessionChanged(): Promise<void> {
     this.sessionChangeSeq = this.sessionReadSeq;
-    this.flipRebuildEpoch = null;
     return this.refreshResolvedSession();
   }
 

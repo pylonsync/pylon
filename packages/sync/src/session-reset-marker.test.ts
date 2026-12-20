@@ -584,7 +584,7 @@ test("a token-flip pull's read that answers after a later rebuild resets the rep
   expect(env.engine.store.get("Note", "n2")).toBeNull();
 });
 
-test("a retried read after a token-flip rebuild keeps the writes queued since", async () => {
+test("a write queued after a token-flip rebuild is not sent to a tenant nobody vouched for", async () => {
   env = createTestEnv({ transport: "poll", visible: byOrg });
   env.server.seed("Doc", [
     { id: "a1", orgId: "org-a" },
@@ -593,24 +593,26 @@ test("a retried read after a token-flip rebuild keeps the writes queued since", 
   env.signIn({ userId: "u1", tenantId: "org-a" });
   await env.start();
 
-  // A new token for org B: the pull rebuilds the replica with org B's
-  // rows, and its session read fails.
+  // A new token, still for org A: the pull rebuilds the replica with org
+  // A's rows, and its session read fails.
   const left = failSessionReads(1);
-  env.signIn({ userId: "u1", tenantId: "org-b" });
+  env.signIn({ userId: "u1", tenantId: "org-a" });
   await env.engine.pull();
   await env.flush(100);
   expect(left()).toBe(0);
-  expect(env.engine.store.get("Doc", "b1")).toBeTruthy();
+  expect(env.engine.store.get("Doc", "a1")).toBeTruthy();
 
-  // A write for org B that cannot be pushed yet.
-  env.server.primeNextPushOutcome({ kind: "network" });
-  const queued = await env.engine.insert("Doc", { orgId: "org-b", title: "queued" });
+  // A write made against org A's rows. It waits for the session.
+  const queued = await env.engine.insert("Doc", { orgId: "org-a", title: "for org a" });
   await env.flush(50);
-  expect(env.engine.pendingCount()).toBe(1);
 
-  // The retried read answers org B. The write is sent, not deleted.
+  // The server moves the session to org B. Nothing reports it. The
+  // retried read answers org B: nothing says which org the rebuilt rows
+  // and the write were for, so the write is not sent under org B.
+  env.selectOrg("org-b");
   await env.engine.syncNow();
-  await env.flush(300);
+  await env.flush(1500);
   expect(env.engine.resolvedSession().tenantId).toBe("org-b");
-  expect(env.server.receivedPushKeys).toContain(`Doc/${queued}`);
+  expect(env.server.receivedPushKeys).not.toContain(`Doc/${queued}`);
+  expect(env.engine.store.get("Doc", "a1")).toBeNull();
 });

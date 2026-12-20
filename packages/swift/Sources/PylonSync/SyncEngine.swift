@@ -222,13 +222,6 @@ public actor SyncEngine {
     /// in and drops its pages once a reset happened: they belong to the
     /// wiped replica.
     private var replicaEpoch: UInt64 = 0
-    /// The `replicaEpoch` of the replica the last token-flip pull rebuilt,
-    /// until a session is applied or a session change is reported. A
-    /// session read retried after that pull's own read failed resets the
-    /// replica when the tenant differs, but keeps the queued writes: the
-    /// token flip already kept them by owner, and the writes queued since
-    /// were made against the rebuilt replica. TS `flipRebuildEpoch`.
-    private var flipRebuildEpoch: UInt64? = nil
     /// > 0 while `resetReplica` runs. Live frames arriving then come from
     /// the socket of the replica being wiped and are dropped; the pull
     /// that follows every reset delivers anything current.
@@ -703,9 +696,9 @@ public actor SyncEngine {
             // answer and the rebuild see the server at the same time. A read
             // retried later does not have that evidence (no pull says which
             // tenant its rows belong to), so it resets if the session
-            // differs. The new socket waits for this same read instead of
-            // making its own.
-            flipRebuildEpoch = replicaEpoch
+            // differs, and drops the writes queued since: nothing says which
+            // tenant they were made for. The new socket waits for this same
+            // read instead of making its own.
             let flip = FlipRead(token: tokenNow, epoch: replicaEpoch)
             let read = Task { await self.refreshResolvedSession(flip: flip) }
             reopenTransport(reopen, sessionRead: read)
@@ -2298,6 +2291,11 @@ public actor SyncEngine {
             // applies nothing.
             if Task.isCancelled { return false }
             await acquireSessionApply()
+            // `stop()` can cancel the read while it waits for the lock.
+            if Task.isCancelled {
+                releaseSessionApply()
+                return false
+            }
             // An answer for a token that changed since the request went out
             // describes the previous sign-in. Applying it would mark the new
             // token as seen with the old identity, so ask again. Checked
@@ -2323,13 +2321,14 @@ public actor SyncEngine {
             let alreadyReset = flip.map {
                 seq > sessionChangeSeq && $0.token == tokenUsed && $0.epoch == replicaEpoch
             } ?? false
-            // A tenant reset of the replica a token flip rebuilt keeps its
-            // writes (see `flipRebuildEpoch`).
-            let keepWrites = flipRebuildEpoch == replicaEpoch
-            flipRebuildEpoch = nil
             let firstResolution = !lastSeenTenantObserved
+            let prevUserId = replicaUserKnown ? replicaUserId : resolvedSession.userId
             // Recorded before the first await: a push that runs during the
-            // reset below checks writes against this token.
+            // reset below checks writes against this token. When the answer
+            // names another user, owned writes wait from here: until the
+            // owner below changes, the new token and the previous owner do
+            // not match. Each branch below clears the wait.
+            if prevUserId != next.userId { identityPending = true }
             sessionToken = tokenUsed
             sessionTokenKnown = true
             // Writes made before any session resolved belong to this one.
@@ -2342,7 +2341,6 @@ public actor SyncEngine {
             // reconnect as the new identity, and pull every entity from
             // zero. Always wipes, whatever `resetOnTenantFlip` says.
             // Parity with the TS engine's `applySessionTransition`.
-            let prevUserId = replicaUserKnown ? replicaUserId : resolvedSession.userId
             if lastSeenTenantObserved && prevUserId != next.userId {
                 // Claim the flip before any await: a refresh that runs
                 // during it (the reconnect's `connectWs`) must not see it
@@ -2423,8 +2421,8 @@ public actor SyncEngine {
                 // from-zero snapshot; without one it is the delta.
                 if replicaInvalidated && !skipReset {
                     // Tenant flip is an identity change → wipe rows + queued
-                    // writes, unless the replica is a token flip's rebuild.
-                    await resetAndPull(wipeMutations: !keepWrites)
+                    // writes.
+                    await resetAndPull(wipeMutations: true)
                 } else {
                     await pull()
                 }
@@ -2544,14 +2542,22 @@ public actor SyncEngine {
     /// `key`: the retry's number. Its task handle stays set through the
     /// read, so `stop()` can cancel the read, and a cancelled read applies
     /// nothing.
+    /// The retry stays marked as scheduled until its read finishes, so a
+    /// push during the read starts no second retry, and `stop()` cancels
+    /// the task that reads.
     private func runIdentityRetry(_ key: UInt64) async {
-        identityRetryScheduled = false
-        defer { if identityRetryKey == key { identityRetryTask = nil } }
+        defer {
+            if identityRetryKey == key {
+                identityRetryTask = nil
+                identityRetryScheduled = false
+            }
+        }
         // enterForeground refreshes the session; a stopped engine reads
         // nothing.
         guard running, !suspended else { return }
         await retrySessionRead()
         guard !Task.isCancelled, running else { return }
+        identityRetryScheduled = false
         if identityPending || !(replicaUserKnown || lastSeenTenantObserved) || sessionReadOwed() {
             scheduleIdentityRetry()
         }
@@ -2567,7 +2573,6 @@ public actor SyncEngine {
 
     public func notifySessionChanged() async {
         sessionChangeSeq = sessionReadSeq
-        flipRebuildEpoch = nil
         await refreshResolvedSession()
     }
 

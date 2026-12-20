@@ -21,6 +21,11 @@ final class IdentityResyncTests: XCTestCase {
         var pullSinces: [Int64] = []
         var tenants: [String: String] = [:] // token → active tenant
         var meFailures = 0
+        /// While set, a push answers 503.
+        var pushFails = false
+        /// Each push that was answered: the token it carried and its row ids.
+        var pushes: [(token: String?, rows: [String])] = []
+        func setPushFails(_ value: Bool) { pushFails = value }
 
         func addUser(token: String, userId: String) { users[token] = userId }
         func setTenant(token: String, tenantId: String) { tenants[token] = tenantId }
@@ -50,6 +55,20 @@ final class IdentityResyncTests: XCTestCase {
                 let tenant: Any = token.flatMap { tenants[$0] } ?? NSNull()
                 let body: [String: Any] = [
                     "user_id": user ?? NSNull(), "tenant_id": tenant, "is_admin": false, "roles": [],
+                ]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            case "/api/sync/push":
+                if pushFails { return (503, Data()) }
+                let parsed = try JSONDecoder().decode(PushRequest.self, from: req.httpBody ?? Data())
+                pushes.append((token, parsed.changes.map(\.row_id)))
+                var results: [[String: Any]] = []
+                for change in parsed.changes {
+                    seq += 1
+                    results.append(["op_id": change.op_id ?? "", "status": "applied", "seq": seq])
+                }
+                let body: [String: Any] = [
+                    "applied": parsed.changes.count, "errors": [], "results": results,
+                    "cursor": ["last_seq": seq],
                 ]
                 return (200, try JSONSerialization.data(withJSONObject: body))
             case "/api/sync/pull":
@@ -443,6 +462,45 @@ final class IdentityResyncTests: XCTestCase {
 
         let tenant = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(tenant, "org-b")
+        await engine.stop()
+    }
+
+    /// An account switch reported with `notifySessionChanged` records the
+    /// new token before it saves the new owner. A push in between must not
+    /// send the previous user's write with the new user's token.
+    func testAPushDuringAnAccountSwitchDoesNotSendThePreviousUsersWrite() async throws {
+        let server = Server()
+        await server.addUser(token: "tok-u1", userId: "u1")
+        await server.addUser(token: "tok-u2", userId: "u2")
+        let persistence = IdentityGate()
+        let gate = MeGate()
+        let (engine, client) = await makeGatedEngine(server, gate: gate, persistence: persistence)
+        await client.setSession(token: "tok-u1")
+        await engine.start()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // u1's write cannot be pushed yet.
+        await server.setPushFails(true)
+        let id = try await engine.insert("Note", ["title": .string("u1's note")])
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // u2 signs in. The switch stops while it saves the replica's owner.
+        await client.setSession(token: "tok-u2")
+        persistence.arm()
+        let switching = Task { await engine.notifySessionChanged() }
+        let deadline = Date().addingTimeInterval(5)
+        while !persistence.isHolding {
+            guard Date() < deadline else { return XCTFail("the switch never saved the owner") }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        await server.setPushFails(false)
+        await engine.push()
+        persistence.release()
+        await switching.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let sentAsU2 = await server.pushes.filter { $0.token == "tok-u2" }.flatMap(\.rows)
+        XCTAssertFalse(sentAsU2.contains(id), "u1's write went out with u2's token")
         await engine.stop()
     }
 

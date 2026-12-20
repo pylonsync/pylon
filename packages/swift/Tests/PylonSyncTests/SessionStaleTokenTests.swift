@@ -459,30 +459,35 @@ final class SessionStaleTokenTests: XCTestCase {
 
     /// Parity with "a retried read after a token-flip rebuild keeps the
     /// writes queued since".
-    func testARetriedReadAfterATokenFlipRebuildKeepsTheWritesQueuedSince() async throws {
+    /// TS: "a write queued after a token-flip rebuild is not sent to a
+    /// tenant nobody vouched for".
+    func testAWriteQueuedAfterATokenFlipRebuildIsNotSentToATenantNobodyVouchedFor() async throws {
         let server = Server()
         await server.setMe(userId: "u1", tenantId: "org-a")
         let faults = Faults()
         let (engine, client) = await makeEngine(server, faults)
         await engine.start()
 
-        // A new token for org B: the pull rebuilds the replica, and its
-        // session read fails. Owned writes wait for the session.
-        await server.setMe(userId: "u1", tenantId: "org-b")
+        // A new token, still for org A: the pull rebuilds the replica, and
+        // its session read fails. Owned writes wait for the session.
         faults.meFailures = 1
         await client.setSession(token: "tok2")
         await engine.pull()
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(faults.meFailures, 0)
-        let id = try await engine.insert("Note", ["title": .string("queued for org b")])
+        let id = try await engine.insert("Note", ["title": .string("for org a")])
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        // The retried read answers org B. The write is sent, not deleted.
+        // The server moves the session to org B; nothing reports it. The
+        // retried read answers org B: the write is not sent under org B.
+        await server.setMe(userId: "u1", tenantId: "org-b")
         await engine.retrySessionRead()
         await engine.push()
         try await Task.sleep(nanoseconds: 100_000_000)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b")
         let stored = await server.rows["Note"]?[id]
-        XCTAssertNotNil(stored, "the write queued for org B must reach the server")
+        XCTAssertNil(stored, "a write made against org A's rows must not reach org B")
     }
 
     /// Token storage that changes the token at one read: after `arm`, the
@@ -590,4 +595,76 @@ final class SessionStaleTokenTests: XCTestCase {
         let tenant = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(tenant, "org-a", "a cancelled retry applies nothing")
     }
+
+    /// `stop()` cancels a retry whose answer waits for the session lock:
+    /// the answer applies nothing once the lock is free.
+    func testStopCancelsAnIdentityRetryThatWaitsForTheSessionLock() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, _) = await makeEngine(server, faults)
+        await engine.start()
+
+        // A switch to org B whose read fails schedules a retry after 1 s.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await engine.notifySessionChanged()
+
+        // A second report holds the session lock while its pull waits.
+        let gate = Gate()
+        faults.beforePull = { await gate.wait() }
+        let switching = Task { await engine.notifySessionChanged() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // The retry reads org C and waits for the lock.
+        await server.setMe(userId: "u1", tenantId: "org-c")
+        let before = faults.meCount
+        let deadline = Date().addingTimeInterval(5)
+        while faults.meCount == before {
+            guard Date() < deadline else { return XCTFail("the retry never read") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await engine.stop()
+        await gate.open()
+        await switching.value
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let tenant = await engine.currentResolvedSession().tenantId
+        XCTAssertEqual(tenant, "org-b", "a cancelled retry applies nothing")
+    }
+
+    /// A push during a retry's read starts no second retry, so `stop()`
+    /// cancels the retry that reads.
+    func testStopCancelsTheRetryThatReadsWhenAPushHeldWritesMeanwhile() async throws {
+        let server = Server()
+        await server.setMe(userId: "u1", tenantId: "org-a")
+        let faults = Faults()
+        let (engine, client) = await makeEngine(server, faults)
+        await engine.start()
+
+        // A new token whose read fails: owned writes wait, and a retry
+        // runs after 1 s.
+        await server.setMe(userId: "u1", tenantId: "org-b")
+        faults.meFailures = 1
+        await client.setSession(token: "tok2")
+        await engine.pull()
+        _ = try await engine.insert("Note", ["title": .string("held")])
+
+        // The retry's read waits; a push holds the write meanwhile.
+        let gate = Gate()
+        faults.beforeMe = { await gate.wait() }
+        let before = faults.meCount
+        let deadline = Date().addingTimeInterval(5)
+        while faults.meCount == before {
+            guard Date() < deadline else { return XCTFail("the retry never read") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await engine.push()
+        await engine.stop()
+        let pulls = await server.paths(startingWith: "/api/sync/pull").count
+        await gate.open()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let after = await server.paths(startingWith: "/api/sync/pull").count
+        XCTAssertEqual(after, pulls, "a stopped engine must not pull for a retry's answer")
+    }
+
 }
