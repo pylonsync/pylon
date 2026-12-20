@@ -9,7 +9,7 @@ import { nextCleanupStep } from "../lib/workspace-billing";
 // OrgStripeCustomer rows, and the subscription rows that webhooks added after
 // the delete.
 export default mutation<
-  { id: string; error?: string; settled?: boolean; waiting?: string },
+  { id: string; error?: string; settled?: boolean; waiting?: string; roundStartedAt?: string },
   { done: boolean }
 >({
   internal: true,
@@ -19,13 +19,20 @@ export default mutation<
     // False while a payment or refund of a new subscription has not ended.
     settled: v.optional(v.boolean()),
     waiting: v.optional(v.string()),
+    // When the round started. Required for a round that succeeded.
+    roundStartedAt: v.optional(v.string()),
   },
   async handler(ctx, args) {
+    if (args.error === undefined && args.roundStartedAt === undefined) {
+      throw ctx.error("INVALID_ARGUMENT", "A round that succeeded needs roundStartedAt.");
+    }
     const job = await ctx.db.unsafe.get("WorkspaceCleanup", args.id);
     if (!job) return { done: true };
     const step = nextCleanupStep(
       { deletedAt: String(job.deletedAt), attempts: Number(job.attempts ?? 0) },
-      args.error === undefined ? { ok: true, settled: args.settled ?? true } : { ok: false },
+      args.error === undefined
+        ? { ok: true, settled: args.settled ?? true, roundStartedAt: Date.parse(String(args.roundStartedAt)) }
+        : { ok: false },
       Date.now(),
     );
     if (!step.done) {
