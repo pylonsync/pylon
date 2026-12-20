@@ -24,6 +24,14 @@ mock.module("@pylonsync/react", () => ({
     return answer(call);
   },
 }));
+// The toast region does not show its text in happy-dom. The fake records the
+// title of each toast.
+const toasts: string[] = [];
+const toast = Object.assign((title: string) => void toasts.push(title), {
+  success: (title: string) => void toasts.push(title),
+  error: (title: string) => void toasts.push(title),
+});
+mock.module("@/components/ui/toast", () => ({ toast, Toaster: () => null }));
 mock.module("@pylonsync/client", () => ({
   EnsureGuest: ({ children }: { children: unknown }) => children,
   useAuth: () => ({ signOut: async () => {} }),
@@ -36,6 +44,7 @@ afterEach(() => {
   cleanup();
   calls.length = 0;
   slots = [];
+  toasts.length = 0;
 });
 
 test("locks the time and keeps the details while a booking request runs", async () => {
@@ -203,6 +212,132 @@ test("loads the counts and the open tab again on the clock, with no live change"
     act(() => tick());
     await waitFor(() => expect(count("bookingSummaryForOwner")).toBeGreaterThan(before.summary));
     await waitFor(() => expect(count("bookingsForOwner")).toBeGreaterThan(before.list));
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
+});
+
+test("an older read of the booking in the sheet does not replace a newer one", async () => {
+  let rows = [pending];
+  const reads: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "bookingSummaryForOwner") return Promise.resolve(summary(0));
+    if (name === "bookingsForOwner") return Promise.resolve({ authorized: true, tab: "upcoming", rows, next: null });
+    if (name === "bookingForOwner") return new Promise((resolve) => reads.push(resolve));
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  await screen.findByRole("dialog");
+
+  // The booking leaves the list, and two live updates read it twice.
+  rows = [];
+  slots = [{ id: "s1", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  slots = [];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(2));
+  // The newer read answers first with the cancelled booking, then the older one with the old status.
+  await act(async () => reads[1]({ authorized: true, booking: { ...pending, status: "cancelled" } }));
+  await waitFor(() => expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null).toBe(true));
+  await act(async () => reads[0]({ authorized: true, booking: pending }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" }) === null).toBe(true);
+});
+
+test("a refused or failed read of the booking in the sheet closes the sheet", async () => {
+  for (const outcome of ["refused", "failed"] as const) {
+    let rows = [pending];
+    answer = async ({ name }) => {
+      if (name === "bookingSummaryForOwner") return summary(0);
+      if (name === "bookingsForOwner") return { authorized: true, tab: "upcoming", rows, next: null };
+      if (name === "bookingForOwner") {
+        if (outcome === "failed") throw new Error("The network is down.");
+        return { authorized: false };
+      }
+      return null;
+    };
+    const view = render(<DashboardView email="owner@example.com" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+    await screen.findByRole("dialog");
+    rows = [];
+    slots = [{ id: `s-${outcome}`, serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+    view.rerender(<DashboardView email="owner@example.com" />);
+    await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+    expect(toasts).toEqual(outcome === "failed" ? ["The booking did not load"] : []);
+    cleanup();
+    toasts.length = 0;
+    slots = [];
+  }
+});
+
+test("a cancelled booking leaves the cancel dialog, so later reloads do not read it", async () => {
+  let rows = [pending];
+  let cancelled = false;
+  answer = async ({ name }) => {
+    // After the cancel, the summary loads more slowly than the list.
+    if (name === "bookingSummaryForOwner") {
+      if (cancelled) await new Promise((r) => setTimeout(r, 50));
+      return summary(0);
+    }
+    if (name === "bookingsForOwner") return { authorized: true, tab: "upcoming", rows, next: null };
+    if (name === "cancelBooking") {
+      rows = [];
+      cancelled = true;
+      return null;
+    }
+    if (name === "bookingForOwner") return { authorized: true, booking: { ...pending, status: "cancelled" } };
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  const sheet = await screen.findByRole("dialog");
+  fireEvent.click(within(sheet).getByRole("button", { name: "Cancel booking" }));
+  const confirm = await screen.findByRole("alertdialog");
+  fireEvent.click(within(confirm).getByRole("button", { name: "Cancel booking" }));
+  await waitFor(() => expect(document.querySelector('[role="alertdialog"]') === null).toBe(true));
+  // The owner closes the sheet. Nothing is open now.
+  fireEvent.click(within(await screen.findByRole("dialog")).getAllByRole("button", { name: "Close" })[0]);
+  await waitFor(() => expect(document.querySelector('[role="dialog"]') === null).toBe(true));
+  await new Promise((r) => setTimeout(r, 20));
+  const reads = () => calls.filter((c) => c.name === "bookingForOwner").length;
+  const before = reads();
+  slots = [{ id: "s9", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((c) => c.name === "bookingsForOwner").length).toBeGreaterThan(2));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads()).toBe(before);
+});
+
+test("the clock does not restart a list load that is still running", async () => {
+  const realSetInterval = globalThis.setInterval;
+  let tick: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    if (ms === 60_000) tick = fn;
+    return realSetInterval(() => {}, 1 << 30);
+  }) as typeof setInterval;
+  try {
+    let releaseList: () => void = () => {};
+    answer = ({ name }) => {
+      if (name === "bookingSummaryForOwner") return Promise.resolve(summary(0));
+      if (name === "bookingsForOwner") {
+        return new Promise((resolve) => {
+          releaseList = () => resolve({ authorized: true, tab: "upcoming", rows: [pending], next: null });
+        });
+      }
+      return Promise.resolve(null);
+    };
+    render(<DashboardView email="owner@example.com" />);
+    const lists = () => calls.filter((c) => c.name === "bookingsForOwner").length;
+    await waitFor(() => expect(lists()).toBe(1));
+    // The first load is slow. Two ticks pass while it runs.
+    act(() => tick());
+    act(() => tick());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lists()).toBe(1);
+    await act(async () => releaseList());
+    expect(await screen.findByRole("button", { name: "Customer One" })).toBeDefined();
   } finally {
     globalThis.setInterval = realSetInterval;
   }

@@ -40,6 +40,23 @@ describe("zoned time", () => {
     expect(zonedInstant("2027-03-28", 150, "Europe/Berlin")).toBeNull();
   });
 
+  test("zones more than 12 hours from UTC keep their times around a change of offset", () => {
+    const iso = (key: string, minutes: number, timeZone: string) => {
+      const ms = zonedInstant(key, minutes, timeZone);
+      return ms === null ? null : new Date(ms).toISOString();
+    };
+    // Chatham (UTC+13:45 in summer) goes back to UTC+12:45 on 2027-04-04 at
+    // 03:45, so 02:45 to 03:45 happens twice.
+    expect(iso("2027-04-04", 120, "Pacific/Chatham")).toBe("2027-04-03T12:15:00.000Z");
+    expect(iso("2027-04-04", 150, "Pacific/Chatham")).toBe("2027-04-03T12:45:00.000Z");
+    expect(iso("2027-04-04", 180, "Pacific/Chatham")).toBe("2027-04-03T13:15:00.000Z");
+    // On 2027-09-26 Chatham skips 02:45 to 03:45.
+    expect(iso("2027-09-26", 180, "Pacific/Chatham")).toBeNull();
+    // Kiritimati is UTC+14 and Pago Pago is UTC-11.
+    expect(iso("2027-01-01", 60, "Pacific/Kiritimati")).toBe("2026-12-31T11:00:00.000Z");
+    expect(iso("2027-01-01", 23 * 60, "Pacific/Pago_Pago")).toBe("2027-01-02T10:00:00.000Z");
+  });
+
   test("day keys and weekdays follow the shop's calendar, not UTC", () => {
     // 11 PM Tuesday in Chicago is already Wednesday in UTC.
     const lateTuesday = at("2026-09-29", "23:00");

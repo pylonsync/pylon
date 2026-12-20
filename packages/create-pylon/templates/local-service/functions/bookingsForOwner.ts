@@ -34,6 +34,7 @@ export default query({
       entity: "Booking",
       filter,
       key: "startsAt",
+      keyType: "datetime",
       dir,
       size: pageSize(args.size, BOOKING_PAGE),
       after: parseCursor(args.after),

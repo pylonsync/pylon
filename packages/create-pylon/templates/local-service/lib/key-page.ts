@@ -28,8 +28,13 @@ export interface KeyPageOptions {
   entity: string;
   /** The rows to page through. A filter on `key` must be an operator object. */
   filter: Filter;
-  /** A string or datetime field. */
+  /** The field to page by. */
   key: string;
+  /**
+   * How the key compares when a cursor is checked against the filter's range
+   * on it: "datetime" as instants, "string" as strings.
+   */
+  keyType: "datetime" | "string";
   dir: "asc" | "desc";
   /** Rows to ask for. The server can return fewer. */
   size: number;
@@ -60,7 +65,7 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
   }
   // The queries below replace the filter's range on the key with the cursor,
   // so a cursor outside that range (from another day or tab) gets no rows.
-  if (o.after && !inRange(o.after.at, own as Filter | undefined)) return { rows: [], next: null };
+  if (o.after && !inRange(o.after.at, own as Filter | undefined, o.keyType)) return { rows: [], next: null };
   const sameKey = (at: string, afterId?: string): Filter => ({
     ...o.filter,
     [o.key]: at,
@@ -111,18 +116,20 @@ export async function pageByKey<T extends { id: string }>(db: PageReader, o: Key
 }
 
 /**
- * True when `value` meets the $gt, $gte, $lt and $lte bounds of `range`. Two
- * dates compare as instants, so "…T05:00:00Z" equals "…T05:00:00.000Z".
- * Other values compare as strings.
+ * True when `value` meets the $gt, $gte, $lt and $lte bounds of `range`. For
+ * a datetime key, values compare as instants, so "…T05:00:00Z" equals
+ * "…T05:00:00.000Z", and a value that is not a date is out of range. For a
+ * string key, values compare as strings.
  */
-function inRange(value: string, range: Filter | undefined): boolean {
+function inRange(value: string, range: Filter | undefined, keyType: KeyPageOptions["keyType"]): boolean {
   if (!range) return true;
   const order = (a: string, b: string) => {
+    if (keyType === "string") return a < b ? -1 : a > b ? 1 : 0;
     const x = Date.parse(a);
     const y = Date.parse(b);
-    if (Number.isFinite(x) && Number.isFinite(y)) return x - y;
-    return a < b ? -1 : a > b ? 1 : 0;
+    return Number.isFinite(x) && Number.isFinite(y) ? x - y : Number.NaN;
   };
+  // A NaN order fails every bound.
   const bound = (op: string, ok: (c: number) => boolean) =>
     range[op] === undefined || ok(order(value, String(range[op])));
   return bound("$gt", (c) => c > 0) && bound("$gte", (c) => c >= 0) && bound("$lt", (c) => c < 0) && bound("$lte", (c) => c <= 0);

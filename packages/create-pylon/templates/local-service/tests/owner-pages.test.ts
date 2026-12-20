@@ -3,7 +3,7 @@
 // like a server with a small PYLON_QUERY_MAX_LIMIT, returns at most a few rows
 // from any query. A list that stops on a short page, or a number that comes
 // from loaded rows, comes out wrong here.
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import bookingsForOwner from "../functions/bookingsForOwner";
 import bookingSummaryForOwner from "../functions/bookingSummaryForOwner";
 import cancelBooking from "../functions/cancelBooking";
@@ -69,6 +69,7 @@ describe("pageByKey", () => {
           entity: "Row",
           filter: {},
           key: "at",
+          keyType: "datetime",
           dir,
           size: 10,
           after,
@@ -91,7 +92,7 @@ describe("pageByKey", () => {
     const base = Date.UTC(2026, 0, 1);
     // Three groups of four rows with the same key.
     for (let i = 0; i < 12; i++) await db.insert("Row", { at: iso(base + Math.floor(i / 4) * HOUR) });
-    const opts = { entity: "Row", filter: {}, key: "at", dir: "asc" as const, size: 6 };
+    const opts = { entity: "Row", filter: {}, key: "at", keyType: "datetime" as const, dir: "asc" as const, size: 6 };
     const first = await pageByKey<{ id: string; at: string }>(db, { ...opts, after: null });
     const second = await pageByKey<{ id: string; at: string }>(db, { ...opts, after: first.next });
     expect(first.rows).toHaveLength(6);
@@ -104,7 +105,7 @@ describe("pageByKey", () => {
     const base = Date.UTC(2026, 0, 1);
     for (let i = 0; i < 40; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
     log.length = 0;
-    const page = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 5, after: null });
+    const page = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", keyType: "datetime", dir: "asc", size: 5, after: null });
     expect(page.next).not.toBeNull();
     expect(log.filter((line) => line.startsWith("count"))).toEqual([]);
   });
@@ -114,7 +115,7 @@ describe("pageByKey", () => {
     const at = iso(Date.UTC(2026, 0, 1));
     for (let i = 0; i < 7; i++) await db.insert("Row", { at });
     const read = (after: PageCursor | null) =>
-      pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 10, after });
+      pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", keyType: "datetime", dir: "asc", size: 10, after });
     const first = await read(null);
     log.length = 0;
     const second = await read(first.next);
@@ -132,6 +133,7 @@ describe("pageByKey", () => {
       entity: "Row",
       filter: { at: { $gte: iso(base + 3 * HOUR) } },
       key: "at",
+      keyType: "datetime",
       dir: "asc",
       size: 5,
       after: { at: iso(base), id: "" },
@@ -148,11 +150,47 @@ describe("pageByKey", () => {
       entity: "Row",
       filter: { at: { $gte: iso(base + 3 * HOUR).replace(".000Z", "Z") } },
       key: "at",
+      keyType: "datetime",
       dir: "asc",
       size: 5,
       after: { at: iso(base + 3 * HOUR), id: "" },
     });
     expect(page.rows.map((r) => r.at)).toEqual([iso(base + 3 * HOUR), iso(base + 4 * HOUR), iso(base + 5 * HOUR)]);
+  });
+
+  test("a string key compares cursors as strings, not as dates", async () => {
+    const { db } = fakeDb(100);
+    for (const at of ["10", "2", "3"]) await db.insert("Row", { at });
+    const read = (after: PageCursor | null) =>
+      pageByKey<{ id: string; at: string }>(db, {
+        entity: "Row",
+        filter: { at: { $gte: "10" } },
+        key: "at",
+        keyType: "string",
+        dir: "asc",
+        size: 2,
+        after,
+      });
+    const first = await read(null);
+    const second = await read(first.next);
+    expect([...first.rows, ...second.rows].map((r) => r.at)).toEqual(["10", "2", "3"]);
+    expect(second.next).toBeNull();
+  });
+
+  test("a datetime cursor that is not a date returns no rows", async () => {
+    const { db } = fakeDb(100);
+    const base = Date.UTC(2026, 0, 1);
+    for (let i = 0; i < 3; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
+    const page = await pageByKey<{ id: string; at: string }>(db, {
+      entity: "Row",
+      filter: { at: { $gte: iso(base) } },
+      key: "at",
+      keyType: "datetime",
+      dir: "asc",
+      size: 5,
+      after: { at: "not a date", id: "" },
+    });
+    expect(page).toEqual({ rows: [], next: null });
   });
 
   test("the fake db refuses a $order object with two fields, like the server", async () => {
@@ -165,9 +203,9 @@ describe("pageByKey", () => {
     const { db } = fakeDb(100);
     const base = Date.UTC(2026, 0, 1);
     for (let i = 0; i < 6; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
-    const first = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 3, after: null });
+    const first = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", keyType: "datetime", dir: "asc", size: 3, after: null });
     await db.insert("Row", { at: iso(base - HOUR) });
-    const second = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 3, after: first.next });
+    const second = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", keyType: "datetime", dir: "asc", size: 3, after: first.next });
     expect(second.rows.map((r) => r.at)).toEqual([3, 4, 5].map((i) => iso(base + i * HOUR)));
     expect(second.next).toBeNull();
   });
@@ -201,6 +239,16 @@ describe("bookingsForOwner", () => {
       if (tab === "cancelled") expect(ids.sort()).toEqual(want.cancelled.sort());
       else expect(ids).toEqual(want[tab]);
     }
+  });
+
+  // The summary tests below use fixed times in Chicago, so they set the
+  // shop's time zone to Chicago and put the configured one back after.
+  const configuredZone = siteConfig.booking.timeZone;
+  beforeEach(() => {
+    siteConfig.booking.timeZone = "America/Chicago";
+  });
+  afterEach(() => {
+    siteConfig.booking.timeZone = configuredZone;
   });
 
   test("the counts include every booking past the server's limit", async () => {
