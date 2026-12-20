@@ -17,12 +17,15 @@ import { OwnerOnly } from "@/components/dashboard/owner-only";
 import { MapHint } from "@/components/dashboard/map-hint";
 import { siteConfig } from "@/lib/site.config";
 import { BOOKING_PAGE } from "@/lib/bookings-query";
-import { businessDayEnd, isChangeable, type BookingTab } from "@/lib/bookings-view";
+import { isChangeable, type BookingTab } from "@/lib/bookings-view";
 import { usePagedList } from "@/lib/use-paged-list";
 import type { PageCursor } from "@/lib/key-page";
-import type { BookingPageResult, BookingRow, BookingSummaryResult } from "@/lib/booking";
+import type { BookingPageResult, BookingResult, BookingRow, BookingSummaryResult } from "@/lib/booking";
 
 type Summary = Extract<BookingSummaryResult, { authorized: true }>;
+
+/** How often the open dashboard loads again, so bookings that start or end move between tabs. */
+const CLOCK_MS = 60_000;
 
 // The owner's bookings. The list updates live through the SAME public
 // BookedSlot projection the picker reads: `db.useQuery("BookedSlot")`
@@ -35,6 +38,13 @@ export function DashboardView({ email }: { email: string }) {
   // Changes when any slot is taken or freed, even when one of each happens
   // between two renders.
   const liveKey = useMemo(() => slotRows.map((s) => s.id).join(","), [slotRows]);
+  // Counts once a minute. A booking moves from Upcoming to Past when it ends,
+  // with no change to the booked slots.
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setClock((n) => n + 1), CLOCK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const [tab, setTab] = useState<BookingTab>("upcoming");
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -59,11 +69,14 @@ export function DashboardView({ email }: { email: string }) {
     BOOKING_PAGE,
   );
 
+  // Each summary load takes a number, and only the newest one is shown, so
+  // a slow answer cannot replace newer counts.
+  const summaryGeneration = useRef(0);
   async function loadSummary() {
+    const mine = ++summaryGeneration.current;
     try {
-      const result = await callFn<BookingSummaryResult>("bookingSummaryForOwner", {
-        dayEnd: businessDayEnd(Date.now(), siteConfig.booking.timeZone),
-      });
+      const result = await callFn<BookingSummaryResult>("bookingSummaryForOwner", {});
+      if (mine !== summaryGeneration.current) return;
       if (!result.authorized) {
         setSummaryDenied(true);
         return;
@@ -72,7 +85,7 @@ export function DashboardView({ email }: { email: string }) {
       setSummaryDenied(false);
       setSummaryError(null);
     } catch (err) {
-      setSummaryError(err instanceof Error ? err.message : String(err));
+      if (mine === summaryGeneration.current) setSummaryError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -88,22 +101,43 @@ export function DashboardView({ email }: { email: string }) {
 
   useEffect(() => {
     void loadSummary();
-    // Load the counts again whenever the live booked-slot set changes.
+    // Load the counts again when the live booked-slot set changes, when the
+    // owner opens a tab (its rows are read now, so its count must be too),
+    // and on the clock.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, tab, clock]);
 
   const firstLive = useRef(true);
   useEffect(() => {
-    // The list loads its first page itself. Later slot changes load it again.
+    // The list loads its first page itself. Later slot changes and the clock load it again.
     if (firstLive.current) {
       firstLive.current = false;
       return;
     }
     void list.refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey]);
+  }, [liveKey, clock]);
 
   const live = (row: BookingRow | null) => (row ? (list.rows?.find((b) => b.id === row.id) ?? row) : null);
+  // When the booking in the sheet or the cancel dialog is not in the loaded
+  // rows, read it by id, so a change from another tab shows there too. A
+  // booking that no longer exists closes them.
+  const openedId = opened?.id;
+  const cancellingId = cancelling?.id;
+  useEffect(() => {
+    if (!list.rows) return;
+    for (const [id, set] of [
+      [openedId, setOpened],
+      [cancellingId, setCancelling],
+    ] as const) {
+      if (!id || list.rows.some((b) => b.id === id)) continue;
+      void callFn<BookingResult>("bookingForOwner", { bookingId: id })
+        .then((answer) => {
+          if (answer.authorized) set((cur) => (cur?.id === id ? answer.booking : cur));
+        })
+        .catch(() => {});
+    }
+  }, [list.rows, openedId, cancellingId]);
   const open = live(opened);
   const cancelTarget = live(cancelling);
   const setStatus = (id: string, status: string) => {

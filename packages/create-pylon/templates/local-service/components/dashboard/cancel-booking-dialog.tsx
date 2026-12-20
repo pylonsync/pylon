@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -28,7 +28,15 @@ export function CancelBookingDialog({
   onOpenChange: (open: boolean) => void;
   onCancel: (booking: BookingRow) => Promise<void>;
 }) {
-  const [pending, setPending] = useState(false);
+  // The request belongs to one booking. Another booking opened meanwhile is not
+  // locked, and the end of the request closes the dialog only while it shows
+  // the same booking.
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const shownId = useRef<string | null>(null);
+  useEffect(() => {
+    shownId.current = booking?.id ?? null;
+  });
+  const pending = booking !== null && pendingId === booking.id;
   return (
     <AlertDialog open={booking !== null} onOpenChange={onOpenChange} dismissible={!pending}>
       <AlertDialogContent>
@@ -47,14 +55,15 @@ export function CancelBookingDialog({
             disabled={pending}
             onClick={async () => {
               if (!booking) return;
-              setPending(true);
+              const id = booking.id;
+              setPendingId(id);
               try {
                 await onCancel(booking);
-                onOpenChange(false);
+                if (shownId.current === id) onOpenChange(false);
               } catch {
                 // The dialog stays open. The caller shows the error.
               } finally {
-                setPending(false);
+                setPendingId((cur) => (cur === id ? null : cur));
               }
             }}
           >

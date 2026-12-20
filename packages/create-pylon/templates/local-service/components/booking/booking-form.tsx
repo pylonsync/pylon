@@ -24,6 +24,8 @@ export interface BookingFormState {
   setPending: (pending: boolean) => void;
   error: string | null;
   setError: (error: string | null) => void;
+  /** Empty the fields, for the next booking. */
+  clear: () => void;
 }
 
 /** The fields, the request state and the error of a booking form. */
@@ -33,7 +35,13 @@ export function useBookingFormState(): BookingFormState {
   const [phone, setPhone] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  return { name, setName, email, setEmail, phone, setPhone, pending, setPending, error, setError };
+  const clear = () => {
+    setName("");
+    setEmail("");
+    setPhone("");
+    setError(null);
+  };
+  return { name, setName, email, setEmail, phone, setPhone, pending, setPending, error, setError, clear };
 }
 
 /**

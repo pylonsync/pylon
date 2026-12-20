@@ -92,7 +92,8 @@ function Picker() {
   // after the live update marks that slot as taken.
   const [confirmed, setConfirmed] = useState<{ startsAt: string; serviceName: string } | null>(null);
   // The form's details and request state stay here, so a new time keeps the
-  // details. The service, day and time are locked while a request runs.
+  // details until a booking goes through. The service, day and time are
+  // locked while a request runs.
   const form = useBookingFormState();
   const locked = form.pending;
 
@@ -143,6 +144,8 @@ function Picker() {
       if (res.ok) {
         setConfirmed({ startsAt: selected.startsAt, serviceName: service.name });
         setSelected(null);
+        // The next booking can be for someone else, on a shared device.
+        form.clear();
         return null;
       }
       if (res.reason === "taken") {

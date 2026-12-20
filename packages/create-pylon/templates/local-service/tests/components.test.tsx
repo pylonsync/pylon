@@ -12,13 +12,17 @@ import { groupByDay, isChangeable } from "../lib/bookings-view";
 import { siteConfig } from "../lib/site.config";
 import type { BookingRow } from "../lib/booking";
 import type { Slot } from "../lib/slots";
+import { zonedInstant } from "../lib/zoned-time";
 
 afterEach(cleanup);
 
 // The components take data as props and report changes through callbacks,
 // because the page containers own `db` and `callFn`. No mocking is needed.
 
-const at = (h: number, m = 0) => new Date(2026, 8, 29, h, m).toISOString();
+// A time on Tuesday 2026-09-29 in the shop's time zone, so the tests do not
+// depend on the zone of the machine that runs them.
+const at = (h: number, m = 0) =>
+  new Date(zonedInstant("2026-09-29", h * 60 + m, siteConfig.booking.timeZone)!).toISOString();
 const slot = (h: number, m: number, state: Slot["state"]): Slot => ({
   startsAt: at(h, m),
   endsAt: at(h, m + 30),
@@ -234,6 +238,21 @@ describe("BookingTabs", () => {
 });
 
 describe("CancelBookingDialog", () => {
+  test("a request for one booking does not lock or close the dialog for another", async () => {
+    const onOpenChange = mock((_: boolean) => {});
+    let finish: () => void = () => {};
+    const onCancel = mock(() => new Promise<void>((resolve) => (finish = resolve)));
+    const view = render(<CancelBookingDialog booking={booking("p", 9, "pending")} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel booking" }));
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    // The list reloads first and the first booking leaves it. The owner opens another.
+    view.rerender(<CancelBookingDialog booking={booking("q", 11, "pending")} onOpenChange={onOpenChange} onCancel={onCancel} />);
+    expect(screen.getByRole("button", { name: "Cancel booking" }).hasAttribute("disabled")).toBe(false);
+    finish();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
   test("closes when the cancel succeeds and stays open when it fails", async () => {
     const target = booking("p", 9, "pending");
     const onOpenChange = mock((_: boolean) => {});

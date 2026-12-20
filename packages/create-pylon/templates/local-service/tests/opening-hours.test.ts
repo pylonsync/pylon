@@ -34,6 +34,12 @@ describe("zoned time", () => {
     expect(iso(at("2027-11-07", "01:30"))).toBe("2027-11-07T06:30:00.000Z");
   });
 
+  test("a repeated wall time gives the earlier instant in a zone east of UTC", () => {
+    // Berlin leaves summer time on 2027-10-31 at 03:00, so 02:30 happens twice.
+    expect(new Date(zonedInstant("2027-10-31", 150, "Europe/Berlin")!).toISOString()).toBe("2027-10-31T00:30:00.000Z");
+    expect(zonedInstant("2027-03-28", 150, "Europe/Berlin")).toBeNull();
+  });
+
   test("day keys and weekdays follow the shop's calendar, not UTC", () => {
     // 11 PM Tuesday in Chicago is already Wednesday in UTC.
     const lateTuesday = at("2026-09-29", "23:00");
@@ -120,10 +126,12 @@ describe("createBooking", () => {
   });
   // A Tuesday far enough ahead for the lead time.
   const tuesday = "2099-06-02";
+  // createBooking reads the opening hours in the configured time zone.
+  const local = (key: string, hhmm: string) => iso(at(key, hhmm, siteConfig.booking.timeZone));
 
   test("books a time on the grid and locks the shop's day", async () => {
     const { db, table, log } = fakeDb(7);
-    const res = await run(createBooking, fakeCtx(db, "guest"), args(iso(at(tuesday, "17:00"))));
+    const res = await run(createBooking, fakeCtx(db, "guest"), args(local(tuesday, "17:00")));
     expect(res).toEqual({ ok: true });
     expect(table("Booking")).toHaveLength(1);
     expect(log).toContain(`lock booking_day:${tuesday}`);
@@ -131,20 +139,27 @@ describe("createBooking", () => {
 
   test("an evening booking that starts after midnight UTC locks the shop's day", async () => {
     // Thursday 2099-12-03 is open until 19:00 CST (01:00 UTC). 18:00 CST is 00:00 UTC Friday.
-    const { db, log } = fakeDb(7);
-    const start = at("2099-12-03", "18:00");
-    expect(iso(start)).toBe("2099-12-04T00:00:00.000Z");
-    expect(await run(createBooking, fakeCtx(db, "guest"), args(iso(start)))).toEqual({ ok: true });
-    expect(log).toContain("lock booking_day:2099-12-03");
+    // The shop's zone is set to Chicago for this test, whatever the config says.
+    const configured = siteConfig.booking.timeZone;
+    siteConfig.booking.timeZone = CHICAGO;
+    try {
+      const { db, log } = fakeDb(7);
+      const start = at("2099-12-03", "18:00");
+      expect(iso(start)).toBe("2099-12-04T00:00:00.000Z");
+      expect(await run(createBooking, fakeCtx(db, "guest"), args(iso(start)))).toEqual({ ok: true });
+      expect(log).toContain("lock booking_day:2099-12-03");
+    } finally {
+      siteConfig.booking.timeZone = configured;
+    }
   });
 
   test("refuses a time outside the hours, a slot that ends after close, and an off-grid time", async () => {
     const { db, table } = fakeDb(7);
     const ctx = fakeCtx(db, "guest");
-    expect(await run(createBooking, ctx, args(iso(at(tuesday, "07:00"))))).toEqual({ ok: false, reason: "closed" });
-    expect(await run(createBooking, ctx, args(iso(at(tuesday, "17:30"))))).toEqual({ ok: false, reason: "closed" });
-    expect(await run(createBooking, ctx, args(iso(at("2099-06-01", "10:00"))))).toEqual({ ok: false, reason: "closed" });
-    expect(await run(createBooking, ctx, args(iso(at(tuesday, "10:10"))))).toEqual({ ok: false, reason: "off_grid" });
+    expect(await run(createBooking, ctx, args(local(tuesday, "07:00")))).toEqual({ ok: false, reason: "closed" });
+    expect(await run(createBooking, ctx, args(local(tuesday, "17:30")))).toEqual({ ok: false, reason: "closed" });
+    expect(await run(createBooking, ctx, args(local("2099-06-01", "10:00")))).toEqual({ ok: false, reason: "closed" });
+    expect(await run(createBooking, ctx, args(local(tuesday, "10:10")))).toEqual({ ok: false, reason: "off_grid" });
     expect(table("Booking")).toHaveLength(0);
   });
 });

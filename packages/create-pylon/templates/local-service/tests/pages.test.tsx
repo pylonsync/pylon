@@ -3,7 +3,7 @@
 // with one fake: `slots` is the live BookedSlot set, and `answer` answers
 // each server call.
 import { afterEach, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { BookingRow } from "../lib/booking";
 
 type Call = { name: string; args: Record<string, unknown> };
@@ -48,20 +48,40 @@ test("locks the time and keeps the details while a booking request runs", async 
   // The second open day has every time free.
   fireEvent.click(buttons("Day")[1]);
   const times = () => buttons("Time").filter((b) => !b.disabled);
-  fireEvent.click(times()[0]);
+  const [first, second] = times();
+  fireEvent.click(first);
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Ana" } });
   fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@example.com" } });
+  // Changing the time before booking keeps the details.
+  fireEvent.click(second);
+  expect(second.getAttribute("aria-pressed")).toBe("true");
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ana");
+  fireEvent.click(first);
   fireEvent.click(screen.getByRole("button", { name: "Confirm booking" }));
   await waitFor(() => expect(calls.filter((c) => c.name === "createBooking")).toHaveLength(1));
 
   // Another time cannot be chosen, and the form keeps its details and its pending state.
-  fireEvent.click(buttons("Time")[1]);
+  fireEvent.click(second);
+  expect(first.getAttribute("aria-pressed")).toBe("true");
+  expect(second.getAttribute("aria-pressed")).toBe("false");
+  // The service and the day cannot change either.
+  const pressed = (group: string) => buttons(group).findIndex((b) => b.getAttribute("aria-pressed") === "true");
+  const service = pressed("Service");
+  fireEvent.click(buttons("Day")[2]);
+  fireEvent.click(buttons("Service")[service === 0 ? 1 : 0]);
+  expect(pressed("Day")).toBe(1);
+  expect(pressed("Service")).toBe(service);
+  expect(first.getAttribute("aria-pressed")).toBe("true");
   expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Ana");
   fireEvent.submit(screen.getByRole("button", { name: "Booking…" }).closest("form")!);
   expect(calls.filter((c) => c.name === "createBooking")).toHaveLength(1);
 
   finish({ ok: true });
-  expect(await screen.findByRole("button", { name: /Book another/ })).toBeDefined();
+  fireEvent.click(await screen.findByRole("button", { name: /Book another/ }));
+  // The next booking starts with empty details.
+  fireEvent.click(times()[0]);
+  expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("");
+  expect((screen.getByLabelText("Email") as HTMLInputElement).value).toBe("");
 });
 
 const pending: BookingRow = {
@@ -99,4 +119,91 @@ test("closes the booking sheet when a reload is refused", async () => {
   fireEvent.click(within(sheet).getByRole("button", { name: "Confirm" }));
   expect(await screen.findByText("Only the owner can see bookings")).toBeDefined();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+const summary = (nextWeekUsd: number) => ({
+  authorized: true,
+  counts: { upcoming: 1, pending: 1, past: 0, cancelled: 0 },
+  today: 0,
+  nextWeekUsd,
+});
+
+test("shows only the newest counts when two loads overlap, and loads them again for a tab", async () => {
+  const waiting: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "bookingSummaryForOwner") return new Promise((resolve) => waiting.push(resolve));
+    if (name === "bookingsForOwner") return Promise.resolve({ authorized: true, tab: "upcoming", rows: [pending], next: null });
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  waiting[0](summary(100));
+  expect(await screen.findByText("$100")).toBeDefined();
+
+  // Two slot changes start two loads. The older one answers last.
+  slots = [{ id: "s1", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(2));
+  slots = [];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(waiting).toHaveLength(3));
+  waiting[2](summary(300));
+  expect(await screen.findByText("$300")).toBeDefined();
+  waiting[1](summary(200));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(screen.queryByText("$200")).toBeNull();
+
+  // Opening a tab reads its rows now, so the counts load again with them.
+  fireEvent.mouseDown(screen.getByRole("tab", { name: /Past/ }));
+  fireEvent.click(screen.getByRole("tab", { name: /Past/ }));
+  await waitFor(() => expect(waiting).toHaveLength(4));
+});
+
+test("reads the booking in the sheet by id when it leaves the loaded rows", async () => {
+  let rows = [pending];
+  answer = async ({ name }) => {
+    if (name === "bookingSummaryForOwner") return summary(0);
+    if (name === "bookingsForOwner") return { authorized: true, tab: "upcoming", rows, next: null };
+    if (name === "bookingForOwner") return { authorized: true, booking: { ...pending, status: "cancelled" } };
+    return null;
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Customer One" }));
+  const sheet = await screen.findByRole("dialog");
+  expect(within(sheet).getByRole("button", { name: "Confirm" })).toBeDefined();
+
+  // Another tab cancels the booking. The live update reloads the list without it.
+  rows = [];
+  slots = [{ id: "s2", serviceSlug: "haircut", startsAt: pending.startsAt, endsAt: pending.endsAt }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.some((c) => c.name === "bookingForOwner" && c.args.bookingId === "k1")).toBe(true));
+  await waitFor(() => expect(within(screen.getByRole("dialog")).queryByRole("button", { name: "Confirm" })).toBeNull());
+});
+
+test("loads the counts and the open tab again on the clock, with no live change", async () => {
+  // Keep the dashboard's one-minute timer, so the test runs it by hand.
+  const realSetInterval = globalThis.setInterval;
+  let tick: () => void = () => {};
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    if (ms === 60_000) tick = fn;
+    return realSetInterval(() => {}, 1 << 30);
+  }) as typeof setInterval;
+  try {
+    answer = async ({ name }) => {
+      if (name === "bookingSummaryForOwner") return summary(2);
+      if (name === "bookingsForOwner") return { authorized: true, tab: "upcoming", rows: [pending], next: null };
+      return null;
+    };
+    render(<DashboardView email="owner@example.com" />);
+    await screen.findByRole("button", { name: "Customer One" });
+    const count = (name: string) => calls.filter((c) => c.name === name).length;
+    const before = { summary: count("bookingSummaryForOwner"), list: count("bookingsForOwner") };
+
+    // A booking ends, which changes no booked slot. The next tick moves it to Past.
+    act(() => tick());
+    await waitFor(() => expect(count("bookingSummaryForOwner")).toBeGreaterThan(before.summary));
+    await waitFor(() => expect(count("bookingsForOwner")).toBeGreaterThan(before.list));
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
 });

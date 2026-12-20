@@ -2,7 +2,7 @@
 // change, and the day groups. Tests call them directly.
 
 import type { BookingRow } from "./booking";
-import { addDays, dayKeyOf, dayStart, zonedParts } from "./zoned-time";
+import { dayKeyOf, zonedParts } from "./zoned-time";
 
 export type BookingTab = "upcoming" | "pending" | "past" | "cancelled";
 
@@ -25,11 +25,6 @@ export interface BookingStats {
 /** True while a booking can still be confirmed or cancelled. */
 export function isChangeable(booking: BookingRow): boolean {
   return booking.status !== "cancelled";
-}
-
-/** The end of the business day that contains `nowMs`, as an ISO string. */
-export function businessDayEnd(nowMs: number, timeZone: string): string {
-  return new Date(dayStart(addDays(dayKeyOf(nowMs, timeZone), 1), timeZone)).toISOString();
 }
 
 /**

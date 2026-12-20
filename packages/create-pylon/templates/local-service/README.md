@@ -102,6 +102,7 @@ lib/report-failure.ts        shows a failed dashboard action in a toast
 functions/createBooking.ts   public mutation: re-check + book (race-safe)
 functions/bookingsForOwner.ts  owner-only query: one page of a tab, with customer PII
 functions/bookingSummaryForOwner.ts  owner-only query: tab counts and stat cards
+functions/bookingForOwner.ts  owner-only query: one booking by id, for the open sheet
 functions/{confirm,cancel}Booking.ts  owner-only mutations
 functions/seedDemo.ts        dev-only demo bookings (see Demo data)
 app/(marketing)/page.tsx     the landing page (server-rendered)

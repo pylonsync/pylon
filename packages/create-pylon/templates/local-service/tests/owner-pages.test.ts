@@ -3,7 +3,7 @@
 // like a server with a small PYLON_QUERY_MAX_LIMIT, returns at most a few rows
 // from any query. A list that stops on a short page, or a number that comes
 // from loaded rows, comes out wrong here.
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import bookingsForOwner from "../functions/bookingsForOwner";
 import bookingSummaryForOwner from "../functions/bookingSummaryForOwner";
 import cancelBooking from "../functions/cancelBooking";
@@ -12,6 +12,8 @@ import { siteConfig } from "../lib/site.config";
 import { fakeCtx, fakeDb, run } from "./fake-db";
 
 const OWNER = "owner@example.com";
+
+afterEach(() => setSystemTime());
 const HOUR = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -97,6 +99,62 @@ describe("pageByKey", () => {
     expect(second.next).toBeNull();
   });
 
+  test("checks for more rows by reading one row, not by counting the rest", async () => {
+    const { db, log } = fakeDb(100);
+    const base = Date.UTC(2026, 0, 1);
+    for (let i = 0; i < 40; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
+    log.length = 0;
+    const page = await pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 5, after: null });
+    expect(page.next).not.toBeNull();
+    expect(log.filter((line) => line.startsWith("count"))).toEqual([]);
+  });
+
+  test("a page cut short inside a group of equal keys checks for more rows once", async () => {
+    const { db, log } = fakeDb(3);
+    const at = iso(Date.UTC(2026, 0, 1));
+    for (let i = 0; i < 7; i++) await db.insert("Row", { at });
+    const read = (after: PageCursor | null) =>
+      pageByKey<{ id: string; at: string }>(db, { entity: "Row", filter: {}, key: "at", dir: "asc", size: 10, after });
+    const first = await read(null);
+    log.length = 0;
+    const second = await read(first.next);
+    expect(second.rows).toHaveLength(3);
+    expect(second.next).not.toBeNull();
+    // One read of the rows and one read to check for more.
+    expect(log).toEqual(["query Row", "query Row"]);
+  });
+
+  test("a cursor outside the filter's range on the key returns no rows", async () => {
+    const { db } = fakeDb(100);
+    const base = Date.UTC(2026, 0, 1);
+    for (let i = 0; i < 6; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
+    const page = await pageByKey<{ id: string; at: string }>(db, {
+      entity: "Row",
+      filter: { at: { $gte: iso(base + 3 * HOUR) } },
+      key: "at",
+      dir: "asc",
+      size: 5,
+      after: { at: iso(base), id: "" },
+    });
+    expect(page).toEqual({ rows: [], next: null });
+  });
+
+  test("a cursor at the range's bound in another date format still pages", async () => {
+    const { db } = fakeDb(100);
+    const base = Date.UTC(2026, 0, 1);
+    for (let i = 0; i < 6; i++) await db.insert("Row", { at: iso(base + i * HOUR) });
+    // The range starts at the cursor's instant, written without milliseconds.
+    const page = await pageByKey<{ id: string; at: string }>(db, {
+      entity: "Row",
+      filter: { at: { $gte: iso(base + 3 * HOUR).replace(".000Z", "Z") } },
+      key: "at",
+      dir: "asc",
+      size: 5,
+      after: { at: iso(base + 3 * HOUR), id: "" },
+    });
+    expect(page.rows.map((r) => r.at)).toEqual([iso(base + 3 * HOUR), iso(base + 4 * HOUR), iso(base + 5 * HOUR)]);
+  });
+
   test("the fake db refuses a $order object with two fields, like the server", async () => {
     const { db } = fakeDb(10);
     await expect(db.query("Row", { $order: { at: "asc", id: "asc" } })).rejects.toMatchObject({ code: "INVALID_ORDER" });
@@ -146,6 +204,8 @@ describe("bookingsForOwner", () => {
   });
 
   test("the counts include every booking past the server's limit", async () => {
+    // 10:00 in Chicago, so the shop's day has 14 hours left.
+    setSystemTime(new Date("2026-09-29T15:00:00.000Z"));
     const { db, ctx } = await ownerSetup(3);
     const now = Date.now();
     const [first, second] = siteConfig.services.items;
@@ -155,14 +215,33 @@ describe("bookingsForOwner", () => {
     for (let i = 1; i <= 6; i++) await addBooking(db, now - i * HOUR, "confirmed");
     for (let i = 1; i <= 7; i++) await addBooking(db, now + i * HOUR, "cancelled");
 
-    const dayEnd = iso(now + 10.5 * HOUR);
-    const summary = await run(bookingSummaryForOwner, ctx, { dayEnd });
+    const summary = await run(bookingSummaryForOwner, ctx, {});
     expect(summary).toEqual({
       authorized: true,
       counts: { upcoming: 21, pending: 9, past: 6, cancelled: 7 },
-      today: 10,
+      today: 12,
       nextWeekUsd: 12 * first.priceUsd + 5 * second.priceUsd,
     });
+  });
+
+  test("Today counts the bookings that start on the shop's day, not one that started yesterday", async () => {
+    // 00:05 in Chicago. A booking from 23:45 to 00:15 is still upcoming, but it started yesterday.
+    setSystemTime(new Date("2026-09-30T05:05:00.000Z"));
+    const { db, ctx } = await ownerSetup(3);
+    await db.insert("Booking", {
+      serviceSlug: siteConfig.services.items[0].slug,
+      startsAt: "2026-09-30T04:45:00.000Z",
+      endsAt: "2026-09-30T05:15:00.000Z",
+      customerName: "Customer",
+      customerEmail: "c@example.com",
+      status: "confirmed",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    });
+    // 23:30 tonight in Chicago is tomorrow in UTC, and still today for the shop.
+    await addBooking(db, Date.parse("2026-10-01T04:30:00.000Z"), "confirmed");
+    const summary = await run(bookingSummaryForOwner, ctx, {});
+    expect(summary.counts.upcoming).toBe(2);
+    expect(summary.today).toBe(1);
   });
 });
 

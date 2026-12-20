@@ -28,14 +28,3 @@ export function tabQuery(tab: BookingTab, nowIso: string): TabQuery {
       return { filter: { status: "cancelled" }, dir: "desc" };
   }
 }
-
-/**
- * Read an instant the client sends, such as the end of its local day.
- * Returns null unless it is a valid date within `maxAheadMs` of `nowMs`.
- */
-export function parseInstant(value: unknown, nowMs: number, maxAheadMs: number): string | null {
-  if (typeof value !== "string" || value.length > 40) return null;
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || ms < nowMs || ms > nowMs + maxAheadMs) return null;
-  return new Date(ms).toISOString();
-}

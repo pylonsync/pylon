@@ -1,22 +1,21 @@
-import { query, v } from "@pylonsync/functions";
+import { query } from "@pylonsync/functions";
 import { emailMatchesOwner } from "../lib/owner";
-import { parseInstant, tabQuery } from "../lib/bookings-query";
+import { tabQuery } from "../lib/bookings-query";
 import { BOOKING_TABS, type BookingTab } from "../lib/bookings-view";
 import { siteConfig } from "../lib/site.config";
 import type { BookingSummaryResult } from "../lib/booking";
+import { addDays, dayKeyOf, dayStart } from "../lib/zoned-time";
 
 const DAY_MS = 86_400_000;
 
 // bookingSummaryForOwner — the numbers on the owner dashboard: the size of
 // each tab and the stat cards. Each number is a count in the database, so no
-// booking row is loaded. Owner-only, like bookingsForOwner.
-//
-// `dayEnd` is the end of the owner's local day. The server cannot know the
-// browser's time zone, so the dashboard sends it.
+// booking row is loaded. Owner-only, like bookingsForOwner. "Today" is the
+// shop's day, in `booking.timeZone`.
 export default query({
   auth: "user",
-  args: { dayEnd: v.optional(v.string()) },
-  async handler(ctx, args): Promise<BookingSummaryResult> {
+  args: {},
+  async handler(ctx): Promise<BookingSummaryResult> {
     const me = await ctx.db.get("User", ctx.auth.userId);
     const email = (me?.email as string | undefined) ?? null;
     if (!emailMatchesOwner(email, ctx.env.PYLON_OWNER_EMAIL)) {
@@ -24,7 +23,9 @@ export default query({
     }
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const dayEnd = parseInstant(args.dayEnd, nowMs, DAY_MS + 3_600_000) ?? new Date(nowMs + DAY_MS).toISOString();
+    const todayKey = dayKeyOf(nowMs, siteConfig.booking.timeZone);
+    const dayFrom = new Date(dayStart(todayKey, siteConfig.booking.timeZone)).toISOString();
+    const dayTo = new Date(dayStart(addDays(todayKey, 1), siteConfig.booking.timeZone)).toISOString();
     const weekEnd = new Date(nowMs + 7 * DAY_MS).toISOString();
     const upcoming = tabQuery("upcoming", now).filter;
 
@@ -43,7 +44,7 @@ export default query({
     return {
       authorized: true,
       counts,
-      today: await count({ ...upcoming, startsAt: { $lt: dayEnd } }),
+      today: await count({ ...upcoming, startsAt: { $gte: dayFrom, $lt: dayTo } }),
       nextWeekUsd,
     };
   },

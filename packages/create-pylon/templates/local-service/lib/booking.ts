@@ -26,12 +26,14 @@ export type BookingPageResult =
   | { authorized: true; tab: BookingTab; rows: BookingRow[]; next: PageCursor | null }
   | { authorized: false };
 
+export type BookingResult = { authorized: true; booking: BookingRow | null } | { authorized: false };
+
 export type BookingSummaryResult =
   | {
       authorized: true;
       /** The number of bookings in each tab. */
       counts: Record<BookingTab, number>;
-      /** Upcoming bookings that start before the end of the owner's day. */
+      /** Upcoming bookings that start today in the shop's time zone. */
       today: number;
       /** The sum of the service prices booked in the next 7 days, in dollars. */
       nextWeekUsd: number;
