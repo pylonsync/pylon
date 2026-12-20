@@ -15,6 +15,8 @@ interface Frame {
   status?: number;
   headers?: Record<string, string>;
   data?: string;
+  code?: string;
+  message?: string;
 }
 
 /** An app with a root layout and `app/page.tsx` = `page`. */
@@ -117,6 +119,8 @@ setTimeout(() => process.exit(0), 50);
   const line = err.split("\n").find((l) => l.includes("FRAMES "));
   if (code !== 0 || !line) throw new Error(`probe failed (exit ${code})\nstderr: ${err}`);
   const frames = JSON.parse(line.slice(line.indexOf("FRAMES ") + "FRAMES ".length)) as Frame[];
+  const failed = frames.find((f) => f.type === "error");
+  if (failed) throw new Error(`render failed (${failed.code}): ${failed.message}`);
   const html = frames
     .filter((f) => f.type === "render_chunk")
     .map((f) => Buffer.from(f.data!, "base64").toString("utf8"))

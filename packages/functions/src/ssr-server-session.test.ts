@@ -18,14 +18,17 @@ import { makeApp, renderInChild } from "./ssr-render-child.fixture";
 const USE_SESSION = join(import.meta.dir, "..", "..", "react", "src", "useSession.ts");
 
 /** An auth gate as templates write one, over an engine that has not
- *  answered yet: what the server render shows. */
-const gatePage = (exports: string) => `${exports}
+ *  answered yet: what the server render shows. `pageSession` is false for an
+ *  engine with its own baseUrl or token, which does not get the page's
+ *  session. */
+const gatePage = (exports: string, pageSession = true) => `${exports}
 import { useSession } from ${JSON.stringify(USE_SESSION)};
 const engine: any = {
   store: { subscribe: () => () => {} },
   resolvedSession: () => ({ userId: null, tenantId: null, isAdmin: false, roles: [] }),
   sessionResolved: () => false,
   refreshSessionIfStale: async () => {},
+  usesPageSession: () => ${pageSession},
 };
 function Gate() {
   const s = useSession(engine);
@@ -57,6 +60,13 @@ test("a signed-in render shows the app and hands the browser the same session", 
     isAdmin: false,
     roles: ["owner"],
   });
+});
+
+test("an engine that does not use the page's session renders the loading state", async () => {
+  const dir = makeApp(gatePage("", false));
+  const alice = await render(dir, "alice");
+  expect(alice.html).toContain("GATE:loading");
+  expect(alice.html).not.toContain("GATE:app");
 });
 
 test("an anonymous render keeps the loading state and stays cacheable", async () => {

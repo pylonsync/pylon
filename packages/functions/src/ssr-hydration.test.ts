@@ -343,6 +343,7 @@ describe("server session hydration", () => {
     resolvedSession: () => ({ userId: null, tenantId: null, isAdmin: false, roles: [] }),
     sessionResolved: () => false,
     refreshSessionIfStale: async () => {},
+    usesPageSession: () => true,
   };
 
   async function gateTree() {
