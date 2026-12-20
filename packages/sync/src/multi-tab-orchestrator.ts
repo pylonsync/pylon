@@ -117,12 +117,14 @@ export interface MultiTabOrchestratorHooks {
    *  pending offline writes), false for a same-user 410 RESYNC (keep
    *  them — they survive the snapshot refresh). */
   onResetReceived(wipeMutations: boolean): void;
-  /** Resolved session update from the leader. Engine funnels through
-   *  its session chain so concurrent triggers commit in order. */
-  onSessionReceived(resolved: ResolvedSession): void;
-  /** Follower → leader: ops the follower wants pushed. Only fires
-   *  when this tab is leader. */
-  onMutationsForwarded(ops: PendingMutation[]): void;
+  /** Resolved session update from the leader, with the leader's tenant
+   *  number (`epoch`). Engine funnels through its session chain so
+   *  concurrent triggers commit in order. */
+  onSessionReceived(resolved: ResolvedSession, epoch?: number): void;
+  /** Follower → leader: ops the follower wants pushed, with the tenant
+   *  number each was made under (`epochs`, by op id). Only fires when
+   *  this tab is leader. */
+  onMutationsForwarded(ops: PendingMutation[], epochs?: Record<string, number>): void;
   /** Leader → follower: op_ids the leader has saved in the stored
    *  queue. */
   onMutationsStored(opIds: string[]): void;
@@ -470,14 +472,19 @@ export class MultiTabOrchestrator {
       }
       case "session": {
         const resolved = msg.resolved as ResolvedSession | undefined;
-        if (resolved) this.hooks.onSessionReceived(resolved);
+        const epoch = typeof msg.epoch === "number" ? msg.epoch : undefined;
+        if (resolved) this.hooks.onSessionReceived(resolved, epoch);
         break;
       }
       case "mutations": {
         // Follower → leader. Only the leader acts on these.
         if (!this._isLeader) return;
         const ops = msg.ops as PendingMutation[] | undefined;
-        if (Array.isArray(ops)) this.hooks.onMutationsForwarded(ops);
+        const epochs =
+          msg.epochs !== null && typeof msg.epochs === "object"
+            ? (msg.epochs as Record<string, number>)
+            : undefined;
+        if (Array.isArray(ops)) this.hooks.onMutationsForwarded(ops, epochs);
         break;
       }
       case "mutations-stored": {

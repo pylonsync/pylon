@@ -1139,11 +1139,21 @@ export class MutationQueue {
    * prunes already-applied entries and deliberately PRESERVES pending +
    * failed writes — the 410-RESYNC same-user path relies on that so
    * offline writes survive a snapshot refresh.
+   *
+   * `keep`: op ids of this queue's own entries that stay (a tenant change
+   * keeps the writes made for the new tenant). Stored entries this queue
+   * never read go in any case.
    */
-  clearAll(): void {
-    const dropped = this.queue;
-    this.queue = new Map();
-    this.tail = null;
+  clearAll(keep: ReadonlySet<string> = new Set()): void {
+    const dropped = new Map<string, PendingMutation>();
+    const kept: PendingMutation[] = [];
+    for (const m of this.queue.values()) {
+      if (keep.has(m.id) && !this.mirrored.has(m.id)) kept.push(m);
+      else dropped.set(m.id, m);
+    }
+    this.queue = new Map(kept.map((m) => [m.id, m]));
+    const last = kept.at(-1);
+    this.tail = last ? { at: queueTime(last), id: last.id } : null;
     this.mirrored.clear();
     // Stored entries go too, including ones this queue never read. A
     // write made after the wipe is queued, and a wipe keeps queued

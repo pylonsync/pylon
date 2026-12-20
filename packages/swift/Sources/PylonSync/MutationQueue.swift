@@ -616,6 +616,14 @@ public actor MutationQueue {
         await drop(queue.filter { writeGenerations[$0.id].map { $0 < generation } ?? true })
     }
 
+    /// The `writeGeneration` each of `ids` was added with; 0 for one read
+    /// from storage or added without one.
+    public func writeGenerations(of ids: [String]) -> [String: UInt64] {
+        var out: [String: UInt64] = [:]
+        for id in ids { out[id] = writeGenerations[id] ?? 0 }
+        return out
+    }
+
     private func drop(_ dropped: [PendingMutation]) async {
         let ids = Set(dropped.map(\.id))
         queue.removeAll { ids.contains($0.id) }

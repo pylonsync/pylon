@@ -116,12 +116,15 @@ final class TenantResetWritesTests: XCTestCase {
         while !persistence.started() { try await Task.sleep(nanoseconds: 1_000_000) }
         let tenant = await engine.currentResolvedSession().tenantId
         XCTAssertEqual(tenant, "org-b", "the app is shown org B while the reset runs")
-        // A write for org B while the reset runs. The server is unavailable
-        // for the first push that sends it.
+        // A write for org B while the reset runs. It waits for the reset
+        // (its caller too). The server is unavailable for the first push
+        // that sends it.
         await server.primePush([503])
-        let id = try await engine.insert("Note", ["title": .string("for org b")])
+        let write = Task { try await engine.insert("Note", ["title": .string("for org b")]) }
+        while await engine.mutations.all().isEmpty { try await Task.sleep(nanoseconds: 1_000_000) }
         persistence.release()
         await reset.value
+        let id = try await write.value
         try await Task.sleep(nanoseconds: 200_000_000)
 
         let queued = await engine.mutations.pending().contains { $0.change.row_id == id }
