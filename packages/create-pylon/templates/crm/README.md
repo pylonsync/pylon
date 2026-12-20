@@ -15,8 +15,15 @@ Open http://localhost:4321 and create your account with the email in
 code to that email; a dev server fills in the code for you. Then invite your
 team from the Team page.
 
-The first sign-in seeds a demo pipeline so the board isn't empty; delete `functions/seedWorkspace.ts` and
-`lib/seed.ts` once you have real customers.
+The first sign-in seeds a demo pipeline so the board isn't empty. When you have
+real customers, delete the seed:
+
+- `functions/seedWorkspace.ts`, `lib/seed.ts` and `lib/use-demo-seed.ts`;
+- the `useDemoSeed` call in `app/workspace.tsx` (`loading` is then
+  `replicaLoading`);
+- `tests/seed-workspace.test.ts`, `tests/workspace-seed.test.tsx`,
+  `tests/demo-seed-deadline.test.tsx`, and the `seed` tests in
+  `tests/pipeline.test.ts`.
 
 The deals are spread across you and four demo teammates. Each is a User
 row with a `@demo.invalid` address and no password, so outside dev mode nobody

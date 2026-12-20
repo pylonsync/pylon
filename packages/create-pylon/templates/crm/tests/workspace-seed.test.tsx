@@ -9,10 +9,11 @@ import { SEED_COMPANIES, SEED_CONTACTS, SEED_DEALS } from "../lib/seed";
 afterEach(cleanup);
 
 // A first load on a new account: the replica loads empty, the client calls
-// seedWorkspace, the call answers, and then the seeded rows sync. Each step
-// happens when the test says so.
+// seedWorkspace, the call answers, a pull starts, and the seeded rows sync
+// before it ends. Each step happens when the test says so.
 const calls: string[] = [];
 const answers: ((seeded: boolean | Error) => void)[] = [];
+const pulls: (() => void)[] = [];
 const rows: Record<string, unknown[]> = {};
 let replicaLoading = true;
 let rowsChanged = () => {};
@@ -28,6 +29,12 @@ mock.module("@pylonsync/react", () => ({
   // A plain object: reading the real `db` starts a sync engine.
   db: {
     useQuery: (entity: string) => ({ data: rows[entity] ?? [], loading: replicaLoading }),
+    sync: {
+      pull: () => {
+        calls.push("pull");
+        return new Promise<void>((resolve) => pulls.push(resolve));
+      },
+    },
   },
 }));
 mock.module("@pylonsync/client", () => ({
@@ -66,9 +73,16 @@ const answer = (seeded: boolean | Error) =>
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
+const endPull = () =>
+  act(async () => {
+    pulls.shift()!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
 function reset() {
   calls.length = 0;
   answers.length = 0;
+  pulls.length = 0;
   seen = [];
   replicaLoading = true;
   for (const key of Object.keys(rows)) delete rows[key];
@@ -105,8 +119,39 @@ test("a new workspace stays loading until the seeded rows sync", async () => {
   expect(seen.at(-1)!.loading).toBe(true);
 
   sync({ rows: { Deal: all.Deal! } });
+  expect(seen.at(-1)!.loading).toBe(true);
+
+  // The pull has brought every row.
+  await endPull();
+  expect(calls).toEqual(["seedWorkspace", "pull"]);
   expect(seen.at(-1)!.loading).toBe(false);
   expect(seen.at(-1)!.deals.length).toBe(all.Deal!.length);
+  expect(emptyRenders()).toEqual([]);
+});
+
+// With a per-rep read policy (README), the user gets only their own rows.
+test("a user who can read only part of the seed stops loading when the pull ends", async () => {
+  reset();
+  renderWorkspace();
+  sync({ loading: false });
+  await answer(true);
+  const all = seededRows();
+  sync({ rows: { Company: all.Company!.slice(0, 2), Deal: all.Deal!.slice(0, 8) } });
+  await endPull();
+  expect(seen.at(-1)!.loading).toBe(false);
+  expect(seen.at(-1)!.deals.length).toBe(8);
+  expect(emptyRenders()).toEqual([]);
+});
+
+test("a second tab, whose pull brings nothing, waits for the first rows", async () => {
+  reset();
+  renderWorkspace();
+  sync({ loading: false });
+  await answer(true);
+  await endPull();
+  expect(seen.at(-1)!.loading).toBe(true);
+  sync({ rows: seededRows() });
+  expect(seen.at(-1)!.loading).toBe(false);
   expect(emptyRenders()).toEqual([]);
 });
 
@@ -147,12 +192,15 @@ test("a workspace with rows does not call the seed", () => {
   expect(seen.at(-1)!.loading).toBe(false);
 });
 
-test("rows that sync before the call answers end the loading state", async () => {
+test("rows that sync before the call answers wait for the pull that follows it", async () => {
   reset();
   renderWorkspace();
   sync({ loading: false });
   expect(calls).toEqual(["seedWorkspace"]);
   sync({ rows: seededRows() });
+  expect(seen.at(-1)!.loading).toBe(true);
+  await answer(true);
+  await endPull();
   expect(seen.at(-1)!.loading).toBe(false);
 });
 

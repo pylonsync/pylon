@@ -9,7 +9,6 @@ import { CommandPalette } from "@/components/command-palette";
 import type { SearchItem } from "@/lib/search";
 import { isOpen } from "@/lib/pipeline";
 import { useDemoSeed } from "@/lib/use-demo-seed";
-import { SEED_COMPANIES, SEED_CONTACTS, SEED_DEALS } from "@/lib/seed";
 
 export interface CompanyRow {
   id: string;
@@ -126,18 +125,15 @@ export function Workspace({
 
   // A brand-new workspace gets a realistic pipeline once, so the app never
   // opens on an empty board. `seedWorkspace` no-ops when anything exists.
-  // Until its rows sync, the views show their loading state.
+  // Until its rows sync, the views show their loading state. The seed syncs
+  // in more than one batch: waiting for a full pull keeps a half-synced
+  // board (empty stage columns) off the screen.
   const replicaLoading = loadingCompanies || loadingContacts || loadingDeals;
   const { seeding } = useDemoSeed({
     loading: replicaLoading,
     empty: companyList.length === 0 && contactList.length === 0 && dealList.length === 0,
-    // The seed syncs in more than one batch. Waiting for every seeded row
-    // keeps a half-synced board (empty stage columns) off the screen.
-    arrived:
-      companyList.length >= SEED_COMPANIES.length &&
-      contactList.length >= SEED_CONTACTS.length &&
-      dealList.length >= SEED_DEALS.length,
     seed: () => callFn<{ seeded: boolean }>("seedWorkspace", {}),
+    catchUp: () => db.sync.pull(),
   });
   const loading = replicaLoading || seeding;
 
