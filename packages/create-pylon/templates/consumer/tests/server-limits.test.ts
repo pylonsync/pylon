@@ -104,13 +104,14 @@ for (const [name, fn, entity] of [
   test(`${name} removes only the caller's row, under the post lock`, async () => {
     const { ctx, db, table, locks } = fakeCtx();
     const postId = await db.insert("Post", { authorId: "u2" });
-    await db.insert(entity, { postId, userId: "u1" });
+    const mine = await db.insert(entity, { postId, userId: "u1" });
     await db.insert(entity, { postId, userId: "u2" });
-    await run(fn, ctx, { postId });
+    // The answer names the deleted row: the client waits for it to go.
+    expect(await run(fn, ctx, { postId })).toEqual({ deleted: [mine] });
     expect(table(entity)).toEqual([expect.objectContaining({ postId, userId: "u2" })]);
     expect(locks).toEqual([`post:${postId}`]);
     // A second call finds nothing and changes nothing.
-    await run(fn, ctx, { postId });
+    expect(await run(fn, ctx, { postId })).toEqual({ deleted: [] });
     expect(table(entity)).toHaveLength(1);
   });
 }

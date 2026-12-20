@@ -15,12 +15,18 @@ const writes: string[] = [];
 const answers: ((ok: boolean) => void)[] = [];
 const rows: Record<string, unknown[]> = { Profile: [], Post: [], Like: [], Comment: [], Follow: [], Save: [] };
 let rowsChanged = () => {};
+let userId = "u1";
+// The ids the server answers with: a like or save row is `l-<postId>` or
+// `s-<postId>` (as `like()` and `save()` below), and an unlike or unsave
+// deletes that row.
 mock.module("@pylonsync/react", () => ({
   ...realReact,
-  callFn: (name: string) => {
+  callFn: (name: string, args: { postId: string }) => {
     writes.push(name);
-    return new Promise<void>((resolve, reject) =>
-      answers.push((ok) => (ok ? resolve() : reject(new Error("offline")))),
+    const id = `${name.includes("like") ? "l" : "s"}-${args.postId}`;
+    const result = name.startsWith("un") ? { deleted: [id] } : { id };
+    return new Promise((resolve, reject) =>
+      answers.push((ok) => (ok ? resolve(result) : reject(new Error("offline")))),
     );
   },
   // A plain object: reading the real `db` starts a sync engine.
@@ -30,7 +36,7 @@ mock.module("@pylonsync/react", () => ({
     insert: async (entity: string) => void writes.push(`db.insert ${entity}`),
   },
 }));
-mock.module("@pylonsync/client", () => ({ ...realClient, useAuth: () => ({ userId: "u1" }) }));
+mock.module("@pylonsync/client", () => ({ ...realClient, useAuth: () => ({ userId }) }));
 const { usePostHandlers, useSocial } = await import("../app/(app)/social-data");
 const { PostDialogsProvider } = await import("../components/social/post-dialogs");
 
@@ -141,4 +147,50 @@ test("once the rows show the change, the rows decide again", async () => {
   sync("Like", []);
   await settle();
   expect(shown()).toBe("saved: false, liked: false, likes: 0");
+});
+
+test("a pending save of one user does not show for the next user", async () => {
+  writes.length = 0;
+  rows.Save = [];
+  renderPost("p5");
+  await tap(() => handlers!.onToggleSave("p5"));
+  await settle();
+  await answer(true);
+  await settle();
+  expect(shown()).toBe("saved: true, liked: false, likes: 0");
+  // Another account signs in before the save syncs.
+  userId = "u2";
+  act(() => rowsChanged());
+  await settle();
+  expect(shown()).toBe("saved: false, liked: false, likes: 0");
+  userId = "u1";
+});
+
+test("an unsave and a save answered before the rows sync keep the post saved", async () => {
+  writes.length = 0;
+  rows.Save = [{ ...save("p6"), id: "s-old" }];
+  renderPost("p6");
+  await act(async () => {
+    handlers!.onToggleSave("p6");
+    handlers!.onToggleSave("p6");
+  });
+  await settle();
+  await answer(true);
+  await settle();
+  await answer(true);
+  await settle();
+  expect(shown()).toBe("saved: true, liked: false, likes: 0");
+  // The unsave syncs, then the save.
+  sync("Save", []);
+  await settle();
+  expect(shown()).toBe("saved: true, liked: false, likes: 0");
+  sync("Save", [save("p6")]);
+  await settle();
+  expect(shown()).toBe("saved: true, liked: false, likes: 0");
+  // The rows decide again: the next tap unsaves.
+  await tap(() => handlers!.onToggleSave("p6"));
+  await settle();
+  expect(writes).toEqual(["unsavePost", "savePost", "unsavePost"]);
+  await answer(true);
+  await settle();
 });

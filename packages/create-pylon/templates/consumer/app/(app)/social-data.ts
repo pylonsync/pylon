@@ -8,7 +8,7 @@ import { reportFailure } from "@/lib/report-failure";
 import type { Comment, Follow, Like, Post, Profile, Save } from "@/lib/social";
 import { indexSocial, isPostPath, type DeleteTarget, type PostHandlers, type Social } from "@/lib/social-view";
 import { copyText, usePostDialogs } from "@/components/social/post-dialogs";
-import { createMarkQueue, type MarkKind } from "@/lib/mark-queue";
+import { createMarkQueue, type MarkKind, type MarkResult } from "@/lib/mark-queue";
 
 const FUNCTIONS = {
   Like: { on: "likePost", off: "unlikePost" },
@@ -17,7 +17,7 @@ const FUNCTIONS = {
 
 // One queue for the tab: the requests for a post go out in tap order.
 const marks = createMarkQueue((kind, postId, on) =>
-  callFn(FUNCTIONS[kind][on ? "on" : "off"], { postId }),
+  callFn<MarkResult>(FUNCTIONS[kind][on ? "on" : "off"], { postId }),
 );
 
 /**
@@ -36,12 +36,12 @@ export function useSocial(): Social {
   const saves = db.useQuery<Save>("Save");
   const marksVersion = useSyncExternalStore(marks.subscribe, marks.version, marks.version);
 
-  // A like or save that the rows now show is no longer pending.
+  // A like or save that the replica now holds is no longer pending.
   useEffect(() => {
-    marks.release((kind, postId) =>
-      kind === "Like"
-        ? likes.data.some((l) => l.userId === userId && l.postId === postId)
-        : saves.data.some((s) => s.userId === userId && s.postId === postId),
+    marks.release(userId ?? null, (kind, postId) =>
+      (kind === "Like" ? likes.data : saves.data)
+        .filter((row) => row.userId === userId && row.postId === postId)
+        .map((row) => row.id),
     );
   }, [marksVersion, likes.data, saves.data, userId]);
 
@@ -58,7 +58,7 @@ export function useSocial(): Social {
         },
         userId ?? null,
         posts.loading && posts.data.length === 0,
-        marks.pending(),
+        marks.pending(userId ?? null),
       ),
     // marksVersion changes whenever marks.pending() does.
     [userId, profiles.data, posts.data, posts.loading, likes.data, comments.data, follows.data, saves.data, marksVersion],
@@ -80,27 +80,30 @@ export function usePostHandlers(social: Social): PostHandlers {
   const dialogs = usePostDialogs();
   return {
     onToggleLike(postId) {
-      if (!social.me) return;
-      const liked = isOn("Like", postId, social.myLikes);
+      const me = social.me;
+      if (!me) return;
+      const liked = isOn(me, "Like", postId, social.myLikes);
       background(liked ? "The like did not change" : "The like did not save", () =>
-        marks.set("Like", postId, !liked),
+        marks.set(me, "Like", postId, !liked),
       );
     },
     onLike(postId) {
-      if (!social.me || isOn("Like", postId, social.myLikes)) return;
-      background("The like did not save", () => marks.set("Like", postId, true));
+      const me = social.me;
+      if (!me || isOn(me, "Like", postId, social.myLikes)) return;
+      background("The like did not save", () => marks.set(me, "Like", postId, true));
     },
     onToggleSave(postId) {
-      if (!social.me) return;
-      const saved = isOn("Save", postId, social.mySaves);
+      const me = social.me;
+      if (!me) return;
+      const saved = isOn(me, "Save", postId, social.mySaves);
       if (saved) {
         background("The post is still saved", async () => {
-          await marks.set("Save", postId, false);
+          await marks.set(me, "Save", postId, false);
           toast("Removed from saved");
         });
       } else {
         background("The post did not save", async () => {
-          await marks.set("Save", postId, true);
+          await marks.set(me, "Save", postId, true);
           toast("Saved", { description: "Your profile shows your saved posts." });
         });
       }
@@ -150,8 +153,8 @@ export async function uploadPublicPhoto(file: File): Promise<string> {
  * The state the person sees for a like or a save. The pending state comes
  * first: a handler can run before the screen re-renders with it.
  */
-function isOn(kind: MarkKind, postId: string, shown: ReadonlySet<string>): boolean {
-  return marks.pending().get(`${kind}:${postId}`) ?? shown.has(postId);
+function isOn(me: string, kind: MarkKind, postId: string, shown: ReadonlySet<string>): boolean {
+  return marks.pending(me).get(`${kind}:${postId}`) ?? shown.has(postId);
 }
 
 /** A write nothing waits for. A failure shows as a toast. */
