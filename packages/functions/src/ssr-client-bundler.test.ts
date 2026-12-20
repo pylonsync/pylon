@@ -236,6 +236,22 @@ describe("ssr-client-bundler (Phase 1.5e)", () => {
     }
   });
 
+  test("a failed build reports what Bun found, not only 'Bundle failed'", async () => {
+    tempDir = makeFixture(
+      {
+        "page.tsx": `import missing from "./does-not-exist";\nexport default function P() { return missing; }\n`,
+      },
+      { "layout.tsx": LAYOUT_BODY },
+    );
+    const err = await _doBuildInner(fs, path, tempDir, "app").then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Bun.build failed");
+    expect((err as Error).message).toContain("does-not-exist");
+  });
+
   test("Windows separators: the build succeeds and every manifest path uses /", async () => {
     // node:path on Windows returns "\"-separated relative paths. They used to
     // reach the generated entries as `import Page from "../app\page"`, where

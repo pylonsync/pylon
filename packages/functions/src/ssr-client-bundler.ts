@@ -33,6 +33,7 @@
 //     prefetch is a follow-up — splitting is the precondition.
 //   - CSS chunking. No CSS support in SSR yet.
 
+import type { BunPlugin } from "bun";
 import { buildFonts, readManifestFonts, type ManifestFonts } from "./ssr-fonts";
 import {
   applyClientCompat,
@@ -80,58 +81,6 @@ interface DiscoveredRoute {
    */
   pattern?: string;
 }
-
-/** Bun.build returns this shape (the subset we depend on). */
-type BunBuildOutput = {
-  success: boolean;
-  outputs: Array<{
-    path: string;
-    kind: string;
-    hash?: string;
-    text?(): Promise<string>;
-  }>;
-  logs?: Array<{ level: string; message: string }>;
-};
-
-/** The part of Bun's plugin builder the client build uses. */
-type BunPluginBuild = {
-  onResolve(
-    opts: { filter: RegExp; namespace?: string },
-    callback: (args: { path: string; importer: string }) => { path: string; namespace: string } | undefined | void,
-  ): void;
-  onLoad(
-    opts: { filter: RegExp; namespace?: string },
-    callback: (args: { path: string }) => { contents: string; loader: "js" },
-  ): void;
-};
-
-declare const Bun: {
-  build(opts: {
-    entrypoints: string[];
-    outdir?: string;
-    target?: "browser" | "bun" | "node";
-    format?: "esm" | "iife";
-    minify?: boolean;
-    sourcemap?: "none" | "inline" | "external" | "linked";
-    define?: Record<string, string>;
-    external?: string[];
-    splitting?: boolean;
-    naming?:
-      | string
-      | {
-          entry?: string;
-          chunk?: string;
-          asset?: string;
-        };
-    publicPath?: string;
-    root?: string;
-    plugins?: Array<{
-      name: string;
-      setup(build: BunPluginBuild): void;
-    }>;
-  }): Promise<BunBuildOutput>;
-  file(path: string): { exists(): Promise<boolean> };
-};
 
 /**
  * Specifiers marking a module as SERVER-ONLY: `@pylonsync/functions/server-only`
@@ -1932,7 +1881,7 @@ export async function buildTailwind(
   // next to it. If the dep isn't installed, surface a clear hint.
   let cliPath: string;
   try {
-    const pkgPath = (Bun as any).resolveSync(
+    const pkgPath = Bun.resolveSync(
       "@tailwindcss/cli/package.json",
       cwd,
     );
@@ -1966,7 +1915,7 @@ export async function buildTailwind(
     outdir,
     `.styles.build.${process.pid}.${_styleBuildSeq++}.css`,
   );
-  const proc = (Bun as any).spawn({
+  const proc = Bun.spawn({
     cmd: [process.execPath, cliPath, "-i", globalsPath, "-o", tmpPath, "--minify"],
     cwd,
     stdout: "pipe",
@@ -2117,6 +2066,10 @@ export async function _doBuildInner(
     // entry files' literal `import "./chunks/<name>.js"`
     // statements after the build.
     const result = await Bun.build({
+      // Report failures through `result.logs` below. With the default
+      // (`throw: true`) Bun throws an AggregateError whose message is only
+      // "Bundle failed".
+      throw: false,
       entrypoints: entryPaths,
       outdir,
       // Pin the build root to the project dir, NOT the inferred common
@@ -2166,6 +2119,7 @@ export async function _doBuildInner(
           setup(build) {
             build.onResolve({ filter: SERVER_ONLY_RE }, (args) => {
               assertNotServerOnly(args.path, args.importer);
+              return undefined;
             });
           },
         },
@@ -2259,7 +2213,7 @@ export async function _doBuildInner(
         }
       });
       if (referencesLoroWasm) {
-        const loroPkg = (Bun as any).resolveSync(
+        const loroPkg = Bun.resolveSync(
           "loro-crdt/package.json",
           cwd,
         ) as string;
@@ -2673,10 +2627,10 @@ function barrelImportsPlugin(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
   cwd: string,
-): { name: string; setup(build: BunPluginBuild): void } | null {
+): BunPlugin | null {
   const resolve = (spec: string, from: string): string | null => {
     try {
-      return (Bun as any).resolveSync(spec, from) as string;
+      return Bun.resolveSync(spec, from);
     } catch {
       return null;
     }
@@ -2752,7 +2706,7 @@ function barrelImportsPlugin(
     setup(build) {
       build.onLoad({ filter }, (args) => {
         const contents = rewritten.get(args.path) ?? fs.readFileSync(args.path, "utf8");
-        return { contents, loader: loaders[path.extname(args.path)] ?? "tsx" } as any;
+        return { contents, loader: loaders[path.extname(args.path)] ?? "tsx" };
       });
     },
   };
@@ -2763,7 +2717,7 @@ function absoluteAssetPlugin(
   fs: typeof import("node:fs"),
   path: typeof import("node:path"),
   createHash: typeof import("node:crypto").createHash,
-): { name: string; setup(build: BunPluginBuild): void } {
+): BunPlugin {
   const NAMESPACE = "pylon-asset";
   return {
     name: "pylon-absolute-assets",
@@ -2773,7 +2727,7 @@ function absoluteAssetPlugin(
         const from = path.dirname(args.importer);
         const resolved = args.path.startsWith(".") || path.isAbsolute(args.path)
           ? path.resolve(from, args.path)
-          : ((Bun as any).resolveSync(args.path, from) as string);
+          : (Bun.resolveSync(args.path, from));
         return { path: resolved, namespace: NAMESPACE };
       });
       build.onLoad({ filter: /.*/, namespace: NAMESPACE }, (args) => {
