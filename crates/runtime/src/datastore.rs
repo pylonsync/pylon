@@ -5614,7 +5614,7 @@ impl FnOpsImpl {
                 // write connection. A mutation that held them while it
                 // waited at the swap gate would block a draining action's
                 // nested `ctx.runMutation` until the drain ends.
-                let _admission = runner.admit();
+                let _admission = runner.admit(&def);
                 // Bound concurrent mutation transactions before acquiring a
                 // SQLite write lock or Postgres pool slot so a burst of slow
                 // Bun IPC calls cannot starve reads/auth or pile up HTTP threads.

@@ -44,6 +44,9 @@ struct ChildConn {
     /// The child's runtime reports reads of `ctx.stream.id` (its ready
     /// handshake said so). See [`StreamEvent::IdRead`].
     reports_stream_id_read: bool,
+    /// The functions this child registered in its ready handshake, by name.
+    /// Set when the child is published.
+    defs: HashMap<String, crate::registry::FnDef>,
 }
 
 impl ChildConn {
@@ -60,6 +63,7 @@ impl ChildConn {
             routes,
             stopped: AtomicBool::new(false),
             retired: AtomicBool::new(false),
+            defs: HashMap::new(),
         }
     }
 
@@ -123,10 +127,19 @@ struct Binding {
     /// The child it uses. `None` for an admission taken while the runner
     /// was not started.
     conn: Option<Arc<ChildConn>>,
-    /// A top-level admission that has sent nothing yet (see
-    /// [`FnRunner::admit`]). False for a call, and for an admission taken
-    /// inside a call.
-    unsent_admission: bool,
+    /// For a top-level admission whose call has not registered yet (see
+    /// [`FnRunner::admit`]): the definition the caller checked the call
+    /// against. The admission counts in `FnRunner::admitted` while this is
+    /// set. `None` for a call, for an admission taken inside a call, and for
+    /// an admission whose call has registered.
+    unsent: Option<Arc<crate::registry::FnDef>>,
+}
+
+/// The settings a caller checks before it calls a function: which callers
+/// may call it, and how. A call admitted under one definition runs on a new
+/// child only when the new child's definition has the same settings.
+fn same_access(a: &crate::registry::FnDef, b: &crate::registry::FnDef) -> bool {
+    a.fn_type == b.fn_type && a.internal == b.internal && a.auth == b.auth && a.webhook == b.webhook
 }
 
 thread_local! {
@@ -156,11 +169,26 @@ fn bind(binding: Binding) {
     ACTIVE_RUNNERS.with(|active| active.borrow_mut().push(binding));
 }
 
-fn unbind(runner_id: usize) {
+fn unbind(runner_id: usize) -> Option<Binding> {
     ACTIVE_RUNNERS.with(|active| {
         let mut active = active.borrow_mut();
-        if let Some(i) = active.iter().rposition(|b| b.runner == runner_id) {
-            active.remove(i);
+        let i = active.iter().rposition(|b| b.runner == runner_id)?;
+        Some(active.remove(i))
+    })
+}
+
+/// The innermost unsent admission this thread holds on `runner_id` has
+/// registered its call on `conn`: it is sent from now on.
+fn mark_admission_sent(runner_id: usize, conn: &Arc<ChildConn>) {
+    ACTIVE_RUNNERS.with(|active| {
+        let mut active = active.borrow_mut();
+        if let Some(b) = active
+            .iter_mut()
+            .rev()
+            .find(|b| b.runner == runner_id && b.unsent.is_some())
+        {
+            b.unsent = None;
+            b.conn = Some(Arc::clone(conn));
         }
     });
 }
@@ -176,8 +204,9 @@ pub struct RunnerAdmission<'a> {
 
 impl Drop for RunnerAdmission<'_> {
     fn drop(&mut self) {
-        self.runner.admitted.fetch_sub(1, Ordering::SeqCst);
-        unbind(self.runner.id());
+        if unbind(self.runner.id()).is_some_and(|b| b.unsent.is_some()) {
+            self.runner.admitted.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1215,6 +1244,8 @@ impl FnRunner {
         // the supervisor honor them. `respawn()` and `replace()` route through
         // here, so a redeploy that changes a timeout is picked up too.
         self.record_fn_timeouts(&defs);
+        let mut conn = conn;
+        conn.defs = defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
         let old = self.conn.lock().unwrap().replace(Arc::new(conn));
         match old_out {
             Some(slot) => *slot = old,
@@ -1349,7 +1380,8 @@ impl FnRunner {
         while busy() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let still_running = busy();
+        let cut_off = self.in_flight.load(Ordering::SeqCst);
+        let waiting = self.admitted.load(Ordering::SeqCst);
         // The new child can exit after its handshake while the old one
         // drains. Do not publish a dead child: keep the old one.
         if !spawned.conn.is_alive() {
@@ -1364,9 +1396,14 @@ impl FnRunner {
         let defs = self.publish(spawned, &command, &arg_refs, Some(&mut old));
         self.swap_generation.fetch_add(1, Ordering::SeqCst);
         drop(gate);
-        if still_running > 0 {
+        if cut_off > 0 {
             tracing::warn!(
-                "[functions] runner replaced with {still_running} call(s) still running after {drain:?}; they fail with RUNNER_EXITED"
+                "[functions] runner replaced with {cut_off} call(s) still running after {drain:?}; they fail with RUNNER_EXITED"
+            );
+        }
+        if waiting > 0 {
+            tracing::info!(
+                "[functions] runner replaced with {waiting} admitted call(s) not sent after {drain:?}; they run on the new child"
             );
         }
         if let Some(old) = old {
@@ -3244,20 +3281,24 @@ impl FnRunner {
     /// makes on this runner while the admission is held run on the child it
     /// was admitted to. On a thread that already holds a call on this
     /// runner, it does not wait.
-    pub fn admit(&self) -> RunnerAdmission<'_> {
+    ///
+    /// `def` is the definition the caller checked the call against. When a
+    /// swap replaced the child before the call was sent, the call runs on
+    /// the new child only if the new child's definition has the same access
+    /// settings; otherwise it fails with FN_CHANGED.
+    pub fn admit(&self, def: &crate::registry::FnDef) -> RunnerAdmission<'_> {
         let runner_id = self.id();
         let binding = match bound(runner_id) {
-            Some(outer) => {
-                self.admitted.fetch_add(1, Ordering::SeqCst);
-                Binding {
-                    unsent_admission: false,
-                    ..outer
-                }
-            }
+            // Inside a call: the call holds the drain, and this admission
+            // uses its child.
+            Some(outer) => Binding {
+                unsent: None,
+                ..outer
+            },
             None => Binding {
                 runner: runner_id,
                 conn: self.enter_gate(&self.admitted),
-                unsent_admission: true,
+                unsent: Some(Arc::new(def.clone())),
             },
         };
         bind(binding);
@@ -3281,18 +3322,18 @@ impl FnRunner {
         // registers on that call's child without waiting: it is a nested
         // call of a call the drain is waiting for, or the call an admission
         // was taken for. Any other call waits at the swap gate.
-        let conn = match bound(runner_id) {
-            // The admitted call has sent nothing, and its child stopped
-            // while it waited for its resources (a swap that drained past
-            // its bound, or a crash): it runs on the current child. It does
-            // not wait at the gate: a swap draining now counts the
-            // admission and waits for it.
-            Some(b)
-                if b.unsent_admission
-                    && b.conn
-                        .as_ref()
-                        .is_none_or(|c| c.stopped.load(Ordering::SeqCst)) =>
-            {
+        let binding = bound(runner_id);
+        let admitted = binding
+            .as_ref()
+            .and_then(|b| b.unsent.clone().map(|def| (def, b.conn.clone())));
+        let conn = match binding {
+            // The call an admission was taken for has sent nothing: it runs
+            // on the child published now, which is a new child when a swap
+            // replaced the one it was admitted to. It does not wait at the
+            // gate: a swap draining now counts the admission and waits for
+            // it. It counts in `in_flight` before it leaves `admitted`, so
+            // a drain never sees it in neither.
+            Some(b) if b.unsent.is_some() => {
                 self.in_flight.fetch_add(1, Ordering::SeqCst);
                 self.conn.lock().unwrap().clone()
             }
@@ -3310,6 +3351,27 @@ impl FnRunner {
                 message: "TypeScript function runner is not running".into(),
             });
         };
+        // The caller checked who may call the function against the
+        // definition it had at admission. On a new child with other access
+        // settings for it, that check no longer holds.
+        if let Some((def, admitted_to)) = &admitted {
+            let moved = !admitted_to.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn));
+            if moved
+                && !conn
+                    .defs
+                    .get(&def.name)
+                    .is_some_and(|now| same_access(def, now))
+            {
+                gauge.fetch_sub(1, Ordering::SeqCst);
+                return Err(FnCallError {
+                    code: "FN_CHANGED".into(),
+                    message: format!(
+                        "Function \"{}\" changed while the call waited. Send the call again.",
+                        def.name
+                    ),
+                });
+            }
+        }
         let (tx, rx) = mpsc::channel();
         {
             // `kill` sets `stopped` before it clears the table, so a call
@@ -3326,10 +3388,14 @@ impl FnRunner {
             }
             routes.insert(call_id.to_string(), tx);
         }
+        if admitted.is_some() {
+            mark_admission_sent(runner_id, &conn);
+            self.admitted.fetch_sub(1, Ordering::SeqCst);
+        }
         bind(Binding {
             runner: runner_id,
             conn: Some(Arc::clone(&conn)),
-            unsent_admission: false,
+            unsent: None,
         });
         // Stamp busy_since (NOT last_msg_at). The probe measures silence
         // from max(last_msg_at, busy_since), so a runner that sat idle past
@@ -6195,5 +6261,75 @@ mod tests {
             (Duration::from_secs(25), Duration::from_secs(75))
         );
         assert_eq!(runner.max_fn_timeout_secs(), 45);
+    }
+
+    /// `replace` publishes the new child before it stops the old one. A call
+    /// admitted before the swap that registers in that window has sent
+    /// nothing, so it runs on the published child, not on the old one.
+    #[test]
+    fn an_unsent_admitted_call_runs_on_the_published_child() {
+        let bun = std::process::Command::new("bun").arg("--version").output();
+        if !bun.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: bun is not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pylon-runner-published-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("runtime.js");
+        std::fs::write(
+            &script,
+            r#"
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+out({ type: "ready", functions: [{ name: "pid", fn_type: "action", auth: "user" }] });
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.type === "call") out({ type: "return", call_id: m.call_id, value: process.pid });
+});
+"#,
+        )
+        .unwrap();
+        let script = script.to_str().unwrap();
+        let call = |runner: &FnRunner| {
+            let auth = AuthInfo {
+                user_id: Some("u1".into()),
+                is_admin: false,
+                tenant_id: None,
+                roles: vec![],
+                is_guest: false,
+            };
+            runner
+                .call(
+                    &AlwaysOkStore,
+                    "pid",
+                    FnType::Action,
+                    serde_json::json!({}),
+                    auth,
+                    None,
+                    None,
+                    None,
+                )
+                .map(|(v, _)| v.as_u64().unwrap())
+        };
+        let runner = FnRunner::new(8);
+        let defs = runner.start("bun", &[script]).expect("the runtime starts");
+        let old_pid = call(&runner).unwrap();
+        let admission = runner.admit(&defs[0]);
+        // The state inside `replace` after it published the new child and
+        // before it stopped the old one.
+        let spawned = runner.spawn_child("bun", &[script]).unwrap();
+        let mut old = None;
+        runner.publish(spawned, "bun", &[script], Some(&mut old));
+        let new_pid = call(&runner).expect("the admitted call runs");
+        drop(admission);
+        assert_ne!(
+            new_pid, old_pid,
+            "the admitted call ran on the replaced child"
+        );
+        old.unwrap().kill();
+        runner.kill();
     }
 }

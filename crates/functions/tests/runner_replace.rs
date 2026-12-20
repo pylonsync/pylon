@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pylon_functions::protocol::{AuthInfo, FnType};
+use pylon_functions::registry::{FnAuthMode, FnDef};
 use pylon_functions::runner::FnRunner;
 use pylon_http::{DataError, DataStore};
 
@@ -42,14 +43,19 @@ use pylon_http::{DataError, DataStore};
 ///   `pid <pid>`. With `nested=1` it first calls `pid` through `run_fn`.
 ///
 /// A child started while the file `exit-after-ready` is next to the script
-/// exits 80 ms after its handshake.
+/// exits 80 ms after its handshake. Its handshake reports the functions in
+/// `functions.json` next to the script, or `pid` as a signed-in action.
 const FAKE_RUNTIME: &str = r#"
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 const out = (m) => process.stdout.write(JSON.stringify(m) + "\n");
 const pending = new Map();
-out({ type: "ready", functions: [] });
+const defsFile = path.join(__dirname, "functions.json");
+const functions = fs.existsSync(defsFile)
+  ? JSON.parse(fs.readFileSync(defsFile, "utf8"))
+  : [{ name: "pid", fn_type: "action", auth: "user" }];
+out({ type: "ready", functions });
 if (fs.existsSync(path.join(__dirname, "exit-after-ready"))) {
   setTimeout(() => process.exit(0), 80);
 }
@@ -144,6 +150,19 @@ fn start(dir: &Path) -> Arc<FnRunner> {
         .expect("the scripted runtime starts");
     runner.set_call_timeout(Duration::from_secs(10));
     runner
+}
+
+/// `pid` as the scripted runtime reports it by default.
+fn pid_def() -> FnDef {
+    FnDef {
+        name: "pid".into(),
+        fn_type: FnType::Action,
+        args_schema: None,
+        internal: false,
+        auth: FnAuthMode::User,
+        timeout_secs: None,
+        webhook: false,
+    }
 }
 
 fn auth() -> AuthInfo {
@@ -756,7 +775,7 @@ fn an_admission_does_not_make_an_idle_child_look_wedged() {
     let runner = start(&dir);
     pid(&runner);
     std::thread::sleep(Duration::from_millis(300));
-    let admission = runner.admit();
+    let admission = runner.admit(&pid_def());
     assert_eq!(
         runner.health_probe(Duration::from_millis(100)),
         Ok(()),
@@ -783,7 +802,7 @@ fn a_swap_drain_waits_for_an_admission() {
         let runner = Arc::clone(&runner);
         let (admitted, swapping) = (admitted.clone(), swapping.clone());
         std::thread::spawn(move || {
-            let _admission = runner.admit();
+            let _admission = runner.admit(&pid_def());
             admitted.open();
             swapping.wait();
             pid(&runner)
@@ -821,16 +840,20 @@ fn an_admitted_call_whose_child_was_replaced_runs_on_the_new_child() {
         let runner = Arc::clone(&runner);
         let (admitted, replaced) = (admitted.clone(), replaced.clone());
         std::thread::spawn(move || {
-            let _admission = runner.admit();
+            let _admission = runner.admit(&pid_def());
             admitted.open();
             replaced.wait();
             call(&runner, "pid", serde_json::json!({})).map(|v| v.as_u64().unwrap())
         })
     };
     admitted.wait();
-    runner
-        .replace(Duration::from_millis(100))
-        .expect("the replace succeeds");
+    let log = LogBuffer::default();
+    {
+        let _logs = log.capture();
+        runner
+            .replace(Duration::from_millis(100))
+            .expect("the replace succeeds");
+    }
     replaced.open();
     let new_pid = admitted_call
         .join()
@@ -838,7 +861,110 @@ fn an_admitted_call_whose_child_was_replaced_runs_on_the_new_child() {
         .expect("the admitted call runs on the new child");
     assert_ne!(new_pid, old_pid);
     assert_eq!(pid(&runner), new_pid);
+    // The replace reports the admission as moved, not as a failed call.
+    let log = log.text();
+    assert!(log.contains("1 admitted call(s) not sent"), "{log}");
+    assert!(!log.contains("RUNNER_EXITED"), "{log}");
     runner.kill();
+}
+
+/// The caller checked an admitted call against the function's definition
+/// at admission. When the new child defines the function with other access
+/// settings, the call does not run there.
+#[test]
+fn an_admitted_call_does_not_run_on_a_child_that_changed_its_access() {
+    if !bun_available() {
+        eprintln!("skipped: bun is not on PATH");
+        return;
+    }
+    let dir = scratch_dir("admit-changed");
+    let runner = start(&dir);
+    let admitted = Latch::default();
+    let replaced = Latch::default();
+    let admitted_call = {
+        let runner = Arc::clone(&runner);
+        let (admitted, replaced) = (admitted.clone(), replaced.clone());
+        std::thread::spawn(move || {
+            let _admission = runner.admit(&pid_def());
+            admitted.open();
+            replaced.wait();
+            call(&runner, "pid", serde_json::json!({}))
+        })
+    };
+    admitted.wait();
+    // The edit made `pid` public.
+    std::fs::write(
+        dir.join("functions.json"),
+        r#"[{ "name": "pid", "fn_type": "action", "auth": "public" }]"#,
+    )
+    .unwrap();
+    runner
+        .replace(Duration::from_millis(100))
+        .expect("the replace succeeds");
+    replaced.open();
+    let err = admitted_call
+        .join()
+        .unwrap()
+        .expect_err("the call was checked against the old definition");
+    assert_eq!(err.code, "FN_CHANGED");
+    runner.kill();
+}
+
+/// Captures the log lines that this thread writes. One global subscriber
+/// writes each line to the capture of the thread that logged it, so tests on
+/// other threads neither add lines nor change which call sites log.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<LogBuffer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Stops the capture of this thread's lines when dropped.
+struct Capturing;
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+struct ThreadWriter;
+
+impl std::io::Write for ThreadWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|c| {
+            if let Some(log) = &*c.borrow() {
+                log.0.lock().unwrap().extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuffer {
+    fn capture(&self) -> Capturing {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(|| ThreadWriter)
+                    .finish(),
+            )
+            .expect("no other test sets a global subscriber");
+        });
+        CAPTURE.with(|c| *c.borrow_mut() = Some(self.clone()));
+        Capturing
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
 }
 
 /// The scripted runtime never touches `ctx.db`.
