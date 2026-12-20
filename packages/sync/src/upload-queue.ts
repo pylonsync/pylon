@@ -740,30 +740,36 @@ export class UploadManager {
    *  that stamped its `local:` write), and the tenant `tenant` if its
    *  tenant is not known. Works from the store, so the upload need not be
    *  loaded in this tab. With `attach`, only when that write is the
-   *  upload's attachment write. */
+   *  upload's attachment write. False when the store could not be read
+   *  or saved. */
   async claim(
     localId: string,
     owner: string | null,
     tenant?: string | null,
     attach?: { entity: string; id: string; field: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
     let stored: QueuedUpload | null;
     try {
       if (attach) {
         const record =
           this.records.get(localId) ?? (await this.store.list()).find((r) => r.localId === localId);
-        if (record && !attachedBy(record, attach)) return;
+        if (record && !attachedBy(record, attach)) return true;
       }
       stored = await this.store.claimOwner(localId, owner, tenant);
     } catch (err) {
       console.warn("[sync] upload owner save failed:", err);
-      return;
+      return false;
     }
     if (this.adopt(localId, stored) || this.adoptTenant(localId, stored)) {
-      this.changed();
-      this.host.broadcast();
+      try {
+        this.changed();
+        this.host.broadcast();
+      } catch (err) {
+        console.warn("[sync] upload change listener failed:", err);
+      }
       void this.process();
     }
+    return true;
   }
 
   /** Take the stored owner of `localId` into this tab's record. True when

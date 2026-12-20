@@ -522,8 +522,13 @@ export class SyncEngine {
    *  from an older lifetime. */
   private conflictEpochByOp = new Map<string, string | null>();
   /** Upload claims in flight (`claimUploadsOf`), by the op id of the
-   *  write that started them. `pushInner` sends the write after they end. */
-  private uploadClaims = new Map<string, Promise<void>>();
+   *  write that started them. Each resolves false when a claim could not
+   *  be saved, and leaves the map when it ends. `pushInner` sends the
+   *  write after they end. */
+  private uploadClaims = new Map<string, Promise<boolean>>();
+  /** Writes whose upload claim could not be saved. They are held, and
+   *  the next push claims again. */
+  private uploadClaimFailed = new Set<string>();
   /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
@@ -5241,6 +5246,28 @@ export class SyncEngine {
     return write.ownerPending ? undefined : write.tenant;
   }
 
+  /** Wait for the upload claims of `queued`, also the ones started
+   *  during the wait. Writes whose claim failed before are claimed again
+   *  first. Null when no write had a claim; otherwise the op ids whose
+   *  claim could not be saved. */
+  private async awaitUploadClaims(queued: readonly PendingMutation[]): Promise<Set<string> | null> {
+    const retry = queued.filter((m) => this.uploadClaimFailed.delete(m.id)).map((m) => m.id);
+    if (retry.length > 0) this.claimUploadsOf(retry);
+    let waiting = queued.filter((m) => this.uploadClaims.has(m.id));
+    if (waiting.length === 0) return null;
+    const unclaimed = new Set<string>();
+    while (waiting.length > 0) {
+      const results = await Promise.all(
+        waiting.map(async (m) => [m.id, await this.uploadClaims.get(m.id)] as const),
+      );
+      for (const [id, saved] of results) if (saved === false) unclaimed.add(id);
+      // An entry leaves the map when its claim ends: one still there was
+      // started during the wait.
+      waiting = queued.filter((m) => this.uploadClaims.has(m.id));
+    }
+    return unclaimed;
+  }
+
   /** The writes `opIds` just got their owner or tenant. Each upload a
    *  write names with `local:<id>` gets the same owner (if pending) and
    *  tenant (if not known), in the store. */
@@ -5248,7 +5275,7 @@ export class SyncEngine {
     for (const id of opIds) {
       const m = this.mutations.get(id);
       if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
-      const claims: Promise<void>[] = [];
+      const claims: Promise<boolean>[] = [];
       for (const [field, value] of Object.entries(m.change.data)) {
         const localId = uploadIdOfRef(value);
         if (localId === null) continue;
@@ -5260,9 +5287,10 @@ export class SyncEngine {
       if (claims.length === 0) continue;
       const earlier = this.uploadClaims.get(id);
       if (earlier) claims.push(earlier);
-      // `claim` catches its own store errors, so this never rejects.
-      const all: Promise<void> = Promise.all(claims).then(() => {
+      // `claim` resolves false on a store error and does not reject.
+      const all: Promise<boolean> = Promise.all(claims).then((saved) => {
         if (this.uploadClaims.get(id) === all) this.uploadClaims.delete(id);
+        return saved.every(Boolean);
       });
       this.uploadClaims.set(id, all);
     }
@@ -5690,13 +5718,27 @@ export class SyncEngine {
     // A write leaves the queue once it is pushed. Its uploads save their
     // tenant first, or a later run has no write to take it from. The
     // checks below read the writes after the wait.
-    const claims = queued.flatMap((m) => this.uploadClaims.get(m.id) ?? []);
-    if (claims.length > 0) {
-      await Promise.all(claims);
+    const unclaimed = await this.awaitUploadClaims(queued);
+    if (unclaimed !== null) {
+      // A demoted tab forwarded its writes to the new leader; a stopped
+      // engine sends nothing.
+      if (!this.running || !this.isMultiTabLeader) return;
       queued = queued.flatMap((m) => {
         const current = this.mutations.get(m.id);
         return current?.status === "pending" ? [current] : [];
       });
+      const held = queued.filter((m) => unclaimed.has(m.id));
+      if (held.length > 0) {
+        for (const m of held) {
+          this.uploadClaimFailed.add(m.id);
+          this.mutations.settleQueued(m.id);
+        }
+        this.broadcastToTabs({ type: "mutations-queued", opIds: held.map((m) => m.id) });
+        this.later(UPLOAD_CLAIM_RETRY_MS, () => {
+          if (!this.suspended) void this.push();
+        });
+        queued = queued.filter((m) => !unclaimed.has(m.id));
+      }
       if (queued.length === 0) return;
     }
 
@@ -7219,6 +7261,8 @@ type WriteFailure = {
 /** ms a leader waits before it claims back a stored queue another tab
  *  claimed. */
 const QUEUE_RECLAIM_MS = 1_000;
+/** Wait before a held write claims its upload again after a store error. */
+const UPLOAD_CLAIM_RETRY_MS = 2_000;
 
 /** Live change frames queued for one apply step (see `enqueueApply`). */
 interface LiveBatch {

@@ -487,4 +487,91 @@ describe("uploads and the session check", () => {
     const record = (await store.list()).find((r) => r.localId === "up1");
     expect(record?.tenant).toBe("org-a");
   });
+
+  type ClaimHooks = {
+    multiTabHooks: () => { onMutationsForwarded: (ops: PendingMutation[]) => void };
+    claimUploadsOf: (opIds: readonly string[]) => void;
+  };
+  const forwardedPhotoWrite = (id: string, tenant?: string): PendingMutation =>
+    ({
+      id,
+      change: { entity: "Photo", row_id: "p1", kind: "update", data: { fileId: "local:up1" }, op_id: id },
+      status: "pending",
+      owner: "u1",
+      ...(tenant === undefined ? {} : { tenant }),
+      createdAt: Date.now(),
+      queuedAt: Date.now(),
+    }) as PendingMutation;
+  const queuedPhoto = () => ({
+    localId: "up1",
+    blob: photo(),
+    filename: "roof.jpg",
+    contentType: "image/jpeg",
+    size: 64,
+    visibility: "private" as const,
+    owner: "u1",
+    attach: target,
+    createdAt: Date.now(),
+    status: "pending" as const,
+  });
+
+  test("a push waits for an upload claim that starts while it waits for another", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    // Each tenant save waits for its own release, in order.
+    const releases: (() => void)[] = [];
+    class GatedStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
+        await new Promise<void>((r) => releases.push(r));
+        return super.claimOwner(localId, owner, tenant);
+      }
+    }
+    const store = new GatedStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(queuedPhoto());
+    const engine = env.engine as unknown as ClaimHooks;
+    const pushesBefore = env.server.receivedPushes.length;
+    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-twice", "org-a")]);
+    await until(() => releases.length === 1);
+    // A second claim for the same write starts while the push waits.
+    engine.claimUploadsOf(["op-twice"]);
+    await until(() => releases.length === 2);
+    releases[0]!();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(env.server.receivedPushes.length).toBe(pushesBefore);
+    releases[1]!();
+    await until(() => env!.server.receivedPushes.length > pushesBefore);
+  });
+
+  test("a write whose upload tenant cannot be saved is held and claims again", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    let failures = 1;
+    class FailingStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("store unavailable");
+        }
+        return super.claimOwner(localId, owner, tenant);
+      }
+    }
+    const store = new FailingStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(queuedPhoto());
+    const engine = env.engine as unknown as ClaimHooks;
+    const pushesBefore = env.server.receivedPushes.length;
+    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-fail", "org-a")]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(env.server.receivedPushes.length).toBe(pushesBefore);
+    expect(env.engine.mutations.get("op-fail")?.status).toBe("pending");
+    // The retry claims again, then sends the write.
+    await until(() => env!.server.receivedPushes.length > pushesBefore, 5000);
+    const record = (await store.list()).find((r) => r.localId === "up1");
+    expect(record?.tenant).toBe("org-a");
+  });
 });
