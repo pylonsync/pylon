@@ -341,6 +341,28 @@ final class ConnectionFenceTests: XCTestCase {
         await engine.stop()
     }
 
+    /// An entity the server removed (404) keeps the row a change event
+    /// wrote during the fetch: the event is newer than the answer.
+    func testAnEmptyAnswerKeepsARowAChangeWroteDuringTheFetch() async throws {
+        let server = LogServer()
+        let sockets = Sockets()
+        let engine = try await startedEngine(server, sockets)
+        await server.gateList()
+        await server.setFailNextList(404)
+        let before = await server.listReads
+        let sweep = Task { await engine.reconcile(["Todo"]) }
+        try await waitUntil("the gated read") { await server.listReads == before + 1 }
+        sockets.last!.deliver(await server.insert("t9"))
+        try await waitUntil("the live row") { await self.row(engine, "t9") }
+        await server.openList()
+        await sweep.value
+        let kept = await row(engine, "t9")
+        XCTAssertTrue(kept)
+        let dropped = await row(engine, "t1")
+        XCTAssertFalse(dropped)
+        await engine.stop()
+    }
+
     /// A fetch that a replica reset overtook does not queue a retry for
     /// the new replica.
     func testAFailedFetchFromBeforeAResetIsNotRetried() async throws {

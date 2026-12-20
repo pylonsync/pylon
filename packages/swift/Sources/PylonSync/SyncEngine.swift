@@ -1136,7 +1136,7 @@ public actor SyncEngine {
                 (serverRows, truncated) = try await fetchEntityRows(entity)
             } catch let err as PylonError where err.httpStatus == 403 || err.httpStatus == 404 {
                 failedReconcile[entity] = nil
-                dropEntity(entity, tombstoneSeq: tombstoneSeq)
+                dropEntity(entity, tombstoneSeq: tombstoneSeq, touched: reconcileWatches[watch]?.touched ?? [])
                 continue
             } catch {
                 // A reset during the fetch dropped the old replica's retries.
@@ -1219,8 +1219,10 @@ public actor SyncEngine {
     /// Drop every (unprotected) local row for an entity that became
     /// unreadable (403, policy revoked) or removed (404) — keeping them
     /// around just leaks invisible state.
-    private func dropEntity(_ entity: String, tombstoneSeq: Int64) {
-        let removalIds = store.reconcileIds(entity)
+    /// Rows that change events wrote during the fetch (`touched`) stay:
+    /// they are newer than the answer.
+    private func dropEntity(_ entity: String, tombstoneSeq: Int64, touched: Set<String>) {
+        let removalIds = store.reconcileIds(entity).filter { !touched.contains($0) }
         if removalIds.isEmpty { return }
         store.applyReconcileBatch(entity, upserts: [], removalIds: removalIds, tombstoneSeq: tombstoneSeq)
     }

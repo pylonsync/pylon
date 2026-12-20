@@ -4493,13 +4493,17 @@ export class SyncEngine {
         // Network errors are expected (offline, transient 5xx). Skip
         // this entity; the next reconcile trigger will retry.
         const status = (err as { status?: number })?.status;
+        // The error is for the session or replica from before: reported as
+        // skipped, like a fetch that succeeded across the change, so the
+        // entity is fetched again.
         if (this.replicaEpoch !== epochBeforeFetch || this.session.signature() !== sessionBeforeFetch) {
+          skipped.push(entity);
           return;
         }
         if (status === 404) {
           // Entity removed from the manifest — definitive. Drop its rows.
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq);
+          await this.dropEntity(entity, tombstoneSeq, touched);
           done.push(entity);
           return;
         }
@@ -4526,7 +4530,7 @@ export class SyncEngine {
             return;
           }
           this.reconcile403Streak.delete(entity);
-          await this.dropEntity(entity, tombstoneSeq);
+          await this.dropEntity(entity, tombstoneSeq, touched);
           done.push(entity);
           return;
         }
@@ -4560,7 +4564,10 @@ export class SyncEngine {
         // would be compared with; the pull after the reset refills them.
         () => this.session.signature() === sessionBeforeFetch && this.replicaEpoch === epochBeforeFetch,
       );
+      // Not applied: reported as skipped, like a session change found when
+      // the fetch ends, so the entity is fetched again.
       if (applied) done.push(entity);
+      else skipped.push(entity);
     };
     // Fan out the per-entity fetches in parallel. Bootstrap reconcile
     // used to serialize 5 entities × ~60ms each → 300ms of dead time
@@ -4734,11 +4741,15 @@ export class SyncEngine {
     return { upserts, removalIds };
   }
 
+  /** Remove every row of an entity this replica may no longer read (404,
+   *  or 403 twice), except the rows change events wrote during the fetch
+   *  (`touched`): they are newer than the answer. */
   private async dropEntity(
     entity: string,
     tombstoneSeq: number,
+    touched: ReadonlySet<string> = new Set(),
   ): Promise<void> {
-    const removalIds = this.store.reconcileIds(entity);
+    const removalIds = this.store.reconcileIds(entity).filter((id) => !touched.has(id));
     if (removalIds.length > 0) {
       await this.enqueueReconcile(entity, [], removalIds, tombstoneSeq);
     }
