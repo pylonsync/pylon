@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MutationQueue } from "@pylonsync/react";
 import { SyncStatus } from "../components/sync-status";
 import { queuedBy, replacedFailures } from "../lib/outbox";
 import { syncLabel, unsentLabel } from "../lib/sync-label";
@@ -85,6 +86,32 @@ test("a refused write that a later write replaces goes; the latest refused write
     update("new-body", { body: "New" }),
   ];
   expect(replacedFailures(failed)).toEqual(["old-body"]);
+});
+
+test("a Retry of a refused new note keeps the refused edits of that note", () => {
+  // Offline: a new note, then an edit of it. The server refuses both, and
+  // the user retries the new note.
+  const queue = new MutationQueue();
+  const insert = queue.add({ entity: "Note", row_id: "n1", kind: "insert", data: { id: "n1", title: "" } });
+  const edit = queue.add({ entity: "Note", row_id: "n1", kind: "update", data: { title: "Edited", body: "Text" } });
+  queue.markFailed(insert, "refused");
+  queue.markFailed(edit, "refused");
+  const again = queue.retry(insert, undefined, undefined);
+  const outbox = () => {
+    const marks = queue.replacements();
+    return queue.failed().map((m) => ({
+      id: m.id,
+      kind: m.change.kind,
+      rowId: m.change.row_id,
+      data: m.change.data,
+      replacedBy: marks.get(m.id),
+    }));
+  };
+  expect(replacedFailures(outbox())).toEqual([]);
+  // Refused again: both refusals stay, each with its Retry.
+  queue.markFailed(again, "refused");
+  expect(outbox().map((w) => w.id).sort()).toEqual([again, edit].sort());
+  expect(replacedFailures(outbox())).toEqual([]);
 });
 
 test("each save finds its own queued write, also when two saves have the same edit time", () => {

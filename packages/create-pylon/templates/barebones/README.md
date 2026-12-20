@@ -65,9 +65,10 @@ data.
 - **Refused changes.** The footer lists each change the server refused, with
   its note. A later save of the same field removes the older entry as soon as
   the later save is queued, so Retry cannot put old text over new text. The
-  sync engine marks the replaced write (`replacedBy` in the outbox) and keeps
-  the mark in the stored queue, so the rule holds after a reload and in every
-  tab. It does not use the device clock.
+  sync engine marks the replaced write (`replacedBy` in the outbox) from the
+  stored queue, so the rule holds after a reload and in every tab. It does not
+  use the device clock. A Retry of a refused new note does not remove the
+  refused changes to that note: each keeps its Retry.
 - **Server function.** Duplicate calls `functions/duplicateNote.ts` with the
   text on the screen. It reads the note with the caller's access and refuses a
   note that is not theirs.

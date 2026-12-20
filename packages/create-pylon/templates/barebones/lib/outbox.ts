@@ -13,10 +13,11 @@ export interface OutboxWrite {
 
 /**
  * The refused writes that a later write of the same note replaces. A Retry
- * of one would put older text over the later write, because the server
- * applies queued writes in queue order. The sync engine sets `replacedBy`
- * from that order, not from the device clock, and keeps it in the stored
- * queue, so it holds after a reload and when another tab sends the writes.
+ * of one would put older text over the later write. The sync engine sets
+ * `replacedBy` from the stored queue, in the order the writes reached it,
+ * not from the device clock, so every tab and every reload agree. A new
+ * note sent again does not replace the refused edits made after it: they
+ * keep their Retry.
  */
 export function replacedFailures(failed: OutboxWrite[]): string[] {
   return failed.filter((write) => write.replacedBy !== undefined).map((write) => write.id);
