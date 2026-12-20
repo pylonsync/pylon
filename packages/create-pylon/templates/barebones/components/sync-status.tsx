@@ -3,7 +3,7 @@ import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { NoteRow } from "@/lib/notes";
-import { describeWrite, sentText, type OutboxWrite } from "@/lib/outbox";
+import { describeWrite, fullText, sentText, type OutboxWrite } from "@/lib/outbox";
 import { syncLabel, unsentLabel, type ConnectionStatus } from "@/lib/sync-label";
 
 
@@ -67,7 +67,13 @@ export function SyncStatus({ status, online, pending, failed, notes, onRetry, on
                 <li key={write.id} className="flex flex-col gap-1.5 border-t pt-3 text-sm">
                   <span className="line-clamp-2 font-medium [overflow-wrap:anywhere]">{describeWrite(write, notes)}</span>
                   {sentText(write) ? (
-                    <span className="line-clamp-2 text-muted-foreground [overflow-wrap:anywhere]">{sentText(write)}</span>
+                    <span className="text-muted-foreground [overflow-wrap:anywhere]">{sentText(write)}</span>
+                  ) : null}
+                  {fullText(write) !== null ? (
+                    <details className="text-muted-foreground">
+                      <summary className="cursor-default">Show the full text</summary>
+                      <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{fullText(write)}</p>
+                    </details>
                   ) : null}
                   <span className="text-muted-foreground [overflow-wrap:anywhere]">
                     {write.error ?? "No reason was given."}

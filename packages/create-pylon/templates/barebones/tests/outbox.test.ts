@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { sentText } from "../lib/outbox";
+import { fullText, sentText } from "../lib/outbox";
 
 describe("sentText", () => {
   test("a short text shows in full", () => {
@@ -13,6 +13,19 @@ describe("sentText", () => {
     const b = sentText({ id: "w2", kind: "update", rowId: "n1", data: { body: `${start}First point. Second point.` } });
     expect(a).toBe("Text, 76 characters: “Meeting notes for the quarterl … on with the team. First point.”");
     expect(b).toBe("Text, 90 characters: “Meeting notes for the quarterl … am. First point. Second point.”");
+    expect(fullText({ id: "w2", kind: "update", rowId: "n1", data: { body: `${start}First point. Second point.` } })).toBe(
+      `${start}First point. Second point.`,
+    );
+  });
+
+  test("a short text has no full text to show", () => {
+    expect(fullText({ id: "w1", kind: "update", rowId: "n1", data: { body: "Buy milk" } })).toBeNull();
+  });
+
+  test("an emoji counts as one character and is not cut in half", () => {
+    const body = `${"a".repeat(29)}😀${"b".repeat(40)}`;
+    const preview = sentText({ id: "w1", kind: "update", rowId: "n1", data: { body } });
+    expect(preview).toBe(`Text, 70 characters: “${"a".repeat(29)}😀 … ${"b".repeat(30)}”`);
   });
 
   test("a restored note shows its text", () => {
