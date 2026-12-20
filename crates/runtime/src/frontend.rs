@@ -856,18 +856,52 @@ const FAVICON_FALLBACK_FILES: &[&str] = &[
 /// icon, with the same `v=<mtime ms>` the icon link carries. `None` (the
 /// request takes the usual path) when a `favicon.ico` file exists in
 /// `<cwd>/public` or in the built frontend dir, when a route is declared at
-/// exactly `/favicon.ico`, or when the app has no icon file.
+/// exactly `/favicon.ico`, or when the app has no icon file. With no
+/// `frontend_dir`, the built frontend dir is looked up as the disk handler
+/// looks it up, so a build that finished after startup counts.
 fn favicon_redirect_location(
     cwd: &Path,
     frontend_dir: Option<&Path>,
     routes: &[pylon_kernel::ManifestRoute],
 ) -> Option<String> {
+    let frontend_dir = frontend_dir
+        .map(Path::to_path_buf)
+        .or_else(|| discover_dist_dir(cwd));
     if resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
-        || frontend_dir.is_some_and(|dir| resolve_safe(dir, "/favicon.ico").is_some())
+        || frontend_dir
+            .as_deref()
+            .is_some_and(|dir| resolve_safe(dir, "/favicon.ico").is_some())
         || routes.iter().any(|r| r.path == "/favicon.ico")
     {
         return None;
     }
+    favicon_app_icon_location(cwd, routes)
+}
+
+/// The built frontend dir that serves `GET /favicon.ico`: the dir (found as
+/// in [`favicon_redirect_location`]) when it holds `favicon.ico`, no route
+/// is declared at exactly `/favicon.ico`, and `public/` has no
+/// `favicon.ico`. The request is served from it at once, so a dynamic SSR
+/// route such as `/:slug` does not answer it.
+fn built_favicon_dir(
+    cwd: &Path,
+    frontend_dir: Option<&Path>,
+    routes: &[pylon_kernel::ManifestRoute],
+) -> Option<PathBuf> {
+    if resolve_safe(&cwd.join("public"), "/favicon.ico").is_some()
+        || routes.iter().any(|r| r.path == "/favicon.ico")
+    {
+        return None;
+    }
+    frontend_dir
+        .map(Path::to_path_buf)
+        .or_else(|| discover_dist_dir(cwd))
+        .filter(|dir| resolve_safe(dir, "/favicon.ico").is_some())
+}
+
+/// The `/_pylon/og` URL of the app's root icon. See
+/// [`favicon_redirect_location`].
+fn favicon_app_icon_location(cwd: &Path, routes: &[pylon_kernel::ManifestRoute]) -> Option<String> {
     let app_dir = derive_app_dir(routes);
     let app_dir = app_dir.as_str();
     let app_root = cwd.join(app_dir).canonicalize().ok()?;
@@ -1707,6 +1741,9 @@ pub fn try_handle(
     // falls through to the usual 404.
     if path_only == "/favicon.ico" && matches!(request.method(), Method::Get | Method::Head) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let Some(dir) = built_favicon_dir(&cwd, cfg.dir.as_deref(), &cfg.ssr_routes) {
+            return serve_from_disk(&dir, request, &url, cors_origin);
+        }
         if let Some(location) = favicon_redirect_location(&cwd, cfg.dir.as_deref(), &cfg.ssr_routes)
         {
             let cache = if is_dev_mode() {
@@ -9272,6 +9309,48 @@ mod tests {
         }
     }
 
+    /// An empty built frontend dir in `tmp`, so a test does not look up the
+    /// shared build dirs outside it.
+    fn empty_dist(tmp: &TempDir) -> PathBuf {
+        let d = tmp.path().join("empty-dist");
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_built_favicon_is_served_from_its_dir() {
+        let routes = vec![route_in("app", "/"), route_in("app", "/:slug")];
+        let tmp = favicon_app(&["app/icon.svg", "dist/favicon.ico"]);
+        let dist = tmp.path().join("dist");
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&dist), &routes),
+            Some(dist.clone())
+        );
+        // Found after startup, as the disk handler finds it.
+        let tmp = favicon_app(&["web/dist/index.html", "web/dist/favicon.ico"]);
+        assert_eq!(
+            built_favicon_dir(tmp.path(), None, &routes),
+            Some(tmp.path().join("web/dist"))
+        );
+        // `public/` and an exact route come first; no built favicon, no dir.
+        let tmp = favicon_app(&["public/favicon.ico", "dist/favicon.ico"]);
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &routes),
+            None
+        );
+        let tmp = favicon_app(&["dist/favicon.ico"]);
+        let exact = vec![route_in("app", "/favicon.ico")];
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &exact),
+            None
+        );
+        let tmp = favicon_app(&["dist/index.html"]);
+        assert_eq!(
+            built_favicon_dir(tmp.path(), Some(&tmp.path().join("dist")), &routes),
+            None
+        );
+    }
+
     /// An app tree under a temp dir: `app/page`, plus the given files.
     fn favicon_app(files: &[&str]) -> TempDir {
         let tmp = TempDir::new().unwrap();
@@ -9288,17 +9367,18 @@ mod tests {
     fn favicon_redirects_to_the_app_icon() {
         let tmp = favicon_app(&["app/icon.svg"]);
         let routes = vec![route_in("app", "/")];
-        let loc = favicon_redirect_location(tmp.path(), None, &routes).expect("redirects");
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes)
+            .expect("redirects");
         assert!(loc.starts_with("/_pylon/og?src=app%2Ficon.svg&v="), "{loc}");
 
         // The icon link's order: icon.png before icon.svg.
         let tmp = favicon_app(&["app/icon.svg", "app/icon.png"]);
-        let loc = favicon_redirect_location(tmp.path(), None, &routes).unwrap();
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes).unwrap();
         assert!(loc.starts_with("/_pylon/og?src=app%2Ficon.png&"), "{loc}");
 
         // A legacy app/favicon.ico counts as the app icon.
         let tmp = favicon_app(&["app/favicon.ico"]);
-        let loc = favicon_redirect_location(tmp.path(), None, &routes).unwrap();
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes).unwrap();
         assert!(
             loc.starts_with("/_pylon/og?src=app%2Ffavicon.ico&"),
             "{loc}"
@@ -9307,7 +9387,7 @@ mod tests {
         // A subdir appDir resolves its own icon.
         let tmp = favicon_app(&["web/app/icon.svg"]);
         let web = vec![route_in("web/app", "/")];
-        let loc = favicon_redirect_location(tmp.path(), None, &web).unwrap();
+        let loc = favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &web).unwrap();
         assert!(
             loc.starts_with("/_pylon/og?src=web%2Fapp%2Ficon.svg&"),
             "{loc}"
@@ -9318,7 +9398,10 @@ mod tests {
     fn favicon_file_in_public_or_dist_wins_over_the_app_icon() {
         let routes = vec![route_in("app", "/")];
         let tmp = favicon_app(&["app/icon.svg", "public/favicon.ico"]);
-        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
 
         let tmp = favicon_app(&["app/icon.svg", "dist/favicon.ico"]);
         let dist = tmp.path().join("dist");
@@ -9327,11 +9410,20 @@ mod tests {
             None
         );
 
+        // A frontend build that finished after startup: the boot config has
+        // no dir, and the build is found where the disk handler finds it.
+        let tmp = favicon_app(&[
+            "app/icon.svg",
+            "web/dist/index.html",
+            "web/dist/favicon.ico",
+        ]);
+        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+
         // An exact `/favicon.ico` route is served by the route.
         let tmp = favicon_app(&["app/icon.svg"]);
         let with_route = vec![route_in("app", "/"), route_in("app", "/favicon.ico")];
         assert_eq!(
-            favicon_redirect_location(tmp.path(), None, &with_route),
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &with_route),
             None
         );
     }
@@ -9340,14 +9432,23 @@ mod tests {
     fn favicon_without_an_app_icon_is_not_redirected() {
         let routes = vec![route_in("app", "/")];
         let tmp = favicon_app(&[]);
-        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
         // Icons below the app root are per-page icons, not the site icon.
         let tmp = favicon_app(&["app/blog/icon.svg", "app/apple-icon.png"]);
-        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
         // A directory named like an icon is not a file.
         let tmp = favicon_app(&[]);
         fs::create_dir_all(tmp.path().join("app/icon.svg")).unwrap();
-        assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+        assert_eq!(
+            favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+            None
+        );
         // A symlinked icon that points outside the app dir is refused.
         #[cfg(unix)]
         {
@@ -9357,7 +9458,10 @@ mod tests {
                 tmp.path().join("app/icon.svg"),
             )
             .unwrap();
-            assert_eq!(favicon_redirect_location(tmp.path(), None, &routes), None);
+            assert_eq!(
+                favicon_redirect_location(tmp.path(), Some(&empty_dist(&tmp)), &routes),
+                None
+            );
         }
     }
 }
