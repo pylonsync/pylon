@@ -14,7 +14,7 @@ import { APP_NAME } from "@/lib/app";
 import { useNow, useOnline } from "@/lib/browser";
 import type { NoteRow, NoteText } from "@/lib/notes";
 import { useOpenWhenLoaded } from "@/lib/open-when-loaded";
-import { findQueuedUpdate, supersededWrites } from "@/lib/outbox";
+import { findQueuedUpdates, replacedFailures, replacedQueued, saveWrites } from "@/lib/outbox";
 import { isEditable, shortcutFor } from "@/lib/shortcuts";
 import { reportFailure } from "@/lib/report-failure";
 import { useTheme } from "@/lib/theme";
@@ -118,76 +118,88 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
   // Queued writes that a save waits for: each settles when the write
   // leaves the outbox, applied or refused (see the effect below).
   const watched = useRef(new Map<string, { resolve: () => void; reject: (err: Error) => void }>());
-  const settleWatched = useCallback(() => {
-    const { pending, failed } = db.sync.outbox();
+  // Queued writes that a later write replaces. If the server refuses one of
+  // them, its failure is dismissed (see `replacedQueued`).
+  const replaced = useRef(new Set<string>());
+  const settleOutbox = useCallback(() => {
+    const box = db.sync.outbox();
     for (const [opId, watcher] of watched.current) {
-      const refused = failed.find((write) => write.id === opId);
+      const refused = box.failed.find((write) => write.id === opId);
       if (refused) watcher.reject(new Error(refused.error ?? "The server refused the change."));
-      else if (!pending.some((write) => write.id === opId)) watcher.resolve();
+      else if (!box.pending.some((write) => write.id === opId)) watcher.resolve();
       else continue;
       watched.current.delete(opId);
     }
+    // A later write replaces these failures, so their Retry cannot put older
+    // text back. When the later write is refused too, only it stays.
+    for (const opId of replacedFailures(box)) db.sync.dismissWrite(opId);
+    for (const opId of replaced.current) {
+      if (box.failed.some((write) => write.id === opId)) db.sync.dismissWrite(opId);
+      else if (box.pending.some((write) => write.id === opId)) continue;
+      replaced.current.delete(opId);
+    }
   }, []);
-  useEffect(settleWatched, [outbox, settleWatched]);
+  useEffect(settleOutbox, [outbox, settleOutbox]);
 
-  // A later write of the same fields replaces the refused writes, so their
-  // Retry cannot put older text back. When the later write is refused too,
-  // only it stays in the list (`keepLatest`).
-  const retire = useCallback((id: string, fields: string[], keepLatest = false) => {
-    const ids = supersededWrites(db.sync.outbox().failed, id, fields);
-    for (const opId of keepLatest ? ids.slice(0, -1) : ids) db.sync.dismissWrite(opId);
-  }, []);
+  /**
+   * Starts `run`, which must queue its writes to note `id` before its first
+   * await, and records the queued writes of `fields` that it replaces.
+   */
+  const replacing = useCallback(
+    <T,>(id: string, fields: string[], run: () => Promise<T>): Promise<T> => {
+      const earlier = db.sync.outbox().pending;
+      const done = run();
+      for (const opId of replacedQueued(earlier, id, fields)) replaced.current.add(opId);
+      settleOutbox();
+      return done;
+    },
+    [settleOutbox],
+  );
 
   const save = useCallback(
     async (id: string, patch: Partial<NoteText>): Promise<SaveResult> => {
       return reportFailure("The note was not saved", async () => {
         if (!notesRef.current.some((note) => note.id === id)) throw new Error("The note was deleted.");
         // Only the changed fields go to the server, so a save from this tab
-        // does not overwrite a field that another tab changed. db.update
-        // queues the write before its first await, so saves keep their order.
+        // does not overwrite a field that another tab changed. Each field is
+        // its own write, so a later save of one field replaces a refused
+        // write of that field and leaves a refused write of the other.
+        // db.update queues the write before its first await, so saves keep
+        // their order.
         const stamp = new Date().toISOString();
-        const fields = Object.keys(patch);
-        try {
-          await db.update("Note", id, { ...patch, updatedAt: stamp });
-        } catch (err) {
-          retire(id, fields, true);
-          throw err;
-        }
+        await Promise.all(
+          saveWrites(patch, stamp).map((data) =>
+            replacing(id, Object.keys(data), () => db.update("Note", id, data)),
+          ),
+        );
         // Offline, db.update resolves once the write is queued on this
         // device. The save then waits for the server's answer.
-        const queued = findQueuedUpdate(db.sync.outbox().pending, id, stamp);
-        if (!queued) {
-          retire(id, fields);
-          return "saved";
-        }
-        const settled = new Promise<void>((resolve, reject) => {
-          watched.current.set(queued.id, { resolve, reject });
-        }).then(
-          () => retire(id, fields),
-          (err: unknown) => {
-            retire(id, fields, true);
-            throw err;
-          },
-        );
-        settleWatched();
+        const queued = findQueuedUpdates(db.sync.outbox().pending, id, stamp);
+        if (queued.length === 0) return "saved";
+        const settled = Promise.all(
+          queued.map(
+            (write) =>
+              new Promise<void>((resolve, reject) => {
+                watched.current.set(write.id, { resolve, reject });
+              }),
+          ),
+        ).then(() => {});
+        settleOutbox();
         // A queued write that the server refuses shows in the sync status.
         settled.catch(() => {});
         return { queued: settled };
       });
     },
-    [retire, settleWatched],
+    [replacing, settleOutbox],
   );
 
   const setPinned = useCallback(
     (id: string, pinned: boolean) => {
       void reportFailure(pinned ? "The note was not pinned" : "The note was not unpinned", () =>
-        db.update("Note", id, { pinned }),
-      ).then(
-        () => retire(id, ["pinned"]),
-        () => retire(id, ["pinned"], true),
-      );
+        replacing(id, ["pinned"], () => db.update("Note", id, { pinned })),
+      ).catch(() => {});
     },
-    [retire],
+    [replacing],
   );
 
   const openNote = useCallback((id: string) => router.push(`/notes/${id}`), [router]);
@@ -199,13 +211,14 @@ function LiveNotes({ selectedId, children }: { selectedId: string | null; childr
 
   const duplicate = useCallback(
     async (id: string, text: NoteText) => {
+      const open = openWhenLoaded();
       // A server function: it reads the note with the caller's access and
       // inserts the copy with the text on screen. See functions/duplicateNote.ts.
       const copy = await reportFailure("The note was not duplicated", () =>
         callFn<{ id: string }>("duplicateNote", { id, title: text.title, body: text.body }),
       );
       setQuery("");
-      openWhenLoaded(copy.id, id);
+      open(copy.id);
     },
     [openWhenLoaded],
   );

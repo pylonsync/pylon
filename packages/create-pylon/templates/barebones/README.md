@@ -56,15 +56,15 @@ data.
   are not sent.
 - **Autosave.** The editor saves 400 ms after the last keystroke, when a field
   loses focus, when you go to another note, and when the tab hides or closes.
-  It sends only the fields that changed, and it does not wait for an earlier
-  save. A change from another tab replaces a field only when you are not
+  It sends each changed field as its own write, and it does not wait for an
+  earlier save. A change from another tab replaces a field only when you are not
   typing in it.
 - **Offline.** Both pages declare `navigation = "client"`, so moving between
   notes needs no page request. A note made offline opens at once. A queued
   save that the server refuses later shows "Not saved" in the editor.
 - **Refused changes.** The footer lists each change the server refused, with
-  its note. A later save of the same fields removes the older entry, so Retry
-  cannot put old text over new text.
+  its note. A later save of the same field removes the older entry as soon as
+  the later save is queued, so Retry cannot put old text over new text.
 - **Server function.** Duplicate calls `functions/duplicateNote.ts` with the
   text on the screen. It reads the note with the caller's access and refuses a
   note that is not theirs.

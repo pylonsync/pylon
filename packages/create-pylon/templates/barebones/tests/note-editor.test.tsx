@@ -211,6 +211,41 @@ test("the last of several quick saves fails: Not saved, and the next blur sends 
   expect(calls.map((c) => c.patch)).toEqual([{ body: "One" }, { body: "One two" }, { body: "One two" }]);
 });
 
+test("a refused early save does not undo later saves that sent the same text", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  for (const value of ["B", "C", "B"]) {
+    fireEvent.change(body, { target: { value } });
+    await wait(DELAY * 3);
+  }
+  expect(calls.map((c) => c.patch)).toEqual([{ body: "B" }, { body: "C" }, { body: "B" }]);
+  await act(async () => calls[0].reject(new Error("refused")));
+  await act(async () => calls[1].resolve("saved"));
+  await act(async () => calls[2].resolve("saved"));
+  expect(status()).toContain("Saved");
+  fireEvent.blur(body);
+  await wait(DELAY * 3);
+  // The last save has the text: nothing is sent again.
+  expect(calls).toHaveLength(3);
+});
+
+test("a save that ends while a newer edit waits for its save does not show Saved", async () => {
+  const { calls, onSave } = slowSaves();
+  const { body } = setup(onSave);
+  fireEvent.focus(body);
+  fireEvent.change(body, { target: { value: "One" } });
+  await wait(DELAY * 3);
+  fireEvent.change(body, { target: { value: "One two" } });
+  // The first save ends before the debounce of the second edit.
+  await act(async () => calls[0].resolve("saved"));
+  expect(calls).toHaveLength(1);
+  expect(status()).toContain("Saving");
+  await wait(DELAY * 3);
+  await act(async () => calls[1].resolve("saved"));
+  expect(status()).toContain("Saved");
+});
+
 test("a queued save that the server refuses later shows Not saved and keeps the text", async () => {
   let refuse: (err: Error) => void = () => {};
   const queued = new Promise<void>((_resolve, reject) => (refuse = reject));

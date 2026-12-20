@@ -14,7 +14,11 @@ interface Pending {
  * the moment before it arrives.
  *
  * It opens the note only while the person stays on the note that started
- * the request. A move to another note cancels it.
+ * the request. A move to another note cancels it, also when the person
+ * comes back before the request ends.
+ *
+ * Call the returned function when the request starts. It gives a function
+ * to call with the new note's id when the request ends.
  */
 export function useOpenWhenLoaded({
   ids,
@@ -28,9 +32,10 @@ export function useOpenWhenLoaded({
   timeoutMs?: number;
 }) {
   const [pending, setPending] = useState<Pending | null>(null);
-  // Read when a request ends, which can be renders after it started.
-  const currentRef = useRef(currentId);
-  currentRef.current = currentId;
+  // Counts the moves between notes. Read when a request ends, which can be
+  // renders after it started.
+  const moves = useRef({ id: currentId, count: 0 });
+  if (moves.current.id !== currentId) moves.current = { id: currentId, count: moves.current.count + 1 };
   const loaded = pending !== null && ids.includes(pending.id);
   const moved = pending !== null && pending.from !== currentId;
 
@@ -52,9 +57,12 @@ export function useOpenWhenLoaded({
     return () => window.clearTimeout(timer);
   }, [pending, loaded, moved, navigate, timeoutMs]);
 
-  /** Open `id` when it loads, if the open note is still `from`. */
-  return useCallback((id: string, from: string | null) => {
-    if (from !== currentRef.current) return;
-    setPending({ id, from });
+  /** Starts a request on the open note. The result opens `id` when it loads, if the person did not move. */
+  return useCallback(() => {
+    const start = moves.current;
+    return (id: string) => {
+      if (moves.current !== start) return;
+      setPending({ id, from: start.id });
+    };
   }, []);
 }

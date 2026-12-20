@@ -71,6 +71,9 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
   // not refused). A rollback of a refused save can reach `remote` before the
   // save rejects; it must not replace the text.
   const open = useRef<Record<TextField, number>>({ title: 0, body: 0 });
+  // Per field, the number of the latest save that sent it. A refused save
+  // that is not the latest of a field leaves that field alone.
+  const revision = useRef<Record<TextField, number>>({ title: 0, body: 0 });
   // Saves waiting for a first answer, and queued saves waiting for the server.
   const counts = useRef({ sending: 0, queued: 0 });
   // A save failed, and its text is not sent again yet.
@@ -97,9 +100,11 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     const { sending, queued } = counts.current;
     if (sending > 0) setState("saving");
     else if (failed.current) setState("failed");
+    // An edit that waits for its save (the typing has not stopped yet).
+    else if (Object.keys(dirtyPatch()).length > 0) setState("saving");
     else if (queued > 0) setState("queued");
     else if (last.current) setState("saved");
-  }, []);
+  }, [dirtyPatch]);
 
   const flush = useCallback(async (): Promise<void> => {
     if (timer.current) {
@@ -116,10 +121,13 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     // `remote` before the server answers, and they must not count as a
     // remote change.
     syncedRef.current = { ...syncedRef.current, ...patch };
+    const revisions: Partial<Record<TextField, number>> = {};
     for (const field of fields) {
       // The user's text replaces a remote change that waited.
       waiting.current.delete(field);
       open.current[field] += 1;
+      revision.current[field] += 1;
+      revisions[field] = revision.current[field];
     }
     failed.current = false;
     counts.current.sending += 1;
@@ -132,9 +140,10 @@ export function useAutosave({ remote, onSave, delay = 400 }: Options) {
     };
     const refused = () => {
       // Make the fields dirty again, so the next flush sends them. A field
-      // that a later save sent keeps that save's value.
+      // that a later save sent keeps that save's value, also when the later
+      // save sent the same text.
       for (const field of fields) {
-        if (syncedRef.current[field] === patch[field]) {
+        if (revision.current[field] === revisions[field]) {
           syncedRef.current = { ...syncedRef.current, [field]: before[field] };
           failed.current = true;
         }
