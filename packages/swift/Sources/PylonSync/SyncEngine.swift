@@ -1272,7 +1272,8 @@ public actor SyncEngine {
         // (`syncNow`): a push that ends after `stop()` starts no other.
         guard !followUpPushSkipped else { return }
         let unsent = await mutations.pending().contains { !attemptedOps.contains($0.id) }
-        if unsent { await push() }
+        // `stop()` can run during the queue read.
+        if unsent, !followUpPushSkipped { await push() }
     }
 
     /// Whether `push()` skips sending the writes that joined a push after
