@@ -18,7 +18,8 @@ import { useRouter, useSearchParams, type PylonRouter } from "@pylonsync/react";
  */
 export function useOpenTask(projectId: string) {
   const router = useRouter();
-  const openTaskId = useSearchParams().get("task");
+  // `?task=` with no id shows no task.
+  const openTaskId = useSearchParams().get("task") || null;
   const board = `/projects/${projectId}`;
   return {
     openTaskId,
@@ -48,18 +49,38 @@ function here(): string {
   return window.location.pathname + window.location.search;
 }
 
+/** The path without trailing slashes. The router reads `/projects/p1/` as
+ *  `/projects/p1`. */
+function normalPath(pathname: string): string {
+  return pathname.replace(/\/+$/, "") || "/";
+}
+
 /**
  * Put the mark on the current entry when it is the one a navigation was
  * waiting for. The runtime writes the entry's state when it pushes or
- * replaces, so the mark goes on after that.
+ * replaces, so the mark goes on after that. A navigation that lands on
+ * another URL replaced the one that was waiting, so the mark is dropped.
  */
 function markArrivedEntry() {
-  if (markOnArrival === null || here() !== markOnArrival) return;
+  if (markOnArrival === null) return;
+  const arrived = here() === markOnArrival;
   markOnArrival = null;
-  window.history.replaceState({ ...(window.history.state ?? {}), [OVER_BOARD]: true }, "");
+  if (arrived) window.history.replaceState({ ...(window.history.state ?? {}), [OVER_BOARD]: true }, "");
 }
 
-if (typeof window !== "undefined") window.addEventListener("pylon:navigation", markArrivedEntry);
+if (typeof window !== "undefined") {
+  window.addEventListener("pylon:navigation", markArrivedEntry);
+  // Back and Forward cancel a navigation still on the way, and the entry
+  // they show keeps its own state. The capture phase runs this before the
+  // runtime's popstate listener, which announces the traversal.
+  window.addEventListener(
+    "popstate",
+    () => {
+      markOnArrival = null;
+    },
+    { capture: true },
+  );
+}
 
 /**
  * Open the task sheet at `href` (`/projects/<id>?task=<taskId>`).
@@ -72,8 +93,8 @@ export function openTaskHref(router: PylonRouter, href: string) {
   const target = new URL(href, window.location.href);
   const current = new URL(window.location.href);
   const targetPath = target.pathname + target.search;
-  const samePage = target.pathname === current.pathname;
-  if (samePage && current.searchParams.has("task")) {
+  const samePage = normalPath(target.pathname) === normalPath(current.pathname);
+  if (samePage && current.searchParams.get("task")) {
     markOnArrival = isOverBoard() ? targetPath : null;
     router.replace(href);
   } else {

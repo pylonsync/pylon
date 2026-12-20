@@ -134,6 +134,52 @@ describe("useOpenTask", () => {
     expect(behind()).toEqual(["/projects/p1"]);
   });
 
+  test("a task opened from the board with a trailing slash returns to the board entry", async () => {
+    entries = [{ url: "/projects/p1/", state: null }];
+    show("/projects/p1/", "popstate");
+    render(<Board />);
+    await click("Open t1");
+    await click("Close");
+    expect(behind()).toEqual(["/projects/p1/"]);
+  });
+
+  test("an empty task parameter counts as a closed sheet", async () => {
+    entries = [
+      { url: "/", state: null },
+      { url: "/projects/p1?task=", state: null },
+    ];
+    index = 1;
+    show("/projects/p1?task=", "popstate");
+    render(<Board />);
+    expect(screen.getByText("open: none")).toBeDefined();
+    await click("Open t1");
+    // The board entry stays, so Back closes the sheet.
+    expect(entries.map((e) => e.url)).toEqual(["/", "/projects/p1?task=", "/projects/p1?task=t1"]);
+  });
+
+  test("a task open that another navigation cancels does not mark a later entry", async () => {
+    // An older entry for t1 with no mark, behind the board.
+    entries = [
+      { url: "/projects/p1?task=t1", state: null },
+      { url: "/projects/p1", state: null },
+    ];
+    index = 1;
+    show("/projects/p1", "popstate");
+    // The open never lands: another navigation goes first.
+    const navigate = (window as unknown as { __pylon: { navigate: Function } }).__pylon.navigate;
+    (window as unknown as { __pylon: { navigate: Function } }).__pylon.navigate = async () => {};
+    render(<Board />);
+    await click("Open t1");
+    (window as unknown as { __pylon: { navigate: Function } }).__pylon.navigate = navigate;
+    // Back shows the older t1 entry, and the runtime announces it.
+    await act(async () => {
+      history.back();
+      window.dispatchEvent(new Event("pylon:navigation"));
+    });
+    expect(screen.getByText("open: t1")).toBeDefined();
+    expect(entries[0]!.state).toBeNull();
+  });
+
   test("a task entry keeps its origin through Back and Forward", async () => {
     render(<Board />);
     await click("Open t1");
