@@ -235,6 +235,16 @@ public actor SyncEngine {
     /// token belongs to. Owned writes wait meanwhile, and a push retries
     /// the refresh with backoff. Parity with TS `identityPending`.
     private var identityPending = false
+    /// True while a tenant change wipes the replica and the queued writes.
+    /// Every queued write waits meanwhile: the token already acts for the
+    /// new tenant, and the wipe has not yet dropped the previous tenant's
+    /// writes.
+    private var tenantResetHold = false
+    /// Numbers the tenant the app was shown when a write was made. A
+    /// tenant change that wipes the queue starts a new number before it
+    /// publishes the new session, and drops only the writes made under
+    /// an earlier number.
+    private var writeGeneration: UInt64 = 0
     private var identityRetryScheduled = false
     private var identityRetryTask: Task<Void, Never>? = nil
     /// Numbers the scheduled identity retries (see `runIdentityRetry`).
@@ -1462,6 +1472,7 @@ public actor SyncEngine {
             change, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
+            writeGeneration: writeGeneration,
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
         return id
@@ -1478,6 +1489,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
+            writeGeneration: writeGeneration,
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
@@ -1492,6 +1504,7 @@ public actor SyncEngine {
             change, prevRow: prev, trackOutcome: true,
             owner: currentOwner().user, ownerKnown: currentOwner().known,
             ownerPending: !currentOwner().known,
+            writeGeneration: writeGeneration,
             onQueued: { [store] m in store.applyPendingWrite(opId: m.id, change: m.change, queuedAt: m.queuedAt) })
         try await sendAndAwait(opId)
     }
@@ -2301,7 +2314,13 @@ public actor SyncEngine {
             // token as seen with the old identity, so ask again. Checked
             // with the lock held: the token can change while this answer
             // waits for it. The lock is released before the new read.
-            if await client.currentToken() != tokenUsed {
+            let tokenNow = await client.currentToken()
+            // `stop()` can cancel the read during the token read.
+            if Task.isCancelled {
+                releaseSessionApply()
+                return false
+            }
+            if tokenNow != tokenUsed {
                 releaseSessionApply()
                 return await refreshResolvedSession(flip: nil)
             }
@@ -2390,14 +2409,20 @@ public actor SyncEngine {
             // row and reconcile to pick up rows of an org the user only
             // just joined (their change events predate membership).
             let skipReset = !config.resetOnTenantFlip
+            // The tenant moved and the replica and queued writes are wiped
+            // below. Every queued write waits from here, before the first
+            // await, until the wipe is done.
+            let wipeReset = tenantChanged && !alreadyReset && replicaInvalidated && !skipReset
+            if wipeReset { tenantResetHold = true }
             // A token-flip pull already reset and re-pulled under the new
             // credentials, so the tenant it carries is already applied.
             if identityPending {
                 // A token change for the same user (rotation): the owner is
-                // known again, so push what waited for it.
+                // known again, so push what waited for it. A wipe below
+                // pushes when it is done.
                 identityPending = false
                 identityRetryAttempts = 0
-                if !(await mutations.pending().isEmpty) { Task { await self.push() } }
+                if !wipeReset, !(await mutations.pending().isEmpty) { Task { await self.push() } }
             }
             if tenantChanged && alreadyReset {
                 lastSeenTenant = tenantNow
@@ -2412,6 +2437,9 @@ public actor SyncEngine {
             // during the reset sees no second flip.
             lastSeenTenant = tenantNow
             lastSeenTenantObserved = true
+            // Writes made from here on are made for the new tenant: the
+            // wipe below keeps them. No await between this and publishing.
+            if wipeReset { writeGeneration &+= 1 }
             if next != resolvedSession {
                 resolvedSession = next
                 store.notify()
@@ -2419,10 +2447,12 @@ public actor SyncEngine {
             if tenantChanged {
                 // Re-pull under the new tenant. After a wipe this is the
                 // from-zero snapshot; without one it is the delta.
-                if replicaInvalidated && !skipReset {
-                    // Tenant flip is an identity change → wipe rows + queued
-                    // writes.
-                    await resetAndPull(wipeMutations: true)
+                if wipeReset {
+                    // Tenant flip is an identity change → wipe rows and the
+                    // writes made for the previous tenant.
+                    await resetAndPull(wipeMutations: true, keepWritesFrom: writeGeneration)
+                    tenantResetHold = false
+                    if !(await mutations.pending().isEmpty) { Task { await self.push() } }
                 } else {
                     await pull()
                 }
@@ -2467,8 +2497,10 @@ public actor SyncEngine {
     /// that applied after the reset and before the pull opened its hold
     /// would move the cursor and turn the snapshot into a delta. Parity
     /// with TS `resetAndPull`.
-    private func resetAndPull(wipeMutations: Bool) async {
-        await resetReplica(wipeMutations: wipeMutations)
+    /// `keepWritesFrom`: with `wipeMutations`, keep the writes made under
+    /// this `writeGeneration` or a later one.
+    private func resetAndPull(wipeMutations: Bool, keepWritesFrom: UInt64? = nil) async {
+        await resetReplica(wipeMutations: wipeMutations, keepWritesFrom: keepWritesFrom)
         pullHold = []
         pullHoldOwner = nil
         await pull()
@@ -2498,6 +2530,7 @@ public actor SyncEngine {
     /// guest signed in); hold it while nobody is signed in or a token
     /// change is unresolved; discard it once another user is signed in.
     private func pushable(_ m: PendingMutation, token: String?) -> PushVerdict {
+        if tenantResetHold { return .hold }
         if m.ownerPending == true { return .hold }
         guard m.ownerKnown == true else { return .send }
         // Owned writes push only as the session resolved this run.
@@ -2584,6 +2617,10 @@ public actor SyncEngine {
     /// resnapshot, where pending offline writes are still valid and must
     /// survive. Mirrors the TS `resetReplicaInner({ wipeMutations })`.
     public func resetReplica(wipeMutations: Bool = false) async {
+        await resetReplica(wipeMutations: wipeMutations, keepWritesFrom: nil)
+    }
+
+    private func resetReplica(wipeMutations: Bool, keepWritesFrom: UInt64?) async {
         replicaEpoch &+= 1
         // Frames buffered by an in-flight pull belong to the wiped replica.
         if pullHold != nil { pullHold = [] }
@@ -2603,7 +2640,11 @@ public actor SyncEngine {
             try? await persistence.saveCursor(SyncCursor())
         }
         if wipeMutations {
-            await mutations.wipeAll()
+            if let keepWritesFrom {
+                await mutations.wipe(madeBefore: keepWritesFrom)
+            } else {
+                await mutations.wipeAll()
+            }
         }
         // Replica wiped + cursor reset to 0 — the next pull re-snapshots from
         // scratch. Re-enter loading so an org switch shows a skeleton (not an

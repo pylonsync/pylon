@@ -116,6 +116,9 @@ public protocol OrderedMutationQueuePersistence: IncrementalMutationQueuePersist
 /// user. Applied mutations are pruned by `clear()`.
 public actor MutationQueue {
     private var queue: [PendingMutation] = []
+    /// The `writeGeneration` each mutation was added with (see `add`).
+    /// Kept in memory only: a mutation read from storage has none.
+    private var writeGenerations: [String: UInt64] = [:]
     private var persistence: MutationQueuePersistence?
     private enum StorageState { case unread, reading, read }
     /// The backend's stored queue: unread until `hydrate()` has read it,
@@ -420,6 +423,9 @@ public actor MutationQueue {
     /// `trackOutcome: true` records the outcome until `waitForOutcome(id)`
     /// is called, so the caller can push before it waits. Every tracked id
     /// must be waited on once.
+    ///
+    /// `writeGeneration`: the caller's number for the tenant the write was
+    /// made for. `wipe(madeBefore:)` keeps the mutations of a later one.
     @discardableResult
     public func add(
         _ change: ClientChange,
@@ -428,6 +434,7 @@ public actor MutationQueue {
         owner: String? = nil,
         ownerKnown: Bool = false,
         ownerPending: Bool = false,
+        writeGeneration: UInt64? = nil,
         onQueued: (@Sendable (PendingMutation) -> Void)? = nil
     ) async -> String {
         let id = "mut_\(Int(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.prefix(8))"
@@ -442,6 +449,7 @@ public actor MutationQueue {
             entry.ownerPending = true
         }
         queue.append(entry)
+        if let writeGeneration { writeGenerations[id] = writeGeneration }
         local.insert(id)
         if trackOutcome { tracked[id] = .some(nil) }
         // Before the save: a push that runs during it can settle the write.
@@ -529,6 +537,7 @@ public actor MutationQueue {
         let applied = queue.filter { $0.status == .applied }.map(\.id)
         guard !applied.isEmpty else { return }
         queue.removeAll { $0.status == .applied }
+        for id in applied { writeGenerations[id] = nil }
         await flush(upserts: [], removedIds: applied)
     }
 
@@ -537,9 +546,23 @@ public actor MutationQueue {
     /// writes must NOT be replayed under the incoming identity's token — the
     /// "cross-identity write leak" the TS client's `wipeMutations` prevents.
     public func wipeAll() async {
-        let dropped = queue
-        queue.removeAll()
-        for m in dropped { mark(m.id, nil) }
+        await drop(queue)
+    }
+
+    /// Drop the queued mutations added with a `writeGeneration` lower than
+    /// `generation`, and those added without one (read from storage).
+    /// Used on a tenant change: the writes made for the new tenant stay.
+    public func wipe(madeBefore generation: UInt64) async {
+        await drop(queue.filter { writeGenerations[$0.id].map { $0 < generation } ?? true })
+    }
+
+    private func drop(_ dropped: [PendingMutation]) async {
+        let ids = Set(dropped.map(\.id))
+        queue.removeAll { ids.contains($0.id) }
+        for m in dropped {
+            writeGenerations[m.id] = nil
+            mark(m.id, nil)
+        }
         wipeRequest += 1
         changeCount += 1
         await flushAndWait()
@@ -577,6 +600,7 @@ public actor MutationQueue {
     public func discard(_ id: String) async {
         let m = queue.first(where: { $0.id == id })
         queue.removeAll { $0.id == id }
+        writeGenerations[id] = nil
         await flush(upserts: [], removedIds: [id])
         let err = MutationRejectedError(
             code: "DISCARDED",
@@ -591,6 +615,7 @@ public actor MutationQueue {
 
     public func remove(_ id: String) async {
         queue.removeAll { $0.id == id }
+        writeGenerations[id] = nil
         await flush(upserts: [], removedIds: [id])
     }
 
