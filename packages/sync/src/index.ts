@@ -5261,13 +5261,18 @@ export class SyncEngine {
         return [current];
       });
       if (toClaim.length === 0) return claimedWith.size > 0 ? unclaimed : null;
+      // The tenant is read before the wait: a session read can stamp the
+      // write in place meanwhile, and then it is claimed again.
       const results = await Promise.all(
-        toClaim.map(async (m) => [m, await this.claimUploadsOfWrite(m)] as const),
+        toClaim.map(async (m) => {
+          const tenant = m.tenant;
+          return [m.id, tenant, await this.claimUploadsOfWrite(m)] as const;
+        }),
       );
-      for (const [m, saved] of results) {
-        claimedWith.set(m.id, m.tenant);
-        if (saved) unclaimed.delete(m.id);
-        else unclaimed.add(m.id);
+      for (const [id, tenant, saved] of results) {
+        claimedWith.set(id, tenant);
+        if (saved) unclaimed.delete(id);
+        else unclaimed.add(id);
       }
     }
   }
@@ -5312,7 +5317,8 @@ export class SyncEngine {
     const timer = setTimeout(() => {
       this.retryTimers.delete(timer);
       this.uploadClaimRetryTimer = null;
-      if (this.running && !this.suspended) void this.push();
+      // A push backoff that started meanwhile pushes again itself.
+      if (this.running && !this.suspended && this.pushRetryTimer === null) void this.push();
     }, UPLOAD_CLAIM_RETRY_MS);
     this.uploadClaimRetryTimer = timer;
     this.retryTimers.add(timer);
@@ -5740,7 +5746,9 @@ export class SyncEngine {
     // A write leaves the queue once it is pushed. The uploads it names
     // save its tenant first, or a later run has no write to take it from.
     // The checks below read the writes after the wait.
-    const unclaimed = await this.claimUploadsBeforePush(queued);
+    // A leader's delta push runs during a push backoff and sends nothing
+    // (see the `pushRetryTimer` check below): it claims nothing either.
+    const unclaimed = delta ? null : await this.claimUploadsBeforePush(queued);
     if (unclaimed !== null) {
       // A demoted tab forwarded its writes to the new leader; a stopped
       // engine sends nothing.
@@ -5767,7 +5775,9 @@ export class SyncEngine {
     for (const m of queued) {
       const verdict = this.pushable(m, token);
       const row = `${m.change.entity}\u0000${m.change.row_id}`;
-      if (verdict === "send" && (unclaimed?.has(m.id) || blockedRows.has(row))) {
+      // A write about to be discarded is held too: it is the record of
+      // its upload's owner until the upload saves that owner.
+      if (verdict !== "hold" && (unclaimed?.has(m.id) || blockedRows.has(row))) {
         blockedRows.add(row);
         claimHeld = true;
         this.mutations.settleQueued(m.id);

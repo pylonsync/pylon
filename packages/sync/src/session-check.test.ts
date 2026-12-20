@@ -592,10 +592,64 @@ describe("uploads and the session check", () => {
     await useStore(env.engine, store);
     await env.start();
     await store.put(queuedPhoto());
-    const engine = env.engine as unknown as ClaimHooks;
-    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-stored", "org-a")]);
+    const change = forwardedPhotoWrite("op-stored", "org-a").change;
+    env.engine.mutations.add(change, null, "u1", false, Date.now(), false, Date.now(), "org-a");
+    void env.engine.push();
     await new Promise((r) => setTimeout(r, 2600));
     expect(env.server.receivedPushes.filter((p) => p.rowId === "p1")).toHaveLength(0);
     expect(env.engine.mutations.get("op-stored")?.status).toBe("pending");
+  });
+
+  test("a write stamped during its upload claim is claimed again with the tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    let releaseFirst: () => void = () => {};
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    let calls = 0;
+    class GatedStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
+        calls += 1;
+        if (calls === 1) await firstGate;
+        return super.claimOwner(localId, owner, tenant);
+      }
+    }
+    const store = new GatedStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(queuedPhoto());
+    // A write whose tenant is not known yet.
+    const change = forwardedPhotoWrite("op-unstamped").change;
+    env.engine.mutations.add(change, null, "u1", false, Date.now(), false, Date.now());
+    void env.engine.push();
+    await until(() => calls === 1);
+    env.engine.mutations.stampTenant("org-a");
+    releaseFirst();
+    await until(() => env!.server.receivedPushes.some((p) => p.rowId === "p1"));
+    const record = (await store.list()).find((r) => r.localId === "up1");
+    expect(record?.tenant).toBe("org-a");
+  });
+
+  test("another user's write is not discarded before its upload saves the owner", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    class BrokenStore extends MemoryUploadStore {
+      override async claimOwner(): Promise<never> {
+        throw new Error("store unavailable");
+      }
+    }
+    const store = new BrokenStore();
+    await useStore(env.engine, store);
+    await env.start();
+    // The upload's owner is still pending: the write is the only record
+    // that it belongs to u0.
+    await store.put({ ...queuedPhoto(), owner: null, ownerPending: true });
+    const change = forwardedPhotoWrite("op-u0").change;
+    env.engine.mutations.add(change, null, "u0", false, Date.now(), false, Date.now(), "org-a");
+    void env.engine.push();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(env.engine.mutations.get("op-u0")?.status).toBe("pending");
+    expect(env.server.receivedPushes.filter((p) => p.rowId === "p1")).toHaveLength(0);
   });
 });
