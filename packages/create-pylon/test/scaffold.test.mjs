@@ -20,6 +20,7 @@ import {
 	existsSync,
 	readFileSync,
 	readdirSync,
+	realpathSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -1033,42 +1034,72 @@ test("generated iOS consumer sends upload credentials only to the API origin", {
  * or `functions/` with "demo" in its name, and any file that re-exports from
  * one), every file that imports one, and every file that calls the
  * `seedDemo` function by name. Read with the TypeScript parser, so comments
- * do not count and any quote style does. Import paths resolve as the
- * template's `bundler` resolution does: `.js` names its `.ts` source and a
- * directory names its `index`.
+ * do not count and any quote style does. Imports resolve with TypeScript's
+ * module resolver and the template's tsconfig, so `lib` and `lib/index.ts`
+ * stay two modules and `.js` names its `.ts` source. A module re-exports a
+ * demo module with `export … from`, or by exporting a name it imported from
+ * one.
  */
-function waitlistDemoFiles(root) {
+function waitlistDemoFiles(rootDir) {
+	const root = realpathSync(rootDir);
 	const sources = filesUnder(root).filter((file) => /\.tsx?$/.test(file));
-	const moduleId = (path) => path.replace(/\.(tsx?|jsx?|mjs|cjs)$/, "").replace(/\/index$/, "");
+	const configPath = join(root, "tsconfig.json");
+	const options = existsSync(configPath)
+		? ts.parseJsonConfigFileContent(ts.readConfigFile(configPath, ts.sys.readFile).config, ts.sys, root).options
+		: {
+				module: ts.ModuleKind.ESNext,
+				moduleResolution: ts.ModuleResolutionKind.Bundler,
+				baseUrl: root,
+				paths: { "@/*": ["./*"] },
+			};
 	const resolveImport = (from, spec) => {
-		if (spec.startsWith("@/")) return moduleId(spec.slice(2));
-		if (!spec.startsWith(".")) return null;
-		return moduleId(join(dirname(from), spec).split(sep).join("/"));
+		const resolved = ts.resolveModuleName(spec, join(root, from), options, ts.sys).resolvedModule;
+		if (!resolved || resolved.isExternalLibraryImport) return null;
+		const file = relative(root, realpathSync(resolved.resolvedFileName)).split(sep).join("/");
+		return file.startsWith("../") ? null : file;
 	};
+	const literalOf = (node) =>
+		(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+		node.moduleSpecifier &&
+		ts.isStringLiteral(node.moduleSpecifier)
+			? node.moduleSpecifier.text
+			: ts.isCallExpression(node) &&
+				  node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+				  node.arguments[0] &&
+				  ts.isStringLiteralLike(node.arguments[0])
+				? node.arguments[0].text
+				: null;
 	const parsed = sources.map((file) => {
 		const src = readFileSync(join(root, file), "utf8");
 		const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
 		const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, kind);
 		const imports = [];
 		const reexports = [];
+		// Local name -> the module it was imported from.
+		const importedFrom = new Map();
+		// Local names this module exports without `from`.
+		const exportedLocals = [];
 		let callsSeedDemo = false;
 		const visit = (node) => {
-			const literal =
-				(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-				node.moduleSpecifier &&
-				ts.isStringLiteral(node.moduleSpecifier)
-					? node.moduleSpecifier.text
-					: ts.isCallExpression(node) &&
-						  node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-						  node.arguments[0] &&
-						  ts.isStringLiteralLike(node.arguments[0])
-						? node.arguments[0].text
-						: null;
+			const literal = literalOf(node);
 			const target = literal === null ? null : resolveImport(file, literal);
 			if (target !== null) {
 				imports.push(target);
 				if (ts.isExportDeclaration(node)) reexports.push(target);
+				const clause = ts.isImportDeclaration(node) ? node.importClause : undefined;
+				if (clause) {
+					if (clause.name) importedFrom.set(clause.name.text, target);
+					const bindings = clause.namedBindings;
+					if (bindings && ts.isNamespaceImport(bindings)) importedFrom.set(bindings.name.text, target);
+					if (bindings && ts.isNamedImports(bindings)) {
+						for (const element of bindings.elements) importedFrom.set(element.name.text, target);
+					}
+				}
 			}
+			if (ts.isExportDeclaration(node) && !node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
+				for (const element of node.exportClause.elements) exportedLocals.push((element.propertyName ?? element.name).text);
+			}
+			if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) exportedLocals.push(node.expression.text);
 			// callFn("seedDemo", ...) and the like.
 			if (ts.isCallExpression(node) && node.arguments.some((a) => ts.isStringLiteralLike(a) && a.text === "seedDemo")) {
 				callsSeedDemo = true;
@@ -1076,21 +1107,24 @@ function waitlistDemoFiles(root) {
 			ts.forEachChild(node, visit);
 		};
 		visit(sf);
-		return { file, id: moduleId(file), imports, reexports, callsSeedDemo };
+		for (const local of exportedLocals) {
+			if (importedFrom.has(local)) reexports.push(importedFrom.get(local));
+		}
+		return { file, imports, reexports, callsSeedDemo };
 	});
-	const demoModules = new Set(parsed.filter((p) => /^(lib|functions)\/[^/]*demo[^/]*$/i.test(p.id)).map((p) => p.id));
+	const demoModules = new Set(sources.filter((file) => /^(lib|functions)\/[^/]*demo[^/]*\.tsx?$/i.test(file)));
 	// A barrel that re-exports a demo module is a demo module too, to any depth.
 	for (let grew = true; grew; ) {
 		grew = false;
 		for (const p of parsed) {
-			if (!demoModules.has(p.id) && p.reexports.some((t) => demoModules.has(t))) {
-				demoModules.add(p.id);
+			if (!demoModules.has(p.file) && p.reexports.some((t) => demoModules.has(t))) {
+				demoModules.add(p.file);
 				grew = true;
 			}
 		}
 	}
 	return parsed
-		.filter((p) => demoModules.has(p.id) || p.callsSeedDemo || p.imports.some((t) => demoModules.has(t)))
+		.filter((p) => demoModules.has(p.file) || p.callsSeedDemo || p.imports.some((t) => demoModules.has(t)))
 		.map((p) => p.file);
 }
 
@@ -1153,16 +1187,25 @@ test("waitlist demo checks: only the numbered steps count, and any import style 
 	write("app/alias.tsx", 'import { demoSignups } from "@/lib/demo";\nexport const n = demoSignups;\n');
 	write("app/js-ext.tsx", 'import { demoSignups } from "../lib/demo.js";\nexport const n = demoSignups;\n');
 	write("app/barrel.tsx", 'import { requestDemoSignups } from "../lib";\nrequestDemoSignups();\n');
+	write("lib/helpers/index.ts", 'import { requestDemoSignups } from "../seed-demo";\nexport { requestDemoSignups };\n');
+	write("app/barrel2.tsx", 'import { requestDemoSignups } from "../lib/helpers";\nrequestDemoSignups();\n');
+	// `../shared` is shared.ts, not shared/index.ts, which re-exports the demo.
+	write("shared.ts", "export const other = 1;\n");
+	write("shared/index.ts", 'export * from "../lib/demo";\n');
+	write("app/shared-user.tsx", 'import { other } from "../shared";\nexport const n = other;\n');
 	write("app/call.ts", 'declare const callFn: (n: string) => void;\ncallFn("seedDemo");\n');
 	write("app/comment.ts", "// seedDemo lib/demo\nexport const x = 1;\n");
 	assert.deepEqual(waitlistDemoFiles(root).sort(), [
 		"app/alias.tsx",
 		"app/barrel.tsx",
+		"app/barrel2.tsx",
 		"app/call.ts",
 		"app/js-ext.tsx",
 		"app/single.tsx",
 		"lib/demo.ts",
+		"lib/helpers/index.ts",
 		"lib/index.ts",
 		"lib/seed-demo.ts",
+		"shared/index.ts",
 	]);
 });
