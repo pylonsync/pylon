@@ -584,7 +584,7 @@ test("a token-flip pull's read that answers after a later rebuild resets the rep
   expect(env.engine.store.get("Note", "n2")).toBeNull();
 });
 
-test("a write queued after a token-flip rebuild is not sent to a tenant nobody vouched for", async () => {
+test("a write queued after a token-flip rebuild is not sent to a tenant nobody vouched for, and is sent after a switch back", async () => {
   env = createTestEnv({ transport: "poll", visible: byOrg });
   env.server.seed("Doc", [
     { id: "a1", orgId: "org-a" },
@@ -607,12 +607,22 @@ test("a write queued after a token-flip rebuild is not sent to a tenant nobody v
   await env.flush(50);
 
   // The server moves the session to org B. Nothing reports it. The
-  // retried read answers org B: nothing says which org the rebuilt rows
-  // and the write were for, so the write is not sent under org B.
+  // retried read answers org B. The write was made in org A's session, so
+  // it is held, not sent under org B, and kept.
   env.selectOrg("org-b");
   await env.engine.syncNow();
   await env.flush(1500);
   expect(env.engine.resolvedSession().tenantId).toBe("org-b");
   expect(env.server.receivedPushKeys).not.toContain(`Doc/${queued}`);
   expect(env.engine.store.get("Doc", "a1")).toBeNull();
+  expect(env.engine.pendingCount()).toBe(1);
+
+  // Back in org A, it is sent.
+  env.selectOrg("org-a");
+  await env.engine.notifySessionChanged();
+  await env.engine.syncNow();
+  await env.flush(300);
+  expect(env.engine.resolvedSession().tenantId).toBe("org-a");
+  expect(env.server.receivedPushKeys).toContain(`Doc/${queued}`);
+  expect(env.server.refusedPushKeys).not.toContain(`Doc/${queued}`);
 });

@@ -90,15 +90,27 @@ export interface PendingMutation {
    *  the queue so a write is only ever pushed as the user who made it.
    *  `undefined` = unknown (queued by an older client). */
   owner?: string | null;
+  /** Tenant (selected org) of the session the write was made in (`null` =
+   *  none selected). Persisted with the queue. A push sends the write only
+   *  while the session has this tenant, and names it in the request's
+   *  `expect`, so the server refuses it after a switch the client has not
+   *  read yet. `undefined` = not known when the write was made (before
+   *  this run read the session, or queued by an older client); the first
+   *  session this run reads stamps it (`stampTenant`). */
+  tenant?: string | null;
   /** The write was made before this run knew who is signed in (no
    *  resolved session and no saved identity). It is held until the first
-   *  session resolves, which stamps `owner`. */
+   *  session resolves, which stamps `owner` and `tenant`. */
   ownerPending?: boolean;
   /** The row as this tab showed it before the write, for `update`/
    *  `delete`. Passed to `onConflict`. `null` = the row didn't exist
    *  before the mutation; `undefined` = not captured (inserts). */
   prevRow?: Row | null;
 }
+
+/** `[op id, owner, tenant]` the leader tab gave a write forwarded with no
+ *  owner. The tenant is missing in a message from an older tab. */
+export type WriteOwner = [string, string | null, (string | null)?];
 
 /** One write as the outbox shows it. */
 export interface OutboxItem {
@@ -615,6 +627,7 @@ export class MutationQueue {
     createdAt?: number,
     autoBaseSeq?: boolean,
     queuedAt?: number,
+    tenant?: string | null,
   ): string {
     const id =
       typeof change.op_id === "string" && change.op_id.length > 0
@@ -631,6 +644,7 @@ export class MutationQueue {
       queuedAt: validTime(queuedAt) ?? this.nextQueuedAt(),
     };
     if (owner !== undefined) entry.owner = owner;
+    if (tenant !== undefined) entry.tenant = tenant;
     if (ownerPending) entry.ownerPending = true;
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.enqueue(entry);
@@ -773,6 +787,7 @@ export class MutationQueue {
     baseEpoch?: string | null,
     autoBaseSeq?: boolean,
     owner?: string | null,
+    tenant?: string | null,
   ): string {
     const m = this.queue.get(id);
     if (!m || m.status !== "failed") {
@@ -807,6 +822,8 @@ export class MutationQueue {
     // retried after sign-in becomes the account's).
     const nextOwner = owner !== undefined ? owner : m.owner;
     if (nextOwner !== undefined) entry.owner = nextOwner;
+    const nextTenant = tenant !== undefined ? tenant : m.tenant;
+    if (nextTenant !== undefined) entry.tenant = nextTenant;
     if (autoBaseSeq) entry.autoBaseSeq = true;
     this.queue.delete(id);
     this.enqueue(entry);
@@ -1008,23 +1025,24 @@ export class MutationQueue {
     }
   }
 
-  /** Stamp every write whose owner was pending with the user the resolved
-   *  session names. Returns the ids of the writes it stamped. */
-  stampPendingOwner(owner: string | null): string[] {
+  /** Stamp every write whose owner was pending with the user and tenant
+   *  the resolved session names. Returns the ids of the writes it stamped. */
+  stampPendingOwner(owner: string | null, tenant?: string | null): string[] {
     return this.adoptOwners(
-      [...this.queue.values()].filter((m) => m.ownerPending).map((m) => [m.id, owner]),
+      [...this.queue.values()].filter((m) => m.ownerPending).map((m) => [m.id, owner, tenant]),
     );
   }
 
-  /** Give each write in `owners` whose owner is pending that owner. The
-   *  leader tab sends these for writes this tab forwarded. Returns the ids
-   *  of the writes it changed. */
-  adoptOwners(owners: Iterable<[string, string | null]>): string[] {
+  /** Give each write in `owners` whose owner is pending that owner, and
+   *  the tenant when one is given. The leader tab sends these for writes
+   *  this tab forwarded. Returns the ids of the writes it changed. */
+  adoptOwners(owners: Iterable<WriteOwner>): string[] {
     const changed: PendingMutation[] = [];
-    for (const [id, owner] of owners) {
+    for (const [id, owner, tenant] of owners) {
       const m = this.queue.get(id);
       if (!m?.ownerPending) continue;
       m.owner = owner;
+      if (tenant !== undefined) m.tenant = tenant;
       delete m.ownerPending;
       changed.push(m);
     }
@@ -1033,6 +1051,22 @@ export class MutationQueue {
       // The outbox shows a write by its owner.
       this.changed();
     }
+    return changed.map((m) => m.id);
+  }
+
+  /** Stamp `tenant` on every write of a known owner whose tenant is not
+   *  known (made before this run read the session, or queued by an older
+   *  client). Copies shown from a stored queue this tab could not read are
+   *  left as stored. Returns the ids of the writes it stamped. */
+  stampTenant(tenant: string | null): string[] {
+    const changed: PendingMutation[] = [];
+    for (const m of this.queue.values()) {
+      if (m.tenant !== undefined || m.ownerPending || m.owner === undefined) continue;
+      if (this.mirrored.has(m.id)) continue;
+      m.tenant = tenant;
+      changed.push(m);
+    }
+    if (changed.length > 0) this.flush(changed);
     return changed.map((m) => m.id);
   }
 
@@ -1080,21 +1114,11 @@ export class MutationQueue {
    * prunes already-applied entries and deliberately PRESERVES pending +
    * failed writes — the 410-RESYNC same-user path relies on that so
    * offline writes survive a snapshot refresh.
-   *
-   * `keep`: op ids of this queue's own entries that stay (a tenant change
-   * keeps the writes made for the new tenant). Stored entries this queue
-   * never read go in any case.
    */
-  clearAll(keep: ReadonlySet<string> = new Set()): void {
-    const dropped = new Map<string, PendingMutation>();
-    const kept: PendingMutation[] = [];
-    for (const m of this.queue.values()) {
-      if (keep.has(m.id) && !this.mirrored.has(m.id)) kept.push(m);
-      else dropped.set(m.id, m);
-    }
-    this.queue = new Map(kept.map((m) => [m.id, m]));
-    const last = kept.at(-1);
-    this.tail = last ? { at: queueTime(last), id: last.id } : null;
+  clearAll(): void {
+    const dropped = this.queue;
+    this.queue = new Map();
+    this.tail = null;
     this.mirrored.clear();
     // Stored entries go too, including ones this queue never read. A
     // write made after the wipe is queued, and a wipe keeps queued

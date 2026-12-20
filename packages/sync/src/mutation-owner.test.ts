@@ -247,8 +247,8 @@ describe("mutation owner", () => {
     await env.flush(1_500);
     // The refresh named uB: the write is uB's and is pushed.
     expect(env.server.receivedPushKeys).toContain("Note/n-p");
-    expect(sent).toContainEqual({ type: "mutations-owned", owners: [["op-p", "uB"]] });
-    expect(sent).not.toContainEqual({ type: "mutations-owned", owners: [["op-p", "uA"]] });
+    expect(sent).toContainEqual({ type: "mutations-owned", owners: [["op-p", "uB", null]] });
+    expect(sent).not.toContainEqual({ type: "mutations-owned", owners: [["op-p", "uA", null]] });
   });
 
   test("the leader tells the follower the owner it gave a forwarded write", async () => {
@@ -270,7 +270,8 @@ describe("mutation owner", () => {
       .multiTabHooks()
       .onMutationsForwarded([forwarded]);
     const owned = sent.findIndex((p) => (p as { type?: string }).type === "mutations-owned");
-    expect(sent[owned]).toEqual({ type: "mutations-owned", owners: [["op-p", "uB"]] });
+    // With the tenant of the leader's session (none selected here).
+    expect(sent[owned]).toEqual({ type: "mutations-owned", owners: [["op-p", "uB", null]] });
 
     // The follower that made it takes the owner, so it can retry the write
     // after a failure.

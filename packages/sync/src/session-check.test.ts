@@ -1,0 +1,163 @@
+// The session stamp on queued writes and uploads, and the server's
+// `409 SESSION_CHANGED` answer to a request made in another session.
+//
+// Each write and upload records the user and tenant of the session it was
+// made in. A push or `/api/files/init` names that session in `expect`, and
+// the server (the test harness does what crates/router does) refuses it
+// when its session for the request is another one. The engine then reads
+// the session and holds what was made in another tenant until a switch
+// back.
+
+import "fake-indexeddb/auto";
+import { afterEach, describe, expect, test } from "bun:test";
+
+import { MutationQueue, MutationRejectedError, SyncEngine, type PendingMutation } from "./index";
+import { createTestEnv, type TestEnv } from "./test-harness";
+import { MemoryUploadStore, type UploadStore } from "./upload-queue";
+
+const photo = () => new File([new Uint8Array(64)], "roof.jpg", { type: "image/jpeg" });
+const target = { entity: "Photo", id: "p1", field: "fileId", urlField: "url" };
+
+async function until(cond: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+type Uploads = { uploads: { attachStore(store: UploadStore): Promise<void> } };
+const useStore = (engine: SyncEngine, store: UploadStore) =>
+  (engine as unknown as Uploads).uploads.attachStore(store);
+
+describe("session stamp", () => {
+  let env: TestEnv | null = null;
+  afterEach(async () => {
+    if (env) await env.dispose();
+    env = null;
+  });
+
+  test("a write records the user and tenant of the session it was made in", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    await env.start();
+    env.server.primeNextPushOutcome({ kind: "network" });
+    await env.engine.insert("Note", { title: "x" });
+    const [m] = env.engine.mutations.pending();
+    expect(m).toMatchObject({ owner: "u1", tenant: "org-a" });
+  });
+
+  test("a write made before the first session answer takes that session's tenant", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    // Pushes wait, so the write is still queued when it is checked.
+    let release: () => void = () => {};
+    env.server.pushGate = new Promise<void>((r) => (release = r));
+    // No session read yet: owner and tenant are not known.
+    void env.engine.insert("Note", { title: "early" }).catch(() => {});
+    const [early] = env.engine.mutations.pending();
+    expect(early).toMatchObject({ ownerPending: true });
+    expect(early?.tenant).toBeUndefined();
+    const started = env.start();
+    await until(() => env!.engine.mutations.get(early!.id)?.owner === "u1");
+    expect(env.engine.mutations.get(early!.id)).toMatchObject({ owner: "u1", tenant: "org-a" });
+    release();
+    env.server.pushGate = null;
+    await started;
+  });
+
+  test("stampTenant gives a tenant only to writes of a known owner that have none", () => {
+    const q = new MutationQueue();
+    const change = (id: string) => ({ entity: "Note", row_id: id, kind: "insert" as const, data: { id } });
+    const known = q.add(change("a"), undefined, "u1");
+    const older = q.add(change("b"));
+    const pending = q.add(change("c"), undefined, undefined, true);
+    const stamped = q.add(change("d"), undefined, "u1", false, undefined, undefined, undefined, "org-x");
+    expect(q.stampTenant("org-a")).toEqual([known]);
+    expect(q.get(known)?.tenant).toBe("org-a");
+    // An older client's write (no owner) and an owner-pending write are
+    // not stamped here; a stamped write keeps its tenant.
+    expect(q.get(older)?.tenant).toBeUndefined();
+    expect(q.get(pending)?.tenant).toBeUndefined();
+    expect(q.get(stamped)?.tenant).toBe("org-x");
+    expect(q.stampPendingOwner("u1", "org-a")).toEqual([pending]);
+    expect(q.get(pending)).toMatchObject({ owner: "u1", tenant: "org-a" });
+  });
+
+  test("retrying a failed write made in another org is refused with TENANT_MISMATCH", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    await env.start();
+    env.server.primeNextPushOutcome({ kind: "status", status: 422 });
+    const opId = await env.engine
+      .insert("Note", { title: "bad" })
+      .then(() => null)
+      .catch((e: MutationRejectedError) => e.opId);
+    expect(opId).toBeTruthy();
+    env.selectOrg("org-b");
+    await env.engine.notifySessionChanged();
+    // Not shown in org B's outbox, and not sent from there.
+    expect(env.engine.outbox().failed).toEqual([]);
+    await expect(env.engine.retryWrite(opId!)).rejects.toMatchObject({ code: "TENANT_MISMATCH" });
+    env.selectOrg("org-a");
+    await env.engine.notifySessionChanged();
+    expect(env.engine.outbox().failed.map((f) => f.id)).toEqual([opId!]);
+  });
+
+  test("a follower takes the tenant the leader gives its write with the owner", async () => {
+    const follower = new SyncEngine({ baseUrl: "http://test.invalid", persist: false, multiTab: false });
+    const f = follower as unknown as {
+      isMultiTabLeader: boolean;
+      broadcastToTabs: (p: unknown) => void;
+      multiTabHooks: () => { onMutationsOwned: (owners: [string, string | null, string | null][]) => void };
+    };
+    f.isMultiTabLeader = false;
+    f.broadcastToTabs = () => {};
+    follower.insert("Note", { title: "draft" }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    const [mine] = follower.mutations.pending() as PendingMutation[];
+    expect(mine!.ownerPending).toBe(true);
+    f.multiTabHooks().onMutationsOwned([[mine!.id, "u1", "org-b"]]);
+    expect(follower.mutations.get(mine!.id)).toMatchObject({ owner: "u1", tenant: "org-b" });
+    follower.stop();
+  });
+});
+
+describe("uploads and the session check", () => {
+  let env: TestEnv | null = null;
+  afterEach(async () => {
+    if (env) await env.dispose();
+    env = null;
+  });
+
+  test("an upload queued in org A is refused after a switch nobody reported, held in org B, and sent back in org A", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    await useStore(env.engine, new MemoryUploadStore());
+    await env.start();
+    const e = env;
+    // Another tab switches the session to org B. This engine has not read
+    // it, so it still shows org A and queues the upload there.
+    e.selectOrg("org-b");
+    const handle = await e.engine.queueUpload(photo(), { attach: target });
+    // `/api/files/init` names org A in `expect`; the server refuses it and
+    // the engine reads the session.
+    await until(() => e.server.refusedUploads > 0);
+    await until(() => e.engine.resolvedSession().tenantId === "org-b");
+    await e.flush(100);
+    // Nothing stored under org B, and the upload is neither failed nor
+    // discarded: it waits for org A.
+    expect([...e.server.files.stored.values()].filter((f) => f.tenant === "org-b")).toEqual([]);
+    expect(e.engine.outbox().failed).toEqual([]);
+
+    e.selectOrg("org-a");
+    await e.engine.notifySessionChanged();
+    await e.engine.syncNow();
+    const file = await handle.done;
+    expect(file.id).toBeTruthy();
+    await until(() => e.server.receivedPushKeys.filter((k) => k === "Photo/p1").length >= 2);
+    const [row] = await e.server.listEntityRows("Photo", e.token);
+    expect(row).toMatchObject({ fileId: file.id });
+  });
+});

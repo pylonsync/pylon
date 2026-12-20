@@ -39,6 +39,10 @@ export interface UploadBytesOptions {
   /** Timeout (ms) for the byte PUT request. Defaults to 120_000ms so a
    *  stalled mobile upload cannot wedge UploadQueue indefinitely. */
   timeoutMs?: number;
+  /** The session the upload is made in. The server refuses the upload
+   *  with `409 SESSION_CHANGED` when the request's session names another
+   *  user or tenant, before it stores the file. */
+  expect?: { user_id: string | null; tenant_id: string | null };
 }
 
 /**
@@ -99,6 +103,7 @@ export async function uploadBytes(
         mimeType: contentType,
         size,
         visibility: options.visibility ?? "private",
+        ...(options.expect ? { expect: options.expect } : {}),
       },
     },
   );

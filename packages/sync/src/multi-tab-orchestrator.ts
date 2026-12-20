@@ -25,7 +25,7 @@
 // for every check.
 
 import { MultiTabBroker } from "./multi-tab";
-import type { PendingMutation } from "./mutation-queue";
+import type { PendingMutation, WriteOwner } from "./mutation-queue";
 import type { SubscriptionCoordinator } from "./subscription-coordinator";
 import type {
   ChangeEvent,
@@ -75,20 +75,18 @@ export interface MultiTabOrchestratorHooks {
    *  pending offline writes), false for a same-user 410 RESYNC (keep
    *  them — they survive the snapshot refresh). */
   onResetReceived(wipeMutations: boolean): void;
-  /** Resolved session update from the leader, with the leader's tenant
-   *  number (`epoch`). Engine funnels through its session chain so
-   *  concurrent triggers commit in order. */
-  onSessionReceived(resolved: ResolvedSession, epoch?: number): void;
-  /** Follower → leader: ops the follower wants pushed, with the tenant
-   *  number each was made under (`epochs`, by op id). Only fires when
-   *  this tab is leader. */
-  onMutationsForwarded(ops: PendingMutation[], epochs?: Record<string, number>): void;
+  /** Resolved session update from the leader. Engine funnels through
+   *  its session chain so concurrent triggers commit in order. */
+  onSessionReceived(resolved: ResolvedSession): void;
+  /** Follower → leader: ops the follower wants pushed. Only fires
+   *  when this tab is leader. */
+  onMutationsForwarded(ops: PendingMutation[]): void;
   /** Leader → follower: op_ids the leader has saved in the stored
    *  queue. */
   onMutationsStored(opIds: string[]): void;
-  /** Leader → followers: owners the leader gave to forwarded writes that
-   *  had none, as [op id, owner] pairs. */
-  onMutationsOwned(owners: [string, string | null][]): void;
+  /** Leader → followers: owners (and tenants) the leader gave to
+   *  forwarded writes that had none, as [op id, owner, tenant]. */
+  onMutationsOwned(owners: WriteOwner[]): void;
   /** Follower → leader: the follower's identity changed; read the
    *  session now. */
   onSessionCheckRequested(): void;
@@ -412,19 +410,14 @@ export class MultiTabOrchestrator {
       }
       case "session": {
         const resolved = msg.resolved as ResolvedSession | undefined;
-        const epoch = typeof msg.epoch === "number" ? msg.epoch : undefined;
-        if (resolved) this.hooks.onSessionReceived(resolved, epoch);
+        if (resolved) this.hooks.onSessionReceived(resolved);
         break;
       }
       case "mutations": {
         // Follower → leader. Only the leader acts on these.
         if (!this._isLeader) return;
         const ops = msg.ops as PendingMutation[] | undefined;
-        const epochs =
-          msg.epochs !== null && typeof msg.epochs === "object"
-            ? (msg.epochs as Record<string, number>)
-            : undefined;
-        if (Array.isArray(ops)) this.hooks.onMutationsForwarded(ops, epochs);
+        if (Array.isArray(ops)) this.hooks.onMutationsForwarded(ops);
         break;
       }
       case "mutations-stored": {
@@ -441,12 +434,13 @@ export class MultiTabOrchestrator {
           owners.every(
             (pair) =>
               Array.isArray(pair) &&
-              pair.length === 2 &&
+              (pair.length === 2 || pair.length === 3) &&
               typeof pair[0] === "string" &&
-              (pair[1] === null || typeof pair[1] === "string"),
+              (pair[1] === null || typeof pair[1] === "string") &&
+              (pair.length === 2 || pair[2] === null || typeof pair[2] === "string"),
           )
         ) {
-          this.hooks.onMutationsOwned(owners as [string, string | null][]);
+          this.hooks.onMutationsOwned(owners as WriteOwner[]);
         }
         break;
       }

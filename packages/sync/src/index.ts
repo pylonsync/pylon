@@ -26,6 +26,7 @@ import {
   type OutboxItem,
   type MutationQueuePersistence,
   type PendingMutation,
+  type WriteOwner,
 } from "./mutation-queue";
 import { MultiTabOrchestrator } from "./multi-tab-orchestrator";
 import {
@@ -34,8 +35,11 @@ import {
   UploadManager,
   localUploadId as uploadIdOfRef,
   uploadOutboxItem,
+  isSessionChanged,
   ownerVerdict,
+  sessionVerdict,
   type QueuedUpload,
+  type SessionStamp,
   type QueuedUploadHandle,
   type UploadAttachTarget,
 } from "./upload-queue";
@@ -481,13 +485,18 @@ function serverUserIdHint(): string | undefined {
 }
 
 /** Whether `viewer` sees a queued write: a write of unknown owner, one whose
- *  owner waits for the session, or one push would send as `viewer` (the
- *  outbox's rule). */
+ *  owner waits for the session, or one push would send in `viewer`'s
+ *  session (the outbox's rule). `viewer` as a user id: the tenant is not
+ *  known, and only the owner is checked. */
 function writeShownTo(
-  m: { owner?: string | null; ownerPending?: boolean },
-  viewer: string | null,
+  m: { owner?: string | null; ownerPending?: boolean; tenant?: string | null },
+  viewer: string | null | SessionStamp,
 ): boolean {
-  return m.owner === undefined || m.ownerPending === true || ownerVerdict(m.owner, viewer) === "send";
+  if (m.owner === undefined || m.ownerPending === true) return true;
+  if (viewer !== null && typeof viewer === "object") {
+    return sessionVerdict(m.owner, m.tenant, viewer) === "send";
+  }
+  return ownerVerdict(m.owner, viewer) === "send";
 }
 
 export class SyncEngine {
@@ -1021,6 +1030,7 @@ export class SyncEngine {
     version: number;
     uploadVersion: number;
     owner: string | null | undefined;
+    tenant: string | null | undefined;
     value: Outbox;
   } | null = null;
 
@@ -1036,20 +1046,26 @@ export class SyncEngine {
     const version = this.mutations.version();
     const uploadVersion = this.uploads.version();
     const owner = this.currentOwner();
+    const tenant = this.currentTenant();
     if (
       this.outboxCache &&
       this.outboxCache.version === version &&
       this.outboxCache.uploadVersion === uploadVersion &&
-      this.outboxCache.owner === owner
+      this.outboxCache.owner === owner &&
+      this.outboxCache.tenant === tenant
     ) {
       return this.outboxCache.value;
     }
     const uploads = this.uploads.list();
     const byTime = (a: OutboxItem, b: OutboxItem) => a.createdAt - b.createdAt;
-    // Another user's queued writes stay queued (push drops or holds them)
-    // but are not shown.
-    const visible = (m: { owner?: string | null; ownerPending?: boolean }) =>
-      m.owner === undefined || m.ownerPending === true || ownerVerdict(m.owner, owner) === "send";
+    // Another user's queued writes, and writes made in another tenant,
+    // stay queued (push drops or holds them) but are not shown.
+    let viewer: string | null | SessionStamp | undefined = owner;
+    if (owner !== undefined && tenant !== undefined) viewer = { userId: owner, tenantId: tenant };
+    const visible = (m: { owner?: string | null; ownerPending?: boolean; tenant?: string | null }) => {
+      if (viewer === undefined) return m.owner === undefined || m.ownerPending === true;
+      return writeShownTo(m, viewer);
+    };
     const value: Outbox = {
       pending: [
         ...byCreatedAt(this.mutations.pending().filter(visible)).map((m) => toOutboxItem(m, owner)),
@@ -1060,7 +1076,7 @@ export class SyncEngine {
         ...uploads.filter((u) => u.status === "failed" && visible(u)).map(uploadOutboxItem),
       ].sort(byTime),
     };
-    this.outboxCache = { version, uploadVersion, owner, value };
+    this.outboxCache = { version, uploadVersion, owner, tenant, value };
     return value;
   }
 
@@ -1112,6 +1128,18 @@ export class SyncEngine {
       throw reject(
         "OWNER_MISMATCH",
         "This write was made by another user and cannot be sent as the signed-in user.",
+      );
+    }
+    // And in the tenant it was made in.
+    const tenant = this.currentTenant();
+    if (
+      m.owner === current &&
+      m.tenant !== undefined &&
+      (tenant === undefined || m.tenant !== tenant)
+    ) {
+      throw reject(
+        "TENANT_MISMATCH",
+        "This write was made in another organization. Switch back to it to send the write again.",
       );
     }
     const { entity, row_id: rowId, kind } = m.change;
@@ -1214,6 +1242,9 @@ export class SyncEngine {
         refreshedBaseEpoch,
         isAutoBase,
         current,
+        // A guest's write retried after sign-in is made in the account's
+        // session.
+        tenant ?? m.tenant,
       ),
     );
     this.broadcastToTabs({ type: "mutations-removed", opIds: [id] });
@@ -1301,7 +1332,6 @@ export class SyncEngine {
     this.outboxHeld += 1;
     try {
       const opId = add();
-      this.recordWriteEpoch(opId);
       this.showQueued(this.mutations.get(opId)!);
       return opId;
     } finally {
@@ -1313,51 +1343,10 @@ export class SyncEngine {
     }
   }
 
-  /** Record the tenant number a write was made under (`writeEpochs`). A
-   *  follower that has not heard the leader's number records none. */
-  private recordWriteEpoch(opId: string): void {
-    if (this.isMultiTabLeader || this.tenantEpochKnown) this.writeEpochs.set(opId, this.tenantEpoch);
-  }
-
-  /** Send queued writes to the leader with the tenant number each was
-   *  made under. */
-  private forwardWrites(ops: PendingMutation[]): void {
-    const epochs: Record<string, number> = {};
-    for (const op of ops) {
-      const epoch = this.writeEpochs.get(op.id);
-      if (epoch !== undefined) epochs[op.id] = epoch;
-    }
-    this.broadcastToTabs({ type: "mutations", ops, epochs });
-  }
-
-  /** Drop the queued writes made under an earlier tenant number, and
-   *  those with no number. Leader only. */
-  private dropWritesOfEarlierTenants(): void {
-    const keep = new Set<string>();
-    const dropped: PendingMutation[] = [];
-    for (const m of [...this.mutations.pending(), ...this.mutations.failed()]) {
-      if (this.writeEpochs.get(m.id) === this.tenantEpoch) keep.add(m.id);
-      else dropped.push(m);
-    }
-    for (const m of dropped) this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
-    this.mutations.clearAll(keep);
-    for (const id of [...this.writeEpochs.keys()]) if (!keep.has(id)) this.writeEpochs.delete(id);
-    const forwarded = dropped.filter((m) => this.forwardedOpIds.has(m.id));
-    if (forwarded.length > 0) {
-      this.broadcastToTabs({
-        type: "mutations-failed",
-        ops: forwarded.map((m) => ({
-          opId: m.id,
-          error: "discarded: the tenant changed",
-          code: "DISCARDED",
-        })),
-      });
-    }
-  }
-
-  /** Leader path: tell the tabs the owner given to writes they forwarded
-   *  with no owner, so a tab can retry its write after a failure. */
-  private sendForwardedOwners(owners: [string, string | null][]): void {
+  /** Leader path: tell the tabs the owner and tenant given to writes they
+   *  forwarded with no owner, so a tab can retry its write after a
+   *  failure. */
+  private sendForwardedOwners(owners: WriteOwner[]): void {
     if (owners.length > 0) this.broadcastToTabs({ type: "mutations-owned", owners });
   }
 
@@ -1410,15 +1399,20 @@ export class SyncEngine {
           getToken: () => this.currentToken() ?? undefined,
         }),
         currentOwner: () => this.uploadSessionOwner(),
+        currentTenant: () => this.uploadSessionTenant(),
         ownerForNewUpload: () => this.currentOwner(),
+        tenantForNewUpload: () => this.currentTenant(),
+        sessionChanged: () => {
+          void this.notifySessionChanged();
+        },
         ownerForPendingUpload: (record, fromEarlierRun) =>
           this.ownerForPendingUpload(record, fromEarlierRun),
         isLeader: () => this.isMultiTabLeader,
         isRunning: () => this.running,
-        update: (entity, id, patch, owner) =>
+        update: (entity, id, patch, owner, tenant) =>
           new Promise<void>((queued) => {
             // An ordinary queued write: its outcome shows in the outbox.
-            this.updateAs(owner, entity, id, patch, undefined, queued)
+            this.updateAs(owner, entity, id, patch, undefined, queued, tenant)
               .catch(() => {})
               .finally(queued);
             // The leader pushes from its own queue, in order.
@@ -1743,7 +1737,7 @@ export class SyncEngine {
       }
       const pendingOps = this.mutations.forwardable();
       if (pendingOps.length > 0) {
-        this.forwardWrites(pendingOps);
+        this.broadcastToTabs({ type: "mutations", ops: pendingOps });
       }
       // Ask the leader whether it has synced; it answers with `synced`.
       this.broadcastToTabs({ type: "sync-status-request" });
@@ -1963,67 +1957,47 @@ export class SyncEngine {
         // broadcasts it when it resolves. A failed fetch is tried again on
         // the next request from a tab.
         if (this.session.hasObserved() && this.sessionToken === this.currentToken()) {
-          this.broadcastToTabs({
-            type: "session",
-            resolved: this.resolvedSession(),
-            epoch: this.tenantEpoch,
-          });
+          this.broadcastToTabs({ type: "session", resolved: this.resolvedSession() });
         } else {
           this.refreshSessionIfStale().catch(() => {});
         }
       },
-      onSessionReceived: (resolved: ResolvedSession, epoch?: number) => {
+      onSessionReceived: (resolved: ResolvedSession) => {
         // Funnel through the shared session chain so concurrent triggers
         // (broadcast + local notifySessionChanged) commit in arrival
         // order. Without that the older tenant could win and pin the
         // engine to a stale session.
-        void this.applySessionTransition(resolved, /* broadcast */ false, { fromTab: true, epoch });
+        void this.applySessionTransition(resolved, /* broadcast */ false, { fromTab: true });
       },
-      onMutationsForwarded: (ops: PendingMutation[], epochs?: Record<string, number>) => {
+      onMutationsForwarded: (ops: PendingMutation[]) => {
         const settled = this.answerSettledForwards(ops);
         ops = ops.filter((op) => !settled.has(op.id));
-        // A write the follower made under an earlier tenant number was
-        // dropped with that tenant's writes: it is never sent.
-        const stale = ops.filter((op) => {
-          const epoch = epochs?.[op.id];
-          return epoch !== undefined && epoch < this.tenantEpoch && !this.mutations.get(op.id);
-        });
-        if (stale.length > 0) {
-          const staleIds = new Set(stale.map((op) => op.id));
-          ops = ops.filter((op) => !staleIds.has(op.id));
-          this.broadcastToTabs({
-            type: "mutations-failed",
-            ops: stale.map((op) => ({
-              opId: op.id,
-              error: "discarded: the tenant changed",
-              code: "DISCARDED",
-            })),
-          });
-        }
         // A follower made these before it knew who is signed in. The tabs
         // share the token, so when this tab's session was read with the
-        // current token, the writes belong to its user. Otherwise they wait
-        // for the session refresh, which stamps them (`stampPendingOwner`).
+        // current token, the writes belong to its user and tenant.
+        // Otherwise they wait for the session refresh, which stamps them
+        // (`stampPendingOwner`, `stampTenant`).
         const known =
           this.session.hasObserved() &&
           !this.identityPending &&
           this.sessionToken === this.currentToken()
-            ? { owner: this.session.resolved().userId }
+            ? { owner: this.session.resolved().userId, tenant: this.session.resolved().tenantId }
             : null;
-        const owners: [string, string | null][] = [];
+        const owners: WriteOwner[] = [];
         for (const op of ops) {
           const adopted = op.ownerPending === true && known !== null ? known : null;
-          if (adopted) owners.push([op.id, adopted.owner]);
+          if (adopted) owners.push([op.id, adopted.owner, adopted.tenant]);
           // Track that this op originated on a follower tab so the leader
           // delegates `onConflict` firing to the originating tab instead of
           // firing `onConflict` on both tabs (which would double-retry).
           this.forwardedOpIds.add(op.id);
-          if (!this.mutations.get(op.id)) {
-            const epoch = epochs?.[op.id];
-            this.writeEpochs.set(
-              op.id,
-              epoch === undefined || epoch > this.tenantEpoch ? this.tenantEpoch : epoch,
-            );
+          // A write of a known owner whose tenant the follower did not
+          // know is stamped like the leader's own (`stampTenant`).
+          let tenant = op.tenant;
+          if (adopted) {
+            tenant = adopted.tenant;
+          } else if (tenant === undefined && op.owner !== undefined && !op.ownerPending && known !== null) {
+            tenant = known.tenant;
           }
           // The follower's `prevRow` goes to its `onConflict`.
           this.mutations.add(
@@ -2034,6 +2008,7 @@ export class SyncEngine {
             op.createdAt,
             op.autoBaseSeq,
             op.queuedAt,
+            tenant,
           );
         }
         // The tab that made them takes the owner before it gets their result.
@@ -2062,7 +2037,7 @@ export class SyncEngine {
       onMutationsStored: (opIds: string[]) => {
         this.mutations.confirmSaved(opIds);
       },
-      onMutationsOwned: (owners: [string, string | null][]) => {
+      onMutationsOwned: (owners: WriteOwner[]) => {
         if (this.isMultiTabLeader) return;
         this.mutations.adoptOwners(owners);
       },
@@ -2267,7 +2242,7 @@ export class SyncEngine {
         if (this.isMultiTabLeader) return;
         const pending = this.mutations.forwardable();
         if (pending.length > 0) {
-          this.forwardWrites(pending);
+          this.broadcastToTabs({ type: "mutations", ops: pending });
         }
       },
     };
@@ -2446,7 +2421,7 @@ export class SyncEngine {
     this.queueWriter = false;
     if (!this.isMultiTabLeader) {
       const pending = this.mutations.forwardable();
-      if (pending.length > 0) this.forwardWrites(pending);
+      if (pending.length > 0) this.broadcastToTabs({ type: "mutations", ops: pending });
       return;
     }
     this.later(QUEUE_RECLAIM_MS, () => {
@@ -2540,7 +2515,7 @@ export class SyncEngine {
     }
     const pending = this.mutations.forwardable();
     if (pending.length > 0) {
-      this.forwardWrites(pending);
+      this.broadcastToTabs({ type: "mutations", ops: pending });
     }
   }
 
@@ -2729,24 +2704,11 @@ export class SyncEngine {
    * owner can't be checked) and a push retries the refresh with backoff.
    */
   private identityPending = false;
-  /** Numbers the tenant the app was shown when a write was made. A tenant
-   *  change that drops the queued writes starts a new number when it
-   *  commits the new session, and drops the writes of earlier numbers.
-   *  A follower takes the number from the leader's `session` message. */
-  private tenantEpoch = 0;
-  /** A follower has heard the leader's number (`tenantEpoch`). Until
-   *  then its forwarded writes carry none, and the leader counts them as
-   *  made for its current tenant. */
-  private tenantEpochKnown = false;
-  /** The `tenantEpoch` each queued write was made under, by op id. A
-   *  write with no number (read from storage) counts as made for the
-   *  current tenant when pushed, and as made for the previous tenant
-   *  when a tenant change drops writes. */
-  private writeEpochs = new Map<string, number>();
-  /** True from the moment a session answer decides that the tenant
-   *  changed and the queued writes must be dropped, until they are. No
-   *  write is sent meanwhile (see `pushable`). */
-  private tenantResetHold = false;
+  /** Consecutive pushes the server refused with `409 SESSION_CHANGED`.
+   *  The first one reads the session and pushes again at once; a refusal
+   *  after that waits with backoff, so a server and a session read that
+   *  disagree do not loop. Reset by a push the server answers. */
+  private sessionChangedPushes = 0;
   /** Bearer token the committed session was fetched with (leader). A
    *  push whose current token differs holds owned writes: the token may
    *  belong to someone else. `undefined` until a session is committed. */
@@ -3468,7 +3430,7 @@ export class SyncEngine {
    *   replayed as the incoming one (cross-identity write leak).
    */
   private async resetReplicaInner(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean; keepWrites?: boolean } = {},
+    opts: { wipeMutations?: boolean; fromLeader?: boolean } = {},
   ): Promise<void> {
     this.replicaEpoch += 1;
     this.liveBatch = null;
@@ -3480,11 +3442,8 @@ export class SyncEngine {
     }
   }
 
-  /** `keepWrites` (tenant change, leader): with `wipeMutations`, the queued
-   *  writes stay; the session commit drops the previous tenant's writes
-   *  (`dropWritesOfEarlierTenants`). Followers are told to wipe theirs. */
   private async resetReplicaSteps(
-    opts: { wipeMutations?: boolean; fromLeader?: boolean; keepWrites?: boolean },
+    opts: { wipeMutations?: boolean; fromLeader?: boolean },
   ): Promise<void> {
     const wipeMutations = opts.wipeMutations === true;
     this.cursor = { last_seq: 0 };
@@ -3519,7 +3478,7 @@ export class SyncEngine {
       // writes (and persist the empty queue to disk via the mutation
       // backend). persistence.clear() deliberately leaves MUTATIONS_STORE
       // alone for the 410 path, so this is the only site that drops them.
-      if (opts.keepWrites !== true) this.mutations.clearAll();
+      this.mutations.clearAll();
       // A follower's queue is memory-only. Its identity changed, so the
       // leader's has too (they share the token): ask the leader to read
       // the session now. Its identity-change reset covers every tab. The
@@ -4961,8 +4920,6 @@ export class SyncEngine {
       replicaEpoch?: number;
       /** The number of the request that read `next`. */
       readSeq?: number;
-      /** With `fromTab`: the leader's tenant number (`tenantEpoch`). */
-      epoch?: number;
       /** Apply only if this tab has no session yet (a follower's bootstrap
        *  fallback must not overwrite the session the leader sent). */
       onlyIfUnobserved?: boolean;
@@ -5030,24 +4987,30 @@ export class SyncEngine {
       // session and shows `useSyncProgress` for the data), else after the
       // branch below.
       let committed = false;
-      // The tenant moved and the writes made for the previous one are
-      // dropped. The commit starts a new tenant number and drops them in
-      // the same step.
-      let dropWrites = false;
+      // The replica was wiped for the new session before the commit: the
+      // queued writes that session sends go back on screen.
+      let reshowWrites = false;
       const commit = () => {
         if (committed) return;
         committed = true;
         const firstResolution = !this.session.hasObserved();
-        if (dropWrites) this.tenantEpoch += 1;
-        if (opts.epoch !== undefined && !this.isMultiTabLeader) {
-          this.tenantEpoch = opts.epoch;
-          this.tenantEpochKnown = true;
-        }
         this.session.commitObservation(next);
-        if (dropWrites) this.dropWritesOfEarlierTenants();
         // Uploads this tab is saving for the first time belong to the first
         // session's user, in every tab (see `UploadManager.stampSaving`).
-        if (firstResolution) this.uploads.stampSaving(next.userId);
+        if (firstResolution) {
+          this.uploads.stampSaving(next.userId, next.tenantId);
+          // Writes made before this run knew its session were made in the
+          // first one it reads.
+          if (!this.isMultiTabLeader) this.mutations.stampTenant(next.tenantId);
+        }
+        if (reshowWrites) {
+          this.store.applyPendingWrites(
+            this.mutations
+              .pending()
+              .filter((m) => writeShownTo(m, { userId: next.userId, tenantId: next.tenantId })),
+            (m) => this.writeSource(m),
+          );
+        }
         // The stored writes were shown for the page's user. Show the ones
         // of the user the session names.
         if (this.pageOwner !== undefined) {
@@ -5069,11 +5032,16 @@ export class SyncEngine {
           // (before the first one, or forwarded by a tab during a token
           // change) belong to this one.
           if (wasPending) {
-            const stamped = this.mutations.stampPendingOwner(next.userId);
+            const stamped = this.mutations.stampPendingOwner(next.userId, next.tenantId);
             this.sendForwardedOwners(
-              stamped.filter((id) => this.forwardedOpIds.has(id)).map((id) => [id, next.userId]),
+              stamped
+                .filter((id) => this.forwardedOpIds.has(id))
+                .map((id): WriteOwner => [id, next.userId, next.tenantId]),
             );
             this.claimUploadsOf(stamped);
+            // Writes made before this run knew its tenant were made in the
+            // session read now.
+            this.mutations.stampTenant(next.tenantId);
           }
           this.identityPending = false;
           this.identityRetryAttempts = 0;
@@ -5095,7 +5063,7 @@ export class SyncEngine {
           this.store.notify();
         }
         if (broadcast && this.isMultiTabLeader) {
-          this.broadcastToTabs({ type: "session", resolved: next, epoch: this.tenantEpoch });
+          this.broadcastToTabs({ type: "session", resolved: next });
         }
       };
       // USER flip (sign-in, sign-out, account switch) observed on a
@@ -5128,17 +5096,6 @@ export class SyncEngine {
         }
       } else if (userFlipped) {
         // Follower: the leader's reset already wiped this tab.
-      } else if (
-        verdict.tenantChanged &&
-        replicaAlreadyReset &&
-        verdict.replicaInvalidated &&
-        this.config.resetOnTenantFlip !== false &&
-        this.isMultiTabLeader
-      ) {
-        // A token-flip pull rebuilt the replica for this tenant already.
-        // Drop the previous tenant's writes, with no await before the drop.
-        dropWrites = true;
-        commit();
       } else if (verdict.tenantChanged && !replicaAlreadyReset) {
         // `resetOnTenantFlip: false` — the app has declared its read
         // policies MEMBERSHIP-scoped, so the replica is already valid
@@ -5153,22 +5110,12 @@ export class SyncEngine {
           verdict.replicaInvalidated && !skipReset && this.isMultiTabLeader;
         if (reset) {
           // Reset and re-pull in one op-queue slot (see resetAndPull).
-          // The tenant's view changed: the commit after the wipe drops the
-          // outgoing tenant's writes and keeps the ones made since. No
-          // write is sent from here until that drop.
-          dropWrites = true;
-          this.tenantResetHold = true;
-          try {
-            // The commit drops the previous tenant's writes; the writes made
-            // for the new tenant can go from there, before the re-pull.
-            await this.resetAndPull({ wipeMutations: true, keepWrites: true }, () => {
-              commit();
-              this.tenantResetHold = false;
-            });
-          } finally {
-            commit();
-            this.tenantResetHold = false;
-          }
+          // Queued writes stay: each carries the tenant it was made in.
+          // Push holds the previous tenant's (they go after a switch back)
+          // and sends the new tenant's, and the server refuses any write
+          // whose tenant is not the session's (`expect`).
+          reshowWrites = true;
+          await this.resetAndPull({ wipeMutations: false }, commit);
         }
         if (this.isMultiTabLeader) {
           // Only the leader pulls — followers receive subsequent
@@ -5189,11 +5136,11 @@ export class SyncEngine {
         }
       }
       commit();
-      // Writes that waited for the tenant change or for this answer (a
-      // reported change) can go, unless a newer change is reported.
+      // Writes held for the new tenant (made there before a switch away),
+      // and writes refused while this answer was owed, can go.
       if (
         this.isMultiTabLeader &&
-        (dropWrites || answersReportedChange) &&
+        (verdict.tenantChanged || answersReportedChange) &&
         this.running &&
         !this.suspended &&
         this.mutations.pending().length > 0
@@ -5208,7 +5155,7 @@ export class SyncEngine {
    *  live frame can move the cursor between the reset and the pull's
    *  hold (the pull would then run as a delta and miss rows). */
   private resetAndPull(
-    opts: { wipeMutations: boolean; keepWrites?: boolean },
+    opts: { wipeMutations: boolean },
     afterReset?: () => void,
   ): Promise<void> {
     return this.opQueue.enqueue("reset-pull", async () => {
@@ -5233,7 +5180,10 @@ export class SyncEngine {
   /** See `UploadManagerHost.ownerForPendingUpload`. Leader only, once the
    *  stored queue is read: before that a write of the upload may be
    *  missing from the queue. */
-  private ownerForPendingUpload(record: QueuedUpload, fromEarlierRun: boolean): string | null | undefined {
+  private ownerForPendingUpload(
+    record: QueuedUpload,
+    fromEarlierRun: boolean,
+  ): { owner: string | null; tenant: string | null | undefined } | undefined {
     if (!this.isMultiTabLeader || !this.queueWriter) return undefined;
     if (this.queueStorage && !this.mutations.storageRead()) return undefined;
     const ref = UPLOAD_REF_PREFIX + record.localId;
@@ -5245,11 +5195,12 @@ export class SyncEngine {
     );
     if (write?.ownerPending) return undefined;
     // A write of an older client has no owner; then the rule below applies.
-    if (write && write.owner !== undefined) return write.owner;
+    if (write && write.owner !== undefined) return { owner: write.owner, tenant: write.tenant };
     // An upload made in this run whose write is not here yet: the write
     // is on its way from the tab that made it.
     if (!fromEarlierRun) return undefined;
-    return this.uploadSessionOwner();
+    const owner = this.uploadSessionOwner();
+    return owner === undefined ? undefined : { owner, tenant: this.uploadSessionTenant() };
   }
 
   /** The writes `opIds` just got their owner. Each pending upload a write
@@ -5260,7 +5211,7 @@ export class SyncEngine {
       if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
       for (const value of Object.values(m.change.data)) {
         const localId = uploadIdOfRef(value);
-        if (localId !== null) void this.uploads.claim(localId, m.owner);
+        if (localId !== null) void this.uploads.claim(localId, m.owner, m.tenant);
       }
     }
   }
@@ -5276,6 +5227,19 @@ export class SyncEngine {
     return this._replicaIdentity;
   }
 
+  /** The tenant a write made now is made in: the resolved session's, or
+   *  `undefined` before `/api/auth/me` answered this run (the first answer
+   *  stamps it, see `MutationQueue.stampTenant`). Stored with the write. */
+  private currentTenant(): string | null | undefined {
+    return this.session.hasObserved() ? this.session.resolved().tenantId : undefined;
+  }
+
+  /** The tenant of the session read with the current token, for uploads
+   *  (see `uploadSessionOwner`). */
+  private uploadSessionTenant(): string | null | undefined {
+    return this.uploadSessionOwner() === undefined ? undefined : this.session.resolved().tenantId;
+  }
+
   /**
    * Decide what push does with a queued write, by its owner:
    * - `send`: it belongs to the signed-in user (or its owner is unknown,
@@ -5286,27 +5250,18 @@ export class SyncEngine {
    *   a stored queue this tab could not read.
    * - `discard`: another user is signed in. The write is dropped so one
    *   user's writes never push as another's.
-   * - `wait` (tenant rule, checked first): a write is sent only under the
-   *   tenant it was made for. It waits while a tenant change is decided
-   *   and its drop has not run (`tenantResetHold`), while a reported
-   *   session change waits for its answer, and when it was made under an
-   *   earlier tenant number (the drop of that tenant removes it). Its
-   *   caller keeps waiting: the change sends or drops it.
+   * A write of the signed-in user made in another tenant (`tenant`) is
+   * held: it goes after a switch back to that tenant. The server checks
+   * the same rule against its own session (`expect`), so a switch this
+   * engine has not read yet refuses the push with `SESSION_CHANGED`.
    */
   private pushable(
     m: PendingMutation,
     token: string | null,
-  ): "send" | "hold" | "discard" | "wait" {
+  ): "send" | "hold" | "discard" {
     // A copy shown from a stored queue this tab could not read: the run
     // that reads the queue sends it.
     if (this.mutations.isMirrored(m.id)) return "hold";
-    if (
-      this.tenantResetHold ||
-      this.sessionReadOwed() ||
-      (this.writeEpochs.get(m.id) ?? this.tenantEpoch) !== this.tenantEpoch
-    ) {
-      return "wait";
-    }
     if (m.ownerPending) return "hold";
     if (m.owner === undefined) return "send";
     if (this.identityPending || !this.session.hasObserved()) return "hold";
@@ -5316,13 +5271,8 @@ export class SyncEngine {
       this.identityPending = true;
       return "hold";
     }
-    const now = this.session.resolved().userId;
-    if (m.owner === now) return "send";
-    if (now === null) return "hold";
-    if (typeof m.owner === "string" && m.owner.startsWith("guest_") && !now.startsWith("guest_")) {
-      return "send";
-    }
-    return "discard";
+    const now = this.session.resolved();
+    return sessionVerdict(m.owner, m.tenant, now);
   }
 
   /** A push found writes waiting on an unresolved token change, or a read
@@ -5660,10 +5610,6 @@ export class SyncEngine {
   }
 
   private async pushInner(newIds: Set<string> | null): Promise<void> {
-    // Tenant numbers of writes that have left the queue.
-    for (const id of this.writeEpochs.keys()) {
-      if (!this.mutations.get(id)) this.writeEpochs.delete(id);
-    }
     // Followers forward new writes only. During backoff, new writes settle
     // locally without copying or sending the existing queue again.
     const delta = newIds !== null && (!this.isMultiTabLeader || this.pushRetryTimer !== null);
@@ -5685,7 +5631,7 @@ export class SyncEngine {
     // write's owner.
     if (!this.isMultiTabLeader) {
       const own = this.mutations.forwardable(queued);
-      if (own.length > 0) this.forwardWrites(own);
+      if (own.length > 0) this.broadcastToTabs({ type: "mutations", ops: own });
       return;
     }
 
@@ -5697,13 +5643,10 @@ export class SyncEngine {
     const pending: PendingMutation[] = [];
     const discarded: { opId: string; error: string; code: string }[] = [];
     const held: string[] = [];
-    let waiting = false;
     for (const m of queued) {
       const verdict = this.pushable(m, token);
       if (verdict === "send") {
         pending.push(m);
-      } else if (verdict === "wait") {
-        waiting = true;
       } else if (verdict === "discard") {
         this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
         this.mutations.discard(m.id);
@@ -5714,8 +5657,6 @@ export class SyncEngine {
       }
     }
     if (discarded.length > 0) this.broadcastToTabs({ type: "mutations-failed", ops: discarded });
-    // A reported session change whose read failed: retry the read.
-    if (waiting && this.sessionReadOwed()) this.scheduleIdentityRetry();
     if (held.length > 0) {
       this.broadcastToTabs({ type: "mutations-queued", opIds: held });
       if (this.identityPending || !this.session.hasObserved()) {
@@ -5730,6 +5671,12 @@ export class SyncEngine {
       return;
     }
 
+    // The session every write in the batch was checked against. The server
+    // refuses the batch when its session for the request is another one.
+    const expect = this.session.hasObserved()
+      ? { user_id: this.session.resolved().userId, tenant_id: this.session.resolved().tenantId }
+      : undefined;
+
     try {
       // Sent with the token the owner check ran against.
       const resp = await this.request<PushResponse>(
@@ -5738,9 +5685,11 @@ export class SyncEngine {
         {
           changes: pending.map((m) => m.change),
           client_id: this.clientId,
+          ...(expect ? { expect } : {}),
         },
         token,
       );
+      this.sessionChangedPushes = 0;
 
       // Per-op `results` mapping: match by op_id when present, fall
       // back to positional. Invariant: a partial-failure batch lands
@@ -6047,6 +5996,14 @@ export class SyncEngine {
       const msg = err instanceof Error ? err.message : String(err);
       const status = (err as { status?: number })?.status;
       const code = (err as { code?: string })?.code;
+      if (isSessionChanged(err)) {
+        // The server's session is not the one these writes were checked
+        // against (an org switch or sign-in this tab has not read). It
+        // applied none of them. Read the session; the push after the
+        // answer sends, holds or drops each write by its owner and tenant.
+        this.onSessionChangedPush(pending);
+        return;
+      }
       if (isPermanentPushError(status)) {
         const failedOps: { opId: string; error: string; code?: string }[] = [];
         for (const m of pending) {
@@ -6088,6 +6045,35 @@ export class SyncEngine {
         this.schedulePushRetry(delayMs);
       }
     }
+  }
+
+  /** The server refused a push with `409 SESSION_CHANGED`. The writes stay
+   *  queued (their callers are released, as for a write queued offline),
+   *  and the session is read again as for a reported change. The answer
+   *  pushes again. After a second refusal in a row the read waits with
+   *  backoff (1 s, 2 s, ... 30 s), and new writes wait with it, so a
+   *  session read that keeps disagreeing with the push does not loop. */
+  private onSessionChangedPush(pending: PendingMutation[]): void {
+    const opIds = pending.map((m) => m.id);
+    for (const id of opIds) this.mutations.settleQueued(id);
+    this.broadcastToTabs({ type: "mutations-queued", opIds });
+    const attempt = this.sessionChangedPushes;
+    this.sessionChangedPushes += 1;
+    if (attempt === 0) {
+      void this.notifySessionChanged();
+      return;
+    }
+    // In the push-retry slot: pushes made meanwhile keep their writes
+    // queued (see `pushInner`).
+    this.cancelPushRetry();
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      this.pushRetryTimer = null;
+      // enterForeground() reads the session.
+      if (this.running && !this.suspended) void this.notifySessionChanged();
+    }, Math.min(30_000, 1000 * 2 ** Math.min(attempt - 1, 5)));
+    this.pushRetryTimer = timer;
+    this.retryTimers.add(timer);
   }
 
   private cancelPullRetry(): void {
@@ -6286,6 +6272,10 @@ export class SyncEngine {
         undefined,
         this.currentOwner(),
         this.currentOwner() === undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.currentTenant(),
       ),
     );
     await this.sendAndAwait(opId);
@@ -6334,11 +6324,12 @@ export class SyncEngine {
     data: Partial<Row>,
     opts?: { baseSeq?: number },
   ): Promise<void> {
-    return this.updateAs(this.currentOwner(), entity, id, data, opts);
+    return this.updateAs(this.currentOwner(), entity, id, data, opts, undefined, this.currentTenant());
   }
 
-  /** `update` as the owner `owner` (`undefined` = pending). `forwarded`
-   *  runs once a follower sent the write to the leader. */
+  /** `update` as the owner `owner` (`undefined` = pending) in the tenant
+   *  `tenant` (`undefined` = not known). `forwarded` runs once a follower
+   *  sent the write to the leader. */
   private async updateAs(
     owner: string | null | undefined,
     entity: string,
@@ -6346,6 +6337,7 @@ export class SyncEngine {
     data: Partial<Row>,
     opts?: { baseSeq?: number },
     forwarded?: () => void,
+    tenant?: string | null,
   ): Promise<void> {
     // The row before the write, for `onConflict` (`prevRow`).
     const before = this.store.get(entity, id);
@@ -6369,6 +6361,8 @@ export class SyncEngine {
         owner === undefined,
         undefined,
         autoStamped,
+        undefined,
+        owner === undefined ? undefined : tenant,
       ),
     );
     await this.sendAndAwait(opId, forwarded);
@@ -6403,6 +6397,8 @@ export class SyncEngine {
         this.currentOwner() === undefined,
         undefined,
         autoStamped,
+        undefined,
+        this.currentTenant(),
       ),
     );
     await this.sendAndAwait(opId);

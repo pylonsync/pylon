@@ -359,6 +359,17 @@ async function handle(
   // /api/sync/push — accept ops from optimistic mutations.
   if (url.endsWith("/api/sync/push") && method === "POST") {
     server.pushRequestCount += 1;
+    // The session check runs before any op is looked at, as on the real
+    // server (crates/router `handle_push`).
+    {
+      const body = typeof _init?.body === "string" ? JSON.parse(_init.body) : null;
+      const refused = server.sessionCheck(token, body?.expect);
+      if (refused) {
+        const changes = Array.isArray(body?.changes) ? body.changes : [];
+        for (const c of changes) server.refusedPushKeys.push(`${c.entity}/${c.row_id}`);
+        return refused;
+      }
+    }
     // Record which ops were pushed so a test can assert a specific
     // mutation reached the server (not just "some push happened").
     try {
@@ -441,6 +452,11 @@ async function handle(
   // /api/files/confirm (see TestServer.files).
   if (url.endsWith("/api/files/init") && method === "POST") {
     const body = typeof _init?.body === "string" ? JSON.parse(_init.body) : {};
+    const refused = server.sessionCheck(token, body?.expect);
+    if (refused) {
+      server.refusedUploads += 1;
+      return refused;
+    }
     return server.files.init(token, body);
   }
   const put = url.match(/\/api\/files\/local-put\/([^/?]+)$/);

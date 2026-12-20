@@ -37,6 +37,11 @@ export interface QueuedUpload {
   visibility: FileVisibility;
   /** User id the upload was made as (`null` = anonymous). */
   owner: string | null;
+  /** Tenant of the session the upload was queued in (`null` = none
+   *  selected). The file is uploaded and attached only while the session
+   *  has this tenant. `undefined` = not known yet (stamped with the
+   *  owner), or stored by an older client. */
+  tenant?: string | null;
   /** Made before this run knew who is signed in; stamped by the first
    *  resolved session. */
   ownerPending?: boolean;
@@ -55,17 +60,27 @@ export interface UploadStore {
   put(record: QueuedUpload): Promise<void>;
   delete(localId: string): Promise<void>;
   list(): Promise<QueuedUpload[]>;
-  /** Give the stored upload `localId` the owner `owner` if its owner is
-   *  still pending, in one step. Resolves with the stored record after the
-   *  step (whose owner may be one another tab set first), or null when no
-   *  upload has that id. */
-  claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null>;
+  /** Give the stored upload `localId` the owner `owner` (and the tenant
+   *  `tenant`, when given) if its owner is still pending, in one step.
+   *  Resolves with the stored record after the step (whose owner may be
+   *  one another tab set first), or null when no upload has that id. */
+  claimOwner(
+    localId: string,
+    owner: string | null,
+    tenant?: string | null,
+  ): Promise<QueuedUpload | null>;
 }
 
-/** `record` with the owner `owner` if its owner is pending. */
-function withClaimedOwner(record: QueuedUpload, owner: string | null): QueuedUpload {
+/** `record` with the owner `owner` and tenant `tenant` if its owner is
+ *  pending. */
+function withClaimedOwner(
+  record: QueuedUpload,
+  owner: string | null,
+  tenant: string | null | undefined,
+): QueuedUpload {
   if (!record.ownerPending) return record;
   const claimed = { ...record, owner };
+  if (tenant !== undefined) claimed.tenant = tenant;
   delete claimed.ownerPending;
   return claimed;
 }
@@ -118,10 +133,14 @@ export class MemoryUploadStore implements UploadStore {
   async list(): Promise<QueuedUpload[]> {
     return Array.from(this.rows.values(), (r) => ({ ...r }));
   }
-  async claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null> {
+  async claimOwner(
+    localId: string,
+    owner: string | null,
+    tenant?: string | null,
+  ): Promise<QueuedUpload | null> {
     const row = this.rows.get(localId);
     if (!row) return null;
-    const claimed = withClaimedOwner(row, owner);
+    const claimed = withClaimedOwner(row, owner, tenant);
     this.rows.set(localId, claimed);
     return { ...claimed };
   }
@@ -185,7 +204,11 @@ export class IndexedDBUploadStore implements UploadStore {
   async list(): Promise<QueuedUpload[]> {
     return ((await this.run<QueuedUpload[]>("readonly", (s) => s.getAll())) ?? []).slice();
   }
-  async claimOwner(localId: string, owner: string | null): Promise<QueuedUpload | null> {
+  async claimOwner(
+    localId: string,
+    owner: string | null,
+    tenant?: string | null,
+  ): Promise<QueuedUpload | null> {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       // One readwrite transaction: IndexedDB runs it alone against the
@@ -197,7 +220,7 @@ export class IndexedDBUploadStore implements UploadStore {
       get.onsuccess = () => {
         const row = get.result as QueuedUpload | undefined;
         if (!row) return;
-        result = withClaimedOwner(row, owner);
+        result = withClaimedOwner(row, owner, tenant);
         if (result !== row) store.put(result);
       };
       tx.oncomplete = () => resolve(result);
@@ -235,6 +258,40 @@ export function ownerVerdict(
     return "send";
   }
   return "discard";
+}
+
+/** The session a queued write or upload is checked against. */
+export interface SessionStamp {
+  userId: string | null;
+  tenantId: string | null;
+}
+
+/**
+ * The owner and tenant rule for queued writes and uploads. The owner rule
+ * (`ownerVerdict`) first. A write of the signed-in user is sent only in
+ * the tenant it was made in; in another tenant it is held, so it is sent
+ * after a switch back. A guest's write after that guest signed in goes to
+ * the account's session, whatever its tenant. `tenant` undefined (not
+ * known) passes. `current` undefined: the session is not known.
+ */
+export function sessionVerdict(
+  owner: string | null,
+  tenant: string | null | undefined,
+  current: SessionStamp | undefined,
+): OwnerVerdict {
+  const verdict = ownerVerdict(owner, current?.userId);
+  if (verdict !== "send" || current === undefined || owner !== current.userId) return verdict;
+  return tenant === undefined || tenant === current.tenantId ? "send" : "hold";
+}
+
+/** The error code the server answers with when a request's `expect`
+ *  names another session than the request's. */
+export const SESSION_CHANGED = "SESSION_CHANGED";
+
+/** Whether `err` is the server's `409 SESSION_CHANGED`. */
+export function isSessionChanged(err: unknown): boolean {
+  const e = err as { status?: unknown; code?: unknown } | null;
+  return e?.status === 409 && e.code === SESSION_CHANGED;
 }
 
 /** Whether an upload error is worth trying again later: no network, a
@@ -311,8 +368,17 @@ export interface UploadManagerHost {
    *  not known (no answer from the server yet this run, or a token change
    *  in flight). */
   currentOwner(): string | null | undefined;
+  /** The tenant of that session, or `undefined` while it is not known.
+   *  Optional for hosts that keep no tenant: then every upload passes the
+   *  tenant rule. */
+  currentTenant?(): string | null | undefined;
   /** The user a new upload belongs to; `undefined` = not known yet. */
   ownerForNewUpload(): string | null | undefined;
+  /** The tenant a new upload is made in; `undefined` = not known yet. */
+  tenantForNewUpload?(): string | null | undefined;
+  /** The server answered `409 SESSION_CHANGED`: read the session again.
+   *  The upload is tried again with the session the read finds. */
+  sessionChanged?(): void;
   /** Only the leader tab uploads. */
   isLeader(): boolean;
   isRunning(): boolean;
@@ -325,12 +391,17 @@ export interface UploadManagerHost {
     id: string,
     patch: Record<string, unknown>,
     owner: string | null | undefined,
+    tenant?: string | null,
   ): Promise<void>;
   /** The owner a pending upload takes now, or `undefined` to wait. The
    *  owner of its queued `local:` write; for an upload stored before this
    *  run with no queued write, the session of the current token.
-   *  `fromEarlierRun`: the upload was in the store when this tab loaded it. */
-  ownerForPendingUpload(record: QueuedUpload, fromEarlierRun: boolean): string | null | undefined;
+   *  `fromEarlierRun`: the upload was in the store when this tab loaded it.
+   *  The tenant comes from the same place (`undefined`: not known). */
+  ownerForPendingUpload(
+    record: QueuedUpload,
+    fromEarlierRun: boolean,
+  ): string | null | { owner: string | null; tenant: string | null | undefined } | undefined;
   /** The outbox changed. */
   changed(): void;
   /** Tell other tabs to reload the queue. */
@@ -434,6 +505,7 @@ export class UploadManager {
       throw new UploadQueueFullError(this.maxBytes, queued, blob.size);
     }
     const owner = this.host.ownerForNewUpload();
+    const tenant = owner === undefined ? undefined : this.host.tenantForNewUpload?.();
     const localId = newUploadId();
     const name =
       opts.filename ??
@@ -447,6 +519,7 @@ export class UploadManager {
       size: blob.size,
       visibility: opts.visibility ?? "private",
       owner: owner ?? null,
+      ...(tenant !== undefined ? { tenant } : {}),
       attach: { ...attach },
       createdAt: Date.now(),
       status: "pending",
@@ -470,13 +543,14 @@ export class UploadManager {
     if (owner === undefined && !record.ownerPending) {
       let stored: QueuedUpload | null;
       try {
-        stored = await this.store.claimOwner(localId, record.owner);
+        stored = await this.store.claimOwner(localId, record.owner, record.tenant);
       } catch (error) {
         await this.store.delete(localId).catch(() => {});
         throw error;
       }
       if (!stored) throw new Error("queueUpload: the upload was removed while it was saved");
       record.owner = stored.owner;
+      if (stored.tenant !== undefined) record.tenant = stored.tenant;
       if (stored.ownerPending) record.ownerPending = true;
     }
     this.records.set(localId, record);
@@ -495,7 +569,13 @@ export class UploadManager {
     // upload's is), so it is never pushed as another user.
     // The leader hears of the upload after it has the `local:` write, so
     // the write with the file id goes after it.
-    await this.host.update(attach.entity, attach.id, patch, record.ownerPending ? undefined : record.owner);
+    await this.host.update(
+      attach.entity,
+      attach.id,
+      patch,
+      record.ownerPending ? undefined : record.owner,
+      record.ownerPending ? undefined : record.tenant,
+    );
     this.changed();
     this.host.broadcast();
     void this.process();
@@ -543,9 +623,10 @@ export class UploadManager {
   /** This tab's first session resolved: uploads whose first save is
    *  still running belong to its user. `enqueue` claims the owner in the
    *  store when the save ends, and queues the `local:` write with it. */
-  stampSaving(owner: string | null): void {
+  stampSaving(owner: string | null, tenant?: string | null): void {
     for (const r of this.saving.values()) {
       r.owner = owner;
+      if (tenant !== undefined) r.tenant = tenant;
       delete r.ownerPending;
     }
   }
@@ -553,10 +634,10 @@ export class UploadManager {
   /** Claim the owner `owner` for the pending upload `localId` (the step
    *  that stamped its `local:` write). Works from the store, so the upload
    *  need not be loaded in this tab. */
-  async claim(localId: string, owner: string | null): Promise<void> {
+  async claim(localId: string, owner: string | null, tenant?: string | null): Promise<void> {
     let stored: QueuedUpload | null;
     try {
-      stored = await this.store.claimOwner(localId, owner);
+      stored = await this.store.claimOwner(localId, owner, tenant);
     } catch (err) {
       console.warn("[sync] upload owner save failed:", err);
       return;
@@ -579,6 +660,7 @@ export class UploadManager {
     }
     if (stored.ownerPending || !record.ownerPending) return false;
     record.owner = stored.owner;
+    if (stored.tenant !== undefined) record.tenant = stored.tenant;
     delete record.ownerPending;
     return true;
   }
@@ -588,13 +670,15 @@ export class UploadManager {
     const claims: Promise<boolean>[] = [];
     for (const record of this.records.values()) {
       if (!record.ownerPending) continue;
-      const owner = this.host.ownerForPendingUpload(
+      const found = this.host.ownerForPendingUpload(
         record,
         this.loadedAtStart?.has(record.localId) === true,
       );
-      if (owner === undefined) continue;
+      if (found === undefined) continue;
+      const { owner, tenant } =
+        found !== null && typeof found === "object" ? found : { owner: found, tenant: undefined };
       claims.push(
-        this.store.claimOwner(record.localId, owner).then(
+        this.store.claimOwner(record.localId, owner, tenant).then(
           (stored) => this.adopt(record.localId, stored),
           (err) => {
             console.warn("[sync] upload owner save failed:", err);
@@ -621,7 +705,7 @@ export class UploadManager {
       for (const record of this.list()) {
         if (!this.records.has(record.localId) || record.status !== "pending") continue;
         if (record.ownerPending) continue;
-        const verdict = ownerVerdict(record.owner, this.host.currentOwner());
+        const verdict = this.verdict(record);
         if (verdict === "hold") continue;
         if (verdict === "discard") {
           await this.discard(record);
@@ -630,12 +714,21 @@ export class UploadManager {
         }
         if (!record.uploaded) {
           try {
+            const expect = this.expect();
             record.uploaded = await uploadBytes(this.host.transport(), record.blob, {
               filename: record.filename,
               contentType: record.contentType,
               visibility: record.visibility,
+              ...(expect ? { expect } : {}),
             });
           } catch (err) {
+            // The server's session is not the one this tab knows: read it
+            // again, then decide by the upload's owner and tenant.
+            if (isSessionChanged(err)) {
+              this.host.sessionChanged?.();
+              this.scheduleRetry();
+              break;
+            }
             if (isTransientUploadError(err)) {
               this.scheduleRetry();
               break;
@@ -659,7 +752,7 @@ export class UploadManager {
         }
         // The session can change during the upload. The file id is
         // attached only for the upload's owner, and as that owner.
-        const after = ownerVerdict(record.owner, this.host.currentOwner());
+        const after = this.verdict(record);
         if (after === "hold") continue;
         if (after === "discard") {
           await this.discard(record);
@@ -669,7 +762,7 @@ export class UploadManager {
         const file = record.uploaded;
         const patch: Record<string, unknown> = { [record.attach.field]: file.id };
         if (record.attach.urlField) patch[record.attach.urlField] = file.url;
-        void this.host.update(record.attach.entity, record.attach.id, patch, record.owner);
+        void this.host.update(record.attach.entity, record.attach.id, patch, record.owner, record.tenant);
         await this.remove(record.localId);
         changed = true;
         this.settle(record.localId, { file });
@@ -681,6 +774,30 @@ export class UploadManager {
         this.host.broadcast();
       }
     }
+  }
+
+  /** The session the host knows, for `sessionVerdict`. */
+  private currentSession(): SessionStamp | undefined {
+    const userId = this.host.currentOwner();
+    if (userId === undefined) return undefined;
+    if (!this.host.currentTenant) return { userId, tenantId: null };
+    const tenantId = this.host.currentTenant();
+    return tenantId === undefined ? undefined : { userId, tenantId };
+  }
+
+  /** `sessionVerdict` for `record`. A host that keeps no tenant checks the
+   *  owner only. */
+  private verdict(record: QueuedUpload): OwnerVerdict {
+    if (!this.host.currentTenant) return ownerVerdict(record.owner, this.host.currentOwner());
+    return sessionVerdict(record.owner, record.tenant, this.currentSession());
+  }
+
+  /** The `expect` sent with `/api/files/init`: the session the upload is
+   *  sent in. None when the host keeps no tenant. */
+  private expect(): { user_id: string | null; tenant_id: string | null } | undefined {
+    if (!this.host.currentTenant) return undefined;
+    const current = this.currentSession();
+    return current ? { user_id: current.userId, tenant_id: current.tenantId } : undefined;
   }
 
   /** Drop an upload of a user who is not signed in. */
@@ -726,6 +843,13 @@ export class UploadManager {
       throw new UploadRejectedError(
         "This upload was made by another user and cannot be sent as the signed-in user.",
         "OWNER_MISMATCH",
+        localId,
+      );
+    }
+    if (this.verdict(record) !== "send") {
+      throw new UploadRejectedError(
+        "This upload was made in another organization. Switch back to it to send the upload again.",
+        "TENANT_MISMATCH",
         localId,
       );
     }

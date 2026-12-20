@@ -59,7 +59,7 @@ describe("queueUpload", () => {
     expect(e.engine.store.get("Photo", "p1")).toMatchObject({ fileId: "f_1", url: "/api/files/f_1" });
     const [row] = await e.server.listEntityRows("Photo", e.token);
     expect(row).toMatchObject({ fileId: "f_1", url: "/api/files/f_1" });
-    expect(e.server.files.stored.get("f_1")).toEqual({ filename: "hail.jpg", size: 1024, owner: "rep1" });
+    expect(e.server.files.stored.get("f_1")).toEqual({ filename: "hail.jpg", size: 1024, owner: "rep1", tenant: null });
     expect(e.engine.outbox()).toEqual({ pending: [], failed: [] });
   });
 
