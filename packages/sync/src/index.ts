@@ -2107,6 +2107,12 @@ export class SyncEngine {
           void this.reconcile([entity]);
         }
       },
+      onReconcileRequest: (entities: string[]) => {
+        // Leader path: a follower called `reconcile(entities)`. Pending
+        // reconciles retry a failed fetch until it lands.
+        if (!this.isMultiTabLeader) return;
+        this.queuePendingReconcile(entities);
+      },
       onReplayObservedEntities: () => {
         // Follower path: re-declare every observed entity to the new
         // leader so its reconcile sweep covers them after a leader flip.
@@ -4094,6 +4100,13 @@ export class SyncEngine {
   }
 
   async reconcile(entities?: string[]): Promise<void> {
+    if (!this.isMultiTabLeader && entities && entities.length > 0) {
+      // Only the leader fetches. It reconciles these, retrying a failed
+      // fetch, and the `reconciled` broadcast updates this tab's replica.
+      // The promise does not wait for that.
+      this.broadcastToTabs({ type: "reconcile-request", entities: [...entities] });
+      return;
+    }
     return this.reconcileAndRetrySkips(entities, false);
   }
 

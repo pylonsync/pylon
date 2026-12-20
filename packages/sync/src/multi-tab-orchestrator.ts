@@ -155,6 +155,10 @@ export interface MultiTabOrchestratorHooks {
    *  broadcast back as a `reconciled` batch. Without this, a follower's
    *  view on a never-cached entity stays empty forever. */
   onEntityObserve?(entity: string, fromTabId: string): void;
+  /** Follower → leader: a follower called `reconcile(entities)`. Only the
+   *  leader fetches, so it reconciles them and broadcasts the result as a
+   *  `reconciled` batch. Leader-only. */
+  onReconcileRequest?(entities: string[], fromTabId: string): void;
   /** New leader → followers: re-declare your observed entities so the
    *  new leader's reconcile sweep covers them. */
   onReplayObservedEntities?(): void;
@@ -522,6 +526,16 @@ export class MultiTabOrchestrator {
         const entity = msg.entity as string | undefined;
         if (typeof entity === "string") {
           this.hooks.onEntityObserve?.(entity, fromTabId);
+        }
+        break;
+      }
+      case "reconcile-request": {
+        // Follower → leader. Leader-only — a follower receiving this
+        // (own broadcast echo, or stale leader transition) ignores.
+        if (!this._isLeader) return;
+        const entities = msg.entities;
+        if (Array.isArray(entities) && entities.length > 0 && entities.every((e) => typeof e === "string")) {
+          this.hooks.onReconcileRequest?.(entities as string[], fromTabId);
         }
         break;
       }
