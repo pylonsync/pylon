@@ -154,7 +154,7 @@ fn parse_create_opts(args: &[String]) -> Result<CreateOpts, String> {
             if slug.replace(value.trim().to_lowercase()).is_some() {
                 return Err("--slug passed twice".into());
             }
-        } else if a == "--json" || a == "-j" {
+        } else if a == "--json" {
             // Global flag, handled by main.
         } else if a.starts_with('-') {
             return Err(format!("unknown flag: {a}"));
@@ -252,14 +252,39 @@ fn create_failure_text(err: &CloudError) -> String {
     text
 }
 
-/// A name for a new org: the part of the account email before the `@`.
+/// A name for a new org: the part of the account email before the `@`,
+/// without leading dashes, so the printed command does not read it as a flag.
 pub(crate) fn suggested_org_name(email: Option<&str>) -> String {
     email
         .and_then(|e| e.split('@').next())
-        .map(str::trim)
+        .map(|local| local.trim().trim_start_matches('-').trim())
         .filter(|local| !local.is_empty())
         .unwrap_or("My org")
         .to_string()
+}
+
+/// True when the CLI may ask a question: not `--json`, stdin is a terminal,
+/// and `CI` is unset (a CI runner can attach a pseudo-terminal).
+pub(crate) fn can_prompt(json_mode: bool) -> bool {
+    !json_mode && std::io::stdin().is_terminal() && !ci_env(std::env::var("CI").ok().as_deref())
+}
+
+/// True when the `CI` variable marks a CI run: set, and not empty, `0` or `false`.
+fn ci_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// What to print when the account has no org and `--org <slug>` names one:
+/// the command that creates that org with that slug.
+pub(crate) fn no_org_text_for_slug(slug: &str) -> String {
+    format!(
+        "Your account has no organization. Projects belong to an organization.\n  Create one: pylon orgs create {} --slug {}",
+        shell_quote(slug),
+        shell_quote(slug)
+    )
 }
 
 /// What to print when the account has no org and the CLI cannot ask.
@@ -303,7 +328,7 @@ pub(crate) fn ensure_org(creds: &Credentials, json_mode: bool) -> Result<OrgChoi
         _ => return Ok(OrgChoice::Several(orgs)),
     }
     let suggested = suggested_org_name(creds.user_email.as_deref());
-    if json_mode || !std::io::stdin().is_terminal() {
+    if !can_prompt(json_mode) {
         return Err(no_org_text(&suggested));
     }
     println!();
@@ -412,6 +437,10 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown flag")
         );
+        // `-j` is not a JSON flag: main reads only `--json`.
+        assert!(parse_create_opts(&args(&["orgs", "create", "Acme", "-j"]))
+            .unwrap_err()
+            .contains("unknown flag: -j"));
         let long = "x".repeat(121);
         assert!(parse_create_opts(&args(&["orgs", "create", &long]))
             .unwrap_err()
@@ -421,6 +450,9 @@ mod tests {
     #[test]
     fn the_suggested_name_is_the_email_local_part() {
         assert_eq!(suggested_org_name(Some("dana@northwind.test")), "dana");
+        // A leading dash would make `pylon orgs create -dana` read a flag.
+        assert_eq!(suggested_org_name(Some("-dana@northwind.test")), "dana");
+        assert_eq!(suggested_org_name(Some("--@northwind.test")), "My org");
         assert_eq!(suggested_org_name(Some("@x.test")), "My org");
         assert_eq!(suggested_org_name(None), "My org");
     }
@@ -430,6 +462,22 @@ mod tests {
         assert!(no_org_text("dana").ends_with("Create one: pylon orgs create dana"));
         assert!(no_org_text("My org").ends_with("Create one: pylon orgs create 'My org'"));
         assert!(no_org_text("O'Neil").ends_with(r"pylon orgs create 'O'\''Neil'"));
+    }
+
+    #[test]
+    fn a_ci_run_does_not_prompt() {
+        assert!(ci_env(Some("true")));
+        assert!(ci_env(Some("1")));
+        assert!(!ci_env(None));
+        assert!(!ci_env(Some("")));
+        assert!(!ci_env(Some("0")));
+        assert!(!ci_env(Some("false")));
+    }
+
+    #[test]
+    fn the_no_org_text_for_a_requested_slug_creates_that_slug() {
+        assert!(no_org_text_for_slug("acme")
+            .ends_with("Create one: pylon orgs create acme --slug acme"));
     }
 
     #[test]

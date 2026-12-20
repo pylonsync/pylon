@@ -459,6 +459,10 @@ fn run_create(args: &[String], json_mode: bool) -> ExitCode {
                     return ExitCode::Error;
                 }
             };
+            if orgs.is_empty() {
+                output::print_error(&crate::commands::cloud_orgs::no_org_text_for_slug(wanted));
+                return ExitCode::Error;
+            }
             match orgs.iter().find(|o| &o.slug == wanted) {
                 Some(o) => o.clone(),
                 None => {

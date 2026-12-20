@@ -1065,13 +1065,13 @@ fn ensure_deploy_project(
     creds: &crate::cloud_client::Credentials,
     json_mode: bool,
 ) -> Result<String, String> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::{BufRead, Write};
 
     let default_slug = crate::commands::cloud_projects::current_dir_slug();
 
     // Non-interactive (CI / --json / piped): don't guess a slug — tell them
     // how, starting with the org when the account has none.
-    if json_mode || !std::io::stdin().is_terminal() {
+    if !crate::commands::cloud_orgs::can_prompt(json_mode) {
         let no_project = "No project is linked here. Create one first:\n  pylon projects create\nthen re-run `pylon deploy` (or pass --project <slug>).";
         return Err(match crate::commands::cloud_orgs::list_orgs(creds) {
             Ok(orgs) if orgs.is_empty() => format!(
