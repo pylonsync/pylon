@@ -17,6 +17,11 @@ let reconcileFails: Error | null = null;
 /** Reconciles that bring no rows before `afterReconcile` lands, as in a
  *  tab that is not the leader until it comes to the front. */
 let emptyReconciles = 0;
+/** Rows the replica gets as the fetch starts, before it ends, as when a
+ *  change event delivers the Member row first. */
+let atReconcileStart: Record<string, Array<Record<string, unknown>>> = {};
+/** When set, the fetch ends only once this promise resolves. */
+let reconcileGate: Promise<void> | null = null;
 const real = await import("@pylonsync/react");
 mock.module("@pylonsync/react", () => ({
   ...real,
@@ -30,6 +35,11 @@ mock.module("@pylonsync/react", () => ({
       events.push(`reconcile:${entities.join(",")}`);
       if (reconcileHangs) return new Promise<void>(() => {});
       if (reconcileFails) throw reconcileFails;
+      for (const [entity, rows] of Object.entries(atReconcileStart)) {
+        replicaRows[entity] = [...(replicaRows[entity] ?? []), ...rows];
+      }
+      atReconcileStart = {};
+      if (reconcileGate) await reconcileGate;
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (entities.length === 1) return;
       if (emptyReconciles > 0) {
@@ -66,6 +76,8 @@ afterEach(() => {
   reconcileHangs = false;
   reconcileFails = null;
   emptyReconciles = 0;
+  atReconcileStart = {};
+  reconcileGate = null;
   shown = null;
   setSystemTime();
 });
@@ -142,6 +154,25 @@ test("the workspace does not show while the team's rows have not loaded", async 
   expect(events).not.toContain("render:workspace");
 });
 
+test("the workspace waits for the fetch to end when the Member row arrives first", async () => {
+  joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
+  atReconcileStart = { Member: [MINE] };
+  let release: () => void = () => {};
+  reconcileGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await mount();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+  });
+  expect(screen.queryByText("workspace")).toBeNull();
+  expect(events.filter((e) => e === TEAM)).toHaveLength(1);
+  await act(async () => {
+    release();
+  });
+  await screen.findByText("workspace", {}, { timeout: 3000 });
+});
+
 test("a reconcile that does not end counts toward the load timeout", async () => {
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
   reconcileHangs = true;
@@ -164,7 +195,7 @@ test("a reconcile that fails shows its error", async () => {
   expect(events).not.toContain("render:workspace");
 });
 
-test("after a load that timed out, Check again fetches the team's rows again", async () => {
+test("after a load that timed out, Check again fetches the team's rows also when the Member row is in the replica", async () => {
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: true };
   await mount();
   await act(async () => {
@@ -174,7 +205,8 @@ test("after a load that timed out, Check again fetches the team's rows again", a
   expect(await screen.findByText("The team data did not load.", {}, { timeout: 3000 })).toBeTruthy();
   setSystemTime();
 
-  afterReconcile = { Member: [MINE] };
+  // A later sync delivered only the Member row. Check again still fetches.
+  replicaRows = { Member: [MINE] };
   joinResult = { member: true, role: "member", email: "pat@team.test", joined: false };
   events.length = 0;
   await act(async () => {

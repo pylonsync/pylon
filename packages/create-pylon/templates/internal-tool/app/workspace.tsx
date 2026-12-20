@@ -99,20 +99,22 @@ interface Replica {
  *
  * The first sync can run before `joinTeam` put the account on the team, when
  * the policies showed it none of the team's rows, and a later pull sends only
- * rows that change after it. So after a join, or when the replica does not
- * hold this account's Member row, fetch the team's entities again
- * (`reconcile`) until the Member row is in the replica.
+ * rows that change after it. So after a join, on Check again, or when the
+ * replica does not hold this account's Member row, fetch the team's entities
+ * again (`reconcile`). The load ends when a fetch has finished and the Member
+ * row is in the replica.
  *
  * Only the tab that leads the open tabs fetches; its rows reach every tab.
- * `reconcile` in another tab does nothing, so the loop asks again each
- * second: a tab that comes to the front becomes the leader and fetches. A
- * fetch that stops at the row cap still applies the rows it read, so a large
- * team does not block the load. After TEAM_LOAD_TIMEOUT_MS the load fails,
- * and the gate offers to check again.
+ * `reconcile` in another tab ends at once and fetches nothing, so the loop
+ * asks again each second until the leader's rows arrive. A fetch that stops
+ * at the row cap still applies the rows it read, so a large team does not
+ * block the load. An entity whose fetch failed is fetched again by the sync
+ * engine. After TEAM_LOAD_TIMEOUT_MS the load fails, and the gate offers to
+ * check again.
  */
-async function loadTeamRows(replica: Replica, userId: string, joined: boolean): Promise<void> {
+async function loadTeamRows(replica: Replica, userId: string, refetch: boolean): Promise<void> {
   const linked = () => replica.store.list("Member").some((m) => m.userId === userId);
-  if (!joined && linked()) return;
+  if (!refetch && linked()) return;
   const deadline = Date.now() + TEAM_LOAD_TIMEOUT_MS;
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   // One fetch at a time: a fetch that does not answer is not sent again.
@@ -127,8 +129,11 @@ async function loadTeamRows(replica: Replica, userId: string, joined: boolean): 
       request.catch(() => {});
       fetching = request;
     }
-    await Promise.race([fetching, pause(TEAM_LOAD_RETRY_MS)]);
-    if (linked()) return;
+    const finished = await Promise.race([
+      fetching.then(() => true),
+      pause(TEAM_LOAD_RETRY_MS).then(() => false),
+    ]);
+    if (finished && linked()) return;
     if (Date.now() >= deadline) throw new Error("The team data did not load.");
     await pause(Math.max(0, TEAM_LOAD_RETRY_MS - (Date.now() - started)));
   }
@@ -170,7 +175,7 @@ export function Workspace({
     setAccess({ state: "checking" });
     callFn<{ member: boolean; role: string | null; email: string; joined: boolean }>("joinTeam", {})
       .then(async (result) => {
-        if (result.member) await loadTeamRows(getSync(), userId, result.joined);
+        if (result.member) await loadTeamRows(getSync(), userId, result.joined || attempt > 0);
         if (!live) return;
         setAccess(
           result.member && isRole(result.role)
