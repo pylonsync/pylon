@@ -515,41 +515,12 @@ describe("uploads and the session check", () => {
     status: "pending" as const,
   });
 
-  test("a push waits for an upload claim that starts while it waits for another", async () => {
-    env = createTestEnv({ transport: "poll" });
-    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
-    env.signIn({ userId: "u1", tenantId: "org-a" });
-    // Each tenant save waits for its own release, in order.
-    const releases: (() => void)[] = [];
-    class GatedStore extends MemoryUploadStore {
-      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
-        await new Promise<void>((r) => releases.push(r));
-        return super.claimOwner(localId, owner, tenant);
-      }
-    }
-    const store = new GatedStore();
-    await useStore(env.engine, store);
-    await env.start();
-    await store.put(queuedPhoto());
-    const engine = env.engine as unknown as ClaimHooks;
-    const pushesBefore = env.server.receivedPushes.length;
-    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-twice", "org-a")]);
-    await until(() => releases.length === 1);
-    // A second claim for the same write starts while the push waits.
-    engine.claimUploadsOf(["op-twice"]);
-    await until(() => releases.length === 2);
-    releases[0]!();
-    await new Promise((r) => setTimeout(r, 200));
-    expect(env.server.receivedPushes.length).toBe(pushesBefore);
-    releases[1]!();
-    await until(() => env!.server.receivedPushes.length > pushesBefore);
-  });
-
   test("a write whose upload tenant cannot be saved is held and claims again", async () => {
     env = createTestEnv({ transport: "poll" });
     env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
     env.signIn({ userId: "u1", tenantId: "org-a" });
-    let failures = 1;
+    // The forwarding tab's claim and the first push's claim fail.
+    let failures = 2;
     class FailingStore extends MemoryUploadStore {
       override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
         if (failures > 0) {
@@ -573,5 +544,58 @@ describe("uploads and the session check", () => {
     await until(() => env!.server.receivedPushes.length > pushesBefore, 5000);
     const record = (await store.list()).find((r) => r.localId === "up1");
     expect(record?.tenant).toBe("org-a");
+  });
+
+  test("a later write to a row waits with a write whose upload claim failed", async () => {
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    let failures = 2;
+    class FailingStore extends MemoryUploadStore {
+      override async claimOwner(localId: string, owner: string | null, tenant?: string | null) {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("store unavailable");
+        }
+        return super.claimOwner(localId, owner, tenant);
+      }
+    }
+    const store = new FailingStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(queuedPhoto());
+    const engine = env.engine as unknown as ClaimHooks;
+    const later = {
+      ...forwardedPhotoWrite("op-later", "org-a"),
+      change: { entity: "Photo", row_id: "p1", kind: "update", data: { fileId: "f-remote" }, op_id: "op-later" },
+    } as PendingMutation;
+    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-first", "org-a"), later]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(env.server.receivedPushes.filter((p) => p.rowId === "p1")).toHaveLength(0);
+    await until(() => env!.server.receivedPushes.filter((p) => p.rowId === "p1").length >= 2, 5000);
+    const order = env.server.receivedPushes.filter((p) => p.rowId === "p1").map((p) => p.data?.fileId);
+    expect(order.indexOf("f-remote")).toBe(order.length - 1);
+  });
+
+  test("a write already stamped is sent only once a push saved its upload tenant", async () => {
+    // A queue read back after a restart has writes with owner and tenant
+    // and no claim in flight: every push claims again before it sends.
+    env = createTestEnv({ transport: "poll" });
+    env.server.seed("Photo", [{ id: "p1", fileId: null, url: null }]);
+    env.signIn({ userId: "u1", tenantId: "org-a" });
+    class BrokenStore extends MemoryUploadStore {
+      override async claimOwner(): Promise<never> {
+        throw new Error("store unavailable");
+      }
+    }
+    const store = new BrokenStore();
+    await useStore(env.engine, store);
+    await env.start();
+    await store.put(queuedPhoto());
+    const engine = env.engine as unknown as ClaimHooks;
+    engine.multiTabHooks().onMutationsForwarded([forwardedPhotoWrite("op-stored", "org-a")]);
+    await new Promise((r) => setTimeout(r, 2600));
+    expect(env.server.receivedPushes.filter((p) => p.rowId === "p1")).toHaveLength(0);
+    expect(env.engine.mutations.get("op-stored")?.status).toBe("pending");
   });
 });

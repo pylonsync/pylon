@@ -521,14 +521,9 @@ export class SyncEngine {
    *  later `retryWrite` does not attach a NEW epoch to a stale `serverSeq`
    *  from an older lifetime. */
   private conflictEpochByOp = new Map<string, string | null>();
-  /** Upload claims in flight (`claimUploadsOf`), by the op id of the
-   *  write that started them. Each resolves false when a claim could not
-   *  be saved, and leaves the map when it ends. `pushInner` sends the
-   *  write after they end. */
-  private uploadClaims = new Map<string, Promise<boolean>>();
-  /** Writes whose upload claim could not be saved. They are held, and
-   *  the next push claims again. */
-  private uploadClaimFailed = new Set<string>();
+  /** The push that claims again the uploads whose tenant could not be
+   *  saved (`claimUploadsBeforePush`). One at a time. */
+  private uploadClaimRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** Op IDs received from follower tabs via `onMutationsForwarded`. The leader
    *  pushes them and broadcasts `mutations-failed`, but suppresses its own
    *  `onConflict` callback so only the originating tab runs `onConflict` once. */
@@ -3301,6 +3296,7 @@ export class SyncEngine {
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
     this.pushRetryTimer = null;
+    this.uploadClaimRetryTimer = null;
     this.pullRetryTimer = null;
     this.pullFailureCount = 0;
     for (const controller of this.activeFetches) {
@@ -5246,54 +5242,80 @@ export class SyncEngine {
     return write.ownerPending ? undefined : write.tenant;
   }
 
-  /** Wait for the upload claims of `queued`, also the ones started
-   *  during the wait. Writes whose claim failed before are claimed again
-   *  first. Null when no write had a claim; otherwise the op ids whose
+  /** Claim the uploads that the writes in `queued` name, with each
+   *  write's owner and tenant, and wait until the store saved them. A
+   *  write stamped during the wait is claimed again with its new tenant.
+   *  Null when no write names an upload; otherwise the op ids whose
    *  claim could not be saved. */
-  private async awaitUploadClaims(queued: readonly PendingMutation[]): Promise<Set<string> | null> {
-    const retry = queued.filter((m) => this.uploadClaimFailed.delete(m.id)).map((m) => m.id);
-    if (retry.length > 0) this.claimUploadsOf(retry);
-    let waiting = queued.filter((m) => this.uploadClaims.has(m.id));
-    if (waiting.length === 0) return null;
+  private async claimUploadsBeforePush(
+    queued: readonly PendingMutation[],
+  ): Promise<Set<string> | null> {
+    // The tenant each write was claimed with in this call.
+    const claimedWith = new Map<string, string | null | undefined>();
     const unclaimed = new Set<string>();
-    while (waiting.length > 0) {
+    for (;;) {
+      const toClaim = queued.flatMap((m) => {
+        const current = this.mutations.get(m.id);
+        if (!current || current.status !== "pending" || !this.namesUpload(current)) return [];
+        if (claimedWith.has(current.id) && claimedWith.get(current.id) === current.tenant) return [];
+        return [current];
+      });
+      if (toClaim.length === 0) return claimedWith.size > 0 ? unclaimed : null;
       const results = await Promise.all(
-        waiting.map(async (m) => [m.id, await this.uploadClaims.get(m.id)] as const),
+        toClaim.map(async (m) => [m, await this.claimUploadsOfWrite(m)] as const),
       );
-      for (const [id, saved] of results) if (saved === false) unclaimed.add(id);
-      // An entry leaves the map when its claim ends: one still there was
-      // started during the wait.
-      waiting = queued.filter((m) => this.uploadClaims.has(m.id));
+      for (const [m, saved] of results) {
+        claimedWith.set(m.id, m.tenant);
+        if (saved) unclaimed.delete(m.id);
+        else unclaimed.add(m.id);
+      }
     }
-    return unclaimed;
+  }
+
+  /** Whether `m` has an owner and names a queued upload (`local:<id>`). */
+  private namesUpload(m: PendingMutation): boolean {
+    if (m.ownerPending || m.owner === undefined || !m.change.data) return false;
+    return Object.values(m.change.data).some((value) => uploadIdOfRef(value) !== null);
+  }
+
+  /** Give each upload that `m` names the owner (if pending) and tenant
+   *  (if not known) of `m`, in the store. False when a save failed. */
+  private async claimUploadsOfWrite(m: PendingMutation): Promise<boolean> {
+    if (m.ownerPending || m.owner === undefined || !m.change.data) return true;
+    const claims: Promise<boolean>[] = [];
+    for (const [field, value] of Object.entries(m.change.data)) {
+      const localId = uploadIdOfRef(value);
+      if (localId === null) continue;
+      // Only the upload's own attachment write claims it: another write
+      // that copied the reference is not the upload's.
+      const attach = { entity: m.change.entity, id: m.change.row_id, field };
+      claims.push(this.uploads.claim(localId, m.owner, m.tenant, attach));
+    }
+    return (await Promise.all(claims)).every(Boolean);
   }
 
   /** The writes `opIds` just got their owner or tenant. Each upload a
    *  write names with `local:<id>` gets the same owner (if pending) and
-   *  tenant (if not known), in the store. */
+   *  tenant (if not known), in the store. A push claims again and waits
+   *  before it sends the write (`claimUploadsBeforePush`). */
   private claimUploadsOf(opIds: readonly string[]): void {
     for (const id of opIds) {
       const m = this.mutations.get(id);
-      if (!m || m.ownerPending || m.owner === undefined || !m.change.data) continue;
-      const claims: Promise<boolean>[] = [];
-      for (const [field, value] of Object.entries(m.change.data)) {
-        const localId = uploadIdOfRef(value);
-        if (localId === null) continue;
-        // Only the upload's own attachment write claims it: another write
-        // that copied the reference is not the upload's.
-        const attach = { entity: m.change.entity, id: m.change.row_id, field };
-        claims.push(this.uploads.claim(localId, m.owner, m.tenant, attach));
-      }
-      if (claims.length === 0) continue;
-      const earlier = this.uploadClaims.get(id);
-      if (earlier) claims.push(earlier);
-      // `claim` resolves false on a store error and does not reject.
-      const all: Promise<boolean> = Promise.all(claims).then((saved) => {
-        if (this.uploadClaims.get(id) === all) this.uploadClaims.delete(id);
-        return saved.every(Boolean);
-      });
-      this.uploadClaims.set(id, all);
+      if (m) void this.claimUploadsOfWrite(m);
     }
+  }
+
+  /** Push again later to claim the uploads whose tenant could not be
+   *  saved. One timer at a time; a push backoff already pushes again. */
+  private scheduleUploadClaimRetry(): void {
+    if (this.uploadClaimRetryTimer !== null || this.pushRetryTimer !== null) return;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      this.uploadClaimRetryTimer = null;
+      if (this.running && !this.suspended) void this.push();
+    }, UPLOAD_CLAIM_RETRY_MS);
+    this.uploadClaimRetryTimer = timer;
+    this.retryTimers.add(timer);
   }
 
   /** The user a write made now belongs to: the resolved session, or,
@@ -5715,10 +5737,10 @@ export class SyncEngine {
       return;
     }
 
-    // A write leaves the queue once it is pushed. Its uploads save their
-    // tenant first, or a later run has no write to take it from. The
-    // checks below read the writes after the wait.
-    const unclaimed = await this.awaitUploadClaims(queued);
+    // A write leaves the queue once it is pushed. The uploads it names
+    // save its tenant first, or a later run has no write to take it from.
+    // The checks below read the writes after the wait.
+    const unclaimed = await this.claimUploadsBeforePush(queued);
     if (unclaimed !== null) {
       // A demoted tab forwarded its writes to the new leader; a stopped
       // engine sends nothing.
@@ -5727,18 +5749,6 @@ export class SyncEngine {
         const current = this.mutations.get(m.id);
         return current?.status === "pending" ? [current] : [];
       });
-      const held = queued.filter((m) => unclaimed.has(m.id));
-      if (held.length > 0) {
-        for (const m of held) {
-          this.uploadClaimFailed.add(m.id);
-          this.mutations.settleQueued(m.id);
-        }
-        this.broadcastToTabs({ type: "mutations-queued", opIds: held.map((m) => m.id) });
-        this.later(UPLOAD_CLAIM_RETRY_MS, () => {
-          if (!this.suspended) void this.push();
-        });
-        queued = queued.filter((m) => !unclaimed.has(m.id));
-      }
       if (queued.length === 0) return;
     }
 
@@ -5750,9 +5760,19 @@ export class SyncEngine {
     const pending: PendingMutation[] = [];
     const discarded: { opId: string; error: string; code: string }[] = [];
     const held: string[] = [];
+    // Rows with a write whose upload tenant could not be saved. Later
+    // writes to the row wait with it, so the server gets them in order.
+    const blockedRows = new Set<string>();
+    let claimHeld = false;
     for (const m of queued) {
       const verdict = this.pushable(m, token);
-      if (verdict === "send") {
+      const row = `${m.change.entity}\u0000${m.change.row_id}`;
+      if (verdict === "send" && (unclaimed?.has(m.id) || blockedRows.has(row))) {
+        blockedRows.add(row);
+        claimHeld = true;
+        this.mutations.settleQueued(m.id);
+        held.push(m.id);
+      } else if (verdict === "send") {
         pending.push(m);
       } else if (verdict === "discard") {
         this.store.dropWrite(m.change.entity, m.change.row_id, m.id);
@@ -5770,6 +5790,7 @@ export class SyncEngine {
         this.scheduleIdentityRetry();
       }
     }
+    if (claimHeld) this.scheduleUploadClaimRetry();
     if (pending.length === 0) return;
 
     if (this.pushRetryTimer !== null) {
