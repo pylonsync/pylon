@@ -35,12 +35,18 @@ async function runFixture(mode?: string): Promise<Record<string, any>> {
 }
 
 beforeAll(async () => {
-  const [main, stale, restore] = await Promise.all([
+  const [main, stale, restore, review] = await Promise.all([
     runFixture(),
     runFixture("stale-manifest"),
     runFixture("scroll-restore"),
+    runFixture("scroll-review"),
   ]);
-  report = { ...main, staleManifest: stale.staleManifest, scrollRestore: restore.scrollRestore };
+  report = {
+    ...main,
+    staleManifest: stale.staleManifest,
+    scrollRestore: restore.scrollRestore,
+    scrollReview: review.scrollReview,
+  };
 }, 60_000);
 
 describe("instant client navigation", () => {
@@ -162,6 +168,33 @@ describe("instant client navigation", () => {
     const { prefetchHeaders, clickHeaders } = report.prefetch;
     expect(prefetchHeaders).toEqual({ nav: "1", prefetch: "1" });
     expect(clickHeaders).toEqual({ nav: "1", prefetch: null });
+  });
+});
+
+describe("history and scroll", () => {
+  test("Back to a slow page, then Forward before it loads, shows the page the URL names", () => {
+    for (const key of ["forwardAfter50", "forwardAfter200"]) {
+      const seen = report.scrollReview[key];
+      expect([seen.pathname, seen.heading]).toEqual(["/fast", "fast /fast"]);
+    }
+  });
+
+  test("Back to a slow page on another path paints its loading placeholder", () => {
+    expect(report.scrollReview.forwardAfter200.placeholders).toBeGreaterThan(0);
+  });
+
+  test("a scroll during a seeded navigation's load is the new page's position", () => {
+    // The optimistic paint has no server props yet, so no pathname.
+    expect(report.scrollReview.seededPainted).toStartWith("slow");
+    expect(report.scrollReview.seededForward).toBe(400);
+  });
+
+  test("a document back from the back-forward cache keeps the positions other documents saved", () => {
+    expect(report.scrollReview.otherDocumentKept).toBe(true);
+  });
+
+  test("a fragment with a bad percent escape still scrolls to its anchor", () => {
+    expect(report.scrollReview.badEscape).toEqual({ anchorScrolled: true, errors: [] });
   });
 });
 

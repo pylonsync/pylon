@@ -1040,16 +1040,24 @@ function scrollToHeld(y, current) {
 // scroll to the top.
 let renderedPath = "";
 
+function renderedPathname() {
+  return renderedPath ? new URL(renderedPath, location.href).pathname : location.pathname;
+}
+
 // Holds the outgoing scroll position for the whole navigation (see
 // scrollHold), then lets scroll events record again.
 async function navigate(href, opts) {
   const seq = ++scrollHoldSeq;
   scrollHold = { seq, key: entryKey, y: window.scrollY };
   try {
-    return await navigateNow(href, opts);
+    return await navigateNow(href, Object.assign({}, opts, { scrollHoldSeq: seq }));
   } finally {
-    if (scrollHold && scrollHold.seq === seq) scrollHold = null;
+    releaseScrollHold(seq);
   }
+}
+
+function releaseScrollHold(seq) {
+  if (scrollHold && scrollHold.seq === seq) scrollHold = null;
 }
 
 async function navigateNow(href, opts) {
@@ -1059,9 +1067,9 @@ async function navigateNow(href, opts) {
     window.location.href = href;
     return;
   }
-  // Decided before the URL changes: the plan compares the new path with
-  // the current one.
-  const samePath = url.pathname === location.pathname;
+  // Compared with the page on screen. On Back and Forward the browser has
+  // already changed location when popstate fires, so location is not it.
+  const samePath = url.pathname === renderedPathname();
   opts = Object.assign({}, opts, { scrollPlan: planScroll(url, opts) });
   const target = url.pathname + url.search;
 
@@ -1157,6 +1165,9 @@ async function navigateNow(href, opts) {
         window.dispatchEvent(new Event("pylon:navigation"));
         renderedPath = location.pathname + location.search;
         applyScroll(opts, myEpoch);
+        // The destination is on screen under its own entry: scrolls from
+        // here on are its position.
+        releaseScrollHold(opts.scrollHoldSeq);
         didOptimistic = true;
       }
     } catch (e) {
@@ -1404,6 +1415,17 @@ function keyOfCurrentEntry() {
   return key;
 }
 
+// The element id a URL fragment names. A fragment with a bad percent
+// escape (#100%) is valid in a URL, and names the id as written.
+function anchorId(hash) {
+  const raw = hash.slice(1);
+  try {
+    return decodeURIComponent(raw);
+  } catch (_e) {
+    return raw;
+  }
+}
+
 function installNavHandlers() {
   // The runtime restores positions itself; the browser's own restore would
   // run before the new page renders.
@@ -1430,6 +1452,12 @@ function installNavHandlers() {
     { passive: true },
   );
   window.addEventListener("pagehide", saveScrollStore);
+  // A document back from the back-forward cache holds the positions it had
+  // when it was hidden. Documents loaded since then saved theirs: read them,
+  // so the next save does not drop them.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) loadScrollStore();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") saveScrollStore();
   });
@@ -1469,11 +1497,14 @@ function installNavHandlers() {
     entryKey = keyOfCurrentEntry();
     if (next === renderedPath) {
       // Same page, another entry (a hash, or a repeated URL): no render,
-      // only the entry's position, or its anchor when none is saved.
+      // only the entry's position, or its anchor when none is saved. A
+      // navigation still loading (Back, then Forward before it painted)
+      // would render another page under this URL: stop it.
+      navEpoch++;
       const y = scrollByKey.get(entryKey);
       if (typeof y === "number") window.scrollTo(0, y);
       else if (location.hash) {
-        const el = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        const el = document.getElementById(anchorId(location.hash));
         if (el) el.scrollIntoView();
       }
       return;

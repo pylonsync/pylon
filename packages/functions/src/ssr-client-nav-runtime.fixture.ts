@@ -591,6 +591,94 @@ async function scrollCases(): Promise<Record<string, any>> {
   return out;
 }
 
+/** History and scroll cases from a review of the runtime. */
+async function scrollReview(): Promise<Record<string, any>> {
+  await setUp();
+  const out: Record<string, any> = {};
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const scrollTo = (y: number) => {
+    win.scrollTo(0, y);
+    win.dispatchEvent(new win.Event("scroll"));
+  };
+
+  // 1. Back to a slow page, then Forward before it loads: the page on
+  //    screen matches the URL. Forward comes before the loading placeholder
+  //    (50 ms) and after it (200 ms).
+  for (const forwardAfter of [50, 200]) {
+    click("toslow");
+    await settle();
+    click("tofast");
+    await settle();
+    (globalThis as any).__loadingRendered = 0;
+    slowDelayMs = 400;
+    await traverse("back");
+    await wait(forwardAfter);
+    const placeholders = (globalThis as any).__loadingRendered;
+    await traverse("forward");
+    await wait(600);
+    await settle();
+    slowDelayMs = 0;
+    out[`forwardAfter${forwardAfter}`] = {
+      pathname: win.location.pathname,
+      heading: heading() ?? null,
+      placeholders,
+    };
+  }
+
+  // 2. A seeded navigation paints at once; a scroll while its page loads
+  //    is that page's position, which Forward restores.
+  click("tofast");
+  await settle();
+  scrollTo(0);
+  slowDelayMs = 300;
+  const seeded = win.__pylon.navigate("/slow", { push: true, seed: { title: "Slow" } });
+  await settle();
+  out.seededPainted = heading() ?? null;
+  scrollTo(400);
+  await seeded;
+  await settle();
+  slowDelayMs = 0;
+  await traverse("back");
+  observe();
+  await traverse("forward");
+  out.seededForward = observe().scrolls.at(-1) ?? null;
+
+  // 3. Back from another document to this one, from the back-forward
+  //    cache: the other document's saved positions survive this one's
+  //    next save.
+  win.dispatchEvent(new win.Event("pagehide"));
+  const stored = JSON.parse(win.sessionStorage.getItem("pylon:scroll") ?? "[]");
+  stored.push(["other-document-entry", 650]);
+  win.sessionStorage.setItem("pylon:scroll", JSON.stringify(stored));
+  const show = new win.Event("pageshow");
+  Object.defineProperty(show, "persisted", { value: true });
+  win.dispatchEvent(show);
+  win.dispatchEvent(new win.Event("pagehide"));
+  const saved = JSON.parse(win.sessionStorage.getItem("pylon:scroll") ?? "[]");
+  out.otherDocumentKept = saved.some(
+    (pair: [string, number]) => pair[0] === "other-document-entry" && pair[1] === 650,
+  );
+
+  // 4. A fragment with a bad percent escape still finds its anchor.
+  const anchor = win.document.createElement("div");
+  anchor.id = "100%";
+  let anchorScrolled = false;
+  anchor.scrollIntoView = () => {
+    anchorScrolled = true;
+  };
+  win.document.body.appendChild(anchor);
+  const errors: string[] = [];
+  win.addEventListener("error", (e: any) => errors.push(String(e.message ?? e.error)));
+  win.history.pushState(null, "", win.location.pathname + win.location.search + "#100%");
+  try {
+    win.dispatchEvent(new win.PopStateEvent("popstate", { state: null }));
+  } catch (e) {
+    errors.push(String(e));
+  }
+  out.badEscape = { anchorScrolled, errors };
+  return out;
+}
+
 async function scrollRestore() {
   await setUp();
   await settle();
@@ -599,6 +687,7 @@ async function scrollRestore() {
 
 try {
   if (MODE === "scroll-restore") report.scrollRestore = await scrollRestore();
+  else if (MODE === "scroll-review") report.scrollReview = await scrollReview();
   else if (MODE === "stale-manifest") report.staleManifest = await staleManifest();
   else await defaultFlow();
 } finally {
