@@ -451,3 +451,85 @@ test("a failed read of the order ends the reads, with no queued read after it", 
   expect(reads).toHaveLength(1);
   expect(toasts).toEqual(["The order did not load"]);
 });
+
+test("the sheet keeps the newest list status when the order leaves the list again", async () => {
+  const ref = { rows: [paid] };
+  const reads = detailFake(ref);
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  const relist = async (rows: typeof paid[], stock: number) => {
+    const lists = calls.filter((x) => x.name === "ordersForOwner").length;
+    ref.rows = rows;
+    products = [{ ...fig, stock: stock }];
+    view.rerender(<DashboardView email="owner@example.com" />);
+    await waitFor(() => expect(calls.filter((x) => x.name === "ordersForOwner").length).toBeGreaterThan(lists));
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  const actionShown = () => within(screen.getByRole("dialog")).queryByRole("button", { name: "Mark fulfilled" }) !== null;
+  // The order leaves the list, and a read of it starts.
+  await relist([], 51);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The list has the order again, fulfilled in another tab.
+  await relist([{ ...paid, status: "fulfilled" }], 52);
+  expect(actionShown()).toBe(false);
+  // The read answers with the status from before. The list status stays.
+  await act(async () => reads[0].ok({ authorized: true, order: paid }));
+  // The order leaves the list again. The sheet keeps the fulfilled status.
+  await relist([], 53);
+  expect(actionShown()).toBe(false);
+});
+
+test("a refused read of the order loads the dashboard again, also when the list has the order again", async () => {
+  const ref = { rows: [paid] };
+  let owner = true;
+  const reads: Array<(value: unknown) => void> = [];
+  answer = ({ name }) => {
+    if (name === "orderSummaryForOwner") return Promise.resolve(owner ? summary(2) : { authorized: false });
+    if (name === "ordersForOwner")
+      return Promise.resolve(owner ? { authorized: true, tab: "open", rows: ref.rows, next: null } : { authorized: false });
+    if (name === "orderForOwner") return new Promise((ok) => reads.push(ok));
+    return Promise.resolve(null);
+  };
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  products = [{ ...fig, stock: 54 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  // The list has the order again. Then the owner signs out in another tab, and the read is refused.
+  const lists = calls.filter((x) => x.name === "ordersForOwner").length;
+  ref.rows = [paid];
+  products = [{ ...fig, stock: 55 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(calls.filter((x) => x.name === "ordersForOwner").length).toBeGreaterThan(lists));
+  await new Promise((r) => setTimeout(r, 20));
+  owner = false;
+  await act(async () => reads[0]({ authorized: false }));
+  await waitFor(() => expect(screen.queryByText("Only the owner can see orders") !== null).toBe(true));
+});
+
+test("a Mark fulfilled request that ends after the dashboard closes starts no more reads of the order", async () => {
+  const ref = { rows: [paid] };
+  const reads = detailFake(ref);
+  const base = answer;
+  let confirmed: (value: unknown) => void = () => {};
+  answer = (call) => (call.name === "fulfillOrder" ? new Promise((ok) => (confirmed = ok)) : base(call));
+  const view = render(<DashboardView email="owner@example.com" />);
+  fireEvent.click(await screen.findByRole("button", { name: "2× Fig Candle" }));
+  await screen.findByRole("dialog");
+  ref.rows = [];
+  products = [{ ...fig, stock: 56 }];
+  view.rerender(<DashboardView email="owner@example.com" />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Mark fulfilled" }));
+  await waitFor(() => expect(calls.some((x) => x.name === "fulfillOrder")).toBe(true));
+  // The owner leaves the dashboard. Then the request succeeds and the read fails.
+  view.unmount();
+  await act(async () => confirmed(null));
+  await act(async () => reads[0].fail(new Error("The network is down.")));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(reads).toHaveLength(1);
+  expect(toasts.includes("The order did not load")).toBe(false);
+});
