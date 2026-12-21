@@ -321,11 +321,11 @@ On startup, the engine loads every entity row and the cursor, then catches up vi
 
 For non-browser hosts (RN, Tauri, Electron, native Swift), pass a different persistence backend — `@pylonsync/react-native` ships `AsyncStorageReplicaPersistence`; the Swift SDK has its own SQLite implementation.
 
-The stored rows carry a tag: the user and tenant they were read for, and a replica id. On start the engine shows the stored rows only after it checks the tag against the session. Rows with no tag are shown to no session. The leader tab writes the tag once it knows the session. A tag for the same session keeps the rows. A tag for another session deletes the rows and the cursor in the same transaction. Each row and cursor write names the replica id, and storage applies it only while the stored tag has that id. A write made for a replica that was replaced is refused, so rows are never stored under another session's tag.
+The stored rows carry a tag: the user and tenant they were read for, and a replica id. On start the engine shows the stored rows only after it checks the tag against the session. Rows with no tag are shown to no session. The leader tab writes the tag once it knows the session, with a new replica id each time. A tag for the same session keeps the rows when they are the rows this engine read. A tag for another session deletes the rows and the cursor in the same transaction. A reset deletes the stored rows before it returns, also offline. Each row and cursor write names the replica id, and storage applies it only while the stored tag has that id. A write made for a replica that was replaced is refused, so rows are never stored under another session's tag.
 
 A custom `ReplicaPersistence` implements:
 
-- `loadSnapshot()`: the rows, the cursor, and the tag, read in one transaction. It rejects when storage cannot be read. The engine then shows no stored rows and stores nothing for that run.
+- `loadSnapshot()`: the rows, the cursor, and the tag, read in one transaction. It rejects when storage cannot be read. The engine then shows no stored rows and stores nothing for that run. The write queue (`mutationPersistence()`) is stored apart and still works.
 - `loadIdentity()`: the stored tag. It rejects when the tag cannot be read.
 - `saveTag(tag, expected, clearRows)`: in one transaction, when the stored tag's replica id is `expected` (`replicaOf(storedTag)`; `null` with no tag), store `tag`, and with `clearRows` also delete every row and the cursor. It resolves `false` and changes nothing otherwise.
 - `commit(replica, changes, cursor)`: in one transaction, when the stored tag's replica id is `replica`, write the changes in order and the cursor. It resolves `false` and changes nothing otherwise.

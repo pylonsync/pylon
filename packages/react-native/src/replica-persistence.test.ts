@@ -113,3 +113,16 @@ test("an unreadable stored queue is a failed read", async () => {
   items.set("pylon:broken:mutations", '{"not":"a list"}');
   await expect(queue.loadAll()).rejects.toThrow();
 });
+
+test("an adapter's write fails once another adapter for the app replaced the tag", async () => {
+  items.clear();
+  const first = new AsyncStorageReplicaPersistence("two");
+  const second = new AsyncStorageReplicaPersistence("two");
+  expect(await first.saveTag({ userId: "a", tenantId: null, replica: "r1" }, null, true)).toBe(true);
+  await second.loadIdentity();
+  expect(await second.saveTag({ userId: "b", tenantId: null, replica: "r2" }, "r1", true)).toBe(true);
+  expect(await first.commit("r1", [note("t1")], { last_seq: 3 })).toBe(false);
+  const snapshot = await second.loadSnapshot();
+  expect(snapshot.entities).toEqual({});
+  expect(snapshot.identity).toMatchObject({ userId: "b", replica: "r2" });
+});

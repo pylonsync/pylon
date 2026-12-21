@@ -74,7 +74,7 @@ export { IndexedDBPersistence, replicaOf } from "./persistence";
 // Static, not `import()`: every browser start opens the replica before it
 // can show cached rows, so a dynamic import put one more round trip (a
 // separate chunk the page could not modulepreload) in front of first render.
-import { IndexedDBPersistence, randomId, replicaOf, type StoredIdentity } from "./persistence";
+import { IndexedDBPersistence, randomId, replicaOf, type ReplicaPersistence, type StoredIdentity } from "./persistence";
 export type { ReplicaPersistence, ReplicaSnapshot, ReplicaTag, StoredIdentity } from "./persistence";
 export {
   BEARER_REJECTED_HEADER,
@@ -699,6 +699,11 @@ export class SyncEngine {
   /** A reset emptied the replica in memory since the last settle: the next
    *  settle deletes the stored rows too. */
   private clearOwed = false;
+  /** The replica id of the stored rows that the rows in memory came from:
+   *  the snapshot this run read, then each replica a settle wrote. `null`:
+   *  the snapshot had no tag. A settle keeps stored rows only under this id;
+   *  another engine may have replaced them since. */
+  private ownReplica: string | null | undefined = undefined;
 
   /**
    * The session of the server-rendered page, for an engine that uses the
@@ -1558,6 +1563,7 @@ export class SyncEngine {
     this.writeTarget = Promise.resolve(null);
     this.settledFor = undefined;
     this.clearOwed = false;
+    this.ownReplica = undefined;
     this.setConnectionStatus("connecting");
     warnIfMisconfigured(this.config.baseUrl);
     // Arm the loading-settle safety net before any async work, so a multi-tab
@@ -1577,101 +1583,105 @@ export class SyncEngine {
     this.mutations.resume();
     this.queueStorage = null;
     if (shouldPersist) {
+      let adapter: ReplicaPersistence | null = null;
       try {
-        if (this.config.persistence) {
-          this.persistence = this.config.persistence;
-        } else {
-          this.persistence = new IndexedDBPersistence(this.config.appName);
-        }
-        if (typeof this.persistence.commit !== "function" || typeof this.persistence.saveTag !== "function") {
+        adapter = this.config.persistence ?? new IndexedDBPersistence(this.config.appName);
+        this.persistence = adapter;
+        if (typeof adapter.commit !== "function" || typeof adapter.saveTag !== "function") {
           // eslint-disable-next-line no-console
           console.warn("[pylon-sync] the persistence adapter has no commit() or saveTag(); the replica is not stored");
           throw new Error("persistence adapter is out of date");
         }
-        await this.persistence.open();
-
-        // Warm-load entities + cursor in ONE readonly transaction so
-        // the hydrated rows and the cursor we'll advance from are a
-        // consistent snapshot. Separate reads could (in a multi-tab
-        // race) interleave a mid-load save and read (rows@C, cursor@C+1)
-        // — the pull would then skip seqs we never applied. The
-        // post-load timing log surfaces cold-IDB pages so a regression
-        // (50MB cache, slow disk) is observable.
-        const idbLoadStart =
-          typeof performance !== "undefined" ? performance.now() : Date.now();
-        const {
-          entities: cached,
-          cursor: cachedCursor,
-          hadCache,
-          identity: loadedIdentity,
-        } = await this.persistence.loadSnapshot();
-        const idbLoadMs =
-          (typeof performance !== "undefined" ? performance.now() : Date.now()) -
-          idbLoadStart;
-        if (idbLoadMs > 100) {
-          console.warn(
-            `[persistence] cold IDB load took ${idbLoadMs.toFixed(0)}ms (${
-              Object.keys(cached).length
-            } entities)`,
-          );
+        await adapter.open();
+      } catch {
+        // Storage did not open: this run stores nothing.
+        adapter = null;
+        if (run === this.startRun) this.persistence = null;
+      }
+      if (adapter) {
+        try {
+          // Warm-load entities, cursor and tag in ONE read, so the rows,
+          // the cursor we advance from and the tag are one snapshot. The
+          // timing log surfaces cold-IDB pages so a regression (50MB
+          // cache, slow disk) is observable.
+          const idbLoadStart =
+            typeof performance !== "undefined" ? performance.now() : Date.now();
+          const {
+            entities: cached,
+            cursor: cachedCursor,
+            hadCache,
+            identity: loadedIdentity,
+          } = await adapter.loadSnapshot();
+          const idbLoadMs =
+            (typeof performance !== "undefined" ? performance.now() : Date.now()) -
+            idbLoadStart;
+          if (idbLoadMs > 100) {
+            console.warn(
+              `[persistence] cold IDB load took ${idbLoadMs.toFixed(0)}ms (${
+                Object.keys(cached).length
+              } entities)`,
+            );
+          }
+          // Stopped during the read: a later start reads storage again,
+          // and this read changes nothing.
+          if (run !== this.startRun) {
+            markLoaded();
+            return;
+          }
+          // Record whether storage had a prior session's state. The
+          // cold-load fast-path in onConnected (skip post-pull reconcile
+          // when the pull was a full snapshot from cursor=0) is only safe
+          // when there was no cached replica to begin with: a returning
+          // user whose pull-from-cursor misses an offline server-side
+          // delete depends on that reconcile pass to catch the ghost row.
+          this._hadCachedReplica = hadCache;
+          // Rows from an earlier run: the server may have changed them while
+          // this app was closed, which counts as offline.
+          if (hadCache) this.offlineSinceMatch = true;
+          // The stored rows and cursor are shown once the user and tenant
+          // they were stored for are checked against a session: the page's,
+          // when it names one, else the first `/api/auth/me` answer
+          // (`releaseStoredReplica`). Until then the store shows none of
+          // them, so a shared browser never shows one user's rows to another.
+          this._replicaIdentity = loadedIdentity;
+          this.ownReplica = replicaOf(loadedIdentity);
+          this.pageSession = this.usesPageSession() ? pageSessionHint() : undefined;
+          if (hadCache) this.holdStoredReplica(cached, cachedCursor);
+          this._hydrated = true;
+          this.store.notify();
+          if (this.pageSession) this.releaseStoredReplica(!this.storedIdentityDiffers(this.pageSession));
+          markLoaded();
+        } catch {
+          // The stored replica could not be read: this run shows and
+          // stores no rows. The queue is stored apart and still works.
+          if (run === this.startRun) this.persistence = null;
         }
-        // Record whether IDB had a prior session's state. The cold-load
-        // fast-path in onConnected (skip post-pull reconcile when the
-        // pull was a full snapshot from cursor=0) is only safe when
-        // there was no cached replica to begin with — a returning user
-        // whose pull-from-cursor misses an offline server-side delete
-        // depends on that reconcile pass to catch the ghost row.
-        this._hadCachedReplica = hadCache;
-        // Rows from an earlier run: the server may have changed them while
-        // this app was closed, which counts as offline.
-        if (hadCache) this.offlineSinceMatch = true;
-        // The stored rows and cursor are shown once the user and tenant
-        // they were stored for are checked against a session: the page's,
-        // when it names one, else the first `/api/auth/me` answer
-        // (`releaseStoredReplica`). Until then the store shows none of
-        // them, so a shared browser never shows one user's rows to another.
-        // Stopped during the read: a later start reads storage again.
         if (run !== this.startRun) {
           markLoaded();
           return;
         }
-        this._replicaIdentity = loadedIdentity;
-        this.pageSession = this.usesPageSession() ? pageSessionHint() : undefined;
-        if (hadCache) this.holdStoredReplica(cached, cachedCursor);
-        this._hydrated = true;
-        this.store.notify();
-        if (this.pageSession) this.releaseStoredReplica(!this.storedIdentityDiffers(this.pageSession));
-        markLoaded();
-
-        const persistence = this.persistence;
         // The mutation queue's backend. The leader reads it after the
         // election (`takeQueueStorage`): offline writes queued before the
         // tab was closed come back as pending, and are pushed before the
         // first pull, so reconcile cannot sweep their optimistic rows.
         try {
-          const { IndexedDBMutationPersistence, IndexedDBPersistence } = await import(
-            "./persistence"
-          );
+          const { IndexedDBMutationPersistence } = await import("./persistence");
           // The queue is stored with the IndexedDB replica, or by the
           // adapter's own `mutationPersistence()`. An adapter without one
           // keeps queued writes in memory only.
           const mqPersistence =
-            persistence instanceof IndexedDBPersistence
-              ? new IndexedDBMutationPersistence(persistence)
-              : (persistence.mutationPersistence?.() ?? null);
+            adapter instanceof IndexedDBPersistence
+              ? new IndexedDBMutationPersistence(adapter)
+              : (adapter.mutationPersistence?.() ?? null);
           // Read and written after the election, by the leader only.
           this.queueStorage = mqPersistence;
-          if (persistence instanceof IndexedDBPersistence) {
+          if (adapter instanceof IndexedDBPersistence) {
             // Queued files live in their own database (see upload-queue.ts).
             await this.uploads.attachStore(new IndexedDBUploadStore(this.config.appName));
           }
         } catch {
           // Queue persistence optional — memory-only still works.
         }
-      } catch {
-        // Storage did not open or could not be read: this run shows and
-        // saves no stored rows.
-        if (run === this.startRun) this.persistence = null;
       }
     }
     // Stopped meanwhile: a later start does the rest.
@@ -3239,6 +3249,10 @@ export class SyncEngine {
     // A later start reads the stored replica again. A session answer that
     // waits for this run's storage read goes on.
     this.startRun += 1;
+    // A settle still running stores nothing: a later run may own storage.
+    this.settleRun += 1;
+    this.writeTarget = this.writeTarget.then(() => null);
+    this.settledFor = undefined;
     this.releaseStoredReplica(false);
     this.markStoredLoaded();
     this.storedIdentityAssumed = false;
@@ -3443,31 +3457,55 @@ export class SyncEngine {
 
   /**
    * Leader: make the stored tag name the committed session, then point row
-   * writes at it (`writeTarget`). A tag whose rows are valid for the session
-   * is kept with them, unless a reset ran since (`clearOwed`). Any other
-   * tag is replaced and its rows deleted in the same transaction. When
-   * storage cannot be read or written, nothing is saved (`null`).
+   * writes at it (`writeTarget`). Each tag write names a new replica id, so
+   * a write made for the previous tag fails. The stored rows are kept when
+   * they are valid for the session, are the rows this engine holds
+   * (`ownReplica`), and no reset ran since (`clearOwed`); otherwise the
+   * same transaction deletes them. With no committed session, a reset
+   * still deletes the stored rows, and nothing is saved until a session
+   * commits. When storage cannot be read or written, nothing is saved
+   * (`null`).
    */
   private settleReplica(): void {
     const persistence = this.persistence;
-    if (!persistence || !this.isMultiTabLeader || !this.session.hasObserved()) return;
-    const { userId, tenantId } = this.session.resolved();
-    const session: SessionStamp = { userId, tenantId };
+    if (!persistence || !this.isMultiTabLeader) return;
+    let session: { userId: string | null; tenantId: string | null } | undefined;
+    if (this.session.hasObserved()) {
+      const { userId, tenantId } = this.session.resolved();
+      session = { userId, tenantId };
+    }
     const clear = this.clearOwed;
+    if (session === undefined && !clear) return;
     this.clearOwed = false;
     this.settledFor = session;
     const run = ++this.settleRun;
+    // A stop, a demotion, a reset, or a later settle ends this one.
+    const current = () => this.settleRun === run && this.isMultiTabLeader;
     this.writeTarget = this.writeTarget.then(async () => {
       // Another engine can write the tag meanwhile: read it again.
       for (let attempt = 0; attempt < 3; attempt++) {
         const stored = await persistence.loadIdentity();
-        const keep = !clear && stored !== undefined && !this.identityDiffers(stored, session);
-        const current = replicaOf(stored);
-        if (keep && stored.userId === userId && stored.tenantId === tenantId) return current;
-        const replica = keep && current !== null ? current : randomId();
-        // A demoted tab, or a later settle, no longer owns the tag.
-        if (this.settleRun !== run || !this.isMultiTabLeader) return null;
-        if (await persistence.saveTag({ userId, tenantId, replica }, current, !keep)) {
+        if (!current()) return null;
+        const storedReplica = replicaOf(stored);
+        if (session === undefined) {
+          // The tag keeps naming the identity the deleted rows were for.
+          const tag = { userId: stored?.userId ?? null, tenantId: stored?.tenantId ?? null, replica: randomId() };
+          if (await persistence.saveTag(tag, storedReplica, true)) {
+            if (current()) this.ownReplica = tag.replica;
+            return null;
+          }
+          continue;
+        }
+        const keep =
+          !clear &&
+          stored !== undefined &&
+          storedReplica === this.ownReplica &&
+          !this.identityDiffers(stored, session);
+        if (keep && stored.userId === session.userId && stored.tenantId === session.tenantId) return storedReplica;
+        const replica = randomId();
+        if (await persistence.saveTag({ ...session, replica }, storedReplica, !keep)) {
+          if (!current()) return null;
+          this.ownReplica = replica;
           // Rows already in memory are not in storage any more.
           if (!keep && !clear && this.cursor.last_seq > 0) this.persistDegraded = true;
           return replica;
@@ -3566,11 +3604,13 @@ export class SyncEngine {
     this._hadCachedReplica = false;
     // The stored rows are no longer the replica shown. Nothing is saved
     // until a settle deletes them and tags storage with the session the
-    // new rows are pulled for: here when that is the committed session,
-    // else when the next session commits (a session change resets before
-    // its commit, and a token-change pull before its answer). Until then
-    // the stored tag still names the stored rows. The leader owns the
-    // stored replica, which the tabs share: a follower resets its memory.
+    // new rows are pulled for. The settle runs here, before the reset
+    // returns, unless the reset is for a session that has not committed
+    // yet (a session change resets before its commit, and a token-change
+    // pull before its answer): that commit settles. With no session known
+    // (offline), the settle here deletes the rows and saves nothing more.
+    // The leader owns the stored replica, which the tabs share: a follower
+    // resets its memory.
     this._replicaIdentity = undefined;
     if (this.persistence && this.isMultiTabLeader) {
       this.settleRun += 1;

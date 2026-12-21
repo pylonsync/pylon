@@ -17,6 +17,7 @@ import {
   type SyncCursor,
   type SyncEngineConfig,
 } from "./index";
+import { randomId } from "./persistence";
 import { MemoryReplica } from "./test-harness/memory-replica";
 
 class MemoryPersistence extends MemoryReplica {
@@ -644,4 +645,190 @@ test("the first tenant of the same user keeps the stored rows", async () => {
   expect(titles(engine)).toEqual(["stored"]);
   expect(mem.clears).toBe(0);
   expect(owner(mem)).toEqual({ userId: "u1", tenantId: "org-a" });
+});
+
+/** A note row from the server, with the tenant it was read in. */
+const serverNote = (seq: number, id: string, owner: string, tenant: string | null = null) => ({
+  seq,
+  entity: "Note",
+  row_id: id,
+  kind: "insert",
+  data: { id, title: id, owner, tenant },
+  timestamp: "",
+});
+
+test("two engines that tag one replica with different first tenants do not store both tenants' rows under one tag", async () => {
+  const mem = storedForU1();
+  mem.identity = { userId: "u1", tenantId: null, replica: "r1" };
+  // Both engines read the tag before either one writes it.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let reads = 0;
+  const loadIdentity = mem.loadIdentity.bind(mem);
+  mem.loadIdentity = async () => {
+    const tag = await loadIdentity();
+    reads += 1;
+    if (reads <= 2) await gate;
+    return tag;
+  };
+  const tenants: Record<string, string> = { "a.invalid": "org-a", "b.invalid": "org-b" };
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const tenant = tenants[url.host];
+    if (url.pathname.includes("/api/auth/me")) {
+      return Response.json({ user_id: "u1", tenant_id: tenant, is_admin: false, roles: [] });
+    }
+    if (url.pathname.includes("/api/sync/pull")) {
+      return Response.json({ changes: [serverNote(50, `${tenant}-row`, "u1", tenant)], cursor: { last_seq: 50 }, has_more: false });
+    }
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+  const make = (host: string) => {
+    const engine = new SyncEngine({
+      baseUrl: `http://${host}`,
+      transport: "poll",
+      pollInterval: 1e9,
+      persistence: mem,
+      multiTab: false,
+      reconcileOnVisibility: false,
+    });
+    engines.push(engine);
+    return engine;
+  };
+  const a = make("a.invalid").start();
+  const b = make("b.invalid").start();
+  for (let i = 0; i < 200 && reads < 2; i++) await tick(2);
+  expect(reads).toBe(2);
+  release();
+  await Promise.all([a, b]);
+  await tick(50);
+  const tag = mem.tag;
+  const tenantsStored = mem.rows("Note").flatMap((r) => (r.tenant == null ? [] : [r.tenant]));
+  expect(tenantsStored.every((t) => t === tag?.tenantId)).toBe(true);
+});
+
+test("a reset with no session answer deletes the stored rows", async () => {
+  const mem = storedForU1();
+  const engine = makeEngine(mem, new Server(null, true));
+  await engine.start();
+  await tick(20);
+  expect(titles(engine)).toEqual(["stored"]);
+  await engine.resetReplica({ wipeMutations: true });
+  expect(mem.rows("Note")).toEqual([]);
+  engine.stop();
+  const next = makeEngine(mem, new Server(null, true));
+  await next.start();
+  await tick(20);
+  expect(titles(next)).toEqual([]);
+});
+
+test("a replica another engine replaced after this run read it is not advanced from the old snapshot", async () => {
+  const mem = storedForU1();
+  const server = new Server({ userId: "u1", tenantId: null });
+  const serve = server.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/sync/pull")) {
+      return Response.json({ changes: [], cursor: { last_seq: 50 }, has_more: false });
+    }
+    return serve(input, init);
+  }) as typeof fetch;
+  const engine = new SyncEngine({
+    baseUrl: "http://stored-replica.invalid",
+    transport: "poll",
+    pollInterval: 1e9,
+    persistence: mem,
+    multiTab: false,
+    reconcileOnVisibility: false,
+  });
+  engines.push(engine);
+  const started = engine.start();
+  for (let i = 0; i < 200 && server.meReads === 0; i++) await tick(2);
+  // Another engine of the same user resets the stored replica.
+  expect(await mem.saveTag({ userId: "u1", tenantId: null, replica: "r2" }, "", true)).toBe(true);
+  server.answer();
+  await started;
+  await tick(50);
+  // Storage never holds a cursor with none of the rows below it.
+  expect(mem.cursor === null || mem.rows("Note").length > 0).toBe(true);
+});
+
+test("an earlier start's storage read that ends late does not change what the current start read", async () => {
+  const mem = new MemoryPersistence();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const load = mem.loadSnapshot.bind(mem);
+  let reads = 0;
+  mem.loadSnapshot = async () => {
+    const snapshot = await load();
+    reads += 1;
+    if (reads === 1) await gate;
+    return snapshot;
+  };
+  const server = new Server({ userId: "u1", tenantId: null });
+  const engine = makeEngine(mem, server);
+  const stale = engine.start().catch(() => {});
+  await tick(5);
+  engine.stop();
+  // Rows with no tag appear in storage before the next start.
+  mem.cursor = { last_seq: 7 };
+  mem.entities.set("Note", new Map([["old", { id: "old", title: "untagged" }]]));
+  const current = engine.start();
+  for (let i = 0; i < 200 && server.meReads === 0; i++) await tick(2);
+  release();
+  await stale;
+  server.answer();
+  await current;
+  await tick(20);
+  expect(titles(engine)).toEqual([]);
+});
+
+test("a settle still running when the engine stops does not change another engine's replica", async () => {
+  const mem = storedForU1();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let reached = false;
+  const loadIdentity = mem.loadIdentity.bind(mem);
+  mem.loadIdentity = async () => {
+    if (!reached) {
+      reached = true;
+      await gate;
+    }
+    return loadIdentity();
+  };
+  const engine = makeEngine(mem, new Server({ userId: "u1", tenantId: null }, true));
+  const started = engine.start();
+  for (let i = 0; i < 200 && !reached; i++) await tick(2);
+  expect(reached).toBe(true);
+  engine.stop();
+  // Another engine stores u2's replica.
+  expect(await mem.saveTag({ userId: "u2", tenantId: null, replica: "r9" }, "", true)).toBe(true);
+  expect(await mem.commit("r9", [serverNote(60, "b1", "u2") as never], { last_seq: 60 })).toBe(true);
+  release();
+  await started;
+  await tick(50);
+  expect(mem.tag?.userId).toBe("u2");
+  expect(mem.rows("Note").map((r) => r.id)).toEqual(["b1"]);
+});
+
+test("a stored replica that cannot be read leaves the stored write queue working", async () => {
+  const mem = storedForU1();
+  mem.loadSnapshot = async () => {
+    throw new Error("read failed");
+  };
+  const engine = makeEngine(mem, new Server(null, true));
+  await engine.start();
+  void engine.insert("Note", { title: "offline" }).catch(() => {});
+  await tick(50);
+  expect(mem.queued.map((m) => m.change.data?.title)).toEqual(["offline"]);
+});
+
+test("replica ids are made without Web Crypto (React Native with no polyfill)", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
+  try {
+    const ids = new Set(Array.from({ length: 50 }, () => randomId()));
+    expect(ids.size).toBe(50);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "crypto", original);
+  }
 });

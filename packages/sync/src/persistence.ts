@@ -403,11 +403,18 @@ export class IndexedDBMutationPersistence implements MutationQueuePersistence {
   }
 }
 
-/** A random id. `crypto.randomUUID` is missing outside secure contexts. */
+/** A random id that names a replica or a writer. It is not a secret.
+ *  `crypto.randomUUID` is missing outside secure contexts, and React Native
+ *  has no `crypto` without a polyfill: there the id comes from
+ *  `Math.random` and the time. */
 export function randomId(): string {
   const crypto = globalThis.crypto;
   if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  if (typeof crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  const part = () => Math.random().toString(36).slice(2, 10).padEnd(8, "0");
+  return `${Date.now().toString(36)}-${part()}${part()}${part()}`;
 }

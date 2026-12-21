@@ -19,9 +19,10 @@ import {
 // network shows the stored rows.
 //
 // Layout: one JSON blob per entity (`<prefix>:e:<Entity>`), the cursor, and
-// the tag. AsyncStorage has no transactions. One engine owns the storage,
-// so the tag is checked against the copy in memory, and writes run one at a
-// time in an order that keeps a crash safe:
+// the tag. AsyncStorage has no transactions. Every adapter for the same app
+// in this process shares one copy of the rows and the tag in memory
+// (`ReplicaState`), so the tag is checked against that copy, and writes run
+// one at a time in an order that keeps a crash safe:
 // - a commit writes the rows, then the cursor, so the cursor is never
 //   ahead of the rows;
 // - a tag change that deletes the rows deletes the cursor first, then the
@@ -35,20 +36,37 @@ const IDENTITY_KEY = "identity";
 /** JSON `StoredIdentity`. */
 const SESSION_KEY = "identity-session";
 
+/** The stored replica of one app, shared by its adapters in this process. */
+interface ReplicaState {
+  /** The stored rows by entity, then id. Read by `open`. */
+  mirror: Map<string, Map<string, Row>>;
+  /** The stored tag, read by `open`. */
+  tag: StoredIdentity | undefined;
+  opened: Promise<void> | null;
+  /** Writes, one at a time. */
+  last: Promise<unknown>;
+}
+
+const replicaStates = new Map<string, ReplicaState>();
+
+function replicaState(prefix: string): ReplicaState {
+  let state = replicaStates.get(prefix);
+  if (!state) {
+    state = { mirror: new Map(), tag: undefined, opened: null, last: Promise.resolve() };
+    replicaStates.set(prefix, state);
+  }
+  return state;
+}
+
 export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
   private prefix: string;
-  /** The stored rows by entity, then id. Read by `open`. */
-  private mirror = new Map<string, Map<string, Row>>();
-  /** The stored tag, read by `open`. */
-  private tag: StoredIdentity | undefined = undefined;
-  private opened: Promise<void> | null = null;
-  /** Writes, one at a time. */
-  private last: Promise<unknown> = Promise.resolve();
+  private readonly state: ReplicaState;
 
   private readonly mutations: AsyncStorageMutationPersistence;
 
   constructor(appName = "default") {
     this.prefix = `pylon:${appName}:replica`;
+    this.state = replicaState(this.prefix);
     // Outside the replica prefix: deleting the rows keeps queued writes.
     this.mutations = new AsyncStorageMutationPersistence(`pylon:${appName}:mutations`);
   }
@@ -64,11 +82,12 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
   /** Reads the rows and the tag. Rejects when a stored value cannot be
    *  parsed; a later `open` reads again. */
   open(): Promise<void> {
-    this.opened ??= this.read().catch((err) => {
-      this.opened = null;
+    const state = this.state;
+    state.opened ??= this.read().catch((err) => {
+      state.opened = null;
       throw err;
     });
-    return this.opened;
+    return state.opened;
   }
 
   private async read(): Promise<void> {
@@ -86,8 +105,8 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
       }
       mirror.set(k.slice(this.key("e:").length), rows);
     });
-    this.mirror = mirror;
-    this.tag = await this.readTag();
+    this.state.mirror = mirror;
+    this.state.tag = await this.readTag();
   }
 
   private async readTag(): Promise<StoredIdentity | undefined> {
@@ -100,69 +119,74 @@ export class AsyncStorageReplicaPersistence implements ReplicaPersistence {
 
   async loadSnapshot(): Promise<ReplicaSnapshot> {
     await this.open();
-    await this.last;
+    await this.state.last;
+    const { mirror, tag } = this.state;
     const entities: Record<string, Row[]> = {};
-    for (const [entity, rows] of this.mirror) entities[entity] = [...rows.values()];
+    for (const [entity, rows] of mirror) entities[entity] = [...rows.values()];
     const rawCursor = await AsyncStorage.getItem(this.key(CURSOR_KEY));
     const cursor = rawCursor ? (JSON.parse(rawCursor) as SyncCursor) : null;
-    return { entities, cursor, hadCache: this.mirror.size > 0 || cursor != null, identity: this.tag };
+    return { entities, cursor, hadCache: mirror.size > 0 || cursor != null, identity: tag };
   }
 
   async loadIdentity(): Promise<StoredIdentity | undefined> {
     await this.open();
-    await this.last;
-    return this.tag;
+    await this.state.last;
+    return this.state.tag;
   }
 
   saveTag(tag: ReplicaTag, expected: string | null, clearRows: boolean): Promise<boolean> {
     return this.write(expected, async () => {
+      const state = this.state;
       if (clearRows) {
         await AsyncStorage.removeItem(this.key(CURSOR_KEY));
-        const entities = [...this.mirror.keys()];
-        this.mirror.clear();
+        const entities = [...state.mirror.keys()];
+        state.mirror.clear();
         for (const entity of entities) await AsyncStorage.removeItem(this.key(`e:${entity}`));
       }
       // Older builds read the user-only key.
       await AsyncStorage.setItem(this.key(IDENTITY_KEY), tag.userId ?? "");
       await AsyncStorage.setItem(this.key(SESSION_KEY), JSON.stringify(tag));
-      this.tag = { ...tag };
+      state.tag = { ...tag };
     });
   }
 
   commit(replica: string, changes: ChangeEvent[], cursor: SyncCursor | null): Promise<boolean> {
     return this.write(replica, async () => {
+      const mirror = this.state.mirror;
       const touched = new Set<string>();
       for (const change of changes) {
-        let rows = this.mirror.get(change.entity);
-        if (!rows) this.mirror.set(change.entity, (rows = new Map()));
+        let rows = mirror.get(change.entity);
+        if (!rows) mirror.set(change.entity, (rows = new Map()));
         if (change.kind === "delete") rows.delete(change.row_id);
         else if (change.data) rows.set(change.row_id, change.data);
         touched.add(change.entity);
       }
       for (const entity of touched) {
-        const rows = this.mirror.get(entity);
+        const rows = mirror.get(entity);
         await AsyncStorage.setItem(this.key(`e:${entity}`), JSON.stringify(rows ? [...rows.values()] : []));
       }
       if (cursor) await AsyncStorage.setItem(this.key(CURSOR_KEY), JSON.stringify(cursor));
     });
   }
 
-  /** Run `apply` after the earlier writes when the stored tag's replica is
-   *  `replica`. `true` once it finished. A failed write makes the copy in
-   *  memory unreliable: it is read again before the next one. */
+  /** Run `apply` after the earlier writes of every adapter for this app
+   *  when the stored tag's replica is `replica`. `true` once it finished. A
+   *  failed write makes the copy in memory unreliable: it is read again
+   *  before the next one. */
   private write(replica: string | null, apply: () => Promise<void>): Promise<boolean> {
-    const run = this.last.then(async () => {
+    const state = this.state;
+    const run = state.last.then(async () => {
       try {
         await this.open();
-        if (replicaOf(this.tag) !== replica) return false;
+        if (replicaOf(state.tag) !== replica) return false;
         await apply();
         return true;
       } catch {
-        this.opened = null;
+        state.opened = null;
         return false;
       }
     });
-    this.last = run;
+    state.last = run;
     return run;
   }
 }
