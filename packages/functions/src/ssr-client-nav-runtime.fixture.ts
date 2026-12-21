@@ -1009,6 +1009,22 @@ async function userChange() {
   await win.__pylon.navigate("docs/slow", { push: true, seed: { title: "Docs" } });
   await settle();
   out.seededRelative = observe();
+  // A replace to a relative fragment for another user's page; page code
+  // changes the URL while the page loads. The full load goes to the URL
+  // the fragment resolved to, not to the fragment alone.
+  SERVER_SESSIONS["/slow"] = null;
+  click("toslow");
+  await settle();
+  observe();
+  slowDelayMs = 300;
+  SERVER_SESSIONS["/slow"] = { userId: "u10", tenantId: null, isAdmin: false, roles: [] };
+  const relativeReplace = win.__pylon.navigate("#part", { replace: true });
+  await new Promise((r) => setTimeout(r, 20));
+  win.history.replaceState(win.history.state, "", "/slow?changed");
+  await relativeReplace;
+  await settle();
+  slowDelayMs = 0;
+  out.relativeReplaceChanged = observe();
   return out;
 }
 

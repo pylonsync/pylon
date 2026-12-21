@@ -69,7 +69,7 @@ describe("instant client navigation", () => {
 
   test("a fetched page rendered for another signed-in user is a full page load", () => {
     const { otherUser, signedOut, signedIn } = report.userChange;
-    expect(otherUser.fullLoads).toEqual(["/slow"]);
+    expect(otherUser.fullLoads).toEqual(["http://localhost/slow"]);
     expect(otherUser.heading).toBe("home /");
     // The engine is not told about the other user before the load.
     expect(otherUser.serverUserId).toBe("u1");
@@ -78,7 +78,7 @@ describe("instant client navigation", () => {
     expect(signedOut.heading).toBe("slow /slow");
     expect(signedOut.serverUserId).toBeNull();
     // Signed in from a signed-out page.
-    expect(signedIn.fullLoads).toEqual(["/slow"]);
+    expect(signedIn.fullLoads).toEqual(["http://localhost/slow"]);
     expect(signedIn.serverUserId).toBeNull();
   });
 
@@ -90,7 +90,7 @@ describe("instant client navigation", () => {
 
   test("a replace navigation to another user's page replaces the history entry", () => {
     const { replaced } = report.userChange;
-    expect(replaced.fullLoads).toEqual(["replace:/slow"]);
+    expect(replaced.fullLoads).toEqual(["replace:http://localhost/slow"]);
     expect(replaced.serverUserId).toBeNull();
   });
 
@@ -120,6 +120,10 @@ describe("instant client navigation", () => {
     const seen = report.userChange.seededRelative;
     expect(seen.pageFetches).toEqual(["/docs/slow"]);
     expect(seen.fullLoads).toEqual(["reload:/docs/slow"]);
+  });
+
+  test("a relative replace whose location changed while it loaded reloads the URL it resolved to", () => {
+    expect(report.userChange.relativeReplaceChanged.fullLoads).toEqual(["replace:http://localhost/slow#part"]);
   });
 
   test("a navigation that a newer one replaced does not load a page or change history", () => {
@@ -324,7 +328,7 @@ describe("a deploy while the page is open", () => {
   test("before the deploy, an entry that fails to load still gets one full page load", () => {
     const { sameBuildFailure } = report.deploy;
     expect(sameBuildFailure.moves).toEqual([early("/reports"), recheck("/reports")]);
-    expect(sameBuildFailure.fullLoads).toEqual(["/reports"]);
+    expect(sameBuildFailure.fullLoads).toEqual(["http://localhost/reports"]);
   });
 
   test("a page route served by the new build moves the page once, with no full load", () => {
@@ -357,7 +361,7 @@ describe("a deploy while the page is open", () => {
   test("a page that already moved and is still on the old build gets one full load, not a loop", () => {
     const { blocked } = report.deploy;
     expect(blocked.moves).toEqual([early("/reports"), recheck("/reports")]);
-    expect(blocked.fullLoads).toEqual(["/reports"]);
+    expect(blocked.fullLoads).toEqual(["http://localhost/reports"]);
   });
 
   test("another build's manifest is not used: no route files of that build load", () => {

@@ -1181,12 +1181,12 @@ async function navigateNow(href, opts) {
       if (target !== location.href) history.replaceState(history.state, "", target);
       location.reload();
     } else if (replace) {
-      location.replace(href);
+      location.replace(dest.href);
     } else if (atDest) {
       pushEntry(currentComponent, dest.href);
       location.reload();
     } else {
-      window.location.href = href;
+      window.location.href = dest.href;
     }
   };
 
